@@ -366,6 +366,7 @@ class AGENT_BRIDGE_PT_generate(bpy.types.Panel):  # type: ignore[misc]
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = "Agent"
+    bl_order = 3
     bl_options = {'DEFAULT_CLOSED'}  # noqa: RUF012 (Blender reads a plain set of option names)
 
     def draw(self, context: bpy.types.Context) -> None:

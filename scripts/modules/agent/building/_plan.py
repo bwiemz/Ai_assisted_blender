@@ -159,7 +159,8 @@ def slot_materials(created: list[bpy.types.Material]) -> list[bpy.types.Material
 
 
 def materials(specs: Sequence[tuple[str, Colour]], created: list[bpy.types.Material]) -> list[bpy.types.Material]:
-    """The materials named in ``specs``, each made with its viewport colour when missing (and added to ``created``)."""
+    """The materials named in ``specs``, each made with its colour (in the viewport and rendered) when missing (and
+    added to ``created``)."""
     found: list[bpy.types.Material] = []
     for name, colour in specs:
         material = bpy.data.materials.get(name)
@@ -167,6 +168,9 @@ def materials(specs: Sequence[tuple[str, Colour]], created: list[bpy.types.Mater
             material = bpy.data.materials.new(name)
             created.append(material)
             material.diffuse_color = colour  # pyright: ignore[reportAttributeAccessIssue]  # stub types it as a fixed-size array
+            shader = next(node for node in material.node_tree.nodes if node.bl_idname == "ShaderNodeBsdfPrincipled")
+            shader.inputs["Base Color"].default_value = colour
+            shader.inputs["Roughness"].default_value = 0.12 if name.endswith("_glass") else 0.8
         found.append(material)
     return found
 

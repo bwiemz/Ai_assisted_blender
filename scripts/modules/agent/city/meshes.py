@@ -72,6 +72,7 @@ _STRIP = 1 << 22  # heightfield cells levelled at a time
 _MOST_BUILDINGS = 50_000  # lots one populate call builds on
 _MOST_WALL = 4_000_000.0  # square metres of facade one populate call builds, as building.mass allows one building
 _POSTS = 1.2  # metres between a bridge railing's posts, at most
+_GENTLE = math.cos(math.radians(45.0))  # a road turning less than this leads on
 _PROP_CLEAR = 0.5  # metres a prop stands past a crossing's surface (beyond its offset)
 _MOST_MARCH = 1024  # samples along a ballast slope looking for the ground
 _MOST_SAMPLES = 2_000_000  # ground samples per batch while looking
@@ -592,6 +593,36 @@ def _to_segments(points: Floats, a: Floats, b: Floats) -> Floats:
     return np.linalg.norm(points[:, None, :] - (a[None] + t[..., None] * ab[None]), axis=2)
 
 
+def _runs(nodes: Floats, roads: Sequence[Road], touching: Sequence[set[int]]) -> list[list[tuple[int, bool]]]:
+    """The roads in the order they lead on through gentle bends, each with whether it is met from its end."""
+    def onward(road: int, node: int) -> int | None:
+        """The road that carries on from ``road`` past ``node``; None at a crossing, a sharp corner or an end."""
+        if len(touching[node]) != 2:
+            return None
+        other = next(iter(touching[node] - {road}))
+        ways = [nodes[roads[k].b if roads[k].a == node else roads[k].a] - nodes[node] for k in (road, other)]
+        turn = float(ways[0] @ ways[1]) / (length_of(ways[0]) * length_of(ways[1]))
+        return other if turn < -_GENTLE else None
+
+    runs: list[list[tuple[int, bool]]] = []
+    seen: set[int] = set()
+    for start in range(len(roads)):
+        if start in seen:
+            continue
+        first, node = start, roads[start].a  # back to where the run begins, or once round a ring
+        while (before := onward(first, node)) is not None and before != start:
+            first, node = before, roads[before].b if roads[before].a == node else roads[before].a
+        run: list[tuple[int, bool]] = []
+        at: int | None = first
+        while at is not None and at not in seen:
+            seen.add(at)
+            run.append((at, roads[at].b == node))
+            node = roads[at].a if roads[at].b == node else roads[at].b
+            at = onward(at, node)
+        runs.append(run)
+    return runs
+
+
 def furniture(graph: RoadGraph, props: Mapping[str, bpy.types.Object], *,
               rules: Mapping[str, Mapping[str, Any]] = FURNITURE_RULES, heightfield: Heightfield | None = None,
               curb: float = 0.15, seed: int = 0, name: str = "Furniture") -> bpy.types.Collection:
@@ -599,7 +630,7 @@ def furniture(graph: RoadGraph, props: Mapping[str, bpy.types.Object], *,
     Street furniture along ``graph``'s sidewalks: copies of ``props`` sharing their data (linked
     duplicates), each standing ``offset`` metres in from a road's kerb, ``spacing`` metres apart
     along it, on its left, right or both sides wherever a block (``blocks``) lines it: at least
-    ``max(widths)`` metres from every crossing and 0.5 m (plus ``offset``) past the end of its
+    ``max(widths)`` metres from every crossing (a bend of under 45 degrees is none: they run on round it) and 0.5 m (plus ``offset``) past the end of its
     surface, and never within ``offset`` of the kerb of another road at the road's crossings (a
     place that would be is left empty). Each faces the road: its local -Y points at it.
 
@@ -637,20 +668,31 @@ def furniture(graph: RoadGraph, props: Mapping[str, bpy.types.Object], *,
     starts, stops = nodes[[road.a for road in roads]], nodes[[road.b for road in roads]]
     halves = np.array([road.width for road in roads]) / 2.0
     places: list[tuple[bpy.types.Object, Floats, float]] = []
+    lengths: Floats = np.linalg.norm(stops - starts, axis=1).astype(np.float64)
+    runs = _runs(nodes, roads, touching)
     for prop_name, spacing, side, offset, fill in wanted:
-        for k, road in enumerate(roads):
-            a, b = nodes[road.a], nodes[road.b]
-            length = length_of(b - a)
-            first = max(clear, float(setback[k, 0]) + offset + _PROP_CLEAR)
-            last = length - max(clear, float(setback[k, 1]) + offset + _PROP_CLEAR)
+        steps: dict[int, Floats] = {}  # road -> how far along it the places are
+        for run in runs:
+            ends = [max(clear, float(setback[k, int(which)]) + offset + _PROP_CLEAR)
+                    for (k, _backwards), which in ((run[0], run[0][1]), (run[-1], not run[-1][1]))]
+            first, last = ends[0], float(lengths[[k for k, _backwards in run]].sum()) - ends[1]
             if last < first:
                 continue
             count = math.floor((last - first) / spacing + 1e-9) + 1
             if count > _MOST_PIECES:  # before the places are made
                 raise ValueError(f"rules: over {_MOST_PIECES} props; give a wider spacing")
-            unit = (b - a) / length
+            along, passed = first + spacing * np.arange(count), 0.0
+            for k, backwards in run:
+                here = along[(along >= passed) & (along < passed + lengths[k])] - passed if len(run) > 1 else along
+                steps[k] = (lengths[k] - here if backwards else here).astype(np.float64)
+                passed += float(lengths[k])
+        for k, road in enumerate(roads):
+            along = steps.get(k)
+            if along is None or not len(along):
+                continue
+            a, b = nodes[road.a], nodes[road.b]
+            unit = (b - a) / lengths[k]
             left = np.array([-unit[1], unit[0]])
-            along = first + spacing * np.arange(count)
             others = sorted((touching[road.a] | touching[road.b]) - {k})  # the roads sharing its crossings
             for sign, pair in ((1.0, (road.a, road.b)), (-1.0, (road.b, road.a))):
                 if side != "BOTH" and (side == "LEFT") != (sign > 0.0):

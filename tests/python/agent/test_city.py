@@ -801,5 +801,112 @@ class CityMinorsTest(unittest.TestCase):
         self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes)), counts)
         _ = city.rail([(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (20.0, 0.0, 3.6)])  # about 20 degrees
 
+
+def _footprint(obj: bpy.types.Object) -> Floats:
+    """The corners of a house's walls on the ground, in world space."""
+    co = np.empty(3 * len(obj.data.vertices))
+    obj.data.vertices.foreach_get("co", co)
+    walls = co.reshape(-1, 3)[co[2::3] < 1.0]
+    (x0, y0), (x1, y1) = walls[:, :2].min(axis=0), walls[:, :2].max(axis=0)
+    return np.array([(obj.matrix_world @ Vector(corner))[:2] for corner in ((x0, y0, 0), (x1, y0, 0), (x1, y1, 0),
+                                                                              (x0, y1, 0))])
+
+
+def _overlap(a: Floats, b: Floats) -> float:
+    """How far two rectangles reach into each other; 0 or less when a line parts them."""
+    depth = math.inf
+    for poly in (a, b):
+        for side in (poly[1] - poly[0], poly[2] - poly[1]):
+            axis = side / np.linalg.norm(side)
+            pa, pb = a @ axis, b @ axis
+            depth = min(depth, float(min(pa.max(), pb.max()) - max(pa.min(), pb.min())))
+    return depth
+
+
+class TownTest(unittest.TestCase):
+    """``town``: houses of a few shared meshes on every layout's lots, trees and lamps."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+
+    def test_every_layout(self) -> None:
+        for layout_kind in city.TOWN_LAYOUTS:
+            with self.subTest(layout=layout_kind):
+                _ = bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+                home = city.town((240, 200), layout=layout_kind, variety=6, seed=2)
+                bpy.context.view_layer.update()
+                told = json.loads(home[city.TOWN_RECORD])
+                houses = [obj for obj in home.objects if " House" in obj.name]
+                self.assertEqual(len(houses), told["houses"])
+                self.assertGreater(len(houses), 25)
+                self.assertLess(told["empty"], 0.45 * told["lots"])
+                self.assertEqual(len({obj.data for obj in houses}), told["models"])
+                self.assertLessEqual(told["models"], 6)
+                feet = [_footprint(obj) for obj in houses]
+                worst = max(_overlap(a, b) for a, b in itertools.combinations(feet, 2)
+                            if np.linalg.norm(a.mean(axis=0) - b.mean(axis=0)) < 30.0)
+                self.assertLess(worst, 0.2)  # side by side, their walls touch
+                self.assertTrue([obj for obj in home.all_objects if obj.data.name.startswith("Oak")])
+                others = set(bpy.data.objects) - set(home.all_objects)  # the trees' models, kept to copy
+                self.assertEqual({obj.data for obj in others}, {obj.data for obj in others if "Oak" in obj.data.name})
+
+    def test_houses_face_their_street_and_keep_off_it(self) -> None:
+        home = city.town((160, 140), gap=3.0, setback=4.0, tree=None, lamps=False, variety=4)
+        bpy.context.view_layer.update()
+        roads = next(obj for obj in home.objects if obj.name.endswith("Roads"))
+        co = np.empty(3 * len(roads.data.vertices))
+        roads.data.vertices.foreach_get("co", co)
+        streets = co.reshape(-1, 3)[:, :2]
+        houses = [obj for obj in home.objects if " House" in obj.name]
+        self.assertGreater(len(houses), 10)
+        for obj in houses:
+            feet = _footprint(obj)
+            forward = np.array((obj.matrix_world.to_3x3() @ Vector((0, -1, 0)))[:2])
+            middle = feet.mean(axis=0)
+            near = streets[np.linalg.norm(streets - middle, axis=1).argmin()]
+            self.assertGreater(float((near - middle) @ forward), 0.0, obj.name)
+        for a, b in itertools.combinations([_footprint(obj) for obj in houses], 2):
+            self.assertLess(_overlap(a, b), -1.0)  # a gap was asked for
+        self.assertFalse([obj for obj in home.all_objects if obj.data.name.startswith("Oak") or "Lamp" in obj.name])
+
+    def test_the_seed_and_the_settings_count(self) -> None:
+        def spots(**given: Any) -> set[tuple[float, float]]:
+            home = city.town((160, 140), variety=3, lamps=False, **given)
+            found = {(round(obj.location.x, 2), round(obj.location.y, 2)) for obj in home.all_objects}
+            for obj in list(home.all_objects):
+                bpy.data.objects.remove(obj)
+            bpy.data.collections.remove(home)
+            return found
+
+        self.assertEqual(spots(seed=1), spots(seed=1))
+        self.assertNotEqual(spots(seed=1), spots(seed=2))
+        self.assertGreater(len(spots(greenery=1.0)), len(spots(greenery=0.1)))
+
+    def test_refuses(self) -> None:
+        refused: list[tuple[dict[str, Any], str]] = [
+            ({"layout": "GRDI"}, "GRID"), ({"style": "GOTIC"}, "GOTHIC"), ({"tree": "OKA"}, "OAK"),
+            ({"floors": (4, 2)}, "floors"), ({"size": (10, 10)}, "size"), ({"variety": 0}, "variety"),
+            ({"greenery": 2.0}, "greenery")]
+        for given, message in refused:
+            with self.subTest(given=given), self.assertRaisesRegex(ValueError, message):
+                _ = city.town(**given)
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.collections), len(bpy.data.meshes)), (0, 0, 0))
+
+    def test_winding_streets_close_every_block(self) -> None:
+        for seed in range(6):
+            with self.subTest(seed=seed):
+                home = city.town((330, 260), layout="ORGANIC", seed=seed, variety=2, tree=None, lamps=False)
+                roads = next(obj for obj in home.objects if obj.name.endswith("Roads")).data
+                normals = np.empty(3 * len(roads.polygons))
+                roads.polygons.foreach_get("normal", normals)
+                self.assertGreater(float(normals[2::3].min()), 0.99)
+                co = np.empty(3 * len(roads.vertices))
+                roads.vertices.foreach_get("co", co)
+                reach = np.abs(co.reshape(-1, 3)[:, :2]).max(axis=0)
+                self.assertTrue(np.all(reach < (165.0 + 14.0, 130.0 + 14.0)), reach)
+                self.assertGreater(json.loads(home[city.TOWN_RECORD])["houses"], 60)
+
+
 if __name__ == "__main__":
     _ = unittest.main()

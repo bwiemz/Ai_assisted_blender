@@ -9,8 +9,9 @@ Forked from Blender Lab's MCP add-on. It listens on port 9877 (the stock add-on 
 the custom build and the stock Blender can both be connected at once, and it can roll a request
 back when the request asks for a checkpoint. Its Asset review panel (``labels_panel``) gives
 explicit verdicts on assets for BlenderAgent's label store; its Picture to 3D panel
-(``generate_panel``) makes models of pictures on this computer, and one (``landscape_panel``)
-builds landscapes.
+(``generate_panel``) makes models of pictures on this computer, one (``landscape_panel``) builds
+landscapes, the Create panel (``create_panel``) makes towns, buildings, characters and more, and
+in the Show the AI panel (``pointing_panel``) the person draws on the model to say which part they mean.
 """
 
 bl_info = {
@@ -38,8 +39,8 @@ from bpy.props import (
 )  # pylint: disable=import-error
 
 from . import mcp_to_blender_server
-from . import generate_panel, landscape_panel
-from . import labels_panel
+from . import create_panel, generate_panel, landscape_panel
+from . import labels_panel, pointing_panel
 
 _PORT_MIN = 1024
 _PORT_MAX = 65535
@@ -345,6 +346,8 @@ _classes = (
     _AGENT_BRIDGE_OT_server_start,
     _AGENT_BRIDGE_OT_server_stop,
     *labels_panel.classes,
+    *create_panel.classes,
+    *pointing_panel.classes,
     *generate_panel.classes,
     *landscape_panel.classes,
 )
@@ -353,6 +356,8 @@ _classes = (
 def register() -> None:
     for cls in _classes:
         bpy.utils.register_class(cls)
+    create_panel.register()
+    pointing_panel.register()
     generate_panel.register()
     landscape_panel.register()
     _cli_commands.append(bpy.utils.register_cli_command("agent_bridge", _cli_execute_handler))
@@ -386,5 +391,7 @@ def unregister() -> None:
         bpy.app.timers.unregister(execute_interactive.run)
     landscape_panel.unregister()
     generate_panel.unregister()
+    pointing_panel.unregister()
+    create_panel.unregister()
     for cls in reversed(_classes):
         bpy.utils.unregister_class(cls)

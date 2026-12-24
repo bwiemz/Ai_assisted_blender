@@ -1,0 +1,481 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""
+The things ``agent.create`` makes: what each is called, the settings it has with their ranges, and
+the function that builds it from them.
+
+One table serves the panel (its sliders are made from it), the MCP tool (which lists it) and
+Python, so a thing added here is in all three. The panel reads it as Blender starts, so this module
+loads the builders, and numpy, only when something is made.
+"""
+
+from __future__ import annotations
+
+__all__ = ("GARMENT", "ON", "PIECE", "RECORD", "THINGS", "Setting", "Thing", "Value", "read", "thing_of")
+
+import json
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+from typing import Any, cast
+
+import bpy
+
+Value = bool | int | float | str | tuple[float, float, float]
+Values = Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class Setting:
+    """
+    One setting of a thing. Its kind is its default's: a switch, a whole number, a number, one of
+    ``choices``, or a colour (three numbers, linear).
+
+    :ivar low, high: The least and most a number may be.
+    :ivar reach: The slider's end, where ``high`` is far beyond the usual.
+    :ivar metres: It is a length.
+    :ivar only: Another setting -> the values of it this one matters for.
+    """
+
+    key: str
+    label: str
+    default: Value
+    low: float | None = None
+    high: float | None = None
+    reach: float | None = None
+    choices: tuple[str, ...] = ()
+    note: str = ""
+    metres: bool = False
+    only: Mapping[str, tuple[Value, ...]] = field(default_factory=dict[str, tuple[Value, ...]])
+
+
+@dataclass(frozen=True)
+class Thing:
+    """
+    A kind of thing to make.
+
+    :ivar build: Makes it from its settings, a name and what it is made on: one object, or a
+        collection of them, placed about the first.
+    :ivar dress: Finishes the object, and again each time its mesh is replaced.
+    :ivar needs: What it is made on: ``""`` (nothing), ``PATH`` (a curve) or ``CHARACTER``.
+    :ivar path: A PATH thing's curve when none is given: the points of a bend, in metres.
+    :ivar slow: Takes seconds, so sliders should not make it again as they move.
+    :ivar fixed: Made once: its settings cannot be changed after.
+    :ivar undoes: It restores the file itself when it fails.
+    """
+
+    label: str
+    note: str
+    icon: str
+    settings: tuple[Setting, ...]
+    build: Callable[[Values, str, bpy.types.Object | None], bpy.types.Object | bpy.types.Collection]
+    dress: Callable[[bpy.types.Object, Values, bpy.types.Object | None], None] | None = None
+    needs: str = ""
+    path: tuple[tuple[float, float, float], ...] = ()
+    slow: bool = False
+    fixed: bool = False
+    undoes: bool = False
+
+
+#: The custom property a thing remembers its kind and settings in, as JSON.
+RECORD = "agent_create"
+#: The custom property that holds the object it was made on (a curve, a character).
+ON = "agent_create_on"
+#: On an object that is part of a thing of many, such as a town's house: the thing's own object.
+PIECE = "agent_create_piece"
+#: Marks a garment this package made, for the next to go over.
+GARMENT = "agent_create_garment"
+
+
+def read(obj: bpy.types.Object) -> dict[str, Any] | None:
+    """What an object remembers of being made (``kind``, ``settings`` ...), or None."""
+    raw = obj.get(RECORD)
+    if not isinstance(raw, str):
+        return None
+    try:
+        record = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return cast("dict[str, Any]", record) if isinstance(record, dict) and record.get("kind") in THINGS else None
+
+
+def thing_of(obj: bpy.types.Object | None) -> bpy.types.Object | None:
+    """
+    The made thing an object is or belongs to: a house's town, a rig's character. None when no
+    ``make`` made it.
+    """
+    at = obj
+    while at is not None:
+        whole = at.get(PIECE)
+        if isinstance(whole, bpy.types.Object) and read(whole) is not None:
+            return whole
+        if read(at) is not None:
+            return at
+        at = at.parent
+    if obj is not None and obj.type == 'ARMATURE':
+        for child in obj.children:
+            record = read(child)
+            if record is not None and record["kind"] == "CHARACTER":
+                return child
+    return None
+
+
+_SEED = Setting("seed", "Seed", 0, 0, 2**31 - 1, note="Another number, another one of the kind")
+# The builders' own lists, written out so as not to load them (``test_create`` holds them equal).
+_STYLES = ("VICTORIAN", "MODERN", "EAST_ASIAN", "GOTHIC", "INDUSTRIAL")
+_LAYOUTS = ("GRID", "CROOKED", "RADIAL", "ORGANIC")
+_ROOFS = ("FLAT", "GABLE", "HIP", "MANSARD")
+_TREES = ("OAK", "BIRCH", "PINE", "SAKURA", "ACACIA", "PALM", "JUNGLE_TREE", "AUTUMN_OAK", "AUTUMN_BIRCH", "SNOWY_PINE",
+          "DEAD_TREE")
+_PLANTS = (*_TREES, "BUSH", "DRY_BUSH", "FERN", "GRASS", "DRY_GRASS", "REED", "FLOWERS", "CACTUS", "MUSHROOM", "CRYSTAL")
+_FABRICS = ("cotton", "denim", "silk", "chiffon", "leather", "wool", "knit")
+
+
+def _look(obj: bpy.types.Object, name: str, colour: tuple[float, float, float]) -> bpy.types.Object:
+    """Give a thing without materials a plain one, shared by name."""
+    from .building._plan import materials
+
+    cast(bpy.types.Mesh, obj.data).materials.append(materials([(name, (*colour, 1.0))], [])[0])
+    return obj
+
+
+# -- Places ---------------------------------------------------------------------------------------
+
+
+def _town(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Collection:
+    from .city import town
+
+    return town((values["length"], values["depth"]), layout=values["layout"],
+                block=(values["block_length"], values["block_depth"]), frontage=values["frontage"],
+                style=values["style"], floors=sorted((values["floors_least"], values["floors_most"])),
+                gap=values["gap"], setback=values["setback"], variety=values["variety"],
+                tree=None if values["tree"] == "NONE" else values["tree"], greenery=values["greenery"],
+                lamps=values["lamps"], seed=values["seed"], name=name)
+
+
+def _footprint(shape: str, x: float, y: float) -> list[tuple[float, float]]:
+    x, y = 0.5 * x, 0.5 * y
+    if shape == "L":
+        return [(-x, -y), (x, -y), (x, 0.0), (0.0, 0.0), (0.0, y), (-x, y)]
+    if shape == "T":
+        return [(-x, -y), (x, -y), (x, 0.0), (x / 2.2, 0.0), (x / 2.2, y), (-x / 2.2, y), (-x / 2.2, 0.0), (-x, 0.0)]
+    return [(-x, -y), (x, -y), (x, y), (-x, y)]
+
+
+def _building(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Object:
+    from .building import mass
+    from .parts import join
+
+    built = mass(_footprint(values["shape"], values["width"], values["depth"]), floors=values["floors"],
+                 style=values["style"], roof=values["roof"], seed=values["seed"], name=name)
+    home = bpy.context.collection
+    pieces = list(built.objects)
+    for obj in pieces:
+        home.objects.link(obj)
+    bpy.data.collections.remove(built)
+    return join(pieces, name=name)
+
+
+def _roof(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Object:
+    from . import shapes
+
+    x, y = 0.5 * values["width"], 0.5 * values["depth"]
+    kind = values["kind"]
+    outline = [(-x, -y), (x, -y), (x, y), (-x, y)]
+    extra: dict[str, Any] = {"eave_curve": values["curve"], "tiers": 1}
+    if kind == "PAGODA":  # it stands on a regular polygon
+        side = min(x, y)
+        outline = [(-side, -side), (side, -side), (side, side), (-side, side)]
+        extra["tiers"] = values["tiers"]
+    made = shapes.roof(outline, kind=kind, pitch=35.0 if kind == "MANSARD" else values["pitch"],
+                       overhang=values["overhang"], thickness=values["thickness"], name=name, **extra)
+    return _look(made, "AgentRoof", (0.3, 0.32, 0.36))
+
+
+def _stairs(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Object:
+    from . import shapes
+
+    return _look(shapes.stairs(values["width"], values["height"], values["run"], steps=values["steps"] or None,
+                               kind=values["kind"], inner_radius=values["inner_radius"], turn=values["turn"],
+                               stringers=values["stringers"], name=name), "AgentCity_concrete", (0.62, 0.6, 0.57))
+
+
+def _arch(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Object:
+    from . import shapes
+
+    width, height, band = values["width"], values["height"], values["band"]
+    wall = (width + 2.0 * band, height + band) if values["wall"] else None
+    return _look(shapes.arch(width, height, values["depth"], kind=values["kind"], thickness=None if wall else band,
+                             wall=wall, segments=24, name=name), "AgentCity_pavement", (0.55, 0.54, 0.5))
+
+
+# -- Nature ---------------------------------------------------------------------------------------
+
+
+def _plant(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Object:
+    import numpy as np
+
+    from .landscape import plants
+
+    kind = plants.KINDS[values["kind"]]
+    obj = kind.model(name, values["seed"], bpy.context.collection)
+    mesh = cast(bpy.types.Mesh, obj.data)
+    co = np.empty(3 * len(mesh.vertices), dtype=np.float32)
+    mesh.vertices.foreach_get("co", co)
+    mesh.vertices.foreach_set("co", co * (kind.tall * values["size"] / float(co[2::3].max())))
+    mesh.update()
+    return obj
+
+
+def _rock(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Object:
+    from . import rocks
+    from .landscape import plants
+
+    obj = rocks.rock(values["kind"], size=(values["width"], values["depth"], values["height"]),
+                     facets=values["facets"], chisel=values["chisel"], seed=values["seed"], name=name)
+    cast(bpy.types.Mesh, obj.data).materials.append(plants.stone())
+    return obj
+
+
+# -- Along a curve --------------------------------------------------------------------------------
+
+
+def _path(on: bpy.types.Object | None) -> bpy.types.Object:
+    assert on is not None  # ``needs`` saw to it
+    return on
+
+
+def _railing(values: Values, name: str, on: bpy.types.Object | None) -> bpy.types.Object:
+    from . import shapes
+
+    return _look(shapes.railing(_path(on), height=values["height"], post_spacing=values["spacing"],
+                                post_size=values["post"], balusters=values["balusters"], name=name),
+                 "AgentCity_metal", (0.25, 0.27, 0.3))
+
+
+def _bridge(values: Values, name: str, on: bpy.types.Object | None) -> bpy.types.Object:
+    from . import city
+
+    return city.bridge(_path(on), width=values["width"], deck=values["deck"], supports_every=values["supports"],
+                       railing=values["railing"], name=name)
+
+
+def _track(values: Values, name: str, on: bpy.types.Object | None) -> bpy.types.Object:
+    from . import city
+
+    return city.rail(_path(on), gauge=values["gauge"], sleeper_spacing=values["spacing"], ballast=values["ballast"],
+                     name=name)
+
+
+def _tube(values: Values, name: str, on: bpy.types.Object | None) -> bpy.types.Object:
+    from . import shapes
+
+    return shapes.tube(_path(on), values["radius"], sides=values["sides"], name=name)
+
+
+# -- Characters -----------------------------------------------------------------------------------
+
+
+def _character(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Object:
+    from .hero import base_character, sliders
+
+    body = bpy.data.objects[base_character(name=name, height=values["height"])["mesh"]]
+    _ = sliders.build(body)
+    _hide_outline(body)
+    return body
+
+
+def _worn(body: bpy.types.Object) -> list[str]:
+    """The garments a character has on already."""
+    rig = body.parent
+    return [] if rig is None else [obj.name for obj in rig.children if obj.get(GARMENT) == 1 and obj.users_scene]
+
+
+def _garment(values: Values, name: str, on: bpy.types.Object | None) -> bpy.types.Object:
+    from .hero import outfit
+
+    body = _path(on)
+    kind = str(values["kind"]).lower()
+    call: dict[str, Any] = {"template": kind, "name": name, "length_scale": values["length"], "fabric": values["fabric"],
+                            "over": _worn(body), "ease": values["ease"]}
+    if kind == "skirt":
+        call["flare"] = values["flare"]
+    made = bpy.data.objects[outfit.fit(body, {"garments": [call]})["objects"][0]]
+    made[GARMENT] = 1
+    cast(bpy.types.Mesh, made.data).shade_smooth()
+    return made
+
+
+def _toon(obj: bpy.types.Object, values: Values, _on: bpy.types.Object | None) -> None:
+    from . import toon
+
+    colour = (*values["colour"], 1.0)
+    _ = toon.setup(obj, base_color=colour, outline_width=0.0012)
+    for material in cast(bpy.types.Mesh, obj.data).materials:
+        if material is not None:
+            material.diffuse_color = cast(Any, colour)
+    if "agent_create" not in obj:  # just made: afterwards it is as you left it
+        _hide_outline(obj)
+
+
+def _hide_outline(obj: bpy.types.Object) -> None:
+    """Keep the toon outline for renders: in a Solid view its shell hides the surface."""
+    from .toon import outline_modifier
+
+    shell = outline_modifier(obj)
+    if shell is not None:
+        shell.show_viewport = False
+
+
+def _hair(values: Values, name: str, on: bpy.types.Object | None) -> bpy.types.Object:
+    import numpy as np
+
+    from ._outline import outline_off
+    from .create._hairstyle import locks
+    from .hair import strands
+    from .hero.base import _landmarks_of  # pyright: ignore[reportPrivateUsage]  (the one landmark reader)
+    from .hero.fit import _at_rest, _positions  # pyright: ignore[reportPrivateUsage]  (the pose it was built in)
+
+    body = _path(on)
+    marks = _landmarks_of(body, ("crown", "chin", "ear_top_L", "ear_top_R", "eye_top_L"), "on")
+    rig = body.parent
+    with ExitStack() as cleanup:
+        _ = outline_off(body, cleanup)
+        _at_rest(body, cleanup)
+        where = body.matrix_world.copy()
+        inverse = np.array(cast(Any, where.inverted()))
+        co = _positions(body) @ inverse[:3, :3].T + inverse[:3, 3]
+        mesh = cast(bpy.types.Mesh, body.data)
+        lines, radius = locks(co, [tuple(face.vertices) for face in mesh.polygons], marks, count=values["locks"],
+                              length=values["length"], fringe=values["fringe"], wave=values["wave"],
+                              spread=values["spread"], seed=values["seed"])
+        turn = np.array(cast(Any, where))
+        world = [(np.array(line) @ turn[:3, :3].T + turn[:3, 3]).tolist() for line in lines]
+        made = strands(world, kind="CLUMP", width=values["thickness"] * radius * 9.0 / values["locks"] ** 0.5,
+                       width_profile=(0.55, 1.0, 0.95, 0.7, 0.0), thickness=0.3, sides=6,
+                       segment_length=0.2 * radius, scalp=body, offset=0.001, seed=values["seed"], name=name)
+    if rig is not None and rig.type == 'ARMATURE' and "head" in cast(bpy.types.Armature, rig.data).bones:
+        group = made.vertex_groups.new(name="head")
+        group.add(list(range(len(cast(bpy.types.Mesh, made.data).vertices))), 1.0, 'REPLACE')
+    return made
+
+
+def _wear(obj: bpy.types.Object, values: Values, on: bpy.types.Object | None) -> None:
+    """Fix the hair to the head's bone, and give it its colour."""
+    from .skin import attach
+
+    rig = _path(on).parent
+    if rig is not None and rig.type == 'ARMATURE' and not any(
+            isinstance(m, bpy.types.ArmatureModifier) for m in obj.modifiers):
+        _ = attach(obj, rig)
+    _toon(obj, values, on)
+
+
+#: Every kind of thing there is to make, by name.
+THINGS: dict[str, Thing] = {
+    "TOWN": Thing("Town", "Streets, houses, trees and lamps", 'HOME', (
+        Setting("layout", "Streets", "GRID", choices=_LAYOUTS,
+                note="How the streets run: square, wandering, round a middle, or winding"),
+        Setting("length", "Length", 240.0, 80.0, 2000.0, 1000.0, metres=True),
+        Setting("depth", "Depth", 200.0, 80.0, 2000.0, 1000.0, metres=True),
+        Setting("block_length", "Block Length", 80.0, 30.0, 400.0, 200.0, metres=True, note="From street to street"),
+        Setting("block_depth", "Block Depth", 60.0, 30.0, 400.0, 200.0, metres=True, note="From street to street"),
+        Setting("style", "Style", "VICTORIAN", choices=(*_STYLES, "MIXED")),
+        Setting("floors_least", "Fewest Floors", 2, 1, 40, 12),
+        Setting("floors_most", "Most Floors", 4, 1, 40, 12),
+        Setting("frontage", "Lot Width", 12.0, 6.0, 60.0, 30.0, metres=True, note="How wide the houses' lots are"),
+        Setting("gap", "Gap Between", 0.0, 0.0, 20.0, 10.0, metres=True, note="0 builds the houses wall to wall"),
+        Setting("setback", "Front Garden", 0.0, 0.0, 20.0, 10.0, metres=True),
+        Setting("variety", "Different Houses", 12, 1, 64, 24, note="More take longer to build"),
+        Setting("tree", "Street Trees", "OAK", choices=("NONE", *_TREES)),
+        Setting("greenery", "How Many", 0.5, 0.0, 1.0, only={"tree": _TREES}),
+        Setting("lamps", "Street Lamps", True), _SEED), _town, slow=True),
+    "BUILDING": Thing("Building", "One building with doors, windows and a roof", 'MOD_BUILD', (
+        Setting("style", "Style", "VICTORIAN", choices=_STYLES),
+        Setting("shape", "Shape", "RECTANGLE", choices=("RECTANGLE", "L", "T")),
+        Setting("width", "Width", 14.0, 6.0, 200.0, 60.0, metres=True),
+        Setting("depth", "Depth", 10.0, 6.0, 200.0, 60.0, metres=True),
+        Setting("floors", "Floors", 3, 1, 100, 20),
+        Setting("roof", "Roof", "HIP", choices=_ROOFS, note="A mansard needs a rectangle"), _SEED),
+        _building),
+    "ROOF": Thing("Roof", "A roof to put on walls of your own", 'TRIA_UP', (
+        Setting("kind", "Kind", "GABLE", choices=("GABLE", "HIP", "MANSARD", "PAGODA")),
+        Setting("width", "Width", 8.0, 1.0, 200.0, 40.0, metres=True),
+        Setting("depth", "Depth", 6.0, 1.0, 200.0, 40.0, metres=True),
+        Setting("pitch", "Pitch", 35.0, 5.0, 75.0, note="Degrees", only={"kind": ("GABLE", "HIP", "PAGODA")}),
+        Setting("overhang", "Overhang", 0.4, 0.0, 5.0, 2.0, metres=True),
+        Setting("thickness", "Thickness", 0.15, 0.02, 2.0, 0.5, metres=True),
+        Setting("curve", "Lifted Corners", 0.0, 0.0, 1.0),
+        Setting("tiers", "Tiers", 3, 1, 12, only={"kind": ("PAGODA",)})), _roof),
+    "STAIRS": Thing("Stairs", "A straight flight or a spiral", 'NLA_PUSHDOWN', (
+        Setting("kind", "Kind", "STRAIGHT", choices=("STRAIGHT", "SPIRAL")),
+        Setting("width", "Width", 1.2, 0.3, 50.0, 6.0, metres=True),
+        Setting("height", "Height", 3.0, 0.2, 100.0, 12.0, metres=True),
+        Setting("run", "Length", 4.5, 0.3, 200.0, 20.0, metres=True, only={"kind": ("STRAIGHT",)}),
+        Setting("steps", "Steps", 0, 0, 300, 60, note="0 picks as many as are easy to climb"),
+        Setting("inner_radius", "Middle", 0.3, 0.05, 20.0, 3.0, metres=True, only={"kind": ("SPIRAL",)},
+                note="How far the steps keep from the middle"),
+        Setting("turn", "Turn", 360.0, 45.0, 3600.0, 1080.0, note="Degrees", only={"kind": ("SPIRAL",)}),
+        Setting("stringers", "Side Boards", True)), _stairs),
+    "ARCH": Thing("Arch", "An arch, or a wall with an arched opening", 'SPHERECURVE', (
+        Setting("kind", "Kind", "ROUND", choices=("ROUND", "POINTED", "SEGMENTAL", "OGEE", "FLAT")),
+        Setting("width", "Opening Width", 2.0, 0.3, 50.0, 10.0, metres=True),
+        Setting("height", "Opening Height", 3.0, 0.3, 50.0, 12.0, metres=True),
+        Setting("depth", "Depth", 0.5, 0.02, 50.0, 4.0, metres=True),
+        Setting("band", "Thickness", 0.3, 0.02, 10.0, 2.0, metres=True, note="Of the stone round the opening"),
+        Setting("wall", "Square Wall", False, note="A wall round the opening, not a band that follows it")), _arch),
+    "TREE": Thing("Plant", "A tree, bush, fern, cactus, giant mushroom or crystal", 'OUTLINER_OB_CURVES', (
+        Setting("kind", "Kind", "OAK", choices=_PLANTS),
+        Setting("size", "Size", 1.0, 0.05, 20.0, 3.0, note="1 is the kind's own height"), _SEED), _plant),
+    "ROCK": Thing("Rock", "A boulder, cliff or slab", 'MESH_ICOSPHERE', (
+        Setting("kind", "Kind", "BOULDER", choices=("BOULDER", "CLIFF", "SLAB")),
+        Setting("width", "Width", 1.6, 0.02, 1000.0, 10.0, metres=True),
+        Setting("depth", "Depth", 1.3, 0.02, 1000.0, 10.0, metres=True),
+        Setting("height", "Height", 1.0, 0.02, 1000.0, 10.0, metres=True),
+        Setting("facets", "Faces", 24, 4, 256, 80),
+        Setting("chisel", "Roughness", 0.35, 0.0, 1.0, note="How deep the cuts go"), _SEED), _rock),
+    "RAILING": Thing("Railing", "Along a curve you draw", 'SNAP_GRID', (
+        Setting("height", "Height", 1.0, 0.1, 20.0, 3.0, metres=True),
+        Setting("spacing", "Post Spacing", 1.2, 0.1, 50.0, 5.0, metres=True),
+        Setting("post", "Post Width", 0.06, 0.01, 2.0, 0.3, metres=True),
+        Setting("balusters", "Bars Between", 6, 0, 100, 20)), _railing, needs="PATH",
+        path=((-3.0, 0.0, 0.0), (0.0, 0.8, 0.0), (3.0, 0.0, 0.0))),
+    "BRIDGE": Thing("Bridge", "Along a curve you draw", 'MOD_ARRAY', (
+        Setting("width", "Width", 8.0, 0.5, 100.0, 30.0, metres=True),
+        Setting("deck", "Deck Depth", 0.6, 0.05, 10.0, 3.0, metres=True),
+        Setting("supports", "Pier Spacing", 15.0, 1.0, 500.0, 60.0, metres=True),
+        Setting("railing", "Railings", True)), _bridge, needs="PATH",
+        path=((-25.0, 0.0, 2.0), (0.0, 0.0, 6.0), (25.0, 0.0, 2.0))),
+    "TRACK": Thing("Railway", "Rails and sleepers along a curve you draw", 'TRACKING', (
+        Setting("gauge", "Gauge", 1.435, 0.2, 5.0, 3.0, metres=True, note="Between the rails"),
+        Setting("spacing", "Sleeper Spacing", 0.6, 0.26, 5.0, 2.0, metres=True),
+        Setting("ballast", "Gravel Bed", True)), _track, needs="PATH",
+        path=((-20.0, 0.0, 0.5), (0.0, 5.0, 0.5), (20.0, 0.0, 0.5))),
+    "TUBE": Thing("Pipe", "A pipe, rope or cable along a curve you draw", 'IPO_EASE_IN_OUT', (
+        Setting("radius", "Radius", 0.05, 0.0005, 50.0, 1.0, metres=True),
+        Setting("sides", "Sides", 16, 3, 256, 48)), _tube, needs="PATH",
+        path=((-1.5, 0.0, 0.5), (0.0, 0.4, 1.0), (1.5, 0.0, 0.5))),
+    "CHARACTER": Thing("Character", "A person with a skeleton, and sliders for face and body", 'OUTLINER_OB_ARMATURE', (
+        Setting("height", "Height", 1.65, 0.3, 10.0, 2.5, metres=True),), _character, slow=True, fixed=True,
+        undoes=True),
+    "HAIR": Thing("Hair", "Goes on the selected character", 'CURVES', (
+        Setting("length", "Length", 0.42, 0.12, 2.0, 1.2, metres=True, note="From the crown to the tips"),
+        Setting("fringe", "Fringe", 0.7, 0.0, 1.0, note="0 combs it aside"),
+        Setting("wave", "Waves", 0.25, 0.0, 1.0),
+        Setting("spread", "Volume", 0.3, 0.0, 1.0),
+        Setting("locks", "Locks", 90, 20, 600, 250),
+        Setting("thickness", "Lock Width", 1.0, 0.3, 3.0),
+        Setting("colour", "Colour", (0.18, 0.08, 0.04)), _SEED), _hair, _wear, needs="CHARACTER"),
+    "GARMENT": Thing("Clothes", "Sewn and draped on the selected character", 'MOD_CLOTH', (
+        Setting("kind", "Kind", "SKIRT", choices=("SKIRT", "TOP", "PANTS")),
+        Setting("length", "Length", 1.0, 0.3, 1.8, note="1 is a skirt to the knee, a top to the waist, trousers to "
+                                                         "the ankle"),
+        Setting("flare", "Flare", 0.4, 0.0, 3.0, 1.5, only={"kind": ("SKIRT",)}),
+        Setting("ease", "Looseness", 0.06, 0.0, 0.6, 0.3, metres=True),
+        Setting("fabric", "Fabric", "cotton", choices=_FABRICS),
+        Setting("colour", "Colour", (0.16, 0.24, 0.5))), _garment, _toon, needs="CHARACTER", slow=True, undoes=True),
+}

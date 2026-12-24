@@ -1,0 +1,463 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""
+What the person at Blender is looking at (``agent.pointing``): the 3D view's own viewpoint, and
+what it shows at every pixel, down to the face. Drawn on the CPU, so it is the same with or without
+a window. Rows count from the top and pixels are (column, row), as in a picture.
+"""
+
+from __future__ import annotations
+
+__all__ = ("Part", "Sight", "View", "by_part", "find_view", "flat_view", "metres", "past_view", "pixels_of", "see")
+
+import math
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Any, cast
+
+import _agent
+import bpy
+import numpy as np
+import numpy.typing as npt
+
+from ._drawn_from import Seen, now
+from ._nearest import Surface
+from .snapshot import SKIP_ATTRIBUTE
+
+Floats = npt.NDArray[np.float64]
+Ints = npt.NDArray[np.int32]
+Bools = npt.NDArray[np.bool_]
+
+_SURFACES = frozenset({"MESH", "CURVE", "SURFACE", "META", "FONT"})
+_SENSOR = 36.0  # millimetres: what a 3D view's lens is measured against
+_MOST_TRIANGLES = 30_000_000  # drawn in about two seconds
+_ORIGIN = "agent_pointing_face"  # the face a face of the evaluated mesh comes from
+
+
+@dataclass(frozen=True, eq=False)
+class View:
+    """A viewpoint with the size of its picture."""
+
+    #: VIEWPORT (a 3D view), CAMERA (one looking through the camera, or no 3D view) or OVERVIEW.
+    origin: str
+    world_to_view: Floats
+    to_clip: Floats
+    width: int
+    height: int
+    perspective: bool
+    lens: float | None = None
+    space: bpy.types.SpaceView3D | None = None
+    #: The corners of the camera's frame, as ``Seen.frame``; None for all of the view.
+    frame: Floats | None = None
+
+    @property
+    def seen(self) -> Seen:
+        return Seen(self.world_to_view, self.to_clip, self.width, self.height, self.perspective, self.frame)
+
+    @property
+    def view_to_world(self) -> Floats:
+        return np.linalg.inv(self.world_to_view)
+
+    @property
+    def eye(self) -> Floats:
+        return self.view_to_world[:3, 3]
+
+    @property
+    def direction(self) -> Floats:
+        return -self.view_to_world[:3, 2]
+
+    def project(self, points: Floats) -> tuple[Floats, Floats]:
+        """World points' pixels, n x 2 (NaN behind the eye), and how far in front of the eye they are."""
+        near = points @ self.world_to_view[:3, :3].T + self.world_to_view[:3, 3]
+        clip = np.column_stack([near, np.ones(len(near))]) @ self.to_clip.T
+        w = np.where(clip[:, 3] > 1e-6, clip[:, 3], np.nan)
+        x, y = 0.5 + 0.5 * clip[:, 0] / w, 0.5 - 0.5 * clip[:, 1] / w
+        return np.column_stack([x * self.width, y * self.height]), -near[:, 2]
+
+    def pixel_size(self, depth: float) -> float:
+        """How many metres a pixel spans, ``depth`` metres away."""
+        return 2.0 * (depth if self.perspective else 1.0) / (abs(float(self.to_clip[0, 0])) * self.width)
+
+
+def _space() -> tuple[bpy.types.SpaceView3D, bpy.types.Region] | None:
+    """The largest 3D view that is open."""
+    found: list[tuple[int, bpy.types.SpaceView3D, bpy.types.Region]] = []
+    manager = bpy.context.window_manager
+    for window in () if manager is None else manager.windows:
+        for area in window.screen.areas:
+            space = area.spaces.active
+            region = next((region for region in area.regions if region.type == 'WINDOW'), None)
+            if area.type == 'VIEW_3D' and region is not None and isinstance(space, bpy.types.SpaceView3D):
+                found.append((area.width * area.height, space, region))
+    if not found:
+        return None
+    _size, space, region = max(found, key=lambda entry: entry[0])
+    return space, region
+
+
+def _fitted(width: float, height: float, size: int) -> tuple[int, int]:
+    scale = size / max(width, height)
+    return max(16, round(width * scale)), max(16, round(height * scale))
+
+
+def _camera_view(camera: bpy.types.Object, size: int, space: bpy.types.SpaceView3D | None) -> View:
+    scene = bpy.context.scene
+    assert scene is not None
+    render = scene.render
+    wide = render.resolution_x * render.pixel_aspect_x
+    width, height = _fitted(wide, render.resolution_y * render.pixel_aspect_y, size)
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    data = cast(bpy.types.Camera, camera.data)
+    clip = camera.calc_matrix_camera(depsgraph, x=width, y=height)
+    placed = np.array(cast(Any, camera.matrix_world.normalized()), dtype=np.float64)
+    return View("CAMERA", np.linalg.inv(placed), np.array(cast(Any, clip), dtype=np.float64), width, height,
+                data.type != 'ORTHO', data.lens if data.type == 'PERSP' else None, space)
+
+
+def _lens_clip(half: float, width: int, height: int, near: float, far: float, *, perspective: bool) -> Floats:
+    """The matrix to clip space of a view that reaches ``half`` to each side of its longer side (at a
+    distance of 1 with ``perspective``)."""
+    longer = max(width, height)
+    x, y = half * width / longer, half * height / longer
+    clip = np.zeros((4, 4))
+    clip[0, 0], clip[1, 1] = 1.0 / x, 1.0 / y
+    if perspective:
+        clip[2, 2], clip[2, 3], clip[3, 2] = -(far + near) / (far - near), -2.0 * far * near / (far - near), -1.0
+    else:
+        clip[2, 2], clip[2, 3], clip[3, 3] = -2.0 / (far - near), -(far + near) / (far - near), 1.0
+    return clip
+
+
+def find_view(size: int) -> View:
+    """The viewpoint of the largest open 3D view, else of the scene's camera, else one over everything; its
+    picture ``size`` pixels on the longer side."""
+    scene = bpy.context.scene
+    assert scene is not None
+    found = _space()
+    if found is None:
+        if scene.camera is not None:
+            return _camera_view(scene.camera, size, None)
+        return _overview(size)
+    space, region = found
+    sight = cast(bpy.types.RegionView3D, space.region_3d)
+    through = space.camera if sight.view_perspective == 'CAMERA' else None
+    if bpy.app.background:  # its matrices are only kept up to date in a window
+        if through is not None:
+            return _camera_view(through, size, space)
+        width, height = _fitted(max(region.width, 16), max(region.height, 16), size)
+        turn = np.array(cast(Any, sight.view_rotation.to_matrix()), dtype=np.float64)
+        placed = np.eye(4)
+        placed[:3, :3] = turn
+        placed[:3, 3] = np.array(sight.view_location[:]) + turn[:, 2] * sight.view_distance
+        perspective = sight.view_perspective != 'ORTHO'
+        half = _SENSOR / space.lens * (1.0 if perspective else sight.view_distance)
+        near = space.clip_start if perspective else -0.5 * space.clip_end
+        clip = _lens_clip(half, width, height, near, space.clip_end if perspective else -near, perspective=perspective)
+        return View("VIEWPORT", np.linalg.inv(placed), clip, width, height, perspective, space.lens, space)
+    sight.update()
+    lens = space.lens if through is None else cast(bpy.types.Camera, through.data).lens
+    return past_view(now(region, sight, space), size, "VIEWPORT" if through is None else "CAMERA", lens, space)
+
+
+def past_view(seen: Seen, size: int, origin: str = "PAST", lens: float | None = None,
+              space: bpy.types.SpaceView3D | None = None) -> View:
+    """The viewpoint a 3D view had, ``size`` pixels on the longer side."""
+    width, height = _fitted(seen.width, seen.height, size)
+    return View(origin, seen.world_to_view, seen.to_clip, width, height, seen.perspective, lens, space, seen.frame)
+
+
+def flat_view(centre: Floats, towards: Floats, radius: float, size: int, *, near: float) -> View:
+    """A view without perspective of a sphere, from the side ``towards`` points to, of what is up to ``near``
+    in front of its centre and behind that."""
+    back = towards / np.linalg.norm(towards)
+    up = np.array((0.0, 0.0, 1.0)) if abs(back[2]) < 0.95 else np.array((0.0, 1.0, 0.0))
+    right = np.cross(up, back)
+    right /= np.linalg.norm(right)
+    placed = np.eye(4)
+    placed[:3, 0], placed[:3, 1], placed[:3, 2] = right, np.cross(back, right), back
+    placed[:3, 3] = centre + back * near
+    return View("OWN", np.linalg.inv(placed),
+                _lens_clip(radius, size, size, 0.0, near + 3.0 * radius, perspective=False), size, size, perspective=False)
+
+
+def _overview(size: int) -> View:
+    """Everything there is to see, from the front, a little to the side and above."""
+    found = cast("Iterable[bpy.types.Object | None]", bpy.context.view_layer.objects)  # None: one just removed
+    objects = [obj for obj in found if obj is not None and obj.type in _SURFACES and obj.visible_get()]
+    corners = np.concatenate([_corners(obj) for obj in objects]) if objects else np.array([(-1.0,) * 3, (1.0,) * 3])
+    centre = 0.5 * (corners.min(axis=0) + corners.max(axis=0))
+    radius = max(0.55 * float(np.linalg.norm(np.ptp(corners, axis=0))), 0.01)
+    view = flat_view(centre, np.array((0.55, -0.75, 0.45)), radius, size, near=2.0 * radius)
+    return View("OVERVIEW", view.world_to_view, view.to_clip, size, size, perspective=False)
+
+
+def _corners(obj: bpy.types.Object) -> Floats:
+    matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
+    return np.array([corner[:] for corner in obj.bound_box], dtype=np.float64) @ matrix[:3, :3].T + matrix[:3, 3]
+
+
+@dataclass(eq=False)
+class Part:
+    """One mesh in the view: an object, or a copy of one that another puts there."""
+
+    #: The object in the scene it belongs to.
+    owner: bpy.types.Object
+    #: The object whose own faces are seen: ``owner``, or what is copied; None for made-up geometry.
+    source: bpy.types.Object | None
+    matrix: Floats
+    triangles: int
+    distance: float
+    #: As drawn; None for what is made for the drawing (Edit Mode, curves, text).
+    mesh: bpy.types.Mesh | None = None
+
+
+@dataclass(frozen=True, eq=False)
+class _Table:
+    """A drawn mesh's arrays."""
+
+    positions: npt.NDArray[np.float32]
+    corners: npt.NDArray[np.float32]  # each triangle corner's normal, T x 3 x 3
+    verts: Ints  # T x 3
+    faces: Ints  # T
+    materials: Ints  # F
+    slots: tuple[bpy.types.Material | None, ...]
+
+
+def _table(mesh: bpy.types.Mesh) -> _Table:
+    def read(count: int, items: Any, prop: str, kind: Any, width: int = 1) -> Any:
+        out = np.empty(count * width, dtype=kind)
+        if count:
+            items.foreach_get(prop, out)
+        return out.reshape(-1, width) if width > 1 else out
+
+    mesh.calc_loop_triangles()
+    count = len(mesh.loop_triangles)
+    normals = read(len(mesh.corner_normals), mesh.corner_normals, "vector", np.float32, 3)
+    return _Table(read(len(mesh.vertices), mesh.vertices, "co", np.float32, 3),
+                  normals[read(count, mesh.loop_triangles, "loops", np.int32, 3)] if count else np.zeros((0, 3, 3), np.float32),
+                  read(count, mesh.loop_triangles, "vertices", np.int32, 3),
+                  read(count, mesh.loop_triangles, "polygon_index", np.int32),
+                  read(len(mesh.polygons), mesh.polygons, "material_index", np.int32), tuple(mesh.materials))
+
+
+def by_part(part: Ints) -> list[tuple[int, npt.NDArray[np.int64]]]:
+    """Which entries each part (0 or more) has, in order."""
+    order = np.argsort(part, kind="stable")
+    order = order[np.searchsorted(part[order], 0):]
+    if not len(order):
+        return []
+    sorted_parts = part[order]
+    starts = np.concatenate(([0], np.flatnonzero(np.diff(sorted_parts)) + 1))
+    return list(zip(sorted_parts[starts].tolist(), np.split(order, starts[1:]), strict=True))
+
+
+@dataclass(eq=False)
+class Sight:
+    """What a view shows: the part and the triangle at every pixel."""
+
+    view: View
+    parts: list[Part]
+    #: The index into ``parts`` at each pixel, -1 for nothing, H x W.
+    part: Ints
+    triangle: Ints
+    weights: npt.NDArray[np.float32]
+    #: How many parts were too much to draw.
+    left_out: int = 0
+    #: Each mesh's arrays, by its address: for other views of the same moment.
+    cache: dict[int, _Table] = field(default_factory=dict[int, _Table])
+    _tables: dict[int, _Table] = field(default_factory=dict[int, _Table])
+    _origins: dict[int, Ints | None] = field(default_factory=dict[int, "Ints | None"])
+    _depth: Floats | None = None
+
+    def table(self, part: int) -> _Table:
+        """The arrays of a part that shows."""
+        return self._tables[part]
+
+    def at(self, rows: npt.NDArray[Any], columns: npt.NDArray[Any]) -> tuple[Ints, Ints, Floats, Floats]:
+        """At pixels: the part, the face of its mesh as drawn, the place and the normal, in world space; -1 and
+        NaN where there is nothing (or outside the picture)."""
+        rows, columns = np.asarray(rows), np.asarray(columns)
+        within = (rows >= 0) & (rows < self.view.height) & (columns >= 0) & (columns < self.view.width)
+        r, c = np.where(within, rows, 0).astype(np.int64), np.where(within, columns, 0).astype(np.int64)
+        part = np.where(within, self.part[r, c], -1).astype(np.int32)
+        face = np.full(len(part), -1, dtype=np.int32)
+        places, normals = np.full((len(part), 3), np.nan), np.full((len(part), 3), np.nan)
+        for k, here in by_part(part):
+            table, matrix = self.table(k), self.parts[k].matrix
+            triangle = self.triangle[r[here], c[here]]
+            b = self.weights[r[here], c[here]].astype(np.float64)
+            weights = np.column_stack([1.0 - b[:, 0] - b[:, 1], b])
+            face[here] = table.faces[triangle]
+            local = np.einsum("nk,nkj->nj", weights, table.positions[table.verts[triangle]].astype(np.float64))
+            places[here] = local @ matrix[:3, :3].T + matrix[:3, 3]
+            normal = np.einsum("nk,nkj->nj", weights, table.corners[triangle].astype(np.float64))
+            normal = normal @ np.linalg.pinv(matrix[:3, :3])
+            normals[here] = normal / np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-12)
+        return part, face, places, normals
+
+    @property
+    def depth(self) -> Floats:
+        """How far in front of the eye the surface at each pixel is, infinite for none, H x W."""
+        if self._depth is None:
+            depth = np.full(self.part.shape, np.inf)
+            rows, columns = np.nonzero(self.part >= 0)
+            _part, _face, places, _normals = self.at(rows, columns)
+            depth[rows, columns] = self.view.project(places)[1]
+            self._depth = depth
+        return self._depth
+
+    def own_faces(self, part: int, faces: npt.NDArray[Any], places: Floats) -> Ints:
+        """The faces of the part's object's own mesh (before modifiers) that faces of it as drawn, seen at
+        ``places``, come from; -1 where there is none."""
+        source = self.parts[part].source
+        if source is None or source.type != 'MESH':
+            return np.full(len(faces), -1, dtype=np.int32)
+        mesh = cast(bpy.types.Mesh, source.data)
+        drawn = len(self.table(part).materials)
+        if drawn == len(mesh.polygons):
+            return np.asarray(faces, dtype=np.int32)
+        key = source.session_uid
+        if key not in self._origins:
+            self._origins[key] = _origins(source, drawn)
+        origins = self._origins[key]
+        if origins is not None:
+            return origins[faces]
+        inverse = np.linalg.pinv(self.parts[part].matrix)
+        surface = Surface.of(mesh)
+        hits = surface.nearest(places @ inverse[:3, :3].T + inverse[:3, 3])
+        return np.where(hits.triangle >= 0, surface.faces[hits.triangle], -1).astype(np.int32)
+
+
+def _origins(source: bpy.types.Object, drawn: int) -> Ints | None:
+    """Which of its own faces each of the ``drawn`` faces an object has with its modifiers comes from: read from
+    a copy with its faces numbered. None when its modifiers do not keep the numbers."""
+    scene = bpy.context.scene
+    assert scene is not None
+    copy = cast(bpy.types.Object, source.copy())
+    data = cast(bpy.types.Mesh, cast(bpy.types.Mesh, source.data).copy())
+    try:
+        copy.data = data
+        numbers = cast(Any, data.attributes.new(_ORIGIN, 'INT', 'FACE'))
+        if numbers.name != _ORIGIN:
+            return None
+        numbers.data.foreach_set("value", np.arange(len(data.polygons), dtype=np.int32))
+        scene.collection.objects.link(copy)
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        evaluated = copy.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh()
+        try:
+            found = None if mesh is None else cast(Any, mesh.attributes.get(_ORIGIN))
+            if found is None or found.domain != 'FACE' or len(found.data) != drawn:
+                return None
+            origins = np.empty(drawn, dtype=np.int32)
+            found.data.foreach_get("value", origins)
+            return np.clip(origins, 0, len(data.polygons) - 1)
+        finally:
+            evaluated.to_mesh_clear()
+    finally:
+        bpy.data.objects.remove(copy)
+        bpy.data.meshes.remove(data)
+
+
+def _gather(view: View, depsgraph: bpy.types.Depsgraph) -> list[Part]:
+    """What there is in the view, the nearest first."""
+    shown: dict[int, bool] = {}
+    parts: list[Part] = []
+    to_clip = view.to_clip @ view.world_to_view
+    for instance in depsgraph.object_instances:
+        obj = instance.object
+        if obj is None or obj.type not in _SURFACES:
+            continue
+        copied = bool(instance.is_instance)
+        original = cast(bpy.types.Object, obj.original)
+        owner = cast(bpy.types.Object, instance.parent.original) if copied and instance.parent is not None else original
+        key = owner.session_uid
+        if key not in shown:
+            shown[key] = owner.visible_get() if view.space is None else bool(owner.visible_in_viewport_get(view.space))
+        if not copied and (not instance.show_self or not shown[key] or owner.display_type in {'WIRE', 'BOUNDS'}):
+            continue
+        matrix = np.array(cast(Any, instance.matrix_world), dtype=np.float64)
+        box = np.array([corner[:] for corner in obj.bound_box], dtype=np.float64) @ matrix[:3, :3].T + matrix[:3, 3]
+        clip = np.column_stack([box, np.ones(8)]) @ to_clip.T
+        if any(bool(np.all(side * clip[:, axis] > clip[:, 3])) for axis in (0, 1, 2) for side in (-1.0, 1.0)):
+            continue
+        mesh = obj.data if isinstance(obj.data, bpy.types.Mesh) and original.mode != 'EDIT' else None
+        if mesh is None and copied and original == owner:
+            continue  # curves and the like made by nodes
+        source = original if not copied or original != owner else None
+        parts.append(Part(owner, source, matrix, 0 if mesh is None else len(mesh.loops) - 2 * len(mesh.polygons),
+                          float(np.linalg.norm(box.mean(axis=0) - view.eye)), mesh))
+    return sorted(parts, key=lambda part: part.distance)
+
+
+def see(view: View, cache: dict[int, _Table] | None = None) -> Sight:
+    """What a view shows of the scene as it is now; ``cache``: an earlier ``Sight``'s, if nothing changed since."""
+    cache = {} if cache is None else cache
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    waiting = _gather(view, depsgraph)
+    pixels = view.width * view.height
+    triangle, part = np.full(pixels, -1, dtype=np.int32), np.full(pixels, -1, dtype=np.int32)
+    weights = np.zeros(2 * pixels, dtype=np.float32)
+    depth = np.full(pixels, np.inf, dtype=np.float32)
+    drawn: list[Part] = []
+    tables: dict[int, _Table] = {}
+    total = 0
+    to_clip = view.to_clip.copy()
+    if view.perspective:
+        # Depths of -near / distance: the same order, but far things keep their precision in 32 bits.
+        to_clip[2] = (0.0, 0.0, 0.0, -to_clip[2, 3] / (to_clip[2, 2] - 1.0))
+    to_clip = to_clip @ view.world_to_view
+
+    def draw(mesh: bpy.types.Mesh, matrix: Floats, index: int) -> None:
+        _ = _agent.raster_view(mesh, (to_clip @ matrix).ravel().tolist(), view.width, view.height, "BUFFERS",
+                               depth_buffer=depth, tri_buffer=triangle, bary_buffer=weights, object_buffer=part,
+                               id_seed=index, skip_attribute=SKIP_ATTRIBUTE)
+
+    for entry in waiting:
+        if total + entry.triangles > _MOST_TRIANGLES:
+            continue
+        total += entry.triangles
+        index = len(drawn)
+        if entry.mesh is not None:
+            draw(entry.mesh, entry.matrix, index)
+        else:
+            assert entry.source is not None
+            evaluated = entry.source.evaluated_get(depsgraph)
+            mesh = evaluated.to_mesh()
+            if mesh is None:
+                continue
+            try:
+                draw(mesh, entry.matrix, index)
+                tables[index] = _table(mesh)
+            finally:
+                evaluated.to_mesh_clear()
+        drawn.append(entry)
+
+    # Read all that shows now: whatever evaluates the scene again may free its meshes.
+    for index in np.unique(part[part >= 0]).tolist():
+        mesh = drawn[index].mesh
+        if mesh is not None:
+            key = mesh.as_pointer()
+            if key not in cache:
+                cache[key] = _table(mesh)
+            tables[index] = cache[key]
+    for entry in drawn:
+        entry.mesh = None
+    shape = (view.height, view.width)
+    return Sight(view, drawn, part.reshape(shape)[::-1], triangle.reshape(shape)[::-1],
+                 weights.reshape(*shape, 2)[::-1], len(waiting) - len(drawn), cache, tables)
+
+
+def pixels_of(points: Floats) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """The rows and columns of the pixels points are on; -1 for a point that is nowhere."""
+    whole = np.floor(np.where(np.isfinite(points), np.clip(points, -1.0, 1e6), -1.0)).astype(np.int64)
+    return whole[:, 1], whole[:, 0]
+
+
+def metres(view: View, points: Floats, depth: float) -> float:
+    """How far across points in the picture reach, at a depth."""
+    return float(np.linalg.norm(np.ptp(points, axis=0))) * view.pixel_size(depth) if len(points) else math.nan

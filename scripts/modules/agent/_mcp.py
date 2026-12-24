@@ -47,6 +47,7 @@ __all__ = (
     "build_node_tree",
     "checkpoint",
     "contact",
+    "create",
     "critique_packet",
     "critique_submit",
     "diagnostic_sheet",
@@ -71,6 +72,7 @@ __all__ = (
     "node_schema",
     "pairwise_packet",
     "pairwise_resolve",
+    "pointed_at",
     "qa_sheet",
     "reference_match",
     "render",
@@ -673,6 +675,44 @@ def generate_load(job: str, location: Sequence[float] | None = None) -> dict[str
 def generate_cancel(job: str) -> dict[str, Any]:
     """``agent.generate.cancel``: stop a generation."""
     return _generate.cancel(job)
+
+
+def create(kind: str | None = None, object_name: str | None = None, settings: Mapping[str, Any] | None = None,
+           at: Sequence[float] | None = None, on: str | None = None, name: str | None = None,
+           force: bool = False) -> dict[str, Any]:
+    """``agent.create``: make a thing of ``kind``, change the one ``object_name`` is, or list the kinds."""
+    from . import create as things  # here, as it loads the rock and plant tools too
+
+    base = None if on is None else resolve_object(on)
+    if object_name is not None:
+        if kind is not None or at is not None or name is not None:
+            raise ValueError("object_name changes a thing where it stands; leave out kind, at and name")
+        obj = resolve_object(object_name)
+        if things.thing_of(obj) is None:
+            made = sorted(other.name for other in bpy.data.objects if things.RECORD in other)
+            raise ValueError(f"object_name: {object_name!r} was not made by agent_create; made by it: "
+                             f"{', '.join(made[:20]) or 'nothing yet'}")
+        return dict(things.change(obj, settings, on=base, force=force))
+    if kind is None:
+        if settings or at is not None or on is not None or name is not None:
+            raise ValueError("give a kind to make, or an object_name to change")
+        return dict(things.describe())
+    return dict(things.make(kind, settings, at=at, on=base, name=name))
+
+
+def pointed_at(picture: bool = True, size: int = 1024) -> dict[str, Any]:
+    """``agent.pointing.look``, its picture as "png_base64" (without ``picture``, none)."""
+    from . import pointing  # here, as most sessions never ask
+
+    if not picture:
+        found = dict(pointing.look(size=size))
+    else:
+        with tempfile.TemporaryDirectory(prefix="agent_pointing_") as folder:
+            path = Path(folder) / "view.png"
+            found = dict(pointing.look(path, size=size))
+            found["png_base64"] = base64.b64encode(path.read_bytes()).decode("ascii")
+    del found["picture"]
+    return found
 
 
 def landscape_build(kind: str, options: Mapping[str, Any]) -> dict[str, Any]:

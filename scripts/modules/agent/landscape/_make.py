@@ -34,7 +34,7 @@ __all__ = (
 Array = npt.NDArray[Any]
 
 #: What the package makes, users before what they use.
-_KINDS = ("objects", "collections", "meshes", "lights", "materials", "node_groups", "images", "worlds")
+_KINDS = ("objects", "collections", "meshes", "curves", "lights", "materials", "node_groups", "images", "worlds")
 
 
 def made_since(before: set[int]) -> list[bpy.types.ID]:

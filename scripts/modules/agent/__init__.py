@@ -30,6 +30,10 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``terrain``     heightfields, hydraulic/thermal erosion, terrain masks, engine heightmaps, scattering
 - ``landscape``   whole landscapes in a call: rivers, waterfalls, lakes, caves, biomes with their plants; any
                   of them alone
+- ``pointing``    what the person at Blender means by "this": their selection, their viewpoint and what
+                  they circled or drew an arrow to
+- ``create``      what the Create panel makes: towns, buildings, trees, characters, hair, clothes and more
+                  from a few settings, changed after in place
 - ``foliage``     trees and plants from growth rules: bark, junctions, leaf cards, LODs, wind data
 - ``wrangle``     VEX-style attribute snippets compiled to Geometry Nodes modifiers
 - ``pdg``         batch task graphs: work items in parallel worker Blenders, cached by content
@@ -122,6 +126,7 @@ if TYPE_CHECKING:
     from . import cinematic as cinematic
     from . import city as city
     from . import contact as contact
+    from . import create as create
     from . import critique as critique
     from . import decals as decals
     from . import defects as defects
@@ -156,6 +161,7 @@ if TYPE_CHECKING:
     from . import normals as normals
     from . import parts as parts
     from . import pdg as pdg
+    from . import pointing as pointing
     from . import polish as polish
     from . import reference as reference
     from . import regen as regen
@@ -244,6 +250,8 @@ SUBMODULES: tuple[str, ...] = (
     "cinematic",
     "variants",
     "landscape",
+    "create",
+    "pointing",
     "rocks",
     "water",
     "gameplay",

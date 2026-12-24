@@ -87,6 +87,8 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `decals` | Decal pictures (grime, cracks, puddles, posters, graffiti), decals projected onto a mesh, and decals scattered by rules (convex edges, wall bases, walls, ground) |
 | `cinematic` | Cutscenes: shots framed on a head by shot size with a camera move, a timeline of shots, dialogue keyed on heads, and their export as OpenTimelineIO and as an Unreal Level Sequence |
 | `variants` | Character variants on one skeleton for crowds: outfit parts by slot, recoloured materials, body morphs, generated combinations, LOD chains that keep shape keys, and crowd VAT textures |
+| `create` | A town, building, roof, stairs, arch, plant, rock, railing, bridge, railway, pipe, character, hair or clothes from a few settings, and changed in place later: what the Create panel makes (below, "The Create panel") |
+| `pointing` | What the person at Blender means by "this": what they selected, their viewpoint, and what they circled or drew an arrow to (below, "Showing the AI what you mean") |
 | `landscape` | Whole landscapes in a call: mountains to islands with rivers, waterfalls, lakes, caves, and the biomes of a climate with their plants, and their files for an engine (below, "Landscapes") |
 | `rocks` | Faceted stylized rocks: chiselled hulls with soft normals and box-mapped UVs |
 | `water` | Rivers on a terrain heightfield: the course along its flow, a water surface that never rises downstream, and flow and shoreline-foam maps |
@@ -140,6 +142,9 @@ The MCP server adds these tools to the stock set:
 - `agent_generate_3d`, `agent_generate_status`, `agent_generate_load` and `agent_generate_cancel`: pictures to
   3D models on this computer (see below)
 - `agent_landscape` (a whole landscape) and `agent_cave` (see below)
+- `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
+- `agent_pointed_at`: what the person selected, sees and has drawn on the model, as a picture and in
+  names and face indices (see below)
 - `agent_spend_reserve`, `agent_spend_result` and `agent_spend_status`: paid generation, reserved
   first (see below)
 - `agent_node_schema`, `agent_rna_schema` and `agent_build_node_tree`
@@ -482,6 +487,57 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
   `biomes.plant` lay and plant biomes, `landscape.dig` digs a cave alone or under a terrain,
   `landscape.read` gives a terrain's heightfield back after it was sculpted, and
   `landscape.remove` takes a landscape away.
+
+### The Create panel
+
+In the 3D view's sidebar, Agent tab, *Create* makes a town, building, roof, stairs, arch, plant,
+rock, railing, bridge, railway, pipe, rigged character, hair or clothes at the 3D cursor (*Add >
+Agent* has the same). Select what it made and the panel below, *Change ...*, has its settings:
+
+- Quick things change as you drag a slider. What takes longer than about half a second (a town, a
+  character, clothes) waits for *Update*, and *Discard* drops the change.
+- It stays the same object: its name, place, modifiers, children and the materials you put on it are
+  kept. If you edited its mesh by hand, the panel says so and asks before it makes it anew.
+- Railings, bridges, railways and pipes follow a curve: the selected one, or a new one to bend. Bend
+  it and press *Update*. Hair and clothes go on the selected character.
+- A town is one thing: move its ground and all of it moves, and a house that you moved or
+  replaced stays yours.
+
+An agent uses the same through `agent_create`, and Python through `agent.create`:
+
+```python
+house = agent.create.make("BUILDING", {"floors": 3, "roof": "GABLE"}, at=(10, 0, 0))
+agent.create.change(house["object"], {"floors": 5})
+```
+
+`agent.create.describe()` lists every kind's settings with their ranges and choices. Either of you can
+change what the other made.
+
+### Showing the AI what you mean
+
+"Make this part rounder" works when the agent can see which part. Select faces in Edit Mode, or press
+*Draw on the Model* in the Agent tab's *Show the AI* panel and circle a part, cross it out, draw an
+arrow to it or write by it (it is Blender's Annotate tool, set to draw on surfaces). Then ask.
+
+The agent calls `agent_pointed_at`, which gives it your 3D view as a picture, with the selection in
+orange and each drawing numbered, and what they mean in data: the objects and the faces inside a
+circle, what an arrow goes from and to, the part names, the place and the size. In Python:
+
+```python
+seen = agent.pointing.look(picture="/tmp/view.png")
+seen["summary"]                            # "Note 1: a red circle on Chair (31 faces)."
+for obj, faces in agent.pointing.target():  # the faces meant: indices into obj.data.polygons
+    ...
+agent.pointing.clear_notes()                # once it is done
+```
+
+- The faces are those of the object itself, before its modifiers, and a copy gives the faces of what
+  it is a copy of.
+- A drawing is read through the view it was drawn in, even after you turn the view (the add-on
+  remembers it for the session). In a file opened later, one that no longer shows is read square on.
+- A circle round a whole object means that object, not the ground or wall behind it.
+- Nothing is sent anywhere by drawing: the agent asks for it, and looking changes nothing.
+- Without a window it works from the view saved in the file, or from the camera.
 
 ### The spend gate
 

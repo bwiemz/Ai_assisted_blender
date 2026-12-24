@@ -998,6 +998,11 @@ def _outline_material(obj: bpy.types.Object, settings: ToonSettings,
     material.use_backface_culling = True
     g = _Graph()
     _ = g.add("emit", "ShaderNodeEmission", inputs={"Color": settings.outline_color, "Strength": 1.0})
+    # Cycles does not cull back faces: there the near side of the hull is see-through instead.
+    _ = g.add("side", "ShaderNodeNewGeometry")
+    _ = g.add("near", "ShaderNodeBsdfTransparent")
+    _ = g.add("far_only", "ShaderNodeMixShader", inputs={"Fac": "side.Backfacing", "Shader": "emit.Emission",
+                                                           "Shader_001": "near.BSDF"})
     base_alpha = None
     record = _json_record(obj, EXPRESSIONS_KEY)
     swapped = record is not None and record.get("image") == settings.base_color
@@ -1012,7 +1017,7 @@ def _outline_material(obj: bpy.types.Object, settings: ToonSettings,
                   {"Vector": vector})
         base_alpha = "base_color.Alpha"
     _ = g.add("output", "ShaderNodeOutputMaterial",
-              inputs={"Surface": _alpha_cut(g, settings, "emit.Emission", base_alpha)})
+              inputs={"Surface": _alpha_cut(g, settings, "far_only.Shader", base_alpha)})
     tree = material.node_tree
     if tree is not None:
         _clear_expression_drivers(tree)

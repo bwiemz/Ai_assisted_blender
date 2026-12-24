@@ -292,7 +292,8 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_loop_decide", "agent_loop_rebase", "agent_loop_take_regeneration",
                      "agent_loop_abandon", "agent_run", "agent_render", "agent_memory", "agent_contact",
                      "agent_generate_3d", "agent_generate_status", "agent_generate_load",
-                     "agent_generate_cancel", "agent_landscape", "agent_cave"):
+                     "agent_generate_cancel", "agent_landscape", "agent_cave", "agent_create",
+                     "agent_pointed_at"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -357,6 +358,33 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
             "import bpy\nfrom agent import landscape\nlandscape.remove('Smoke Land')\n"
             "for o in [o for o in bpy.data.objects if o.name.startswith('Cave')]:\n    bpy.data.objects.remove(o)\n"
             "result = {}")}))
+        kinds = json_of(await session.call_tool("agent_create", {}))
+        checks.check("floors" in kinds.get("BUILDING", {}).get("settings", {}), "agent_create lists what it makes")
+        rock = json_of(await session.call_tool("agent_create", {
+            "kind": "ROCK", "settings": {"seed": 4}, "at": [9, 0, 0], "name": "Smoke Rock"}))
+        rock = json_of(await session.call_tool("agent_create", {
+            "object_name": rock.get("object"), "settings": {"kind": "CLIFF"}}))
+        checks.check(rock.get("object") == "Smoke Rock" and rock.get("settings", {}).get("kind") == "CLIFF"
+                     and rock.get("settings", {}).get("seed") == 4,
+                     f"agent_create makes a rock and changes it (got {json.dumps(rock)[:300]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nbpy.data.objects.remove(bpy.data.objects['Smoke Rock'])\nresult = {}")}))
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nnotes = bpy.context.scene.annotation = bpy.data.annotations.new('Smoke')\n"
+            "layer = notes.layers.new('Note')\nlayer.color = (1, 0, 0)\n"
+            "stroke = layer.frames.new(bpy.context.scene.frame_current).strokes.new()\n"
+            "stroke.display_mode = '3DSPACE'\ncorners = [(-.8, -.8), (.8, -.8), (.8, .8), (-.8, .8), (-.8, -.8)]\n"
+            "stroke.points.add(41)\nfor k, point in enumerate(stroke.points):\n"
+            "    a, b = corners[min(k // 10, 3)], corners[min(k // 10, 3) + 1]\n    t = k / 10 - min(k // 10, 3)\n"
+            "    point.co = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, 1)\nresult = {}")}))
+        pointed = await session.call_tool("agent_pointed_at", {"size": 400})
+        notes = {} if pointed.isError else json.loads(text_of(pointed))
+        checks.check(any(isinstance(c, ImageContent) for c in pointed.content)
+                     and [note["kind"] for note in notes.get("notes", [])] == ["CIRCLE"]
+                     and notes["notes"][0]["on"][0]["object"] == "Cube",
+                     f"agent_pointed_at shows the ring drawn on the cube (got {text_of(pointed)[:300]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nfrom agent import pointing\nresult = {'cleared': pointing.clear_notes()}")}))
         rendered = await session.call_tool("agent_render", {
             "objects": ["Cube"], "views": ["front"], "size": 48, "quality": "PREVIEW", "engine": "CYCLES",
             "device": "CPU", "samples": 2})

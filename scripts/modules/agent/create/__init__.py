@@ -1,0 +1,459 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""
+Towns, buildings, trees, rocks, stairs, characters and more, each from a few settings that can be
+changed after: what the Create panel's sliders move.
+
+``THINGS`` is the table of what there is to make. A thing remembers its kind and settings, so
+``change`` makes it again where it stands with some of them different, keeping its name, place,
+modifiers and the materials you gave it. A mesh you edited by hand is not made again unless you
+say so. The builders behind it (``agent.city``, ``agent.building``, ``agent.shapes`` ...) take
+more settings than these.
+
+Typical use::
+
+    made = agent.create.make("BUILDING", {"style": "GOTHIC", "floors": 5}, at=(0, 0, 0))
+    house = bpy.data.objects[made["object"]]
+    agent.create.change(house, {"floors": 7, "roof": "GABLE"})
+    agent.create.settings(house)   # {"style": "GOTHIC", "floors": 7, ...}
+
+    path = bpy.data.objects["BezierCurve"]
+    agent.create.make("RAILING", on=path)      # follow the curve; change it after editing the curve
+    agent.create.describe("TOWN")              # its settings, with their ranges
+"""
+
+from __future__ import annotations
+
+__all__ = ("RECORD", "THINGS", "Setting", "Thing", "change", "describe", "edited", "make", "pieces_of",
+           "settings", "thing_of")
+
+import json
+import time
+import zlib
+from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
+from typing import Any, cast
+
+import bpy
+import numpy as np
+from mathutils import Matrix, Vector
+
+from .._numbers import number, shown, whole
+from .._result import returns
+from .._things import GARMENT as GARMENT_MARK
+from .._things import ON, PIECE, RECORD, THINGS, Setting, Thing, Value, read, thing_of
+from ..landscape._make import all_or_nothing
+from ..schema import suggest
+
+#: Where a piece was put, relative to its thing.
+_PLACE = "agent_create_place"
+
+
+def _thing(kind: object) -> tuple[str, Thing]:
+    if not isinstance(kind, str) or kind not in THINGS:
+        raise ValueError(f"kind: unknown {shown(kind)}{suggest(str(kind), THINGS)}; kinds: {', '.join(THINGS)}")
+    return kind, THINGS[kind]
+
+
+def _checked(kind: str, setting: Setting, value: object) -> Value:
+    what = f"{kind}: {setting.key}"
+    default = setting.default
+    if isinstance(default, bool):
+        if not isinstance(value, bool):
+            raise TypeError(f"{what} must be true or false, not {shown(value)}")
+        return value
+    if isinstance(default, str):
+        if not isinstance(value, str) or value not in setting.choices:
+            raise ValueError(f"{what}: unknown {shown(value)}{suggest(str(value), setting.choices)}; one of "
+                             f"{', '.join(setting.choices)}")
+        return value
+    if isinstance(default, tuple):
+        if isinstance(value, str | bytes) or not isinstance(value, Sequence) or len(value) != 3:
+            raise TypeError(f"{what} must be a colour (red, green, blue), not {shown(value)}")
+        red, green, blue = (number(v, f"{what}[{k}]", low=0.0, high=1.0) for k, v in enumerate(value))
+        return red, green, blue
+    if isinstance(default, int):
+        assert setting.low is not None
+        return whole(value, what, low=int(setting.low), high=None if setting.high is None else int(setting.high))
+    return number(value, what, low=setting.low, high=setting.high)
+
+
+def _filled(kind: str, thing: Thing, given: Mapping[str, object] | None, base: Mapping[str, Value] | None = None
+            ) -> dict[str, Value]:
+    """Every setting: ``given``'s, else ``base``'s, else the default."""
+    if given is not None and not isinstance(cast(object, given), Mapping):
+        raise TypeError(f"settings must be a dict of setting -> value, not {shown(given)}")
+    known = {setting.key: setting for setting in thing.settings}
+    for key in given or ():
+        if key not in known:
+            raise ValueError(f"{kind} has no setting {shown(key)}{suggest(str(key), known)}; it has {', '.join(known)}")
+    values = dict(base or {})
+    for key, setting in known.items():
+        if given is not None and key in given:
+            values[key] = _checked(kind, setting, given[key])
+        elif key not in values:
+            values[key] = setting.default
+    return values
+
+
+@returns(dynamic=True)
+def describe(kind: str | None = None) -> dict[str, Any]:
+    """
+    What there is to make: kind -> ``label``, ``note``, ``needs`` (``""``, ``PATH``: a curve, or
+    ``CHARACTER``) and ``settings``: setting -> ``default`` with ``low``, ``high``, ``choices``,
+    ``only`` (it matters for these values of another) and ``note`` where it has them.
+
+    :param kind: One kind only.
+    :raises ValueError: For an unknown kind.
+    """
+    chosen = THINGS if kind is None else dict([_thing(kind)])
+    return {name: {"label": thing.label, "note": thing.note, "needs": thing.needs, "settings": {
+        setting.key: {"default": setting.default, **{key: value for key, value in (
+            ("low", setting.low), ("high", setting.high), ("choices", list(setting.choices)),
+            ("only", {k: list(v) for k, v in setting.only.items()}), ("note", setting.note)) if value not in (None, [], {}, "")}}
+        for setting in thing.settings}} for name, thing in chosen.items()}
+
+
+# -- What a thing remembers -----------------------------------------------------------------------
+
+
+def pieces_of(obj: bpy.types.Object) -> list[bpy.types.Object]:
+    """
+    All the objects of a made thing, its own first: a town's ground, then its roads, houses, trees
+    and lamps. Select them all to move it.
+
+    :raises TypeError: For something that is not an object.
+    :raises ValueError: For an object ``make`` did not make.
+    """
+    root = _made(obj)[0]
+    return [root, *_pieces(root)]
+
+
+def _made(obj: object) -> tuple[bpy.types.Object, dict[str, Any], str, Thing]:
+    if not isinstance(obj, bpy.types.Object):
+        raise TypeError(f"obj must be an object, not {shown(obj)}")
+    root = thing_of(obj)
+    if root is None:
+        raise ValueError(f"obj: {obj.name!r} was not made by agent.create")
+    record = read(root)
+    assert record is not None  # thing_of saw it
+    return root, record, record["kind"], THINGS[record["kind"]]
+
+
+@returns(dynamic=True)
+def settings(obj: bpy.types.Object) -> dict[str, Any]:
+    """
+    A made thing's settings, as ``make`` and ``change`` left them.
+
+    :raises TypeError: For something that is not an object.
+    :raises ValueError: For an object ``make`` did not make.
+    """
+    _root, record, kind, thing = _made(obj)
+    return dict(_filled(kind, thing, None, _known(thing, record)))
+
+
+def _known(thing: Thing, record: Mapping[str, Any]) -> dict[str, Value]:
+    """A record's settings that the thing still has, as they were given."""
+    kept: dict[str, Value] = {}
+    held = cast("Mapping[str, Any]", record.get("settings", {}))
+    for setting in thing.settings:
+        if setting.key in held:
+            value = held[setting.key]
+            try:
+                kept[setting.key] = _checked("", setting, value)
+            except (TypeError, ValueError):  # a file from another version: the default
+                continue
+    return kept
+
+
+def _pieces(root: bpy.types.Object) -> list[bpy.types.Object]:
+    """The objects a thing of many is made of, but its own."""
+    homes = {c.session_uid: c for c in root.users_collection}
+    found = {obj.session_uid: obj for home in homes.values() for obj in home.all_objects if obj.get(PIECE) == root}
+    return list(found.values())
+
+
+def _mark(root: bpy.types.Object) -> str:
+    """What a thing's mesh is now, to tell later whether it was edited by hand."""
+    mesh = cast(bpy.types.Mesh, root.data)
+    co = np.empty(3 * len(mesh.vertices), dtype=np.float32)
+    mesh.vertices.foreach_get("co", co)
+    return f"{len(mesh.vertices)}/{len(mesh.polygons)}/{zlib.crc32(co.tobytes()):08x}"
+
+
+def _changed(root: bpy.types.Object, record: Mapping[str, Any]) -> bool:
+    """Whether a thing's mesh was edited, or any of its pieces moved, added or taken away, by hand."""
+    if record.get("mark") != _mark(root):
+        return True
+    if not record.get("pieces"):
+        return False
+    pieces = _pieces(root)
+    if len(pieces) != record["pieces"]:
+        return True
+    now = np.array([obj.matrix_world.translation for obj in pieces])
+    put = np.array([obj.get(_PLACE, (0.0, 0.0, 0.0)) for obj in pieces])
+    turn = np.array(cast(Any, root.matrix_world))
+    return bool(np.abs(put @ turn[:3, :3].T + turn[:3, 3] - now).max() > 0.02)
+
+
+def edited(obj: bpy.types.Object) -> bool:
+    """
+    Whether a made thing's mesh, or the places of a town's houses, were changed by hand since it
+    was made: making it again would lose that. Moving, turning or painting the thing does not count.
+
+    :raises TypeError: For something that is not an object.
+    :raises ValueError: For an object ``make`` did not make.
+    """
+    root, record, _kind, thing = _made(obj)
+    return not thing.fixed and _changed(root, record)
+
+
+def _remember(root: bpy.types.Object, kind: str, values: Mapping[str, Value], on: bpy.types.Object | None,
+              seconds: float, pieces: int) -> None:
+    slots = [None if m is None else m.name for m in cast(bpy.types.Mesh, root.data).materials]
+    root[RECORD] = json.dumps({"kind": kind, "settings": dict(values), "materials": slots, "mark": _mark(root),
+                               "seconds": round(seconds, 3), "pieces": pieces})
+    if on is not None:
+        root[ON] = on
+
+
+# -- Making ---------------------------------------------------------------------------------------
+
+
+def _curve(points: Sequence[Sequence[float]], at: Vector, name: str) -> bpy.types.Object:
+    """A smooth curve through points, to be edited."""
+    data = bpy.data.curves.new(name, 'CURVE')
+    data.dimensions = '3D'
+    spline = data.splines.new('BEZIER')
+    spline.bezier_points.add(len(points) - 1)
+    for point, co in zip(spline.bezier_points, points, strict=True):
+        point.co = Vector(co)
+        point.handle_left_type = point.handle_right_type = 'AUTO'
+    obj = bpy.data.objects.new(name, data)
+    obj.location = at
+    bpy.context.collection.objects.link(obj)
+    bpy.context.view_layer.update()
+    return obj
+
+
+def _base(kind: str, thing: Thing, on: object, at: Vector, name: str) -> bpy.types.Object | None:
+    """What a thing is made on, checked."""
+    if not thing.needs:
+        if on is not None:
+            raise ValueError(f"on: a {kind} is not made on anything; leave it out")
+        return None
+    if on is not None and not isinstance(on, bpy.types.Object):
+        raise TypeError(f"on must be an object, not {shown(on)}")
+    if thing.needs == "PATH":
+        if on is None:
+            return _curve(thing.path, at, f"{name} Path")
+        if on.type != 'CURVE':
+            raise ValueError(f"on: a {kind} follows a curve, and {on.name!r} is a {on.type.lower()}")
+        return on
+    if on is not None and on.type == 'ARMATURE':
+        on = thing_of(on)
+    elif on is not None and "agent_hero" not in on and on.parent is not None:  # its hair, say
+        on = next((obj for obj in on.parent.children if "agent_hero" in obj), on)
+    if on is None or "agent_hero" not in on:
+        raise ValueError(f"on: a {kind} goes on a character; make one first (CHARACTER) and give or select it")
+    return on
+
+
+def _gather(built: bpy.types.Collection, root: bpy.types.Object, own: bpy.types.Object, place: Matrix) -> int:
+    """Put a new collection's objects, laid out about the origin, at ``place``, as pieces of ``root``; ``own``
+    is the one that is (or gives its mesh to) ``root`` itself. How many there are."""
+    pieces = [obj for obj in built.all_objects if obj != own]
+    for obj in pieces:
+        obj[PIECE] = root
+        obj[_PLACE] = obj.location[:]  # not evaluated yet: where it is by its own channels
+        obj.matrix_world = place @ obj.matrix_basis
+    return len(pieces)
+
+
+def _own(built: bpy.types.Collection) -> bpy.types.Object:
+    """The object of a collection that stands for all of it: the first made (a town's ground)."""
+    return min(built.objects, key=lambda obj: obj.session_uid)
+
+
+@returns("object", "kind", "settings", "on", "objects", "seconds")
+def make(kind: str, settings: Mapping[str, Any] | None = None, *, at: Sequence[float] | None = None,
+         on: bpy.types.Object | None = None, name: str | None = None) -> dict[str, Any]:
+    """
+    Make a thing from ``THINGS``.
+
+    :param kind: Its name in ``THINGS``, such as ``TOWN``.
+    :param settings: The settings to give it (``describe`` lists them); the others keep their defaults.
+    :param at: Where, in world space; None is the 3D cursor. What follows a curve or goes on a
+        character is where that is.
+    :param on: For what needs one, the curve it follows or the character it goes on. Without a curve
+        a short bend is made at ``at``, to be edited (then ``change`` the thing to follow it).
+    :param name: The object's name; None is the thing's own.
+    :return: ``object`` (its name: a town's is its ground), ``kind``,
+        ``settings``, ``on`` (the curve's or character's name, or None), ``objects`` (how many) and
+        ``seconds``.
+    :raises TypeError: For an argument of the wrong type.
+    :raises ValueError: For an unknown kind or setting, a value out of range, a missing character,
+        or settings that do not go together. Nothing is made then.
+    """
+    kind, thing = _thing(kind)
+    values = _filled(kind, thing, settings)
+    label = thing.label if name is None else name
+    if not isinstance(cast(object, label), str) or not label:
+        raise TypeError(f"name must be a non-empty string, not {shown(name)}")
+    scene = bpy.context.scene
+    assert scene is not None
+    if at is None:
+        place = scene.cursor.location.copy()
+    elif isinstance(at, str) or len(at) != 3:
+        raise TypeError(f"at must be a point (x, y, z), not {shown(at)}")
+    else:
+        place = Vector([number(v, f"at[{k}]") for k, v in enumerate(at)])
+    started = time.perf_counter()
+    # What restores the whole file when it fails must not be tidied up after: every id is new then.
+    with nullcontext() if thing.undoes else all_or_nothing():
+        base = _base(kind, thing, on, place, label)
+        built = thing.build(values, label, base)
+        pieces = 0
+        if isinstance(built, bpy.types.Collection):
+            root = _own(built)
+            root.name = label
+            pieces = _gather(built, root, root, Matrix.Translation(place[:]))
+        else:
+            root = built
+        if thing.dress is not None:
+            thing.dress(root, values, base)
+        if not thing.needs:
+            carrier = root.parent if kind == "CHARACTER" and root.parent is not None else root
+            carrier.location = place
+        _remember(root, kind, values, base, time.perf_counter() - started, pieces)
+        bpy.context.view_layer.update()
+    return {"object": root.name, "kind": kind, "settings": dict(values), "on": None if base is None else base.name,
+            "objects": 1 + pieces,
+            "seconds": round(time.perf_counter() - started, 3)}
+
+
+# -- Changing -------------------------------------------------------------------------------------
+
+
+def _drop(blocks: Sequence[bpy.types.ID | None]) -> None:
+    """Remove the data nothing uses any more."""
+    unique = {block.session_uid: block for block in blocks if block is not None}
+    bpy.data.batch_remove([block for block in unique.values() if block.users == 0])
+
+
+def _take_mesh(root: bpy.types.Object, made: bpy.types.Object, record: Mapping[str, Any]) -> None:
+    """Give a thing the mesh of one made anew, keeping the materials that were changed by hand."""
+    old, new = cast(bpy.types.Mesh, root.data), cast(bpy.types.Mesh, made.data)
+    first = cast("list[str | None]", record.get("materials", []))
+    for slot, material in enumerate(old.materials):
+        yours = slot < len(first) and (None if material is None else material.name) != first[slot]
+        if yours and slot < len(new.materials):
+            new.materials[slot] = material
+        elif yours:
+            new.materials.append(material)
+    if len(new.materials) == 0:  # a look the thing was dressed in after
+        for material in old.materials:
+            new.materials.append(material)
+    root.data = new
+    bpy.data.objects.remove(made)
+    name = old.name
+    _drop([old])
+    new.name = name
+
+
+def _take_pieces(root: bpy.types.Object, fresh: bpy.types.Collection, record: Mapping[str, Any]) -> int:
+    """Give a thing of many the mesh and pieces of one made anew, where it stands. How many pieces."""
+    home = next((c for c in root.users_collection if c.name in bpy.data.collections), bpy.context.collection)
+    old = _pieces(root)
+    data = [obj.data for obj in old]
+    folders = {c.session_uid: c for obj in old for c in obj.users_collection if c != home}
+    bpy.data.batch_remove(old)
+    _drop(data)
+    for folder in folders.values():
+        if not folder.all_objects:
+            bpy.data.collections.remove(folder)
+    own = _own(fresh)
+    count = _gather(fresh, root, own, root.matrix_world.copy())
+    _take_mesh(root, own, record)
+    before, after = fresh.name, home.name
+    pieces, inner = list(fresh.all_objects), list(fresh.children)
+    for obj in list(fresh.objects):
+        home.objects.link(obj)
+    for folder in inner:
+        home.children.link(folder)
+    for key, value in list(fresh.items()):
+        home[key] = value
+    bpy.data.collections.remove(fresh)
+    if before != after:
+        meshes = {obj.data.session_uid: obj.data for obj in pieces if obj.data is not None}
+        for block in (*pieces, *inner, *meshes.values()):
+            if block.name.startswith(before):
+                block.name = after + block.name[len(before):]
+    return count
+
+
+@returns("object", "kind", "settings", "on", "objects", "seconds")
+def change(obj: bpy.types.Object, settings: Mapping[str, Any] | None = None, *, on: bpy.types.Object | None = None,
+           force: bool = False) -> dict[str, Any]:
+    """
+    Make a thing again with some settings different: the same object, its name, place, modifiers
+    and children kept, and the materials you gave it; a new mesh. Shape keys, vertex groups and the
+    like on the old mesh go with it.
+
+    With no settings it is made as it was, which follows a curve that has been edited.
+
+    :param obj: The thing, or an object that is part of it (``thing_of``).
+    :param settings: The settings to change.
+    :param on: Another curve or character for what is made on one.
+    :param force: Make it again though its mesh, or its houses' places, were edited by hand
+        (``edited``), which loses those edits.
+    :return: What ``make`` returns.
+    :raises TypeError: For an argument of the wrong type.
+    :raises ValueError: For an object ``make`` did not make, a thing that is made once (a
+        character: use its shape keys), one edited by hand (without ``force``) or being edited, an
+        unknown setting, or settings that do not go together. The thing is left as it was then.
+    """
+    root, record, kind, thing = _made(obj)
+    values = _filled(kind, thing, settings, _known(thing, record))
+    if thing.fixed:
+        raise ValueError(f"obj: a {kind} is made once; its shape keys change it (agent.hero.sliders)")
+    if root.mode != 'OBJECT':
+        raise ValueError(f"obj: {root.name!r} is in {root.mode.replace('_', ' ').title()} Mode; go to Object Mode first")
+    if not force and _changed(root, record):
+        raise ValueError(f"obj: {root.name!r} was edited by hand since it was made; making it again loses that "
+                         "(force=True does it)")
+    started = time.perf_counter()
+    place = root.matrix_world.translation.copy()
+    given = on if on is not None else cast("bpy.types.Object | None", root.get(ON))
+    if thing.needs and (given is None or not given.users_scene):
+        raise ValueError(f"obj: the {'curve' if thing.needs == 'PATH' else 'character'} {root.name!r} was made on is gone; "
+                         "give another (on)")
+    base = _base(kind, thing, given, place, root.name)
+    name = root.name
+    if cast(object, root.get(GARMENT_MARK)) == 1:
+        del root[GARMENT_MARK]  # it does not go over itself
+    try:
+        with nullcontext() if thing.undoes else all_or_nothing():
+            built = thing.build(values, name, base)
+    except BaseException:
+        if kind == "GARMENT" and name in bpy.data.objects:  # ``root`` is gone if the file was restored
+            bpy.data.objects[name][GARMENT_MARK] = 1
+        raise
+    pieces = 0
+    if isinstance(built, bpy.types.Collection):
+        pieces = _take_pieces(root, built, record)
+    else:
+        if GARMENT_MARK in built:
+            root[GARMENT_MARK] = 1
+        _take_mesh(root, built, record)
+    if thing.dress is not None:
+        thing.dress(root, values, base)
+    _remember(root, kind, values, base, time.perf_counter() - started, pieces)
+    bpy.context.view_layer.update()
+    return {"object": root.name, "kind": kind, "settings": dict(values), "on": None if base is None else base.name,
+            "objects": 1 + pieces,
+            "seconds": round(time.perf_counter() - started, 3)}

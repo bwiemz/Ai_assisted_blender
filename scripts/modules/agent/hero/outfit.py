@@ -156,6 +156,15 @@ def _garment_options(call: Mapping[str, object], where: str) -> None:
         _ = number(call["clearance"], f"spec: {where}.clearance", low=0.0)
     if "edge_length" in call:
         _ = number(call["edge_length"], f"spec: {where}.edge_length", low=0.0, above=True)
+    if "length_scale" in call:
+        _ = number(call["length_scale"], f"spec: {where}.length_scale", low=0.1, high=3.0)
+    over = call.get("over", ())
+    if isinstance(over, str) or not isinstance(over, Sequence):
+        raise TypeError(f"spec: {where}.over must be a list of mesh objects' names, not {shown(over)}")
+    for key in cast(Sequence[object], over):
+        found = bpy.data.objects.get(key) if isinstance(key, str) else None
+        if found is None or found.type != 'MESH':
+            raise ValueError(f"spec: {where}.over: no mesh object {shown(key)}")
     settle = call.get("drape", {})
     if not isinstance(settle, Mapping):
         raise TypeError(f"spec: {where}.drape must be a mapping of agent.garment.drape arguments, not {shown(settle)}")
@@ -265,6 +274,14 @@ def _sizes(template: str, hero: _Hero, measured: Mapping[str, float]) -> dict[st
             "inseam": hero.height("crotch") - ankle, "hip_depth": waist - hip}
 
 
+def _scaled(sizes: dict[str, float], share: float) -> dict[str, float]:
+    """The sizes with the garment's length ``share`` of its own, measured from its top."""
+    if "outseam" in sizes:  # pants: the crotch stays where it is, the legs end higher or lower
+        cut = (1.0 - share) * sizes["outseam"]
+        return {**sizes, "outseam": sizes["outseam"] - cut, "inseam": sizes["inseam"] - cut}
+    return {**sizes, "length": sizes["length"] * share}
+
+
 def _axis(kind: str, hero: _Hero) -> tuple[Vector, Vector]:
     """An axis the panels wrap round: (from, to), the panels' tops at ``to``."""
     waist = hero.at("waist_L", "waist_R")
@@ -369,15 +386,17 @@ def _dress(hero: _Hero, torso: bpy.types.Object, calls: Mapping[str, Any],
     for call in cast(list[Mapping[str, object]], calls["garments"]):
         template = cast(str, call["template"])
         options = {key: value for key, value in call.items()
-                   if key not in ("template", "name", "clearance", "edge_length", "drape")}
-        for key, value in _sizes(template, hero, measured).items():
+                   if key not in ("template", "name", "clearance", "edge_length", "drape", "length_scale", "over")}
+        for key, value in _scaled(_sizes(template, hero, measured), cast(float, call.get("length_scale", 1.0))).items():
             options.setdefault(key, value)
         name = _garment_name(call, template)
         panels, seams = _MAKERS[template](**options)
         obj = build_pattern(panels, seams, edge_length=cast(float, call.get("edge_length", 0.02)), name=name)
         _arrange(obj, template, call, hero, torso)
         settle = dict(cast(Mapping[str, Any], call.get("drape", {})))
-        _ = drape(obj, torso, colliders=list(garments.values()), layer=len(garments), **settle)
+        worn = [bpy.data.objects[key] for key in cast(Sequence[str], call.get("over", ()))]
+        under = [*worn, *garments.values()]
+        _ = drape(obj, torso, colliders=under, layer=len(under), **settle)
         _ = weld_seams(obj)
         _ = bind_to_avatar(obj, torso, hero.armature)
         garments[name] = obj
@@ -452,8 +471,9 @@ def fit(body: bpy.types.Object, spec: Mapping[str, Any]) -> dict[str, Any]:
       arguments, its measurements defaulting from :func:`agent.hero.measure` and the landmarks
       (a skirt from the waist to the knee, a top from the waist to the base of the neck, pants
       from the waist to the ankle); ``name`` (the template's), ``clearance`` (0.03, for
-      ``agent.garment.arrange``), ``edge_length`` (0.02, for ``build_pattern``) and ``drape``
-      (``agent.garment.drape`` arguments). Each is placed round the landmarks (sliders move them;
+      ``agent.garment.arrange``), ``edge_length`` (0.02, for ``build_pattern``), ``length_scale``
+      (its length as a share of the template's: 0.5 makes pants shorts), ``over`` (names of garments
+      worn already, to go over) and ``drape`` (``agent.garment.drape`` arguments). Each is placed round the landmarks (sliders move them;
       the rig stays where it was built), draped, welded and skinned with ``bind_to_avatar``, on the
       body without its arms and hands where they reach beyond the torso (the shoulder caps kept),
       so seams do not close through them. Sleeves are refused: ``agent.garment.arrange`` wraps a

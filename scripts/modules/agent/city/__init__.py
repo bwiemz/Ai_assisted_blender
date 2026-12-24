@@ -8,7 +8,8 @@ centre, as a ``RoadGraph`` kept as JSON by ``to_dict`` and ``from_dict``), the b
 (``blocks``) and the lots a block is cut into (``lots``); terrain levelled for the roads
 (``conform_terrain``), road, sidewalk and marking meshes (``road_mesh``), street furniture
 (``furniture``), bridges and railways (``bridge``, ``rail``) and a building on every lot
-(``populate``).
+(``populate``). ``town`` is all of it in one call: a few different houses shared by every lot of
+their size, so a town of hundreds takes seconds.
 
 Typical use::
 
@@ -17,6 +18,8 @@ Typical use::
         for lot in agent.city.lots(block, frontage=12.0, seed=k):
             ...  # a building's footprint, for agent.building.mass(lot, floors=4)
     roads, sidewalks, markings = agent.city.road_mesh(graph)
+
+    town = agent.city.town((400, 300), style="GOTHIC", tree="SAKURA", seed=2)
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from .meshes import (
     road_mesh,
 )
 from .roads import ROAD_KINDS, ROAD_WIDTHS, Road, RoadGraph, road_network
+from .town import TOWN_LAYOUTS, TOWN_RECORD, TOWN_ROOFS, town, town_trees
 
 __all__ = (
     "CITY_RECORD",
@@ -41,6 +45,9 @@ __all__ = (
     "RAIL_SLOTS",
     "ROAD_KINDS",
     "ROAD_WIDTHS",
+    "TOWN_LAYOUTS",
+    "TOWN_RECORD",
+    "TOWN_ROOFS",
     "Road",
     "RoadGraph",
     "blocks",
@@ -52,4 +59,6 @@ __all__ = (
     "rail",
     "road_mesh",
     "road_network",
+    "town",
+    "town_trees",
 )

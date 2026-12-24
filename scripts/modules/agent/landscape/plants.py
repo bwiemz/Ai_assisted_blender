@@ -29,10 +29,12 @@ from ._make import Nodes, add_object, make_mesh, material, set_attribute, shared
 
 __all__ = (
     "KINDS",
+    "TREES",
     "Kind",
     "drop_unused",
     "models",
     "place",
+    "stone",
 )
 
 F32 = npt.NDArray[np.float32]
@@ -482,15 +484,8 @@ def _crystal(name: str, seed: int, collection: bpy.types.Collection) -> bpy.type
     return add_object(name, mesh, collection, part="crystal", materials=(look,))
 
 
-def _boulder(name: str, seed: int, collection: bpy.types.Collection) -> bpy.types.Object:
-    rng = np.random.default_rng((seed, 8))
-    size = (float(rng.uniform(1.0, 1.7)), float(rng.uniform(0.9, 1.4)), 1.0)
-    obj = rocks.rock("BOULDER", size=size, facets=22, chisel=0.35, seed=seed, name=name)
-    mesh = obj.data
-    assert isinstance(mesh, bpy.types.Mesh)
-    for used in obj.users_collection:
-        used.objects.unlink(obj)
-    collection.objects.link(obj)
+def stone() -> bpy.types.Material:
+    """The weathered grey stone of the landscape's boulders, made once in a file."""
     look = shared("Boulder")
     if look is None:
         look, nodes, shader = material("Boulder", (0.21, 0.2, 0.185), 0.9)
@@ -503,7 +498,19 @@ def _boulder(name: str, seed: int, collection: bpy.types.Collection) -> bpy.type
         _ = links.new(color, shader.inputs["Base Color"])
         _ = links.new(nodes.add("ShaderNodeBump", {"Height": grain, "Strength": 0.5, "Distance": 0.08}).outputs[0],
                       shader.inputs["Normal"])
-    mesh.materials.append(look)
+    return look
+
+
+def _boulder(name: str, seed: int, collection: bpy.types.Collection) -> bpy.types.Object:
+    rng = np.random.default_rng((seed, 8))
+    size = (float(rng.uniform(1.0, 1.7)), float(rng.uniform(0.9, 1.4)), 1.0)
+    obj = rocks.rock("BOULDER", size=size, facets=22, chisel=0.35, seed=seed, name=name)
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    for used in obj.users_collection:
+        used.objects.unlink(obj)
+    collection.objects.link(obj)
+    mesh.materials.append(stone())
     return obj
 
 
@@ -521,6 +528,10 @@ KINDS: dict[str, Kind] = {
     "CRYSTAL": Kind(2.0, _crystal, lean=8.0, follow=0.7, sink=0.02),
     "BOULDER": Kind(1.0, _boulder, lean=25.0, follow=0.6, sink=0.28, variants=5),
 }
+
+#: The kinds that are trees.
+TREES: tuple[str, ...] = ("OAK", "BIRCH", "PINE", "SAKURA", "ACACIA", "PALM", "JUNGLE_TREE", "AUTUMN_OAK", "AUTUMN_BIRCH",
+                          "SNOWY_PINE", "DEAD_TREE")
 
 
 #: The collection every kind's models are in, one collection to a kind; the property that says which.
