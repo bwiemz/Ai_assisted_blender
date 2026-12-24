@@ -59,6 +59,7 @@ def register(mcp: FastMCP) -> None:
         seed: int = 0,
         name: str = "Landscape",
         replace: bool = False,
+        discard_edits: bool = False,
         sky: bool = False,
         export_dir: str | None = None,
         engine: Literal["UE5", "UNITY", "RAW16"] = "UE5",
@@ -85,7 +86,8 @@ def register(mcp: FastMCP) -> None:
         BLOSSOM, VOLCANIC, BADLANDS, MUSHROOM and CRYSTAL come only this way). ``relief``: metres
         from the lowest point (or the sea) to the highest. ISLANDS and COAST have a sea at height 0;
         ``sea_level`` floods the others. ``density``: times the usual plants, 0 for none. ``replace``
-        takes away the landscape of that name you built before. ``sky``: a sun and sky, for a scene
+        takes away the one landscape of that name you built before; if its ground was sculpted since, only
+        with ``discard_edits``. ``sky``: a sun and sky, for a scene
         without light. ``export_dir``: also write a heightmap, a weight map per biome and the plants'
         places there for ``engine``.
 
@@ -98,7 +100,8 @@ def register(mcp: FastMCP) -> None:
             "rivers": rivers, "lakes": lakes, "waterfalls": waterfalls, "caves": caves, "density": density,
             "villages": villages, "roads": roads, "houses": houses, "house_style": house_style,
             "painted": cast("list[object] | str | None", map), "season": season, "hour": hour,
-            "relief": relief, "sea_level": sea_level, "seed": seed, "name": name, "replace": replace, "sky": sky,
+            "relief": relief, "sea_level": sea_level, "seed": seed, "name": name, "replace": replace,
+            "discard_edits": discard_edits, "sky": sky,
             "export_dir": export_dir, "engine": engine}}))
 
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Change Landscape"))

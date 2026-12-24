@@ -53,6 +53,7 @@ from .assemble import (
     make_land,
     read,
     remove,
+    replaced,
     sculpted,
     settings_of,
 )
@@ -88,6 +89,7 @@ __all__ = (
     "plants",
     "read",
     "remove",
+    "replaced",
     "rivers",
     "roads",
     "sculpted",

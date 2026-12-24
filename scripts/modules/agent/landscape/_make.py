@@ -20,6 +20,7 @@ from ..parts import stamp
 
 __all__ = (
     "LANDSCAPE",
+    "PARTS",
     "Nodes",
     "add_object",
     "all_or_nothing",
@@ -29,6 +30,7 @@ __all__ = (
     "make_mesh",
     "material",
     "on_grid",
+    "parts",
     "set_attribute",
     "shared",
 )
@@ -37,6 +39,8 @@ Array = npt.NDArray[Any]
 
 #: The property of a landscape's collection that says what it was built from, and which objects are its own.
 LANDSCAPE = "agent_landscape"
+#: In it, the references to those objects, and to the collections in the landscape's that are its own.
+PARTS = "parts"
 #: What the package makes, users before what they use.
 _KINDS = ("objects", "collections", "meshes", "curves", "lights", "materials", "node_groups", "images", "worlds")
 
@@ -263,7 +267,16 @@ def material(name: str, color: Sequence[float], roughness: float = 0.9) -> tuple
     return made, nodes, shader
 
 
-def keep(home: bpy.types.Collection, *objects: object) -> None:
-    """Count objects added to a landscape's collection as its own: ``remove`` takes them with it."""
+def parts(home: bpy.types.Collection) -> list[bpy.types.ID]:
+    """The objects and collections a landscape's record refers to that are still in the file."""
+    return [part for each in home[LANDSCAPE].get(PARTS, ()) if isinstance(part := each.get("part"), bpy.types.ID)]
+
+
+def keep(home: bpy.types.Collection, *blocks: object) -> None:
+    """Count objects, and collections, added to a landscape's collection as its own: ``remove`` takes them with it."""
     record = home[LANDSCAPE]
-    record["objects"] = [*record["objects"], *(obj.name for obj in objects if isinstance(obj, bpy.types.Object))]
+    new = [block for block in blocks if isinstance(block, bpy.types.Object | bpy.types.Collection)]
+    if PARTS not in record and "objects" in record:  # one from before records held references
+        record["objects"] = [*record["objects"], *(block.name for block in new)]
+        return
+    record[PARTS] = [{"part": part} for part in dict.fromkeys((*parts(home), *new))]

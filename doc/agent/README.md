@@ -492,6 +492,11 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
 - **Changing it.** `landscape.change(villages=2)` (`agent_landscape_change`) builds it again with the
   rest as it was; what you added to its collection stays, and ground you sculpted is not undone unless
   you say so. In the panel, *Take Settings of ...* brings a landscape's settings back to change.
+- **Replacing and removing** take one landscape and what it made, which its collection's record refers to,
+  whatever anything is called: `build(replace=True)` that of the very name (not `Landscape.001` for
+  `Landscape`), `replace="Landscape.001"` that one. Your own objects and collections in it, copies of its
+  objects, and a landscape inside it move to the collection it was in. One built before records held
+  references is told by names and marks; what of it has no mark, such as the mist at its falls, stays.
 - **Seasons and hours** change at once, without building: `landscape.season("AUTUMN")` (or a month, 1 to
   12) turns the leaves, bares the trees, lays snow and freezes rivers as far as each place's climate has
   it; `landscape.daylight(19.5)` moves the sun, and the moon and stars at night. With `frame=` they are
