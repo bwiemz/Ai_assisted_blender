@@ -39,7 +39,7 @@ from bpy.props import (
 )  # pylint: disable=import-error
 
 from . import mcp_to_blender_server
-from . import create_panel, generate_panel, landscape_panel
+from . import animal_panel, create_panel, generate_panel, landscape_panel
 from . import labels_panel, pointing_panel
 
 _PORT_MIN = 1024
@@ -347,6 +347,7 @@ _classes = (
     _AGENT_BRIDGE_OT_server_stop,
     *labels_panel.classes,
     *create_panel.classes,
+    *animal_panel.classes,
     *pointing_panel.classes,
     *generate_panel.classes,
     *landscape_panel.classes,
@@ -357,6 +358,7 @@ def register() -> None:
     for cls in _classes:
         bpy.utils.register_class(cls)
     create_panel.register()
+    animal_panel.register()
     pointing_panel.register()
     generate_panel.register()
     landscape_panel.register()
@@ -392,6 +394,7 @@ def unregister() -> None:
     landscape_panel.unregister()
     generate_panel.unregister()
     pointing_panel.unregister()
+    animal_panel.unregister()
     create_panel.unregister()
     for cls in reversed(_classes):
         bpy.utils.unregister_class(cls)

@@ -293,7 +293,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_loop_abandon", "agent_run", "agent_render", "agent_memory", "agent_contact",
                      "agent_generate_3d", "agent_generate_status", "agent_generate_load",
                      "agent_generate_cancel", "agent_landscape", "agent_landscape_change", "agent_cave", "agent_create",
-                     "agent_pointed_at"):
+                     "agent_animal", "agent_pointed_at"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -377,6 +377,14 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      f"agent_create makes a rock and changes it (got {json.dumps(rock)[:300]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nbpy.data.objects.remove(bpy.data.objects['Smoke Rock'])\nresult = {}")}))
+        dog = json_of(await session.call_tool("agent_animal", {"kind": "DOG", "gait": "TROT", "at": [0, 9, 0]}))
+        run = json_of(await session.call_tool("agent_animal", {"name": dog.get("mesh"), "gait": "GALLOP"}))
+        checks.check(dog.get("unreached_vertices") == 0 and run.get("armature") == dog.get("armature")
+                     and run.get("speed", 0) > dog.get("speed", 0) > 1,
+                     f"agent_animal makes a dog that trots, then gallops (got {json.dumps([dog, run])[:400]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nfor o in [o for o in bpy.data.objects if o.name.startswith('Dog')]:\n"
+            "    bpy.data.objects.remove(o)\nresult = {}")}))
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nnotes = bpy.context.scene.annotation = bpy.data.annotations.new('Smoke')\n"
             "layer = notes.layers.new('Note')\nlayer.color = (1, 0, 0)\n"

@@ -22,6 +22,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``normals``     stylized custom normals, outline normals in colours/UVs
 - ``face_sdf``    face shadow SDF threshold maps
 - ``rig``         rig builder, face shapes, RBF correctives, secondary chains, spring bones
+- ``animal``      four-legged animals: bodies to start from, a skeleton for any mesh of one, gaits that suit its size
 - ``skin``        voxel skinning, weight checks, deformation diagnostics
 - ``texture``     mesh maps, layer stacks, multi-channel bakes, channel packing
 - ``uv``          islands, texel density, straightening, packing, trim sheets
@@ -121,6 +122,7 @@ if TYPE_CHECKING:
     # Submodules load lazily through ``__getattr__`` below; this tells type checkers they exist.
     # Add each submodule here when it is created.
     from . import anim_layers as anim_layers
+    from . import animal as animal
     from . import building as building
     from . import checkpoint as checkpoint
     from . import cinematic as cinematic
@@ -208,6 +210,7 @@ SUBMODULES: tuple[str, ...] = (
     "normals",
     "face_sdf",
     "rig",
+    "animal",
     "skin",
     "texture",
     "uv",

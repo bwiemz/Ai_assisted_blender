@@ -43,6 +43,7 @@ from . import style as _style
 from ._numbers import whole
 
 __all__ = (
+    "animal",
     "api_reference",
     "build_node_tree",
     "checkpoint",
@@ -730,6 +731,49 @@ def landscape_change(name: str | None, settings: Mapping[str, Any], discard_edit
     if not settings:
         return dict(landscape.settings_of(name))
     return dict(landscape.change(name, discard_edits=discard_edits, frame=frame, **settings))
+
+
+def animal(kind: str | None, options: Mapping[str, Any], moving: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    ``agent.animal``: make an animal, or give one's mesh a skeleton, and have it walk.
+
+    :param options: ``name``: the mesh to rig, or an animal rigged before (its mesh or armature), and which way it
+        faces (``forward``); without one a new animal of ``kind`` is made: ``height``, ``colour``, ``at``.
+    :param moving: What ``animal.gait`` takes; with no ``gait`` it is left standing.
+    """
+    from . import animal as animals
+
+    given = dict(options)
+    name = given.pop("name", None)
+    told: dict[str, Any] = {}
+    obj = None if name is None else bpy.data.objects.get(name)
+    if name is not None and obj is None:
+        raise ValueError(f"no object named {name!r}")
+    armature = next((o for o in (obj, obj.parent) if o is not None and animals.MARK in o), None) if obj is not None else None
+    if armature is None:
+        at = given.pop("at", None)
+        forward = given.pop("forward", None)
+        if obj is None:
+            obj = animals.body("DOG" if kind is None else kind, **given)
+            kind = kind or "DOG"
+            forward = (0.0, -1.0, 0.0)
+        elif given or at is not None:
+            raise ValueError(f"{', '.join([*given, *(['at'] if at is not None else [])])}: only for a new animal; leave out name")
+        told = dict(animals.rig(obj, kind, forward=forward))
+        bound = told.pop("bound")
+        told["unreached_vertices"] = bound["unreached_vertices"]
+        armature = bpy.data.objects[told["armature"]]
+        if at is not None:
+            armature.location = at
+    else:
+        told["armature"] = armature.name
+    if moving.get("gait") is not None:
+        action = animals.gait(armature, **moving)
+        told["action"] = action.name
+        told["frames"] = [round(v) for v in action.frame_range]
+        told["speed"] = round(float(action["agent_speed"]), 4)
+    bpy.context.view_layer.update()
+    return told
 
 
 def landscape_cave(under: str | None, options: Mapping[str, Any]) -> dict[str, Any]:

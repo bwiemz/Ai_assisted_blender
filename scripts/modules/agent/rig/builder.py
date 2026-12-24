@@ -34,6 +34,7 @@ __all__ = (
     "RigSpec",
     "TwistSpec",
     "add_chain",
+    "assemble",
     "build_rig",
     "derived_points",
 )
@@ -84,6 +85,10 @@ class LimbSpec:
     its tail, with the ``pole`` bone set off from the ``joint`` towards ``bend``; ``end`` copies
     the control's rotation. The rest pose is bent at least ``min_bend`` of the limb's length
     towards ``bend`` at ``joint``, so the solver knows which way to bend.
+
+    ``control_in`` and ``pole_in`` are the bones that carry the control and the pole, by default
+    the first of the rig. A control another bone carries is not for posing: it goes to the hidden
+    collection ``Mechanism``.
     """
     upper: str
     lower: str
@@ -95,6 +100,8 @@ class LimbSpec:
     control: str
     pole: str
     min_bend: float = 0.01
+    control_in: str | None = None
+    pole_in: str | None = None
 
 
 @dataclass
@@ -438,7 +445,20 @@ def build_rig(
     if missing:
         raise ValueError(f"missing markers: {', '.join(missing)}")
     points = derived_points(markers)
-    directions = _directions(points)
+    obj = assemble(points, _directions(points), spec, name=name, orient_like=orient_like, controls=controls)
+    obj["agent_markers"] = {k: list(v.to_tuple()) for k, v in markers.items()}
+    return obj
+
+
+def assemble(points: dict[str, Vector], directions: Mapping[str, Vector], spec: RigSpec, *, name: str,
+             orient_like: bpy.types.Object | None = None, controls: bool = True) -> bpy.types.Object:
+    """
+    Build an armature on points of any kind of body: ``build_rig`` without its humanoid markers.
+
+    :param points: World positions by the names ``spec`` uses. Limbs too straight at a joint have it moved.
+    :param directions: World directions by the names ``spec`` uses, ``FORWARD`` among them.
+    :raises ValueError, TypeError: As ``build_rig``.
+    """
     _bend_limbs(points, spec.limbs, directions)
     names = {b.name for b in spec.bones}
     seen: set[str] = set()
@@ -495,7 +515,6 @@ def build_rig(
                 target.objects.link(obj)
                 bpy.context.scene.collection.objects.unlink(obj)
         _set_up_pose(obj, spec, limbs, pole_angles)
-    obj["agent_markers"] = {k: list(v.to_tuple()) for k, v in markers.items()}
     return obj
 
 
@@ -541,7 +560,11 @@ def _build_bones(obj: bpy.types.Object, matrix: Matrix, spec: RigSpec, heads: Ma
             end = built[limb.end]
             world_head = matrix @ end.head
             world_tail = matrix @ end.tail
-            add(limb.control, world_head, world_tail, matrix.to_3x3() @ end.z_axis, "Controls", False, root)
+            inner = limb.control_in is not None
+            add(limb.control, world_head, world_tail, matrix.to_3x3() @ end.z_axis, "Mechanism" if inner else "Controls",
+                False, limb.control_in or root)
+            if inner:
+                _collection(armature, "Mechanism").is_visible = False
             upper, lower = built[limb.upper], built[limb.lower]
             joint = matrix @ upper.tail
             length = ((matrix @ upper.head) - joint).length + (joint - world_head).length
@@ -549,7 +572,7 @@ def _build_bones(obj: bpy.types.Object, matrix: Matrix, spec: RigSpec, heads: Ma
             out = (directions[limb.bend] - line * directions[limb.bend].dot(line)).normalized()
             pole = joint + out * (0.5 * length)
             add(limb.pole, pole, pole + out * (0.1 * length), UP if abs(out.z) < 0.9 else directions["FORWARD"],
-                "Controls", False, root)
+                "Controls", False, limb.pole_in or root)
             pole_angles[limb.lower] = _pole_angle(upper, lower, to_local @ pole)
     return pole_angles
 

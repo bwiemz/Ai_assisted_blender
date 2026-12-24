@@ -23,6 +23,7 @@ from blmcp.tools_helpers.connection import send_code
 
 # Only these functions of `agent._mcp` may be called.
 _FUNCTIONS = frozenset((
+    "animal",
     "api_reference",
     "build_node_tree",
     "checkpoint",

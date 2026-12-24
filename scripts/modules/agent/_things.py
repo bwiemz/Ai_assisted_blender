@@ -119,7 +119,7 @@ def thing_of(obj: bpy.types.Object | None) -> bpy.types.Object | None:
     if obj is not None and obj.type == 'ARMATURE':
         for child in obj.children:
             record = read(child)
-            if record is not None and record["kind"] == "CHARACTER":
+            if record is not None and THINGS[record["kind"]].fixed:
                 return child
     return None
 
@@ -132,6 +132,7 @@ _ROOFS = ("FLAT", "GABLE", "HIP", "MANSARD")
 _TREES = ("OAK", "BIRCH", "PINE", "SAKURA", "ACACIA", "PALM", "JUNGLE_TREE", "AUTUMN_OAK", "AUTUMN_BIRCH", "SNOWY_PINE",
           "DEAD_TREE")
 _PLANTS = (*_TREES, "BUSH", "DRY_BUSH", "FERN", "GRASS", "DRY_GRASS", "REED", "FLOWERS", "CACTUS", "MUSHROOM", "CRYSTAL")
+_ANIMALS = ("DOG", "CAT", "HORSE", "COW", "DEER", "BEAR")
 _FABRICS = ("cotton", "denim", "silk", "chiffon", "leather", "wool", "knit")
 
 
@@ -287,6 +288,18 @@ def _character(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.t
     _ = sliders.build(body)
     _hide_outline(body)
     return body
+
+
+def _animal(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Object:
+    from . import animal
+
+    kind = values["kind"]
+    skin = animal.body(kind, height=animal.KINDS[kind].height * values["size"], name=name,
+                       colour=None if values["natural"] else values["colour"])
+    skeleton = bpy.data.objects[animal.rig(skin, kind)["armature"]]
+    if values["gait"] != "STILL":
+        _ = animal.gait(skeleton, values["gait"])
+    return skin
 
 
 def _worn(body: bpy.types.Object) -> list[str]:
@@ -462,6 +475,13 @@ THINGS: dict[str, Thing] = {
     "CHARACTER": Thing("Character", "A person with a skeleton, and sliders for face and body", 'OUTLINER_OB_ARMATURE', (
         Setting("height", "Height", 1.65, 0.3, 10.0, 2.5, metres=True),), _character, slow=True, fixed=True,
         undoes=True),
+    "ANIMAL": Thing("Animal", "A dog, cat, horse, cow, deer or bear with a skeleton, that walks and runs", 'MONKEY', (
+        Setting("kind", "Kind", "DOG", choices=_ANIMALS),
+        Setting("size", "Size", 1.0, 0.05, 20.0, 3.0, note="1 is usual for its kind"),
+        Setting("gait", "Moving", "STAND", choices=("STILL", "STAND", "WALK", "TROT", "PACE", "CANTER", "GALLOP"),
+                note="Still leaves it to pose; the others play a loop"),
+        Setting("natural", "Natural Colours", True),
+        Setting("colour", "Colour", (0.26, 0.13, 0.05), only={"natural": (False,)})), _animal, slow=True, fixed=True),
     "HAIR": Thing("Hair", "Goes on the selected character", 'CURVES', (
         Setting("length", "Length", 0.42, 0.12, 2.0, 1.2, metres=True, note="From the crown to the tips"),
         Setting("fringe", "Fringe", 0.7, 0.0, 1.0, note="0 combs it aside"),

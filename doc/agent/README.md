@@ -87,8 +87,9 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `decals` | Decal pictures (grime, cracks, puddles, posters, graffiti), decals projected onto a mesh, and decals scattered by rules (convex edges, wall bases, walls, ground) |
 | `cinematic` | Cutscenes: shots framed on a head by shot size with a camera move, a timeline of shots, dialogue keyed on heads, and their export as OpenTimelineIO and as an Unreal Level Sequence |
 | `variants` | Character variants on one skeleton for crowds: outfit parts by slot, recoloured materials, body morphs, generated combinations, LOD chains that keep shape keys, and crowd VAT textures |
-| `create` | A town, building, roof, stairs, arch, plant, rock, railing, bridge, railway, pipe, character, hair or clothes from a few settings, and changed in place later: what the Create panel makes (below, "The Create panel") |
+| `create` | A town, building, roof, stairs, arch, plant, rock, railing, bridge, railway, pipe, character, animal, hair or clothes from a few settings, and changed in place later: what the Create panel makes (below, "The Create panel") |
 | `pointing` | What the person at Blender means by "this": what they selected, their viewpoint, and what they circled or drew an arrow to (below, "Showing the AI what you mean") |
+| `animal` | Four-legged animals: a dog, cat, horse, cow, deer or bear to start from, a skeleton with controls for any model of one, and gaits that suit its size (below, "Animals") |
 | `landscape` | Whole landscapes in a call: mountains to islands with rivers, waterfalls, lakes, caves, the biomes of a climate with their plants, roads and villages, after a painted map if you like, through the seasons and hours, and their files for an engine (below, "Landscapes") |
 | `rocks` | Faceted stylized rocks: chiselled hulls with soft normals and box-mapped UVs |
 | `water` | Rivers on a terrain heightfield: the course along its flow, a water surface that never rises downstream, and flow and shoreline-foam maps |
@@ -144,6 +145,7 @@ The MCP server adds these tools to the stock set:
 - `agent_landscape` (a whole landscape, of a kind or after a map), `agent_landscape_change` (its settings,
   season and hour) and `agent_cave` (see below)
 - `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
+- `agent_animal`: gives a four-legged model a skeleton, or makes a new animal, and has it walk or run (see below)
 - `agent_pointed_at`: what the person selected, sees and has drawn on the model, as a picture and in
   names and face indices (see below)
 - `agent_spend_reserve`, `agent_spend_result` and `agent_spend_status`: paid generation, reserved
@@ -529,6 +531,34 @@ agent.create.change(house["object"], {"floors": 5})
 
 `agent.create.describe()` lists every kind's settings with their ranges and choices. Either of you can
 change what the other made.
+
+### Animals
+
+A model of a four-legged animal, bought, sculpted or made of a picture, gets a skeleton and walks. Select it and
+open *Animal* in the 3D view's *Agent* tab: *Give It a Skeleton*, then *Walk*, *Trot*, *Pace*, *Canter*, *Gallop* or
+*Stand*. *Create > Animal* makes a plain dog, cat, horse, cow, deer or bear to start from. An agent calls
+`agent_animal`; in Python:
+
+```python
+from agent import animal
+
+made = animal.rig(bpy.data.objects["Fox"], "DOG")  # the kind most like it; told from its legs if left out
+rig = bpy.data.objects[made["armature"]]
+animal.gait(rig, "TROT")                           # a loop, at the speed that suits its size
+animal.gait(rig, "WALK", speed=0.8, in_place=False)  # going on over the ground
+```
+
+- **The model** stands on its four feet, legs apart, in one object, any size and facing any way. Its feet, the
+  slices of its legs, the line of its back and the way to its nose and its tail's tip give the joints; the kind
+  gives what a skin does not show. `rig(joints={"stifle_l": (x, y, z)})` puts one right.
+- **The skeleton** has 30 or so bones that move the skin, those of the belly and ribs among them, and controls: a box at
+  each foot, a ring to lift its heel, balls the knees and elbows point to, and a box for the body, which moves
+  while the feet stay. Turn the back's, neck's, head's, ears' and tail's bones themselves (*Pose It*).
+- **The gaits** key those controls, one stride as a loop that goes on for ever. Which foot lands when is the gait;
+  stride and pace follow from the legs' length, as in real animals, so a cat's steps are quick and a horse's long.
+  Feet on the ground stay exactly where they are, the trunk sinks as far as the legs need, and the back bends as a
+  cat's or a horse's does. Without `in_place=False` it stays in its place, for games: the action's `agent_speed` is the
+  speed to move it at.
 
 ### Showing the AI what you mean
 
