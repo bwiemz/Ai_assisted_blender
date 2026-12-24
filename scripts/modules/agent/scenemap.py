@@ -40,7 +40,7 @@ from mathutils import Matrix
 
 from . import _space
 from ._eye import by_part, flat_view, see
-from ._numbers import number, shown, whole
+from ._numbers import finite, number, shown, whole
 from ._result import returns
 from ._space import GROUND, Copy, Floor, Grid, Item, turned
 from .image import text as _image_text
@@ -381,7 +381,7 @@ def _floors(scene: _Scene, grid: Grid, wanted: Sequence[Floor]) -> list[dict[str
         low, high = float(np.quantile(floor.z, 0.02)), float(np.quantile(floor.z, 0.98))
         entry["z"] = _round(np.median(floor.z)) if high - low < max(0.02, 0.5 * grid.tall) else [_round(low), _round(high)]
         height = _roof(floor)
-        entry["height"] = _round(height) if math.isfinite(height) else None
+        entry["height"] = _round(height) if finite(height) else None
         places: list[dict[str, Any]] = []
         least = max(2, math.floor(0.05 * math.sqrt(len(floor.columns))))
         for x, y, wide, deep in _space.blocks(free, _MOST_PLACES, least):
@@ -390,7 +390,7 @@ def _floors(scene: _Scene, grid: Grid, wanted: Sequence[Floor]) -> list[dict[str
             middle = grid.low[:2] + (np.array((x0 + x, y0 + y)) + 0.5 * np.array((wide, deep))) * grid.cell
             places.append({"at": _world(scene, (*middle, float(np.median(z[part])))),
                            "size": [_round(wide * grid.cell), _round(deep * grid.cell)],
-                           "height": _round(clear) if math.isfinite(clear) else None})
+                           "height": _round(clear) if finite(clear) else None})
         if abs(_degrees(scene.angle)) > 0.4:
             for place in places:
                 place["turned"] = _degrees(scene.angle)
@@ -737,7 +737,7 @@ def survey(near: bpy.types.Object | str | Sequence[float] | None = None, *, reac
         if cut is None and wanted:
             main = wanted[0]
             over = _roof(main)
-            if math.isfinite(over):
+            if finite(over):
                 cut = float(np.median(main.z)) + 0.92 * over
         pixels = _picture(scene, grid, groups[:most], wanted[:_MOST_FLOORS], floors, cut, size)
         if filepath is None:
@@ -923,7 +923,7 @@ def _search(scene: _Scene, grid: Grid, floor: Floor, on: int | None, thing: _Thi
         score = score - 0.1 * (tops - bases) / max(wish.uneven, 1e-9)  # rather not half on a rug
         for _pick in range(most * (12 if wish.against is not None else 1)):
             best = int(score.argmax())
-            if not math.isfinite(score[best]):
+            if not finite(score[best]):
                 break
             spot = _Spot(float(score[best]), np.array((*centre[best], heights[best])), quarter, size, floor,
                          int(owners_[a[best] + across // 2, b[best] + deep // 2]), float(tops[best] - bases[best]))
@@ -977,7 +977,7 @@ def _backed(scene: _Scene, grid: Grid, spot: _Spot, against: int, thing: _Thing)
         wall = scene.items[int(found[counts.argmax()])]
         tall = float(wall.high[2]) - float(spot.at[2])
         roof = _roof(spot.floor)
-        enough = 0.9 * roof if math.isfinite(roof) and roof < 6.0 else max(high, 1.5)
+        enough = 0.9 * roof if finite(roof) and roof < 6.0 else max(high, 1.5)
         if tall < enough and not wall.room:
             return False
     spot.behind = float(far[met].min()) - inset
@@ -1031,7 +1031,7 @@ def _why(scene: _Scene, grid: Grid, floors: Sequence[Floor], on: int | None, thi
     needs = f"it is {across:.3g} x {deep_:.3g} m, {high:.3g} m high"
     if best is None:
         roofs = [float(np.max(floor.ceiling - floor.z)) for floor in floors]
-        return f"{needs}; nowhere is it that high" + (f" (at most {max(roofs):.3g} m)" if roofs and math.isfinite(max(roofs)) else "")
+        return f"{needs}; nowhere is it that high" + (f" (at most {max(roofs):.3g} m)" if roofs and finite(max(roofs)) else "")
     text = f"{needs}; the largest free place of that height is {best[0]:.3g} x {best[1]:.3g} m, on {best[3]}"
     if min(best[:2]) >= min(across, deep_) and max(best[:2]) >= max(across, deep_):
         extra = [words for words, asked in (("against", wish.against is not None), ("facing", wish.facing is not None),
