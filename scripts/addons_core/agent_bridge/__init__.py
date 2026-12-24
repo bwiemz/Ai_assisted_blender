@@ -160,8 +160,8 @@ class _BlenderMCPPreferences(bpy.types.AddonPreferences):  # type: ignore[misc]
     timer_interval_active: FloatProperty(  # type: ignore[valid-type]
         name="Timer Interval",
         description="Seconds between queue polling ticks in interactive mode",
-        default=0.25,
-        min=0.05,
+        default=0.02,
+        min=0.01,
         max=5.0,
         step=1,
         precision=2,
@@ -177,8 +177,8 @@ class _BlenderMCPPreferences(bpy.types.AddonPreferences):  # type: ignore[misc]
     timer_interval_idle: FloatProperty(  # type: ignore[valid-type]
         name="Timer Interval Idle",
         description="Seconds between queue polling ticks while idle (no pending work)",
-        default=1.0,
-        min=0.1,
+        default=0.05,
+        min=0.01,
         max=10.0,
         step=10,
         precision=2,

@@ -20,6 +20,8 @@ import os
 import socket
 import stat
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any, final, override
@@ -303,6 +305,63 @@ class BridgeTokenTest(unittest.TestCase):
         server.stop()
         self.assertFalse(path.exists())
         self.assertIn("Refused", str(self.request(token=token)["message"]))
+
+
+class BridgePollTest(unittest.TestCase):
+    """Requests as a window's timer takes them: polled, never waited for."""
+
+    @override
+    def setUp(self) -> None:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = int(probe.getsockname()[1])
+        self.runtime = tempfile.TemporaryDirectory()
+        self.addCleanup(self.runtime.cleanup)
+        patch = mock.patch.dict("os.environ", {"XDG_RUNTIME_DIR": self.runtime.name})
+        _ = patch.start()
+        self.addCleanup(patch.stop)
+        server.start("localhost", port)
+        self.addCleanup(server.stop)
+        self.client = socket.create_connection(("localhost", port), timeout=10.0)
+        self.addCleanup(self.client.close)
+        code = "#" + "x" * 300_000 + "\nresult = {'ran': True}"
+        self.data = json.dumps({"token": server.token_path(port).read_text(encoding="ascii"), "type": "execute",
+                                "code": code, "strict_json": True, "checkpoint": False}).encode() + b"\0"
+
+    def test_large_request_does_not_take_a_tick_per_chunk(self) -> None:
+        sender = threading.Thread(target=self.client.sendall, args=(self.data,))
+        sender.start()
+        ticks, deadline = 0, time.monotonic() + 10.0
+        while sender.is_alive() and time.monotonic() < deadline:  # more than the socket's buffers may hold
+            _ = server.poll()
+            ticks += 1
+            time.sleep(0.01)
+        sender.join()
+        while server._state.clients and time.monotonic() < deadline:
+            _ = server.poll()
+        answer = b""
+        while not answer.endswith(b"\0"):
+            answer += self.client.recv(4096)
+        self.assertEqual(json.loads(answer[:-1])["result"], {"ran": True})
+        self.assertLess(ticks, 20)
+
+    def test_half_a_request_keeps_the_timer_fast_until_it_is_given_up(self) -> None:
+        self.client.sendall(self.data[:1000])
+        time.sleep(0.05)
+        self.assertTrue(server.poll())
+        self.assertTrue(server.poll())
+        with mock.patch.object(server.time, "monotonic", return_value=time.monotonic() + 60.0):
+            _ = server.poll()
+        self.assertIn(b"timed out", self.client.recv(4096))
+        self.assertFalse(server.poll())
+        self.assertFalse(server._state.clients)
+
+    def test_a_client_that_leaves_is_forgotten(self) -> None:
+        self.client.sendall(b"{")
+        self.client.close()
+        time.sleep(0.05)
+        _ = server.poll()
+        self.assertFalse(server._state.clients)
 
 
 if __name__ == "__main__":
