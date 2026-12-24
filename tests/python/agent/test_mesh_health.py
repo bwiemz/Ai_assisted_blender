@@ -182,6 +182,27 @@ class MeshHealthUVTest(unittest.TestCase):
         self.assertAlmostEqual(scaled["uv"]["texel_density"]["mean"], base / 2.0, places=3)
         self.assertEqual(scaled["object"], self.obj.name)
 
+    def test_density_under_uneven_scale(self) -> None:
+        """The same as ``uv.texel_density`` measures, on a box whose faces are islands of their own."""
+        import agent
+
+        bpy.ops.mesh.primitive_cube_add()
+        box = bpy.context.active_object
+        assert box is not None and isinstance(box.data, bpy.types.Mesh)
+        layer = box.data.uv_layers.active
+        assert layer is not None
+        for face in box.data.polygons:
+            for k, loop in enumerate(face.loop_indices):
+                layer.uv[loop].vector = (face.index / 8 + (k in (1, 2)) / 10, (k in (2, 3)) / 10)
+        box.scale, box.rotation_euler = (1.0, 2.0, 5.0), (0.3, 0.7, 1.1)
+        bpy.context.view_layer.update()
+        found = agent.health.report(box, texture_size=1024)["uv"]
+        expected = agent.uv.texel_density(box, 1024)
+        self.assertEqual(found["islands"], 6)
+        for key in ("min", "max", "mean", "stdev"):
+            self.assertAlmostEqual(found["texel_density"][key], expected[key], places=2)
+        self.assertGreater(found["area_distortion"]["max"], 1.0)
+
     def test_report_leaves_out_toon_outline(self) -> None:
         """toon.setup's outline shell is a render effect, not the mesh: it doubled the faces and
         made false self-intersections (Phase B review Ib)."""

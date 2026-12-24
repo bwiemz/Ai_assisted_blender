@@ -809,7 +809,8 @@ PyDoc_STRVAR(
     "   point of the measured surface. With ``high``, that is where a ray from the cage going\n"
     "   back through the low point first meets ``high``; without, the low surface itself. The\n"
     "   cage is the low surface pushed out along its interpolated normal by ``cage_extrusion``,\n"
-    "   or ``cage_positions``. Images are row-major, bottom row first.\n"
+    "   or ``cage_positions``. Images are row-major, bottom row first. Where UV pieces overlap\n"
+    "   (stacked or mirrored), one of them has all the texels: see ``uv_face_priority``.\n"
     "\n"
     "   Maps (RGBA float32; one-value maps repeat it in RGB; A is 1 where the texel has a\n"
     "   sample, else 0, also where padding filled RGB; texels without a sample that padding\n"
@@ -982,9 +983,9 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
     return value_error("the high meshes have more than 2^31 corners or vertices in all");
   }
   if (!matrix_usable(low_matrix) ||
-      !std::all_of(highs.begin(),
-                   highs.end(),
-                   [](const MeshPart &part) { return matrix_usable(part.matrix); }))
+      !std::all_of(highs.begin(), highs.end(), [](const MeshPart &part) {
+        return matrix_usable(part.matrix);
+      }))
   {
     return value_error("the object matrices must be finite and invertible");
   }
@@ -1100,7 +1101,15 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
   const Surface *measured_high = has_high ? &high_surface : nullptr;
   Array<int> texel_tri(num);
   Array<float3> texel_weights(num);
-  rasterize_uv_tris(uvs, low_tris, low_tri_faces, {}, {}, width, height, texel_tri, texel_weights);
+  rasterize_uv_tris(uvs,
+                    low_tris,
+                    low_tri_faces,
+                    {},
+                    uv_face_priority(*low, uvs),
+                    width,
+                    height,
+                    texel_tri,
+                    texel_weights);
   /* Coverage: the texels a UV triangle covers, and of those the ones whose ray hit. MISSED has
    * a sample at every one of the first, the other maps only at the second. */
   Array<bool> in_layout(num), hit(num);

@@ -13,8 +13,13 @@
 
 #include <cstdint>
 
+#include "BLI_array.hh"
 #include "BLI_math_vector_types.hh"
 #include "BLI_span.hh"
+
+namespace blender {
+struct Mesh;
+}
 
 namespace blender::agent {
 
@@ -39,6 +44,14 @@ void rasterize_uv_tris(Span<float2> uvs,
                        int height,
                        MutableSpan<int> r_tri,
                        MutableSpan<float3> r_weights);
+
+/**
+ * A priority per face for #rasterize_uv_tris, so that a texel under several UV pieces (stacked
+ * copies, mirrored halves) goes to the same one of them wherever they overlap: pieces that are not
+ * mirrored come first, then the one with the first face. The halves of an island folded along its
+ * mirror line count as two pieces. (agent_mesh_health.cc)
+ */
+Array<float> uv_face_priority(const Mesh &mesh, Span<float2> uvs);
 
 /**
  * Give each texel that is not \a covered, within \a padding pixels (Euclidean) of a covered

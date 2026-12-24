@@ -20,12 +20,6 @@ from ._result import returns
 __all__ = ("report",)
 
 
-def _world_scale(obj: bpy.types.Object) -> float:
-    """Average linear scale of the object's world matrix (cube root of |det|)."""
-    det = abs(obj.matrix_world.to_3x3().determinant())
-    return det ** (1.0 / 3.0) if det > 0.0 else 1.0
-
-
 @returns("object", "verts", "edges", "faces", "tris", "quads", "ngons", "poles", "boundary_edges",
           "non_manifold_edges", "wire_edges", "loose_verts", "degenerate_faces", "inconsistent_winding_edges",
           "islands", "self_intersections", "uv",
@@ -51,8 +45,8 @@ def report(
         ``agent.toon`` outline shell is left out: it is how the outline renders, not the mesh.
     :param uv_map: UV map to check; None uses the active UV map when the mesh has one.
     :param check_uv: Set False to skip all UV checks.
-    :param texture_size: Texture size in pixels; > 0 adds texel density (px per metre, using the
-        object's world scale).
+    :param texture_size: Texture size in pixels; > 0 adds texel density (px per metre). It and
+        ``area_distortion`` are measured on the faces as the object's world matrix scales them.
     :param self_intersections: Test faces against each other.
     :param max_pairs: How many intersecting face pairs to list in ``self_intersections.sample``.
     :return: dict with ``object`` plus the keys of ``_agent.mesh_health``: verts, edges, faces,
@@ -71,10 +65,6 @@ def report(
         result = _report(obj, source, evaluated=evaluated, uv_map=uv_map, check_uv=check_uv,
                          texture_size=texture_size, self_intersections=self_intersections, max_pairs=max_pairs)
 
-    uv = result.get("uv")
-    if uv and uv.get("texel_density"):
-        scale = _world_scale(obj)
-        uv["texel_density"] = {k: v / scale for k, v in uv["texel_density"].items()}
     result["object"] = obj.name
     return result
 
@@ -105,6 +95,7 @@ def _report(obj: bpy.types.Object, source: bpy.types.Object, *, evaluated: bool,
             texture_size=texture_size,
             self_intersections=self_intersections,
             max_pairs=max_pairs,
+            matrix=obj.matrix_world,
         )
     finally:
         if owned:

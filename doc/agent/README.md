@@ -506,10 +506,9 @@ Add-ons and extensions installed into the stock config do not come across with i
 - **Auto-bind** is a first pass, as measured on a shipped character (see [validation.md](validation.md)):
   - The 99th-percentile stretch is 1.5–1.8 on the big joints. Artist weights reach 1.0–1.24.
   - Skirts between the legs tear on hip flex and squat.
-- **Texel density under non-uniform scale differs between two modules.** `health` divides by
-  the object's average scale. `uv.texel_density` applies the full world matrix per face.
-- **Per-texel bakes over stacked or mirrored UVs** need an ownership rule. The face SDF has one;
-  mesh maps do not yet.
+- **Bakes over stacked or mirrored UVs** hold one copy's values: mesh maps give every shared texel
+  to one UV island (one that is not mirrored, then the first), so ambient occlusion that differs
+  between the copies fits only that one.
 - **The spring preview simulation** is a preview: the exported springs are evaluated by the
   engine at run time and do not depend on it.
 - **Garments** drape by XPBD with self-collision, as a settle rather than a cloth animation; for

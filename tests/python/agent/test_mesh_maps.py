@@ -686,6 +686,51 @@ class BakerExtensionTest(unittest.TestCase):
                          {"MISSED", "ID", "COLOR"})
 
 
+class StackedUVsTest(unittest.TestCase):
+    """Texels under several UV pieces all go to one of them, however the faces are ordered."""
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def make(self, stacked: bool) -> bpy.types.Object:
+        """
+        Two 4 x 4 grids, one 1 above the other, on the same UVs, or one folded along x = 0 into
+        u = abs(x); their faces taken in turns from either side.
+        """
+        points = [(x / 4, y / 4, float(z)) for z in range(2) for y in range(5) for x in range(5)]
+        faces = [tuple(k + 25 * z for k in (i, i + 1, i + 6, i + 5)) for y in range(4) for x in range(4)
+                 for i in (5 * y + x,) for z in ((0, 1) if (x + y) % 2 else (1, 0))]
+        if not stacked:
+            points = [(-x if z else x, y, 0.0) for x, y, z in points]
+            faces = [face[::-1] if face[0] >= 25 else face for face in faces]
+        mesh = bpy.data.meshes.new("Stack")
+        mesh.from_pydata(points, [], faces)
+        layer = mesh.uv_layers.new(name="UVMap")
+        for loop, uv in zip(mesh.loops, layer.uv, strict=True):
+            x, y, _z = points[loop.vertex_index]
+            uv.vector = (abs(x), y)
+        if not stacked:  # one sheet, its halves joined along x = 0
+            bm = bmesh.new()
+            bm.from_mesh(mesh)
+            _ = bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=1e-5)
+            bm.to_mesh(mesh)
+            bm.free()
+        obj = bpy.data.objects.new("Stack", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        return obj
+
+    def test_stacked_copies(self) -> None:
+        obj = self.make(True)
+        height = pixels(agent.texture.bake_mesh_maps(obj, size=64, maps=("POSITION",))["POSITION"])[..., 2]
+        self.assertEqual(np.unique(height).tolist(), [1.0])  # the grid of the first face
+
+    def test_mirrored_halves(self) -> None:
+        obj = self.make(False)
+        across = pixels(agent.texture.bake_mesh_maps(obj, size=64, maps=("POSITION",))["POSITION"])[..., 0]
+        self.assertGreater(float(across.min()), 0.5)  # x above 0: the half that is not mirrored
+
+
 class OcclusionTest(unittest.TestCase):
     @override
     def setUp(self) -> None:

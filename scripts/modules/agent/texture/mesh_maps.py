@@ -213,7 +213,9 @@ def bake_mesh_maps(
     Bake mesh maps into ``low_obj``'s UV layout: for each texel, the point of ``high_obj`` that a
     ray from the cage (the low surface pushed out along its normals by ``cage_extrusion``) meets
     going back along the normal, or the low surface itself when ``high_obj`` is None. Both
-    objects are taken as the scene shows them, modifiers applied, in world space.
+    objects are taken as the scene shows them, modifiers applied, in world space. Where UV
+    islands overlap (stacked copies, mirrored halves) all the texels go to one of them: one that
+    is not mirrored, then the one with the first face.
 
     Maps (texel values; one-value maps are grey):
 

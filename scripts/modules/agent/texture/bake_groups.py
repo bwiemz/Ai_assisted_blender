@@ -520,7 +520,9 @@ def _missed_share(baked: _LowBake, size: int) -> Array:
     totals = np.zeros(faces, dtype=np.int32)
     mesh.polygons.foreach_get("loop_total", totals)
     face_of_corner = np.repeat(np.arange(faces, dtype=np.float32), totals)
-    image, coverage = _agent.uv_rasterize(mesh, baked.uv_map, face_of_corner, 1, size, size, padding=0)
+    owner = np.frombuffer(_agent.uv_face_priority(mesh, baked.uv_map), dtype=np.float32)  # as the bake has it
+    image, coverage = _agent.uv_rasterize(mesh, baked.uv_map, face_of_corner, 1, size, size, padding=0,
+                                          face_priority=owner)
     face = np.rint(np.frombuffer(image, dtype=np.float32)).astype(np.int64)
     missed = baked.maps["MISSED"][..., 0].reshape(-1)
     inside = (np.frombuffer(coverage, dtype=np.uint8) > 0) & np.isfinite(missed)

@@ -26,8 +26,10 @@ def mesh_health(
     texture_size: int = 0,
     self_intersections: bool = True,
     max_pairs: int = 1000,
+    matrix: _Matrix | None = None,
 ) -> dict[str, Any]: ...
 def uv_islands(mesh: Mesh, uv_map: str) -> bytes: ...
+def uv_face_priority(mesh: Mesh, uv_map: str) -> bytes: ...
 def raster_view(
     mesh: Mesh,
     matrix: _Matrix,

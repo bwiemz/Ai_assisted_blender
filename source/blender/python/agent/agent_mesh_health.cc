@@ -25,9 +25,10 @@
 #include "BLI_kdopbvh.hh"
 #include "BLI_map.hh"
 #include "BLI_math_geom_c.hh"
+#include "BLI_math_matrix.hh"
+#include "BLI_math_matrix_types.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_ranked_bit_span.hh"
-#include "BLI_set.hh"
 #include "BLI_task.hh"
 #include "BLI_vector.hh"
 #include "BLI_virtual_array.hh"
@@ -42,6 +43,7 @@
 #include "agent_py_module.hh"
 #include "agent_py_util.hh"
 #include "agent_sculpt_index.hh"
+#include "agent_uv_raster.hh"
 
 namespace blender::agent {
 
@@ -487,7 +489,31 @@ static Array<int> uv_island_ids(const Mesh &mesh, const Span<float2> uvs)
   return ids;
 }
 
-static UVReport uv_report(const Mesh &mesh, const Span<float2> uvs, const int texture_size)
+Array<float> uv_face_priority(const Mesh &mesh, const Span<float2> uvs)
+{
+  const OffsetIndices<int> faces = mesh.faces();
+  const Array<int> island_ids = uv_island_ids(mesh, uvs);
+  const int islands = island_ids.is_empty() ?
+                          0 :
+                          *std::max_element(island_ids.begin(), island_ids.end()) + 1;
+  Array<float> priority(faces.size());
+  threading::parallel_for(faces.index_range(), 4096, [&](const IndexRange range) {
+    for (const int face : range) {
+      const bool mirrored = signed_uv_area(uvs.slice(faces[face])) < 0.0f;
+      priority[face] = -float(island_ids[face] + (mirrored ? islands : 0));
+    }
+  });
+  return priority;
+}
+
+/**
+ * \param matrix: The space texel density and distortion are measured in, from the mesh's (null for
+ * the mesh's own).
+ */
+static UVReport uv_report(const Mesh &mesh,
+                          const Span<float2> uvs,
+                          const int texture_size,
+                          const float4x4 *matrix)
 {
   UVReport r;
   const Span<float3> positions = mesh.vert_positions();
@@ -496,10 +522,20 @@ static UVReport uv_report(const Mesh &mesh, const Span<float2> uvs, const int te
 
   /* Per-face areas. */
   Array<float> uv_area(faces.size()), area_3d(faces.size());
+  /* How a face's area vector changes with `matrix`: by its cofactors. */
+  float3x3 cofactors = float3x3::identity();
+  if (matrix) {
+    const float3 x = matrix->x_axis(), y = matrix->y_axis(), z = matrix->z_axis();
+    cofactors = float3x3(math::cross(y, z), math::cross(z, x), math::cross(x, y));
+  }
   threading::parallel_for(faces.index_range(), 4096, [&](const IndexRange range) {
     for (const int face : range) {
       uv_area[face] = signed_uv_area(uvs.slice(faces[face]));
-      area_3d[face] = bke::mesh::face_area_calc(positions, corner_verts.slice(faces[face]));
+      const Span<int> verts = corner_verts.slice(faces[face]);
+      area_3d[face] = bke::mesh::face_area_calc(positions, verts);
+      if (matrix) {
+        area_3d[face] *= math::length(cofactors * bke::mesh::face_normal_calc(positions, verts));
+      }
     }
   });
 
@@ -532,37 +568,42 @@ static UVReport uv_report(const Mesh &mesh, const Span<float2> uvs, const int te
   if (!tris.is_empty()) {
     Array<double2> shrunk(tris.size() * 3);
     Array<bool> skip_tri(tris.size());
-    BVHTree *tree = BLI_bvhtree_new(int(tris.size()), 0.0f, 2, 6);
+    threading::parallel_for(tris.index_range(), 4096, [&](const IndexRange range) {
+      for (const int64_t tri : range) {
+        const double2 c = (double2(uvs[tris[tri][0]]) + double2(uvs[tris[tri][1]]) +
+                           double2(uvs[tris[tri][2]])) /
+                          3.0;
+        for (int i = 0; i < 3; i++) {
+          shrunk[tri * 3 + i] = c + (double2(uvs[tris[tri][i]]) - c) * (1.0 - 1e-4);
+        }
+        skip_tri[tri] = std::abs(uv_area[tri_faces[tri]]) < 1e-12f;
+      }
+    });
+    BVHTree *tree = BLI_bvhtree_new(int(tris.size()), 0.0f, 8, 6);
     for (const int tri : tris.index_range()) {
-      const double2 c = (double2(uvs[tris[tri][0]]) + double2(uvs[tris[tri][1]]) +
-                         double2(uvs[tris[tri][2]])) /
-                        3.0;
       float co[3][3];
       for (int i = 0; i < 3; i++) {
-        const double2 p = c + (double2(uvs[tris[tri][i]]) - c) * (1.0 - 1e-4);
-        shrunk[tri * 3 + i] = p;
-        co[i][0] = float(p.x);
-        co[i][1] = float(p.y);
+        co[i][0] = float(shrunk[tri * 3 + i].x);
+        co[i][1] = float(shrunk[tri * 3 + i].y);
         co[i][2] = 0.0f;
       }
-      skip_tri[tri] = std::abs(uv_area[tri_faces[tri]]) < 1e-12f;
       BLI_bvhtree_insert(tree, tri, co[0], 3);
     }
     BLI_bvhtree_balance(tree);
     UVOverlapData data{tris, tri_faces, shrunk, skip_tri};
     uint overlap_num = 0;
     BVHTreeOverlap *overlap = BLI_bvhtree_overlap_self(tree, &overlap_num, uv_overlap_cb, &data);
-    Set<int> overlapping;
+    Array<bool> overlapping(faces.size(), false);
     for (const uint i : IndexRange(overlap_num)) {
-      overlapping.add(tri_faces[overlap[i].indexA]);
-      overlapping.add(tri_faces[overlap[i].indexB]);
+      overlapping[tri_faces[overlap[i].indexA]] = true;
+      overlapping[tri_faces[overlap[i].indexB]] = true;
     }
     MEM_SAFE_DELETE(overlap);
     BLI_bvhtree_free(tree);
-    r.overlapping = overlapping.size();
+    r.overlapping = std::count(overlapping.begin(), overlapping.end(), true);
   }
 
-  /* Texel density (px per object unit) and area distortion, both weighted by 3D area. */
+  /* Texel density (px per unit) and area distortion, both weighted by 3D area. */
   const double global_ratio = area_total > 0.0 ? uv_total / area_total : 0.0;
   double weight = 0.0, sum = 0.0, sum_sq = 0.0, dist_sum = 0.0;
   bool first = true;
@@ -607,7 +648,7 @@ PyDoc_STRVAR(
     /* Wrap. */
     py_mesh_health_doc,
     ".. function:: mesh_health(mesh, uv_map=None, texture_size=0, self_intersections=True, "
-    "max_pairs=1000)\n"
+    "max_pairs=1000, matrix=None)\n"
     "\n"
     "   Report topology and UV problems of a mesh (object space).\n"
     "\n"
@@ -617,6 +658,9 @@ PyDoc_STRVAR(
     "   :arg texture_size: Texture size in pixels for texel density, 0 to skip density.\n"
     "   :arg self_intersections: Test faces against each other (BVH accelerated).\n"
     "   :arg max_pairs: Maximum number of intersecting face pairs listed in ``sample``.\n"
+    "   :arg matrix: Object to world (16 floats row-major or a 4x4 matrix), to measure texel "
+    "density and\n"
+    "      area distortion there; None measures them in object space.\n"
     "   :return: dict with keys verts, edges, faces, tris, quads, ngons, poles {'3','5','6+'}, "
     "boundary_edges, non_manifold_edges, wire_edges, loose_verts, degenerate_faces, "
     "inconsistent_winding_edges, islands, self_intersections {'pairs', 'sample'} | None, uv.\n"
@@ -628,18 +672,24 @@ static PyObject *py_mesh_health(PyObject * /*self*/, PyObject *args, PyObject *k
   int texture_size = 0;
   int check_self = 1;
   int max_pairs = 1000;
+  PyObject *py_matrix = Py_None;
   static const char *kwlist[] = {
-      "mesh", "uv_map", "texture_size", "self_intersections", "max_pairs", nullptr};
+      "mesh", "uv_map", "texture_size", "self_intersections", "max_pairs", "matrix", nullptr};
   if (!PyArg_ParseTupleAndKeywords(args,
                                    kw,
-                                   "O|zipi:mesh_health",
+                                   "O|zipiO:mesh_health",
                                    const_cast<char **>(kwlist),
                                    &py_mesh,
                                    &uv_map,
                                    &texture_size,
                                    &check_self,
-                                   &max_pairs))
+                                   &max_pairs,
+                                   &py_matrix))
   {
+    return nullptr;
+  }
+  float4x4 matrix;
+  if (py_matrix != Py_None && !matrix_from_py(py_matrix, "matrix", matrix)) {
     return nullptr;
   }
   const Mesh *mesh = mesh_from_py(py_mesh, "mesh");
@@ -667,13 +717,20 @@ static PyObject *py_mesh_health(PyObject * /*self*/, PyObject *args, PyObject *k
   /* A dense mesh an agent sculpts has an index already: its tree saves building one. */
   const std::shared_ptr<SculptIndex> index = check_self ? sculpt_index_find(*mesh) : nullptr;
   Py_BEGIN_ALLOW_THREADS;
-  topo = topology_report(*mesh);
-  if (check_self) {
-    pairs = self_intersections(*mesh, index);
-  }
-  if (uvs) {
-    uv = uv_report(*mesh, *uvs, texture_size);
-  }
+  /* Side by side: much of the topology and UV reports runs on one thread. */
+  threading::parallel_invoke(
+      mesh->faces_num > 4096,
+      [&]() { topo = topology_report(*mesh); },
+      [&]() {
+        if (uvs) {
+          uv = uv_report(*mesh, *uvs, texture_size, py_matrix != Py_None ? &matrix : nullptr);
+        }
+      },
+      [&]() {
+        if (check_self) {
+          pairs = self_intersections(*mesh, index);
+        }
+      });
   Py_END_ALLOW_THREADS;
 
   PyObject *result = PyDict_New();
@@ -791,6 +848,49 @@ static PyObject *py_uv_islands(PyObject * /*self*/, PyObject *args, PyObject *kw
   return bytes_from(ids.as_span());
 }
 
+PyDoc_STRVAR(
+    /* Wrap. */
+    py_uv_face_priority_doc,
+    ".. function:: uv_face_priority(mesh, uv_map)\n"
+    "\n"
+    "   Which face a texel under several goes to in ``bake_mesh_maps``, as ``face_priority`` of\n"
+    "   ``uv_rasterize`` takes it: a face that is not mirrored in UV before one that is, then "
+    "the\n"
+    "   face of the first UV island.\n"
+    "\n"
+    "   :arg mesh: The mesh.\n"
+    "   :type mesh: :class:`bpy.types.Mesh`\n"
+    "   :arg uv_map: The UV map's name.\n"
+    "   :type uv_map: str\n"
+    "   :return: One float32 per face, the highest first in line.\n"
+    "   :rtype: bytes\n");
+static PyObject *py_uv_face_priority(PyObject * /*self*/, PyObject *args, PyObject *kw)
+{
+  PyObject *py_mesh = nullptr;
+  const char *uv_map = nullptr;
+  static const char *kwlist[] = {"mesh", "uv_map", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(
+          args, kw, "Os:uv_face_priority", const_cast<char **>(kwlist), &py_mesh, &uv_map))
+  {
+    return nullptr;
+  }
+  const Mesh *mesh = mesh_from_py(py_mesh, "mesh");
+  if (mesh == nullptr) {
+    return nullptr;
+  }
+  const VArray<float2> uv_varray = *mesh->attributes().lookup<float2>(uv_map,
+                                                                      bke::AttrDomain::Corner);
+  if (!uv_varray) {
+    return value_error("mesh '%s' has no UV map named '%s'", mesh->id.name + 2, uv_map);
+  }
+  const VArraySpan<float2> uvs(uv_varray);
+  Array<float> priority;
+  Py_BEGIN_ALLOW_THREADS;
+  priority = uv_face_priority(*mesh, uvs);
+  Py_END_ALLOW_THREADS;
+  return bytes_from(priority.as_span());
+}
+
 #ifdef __GNUC__
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Wcast-function-type"
@@ -799,6 +899,10 @@ static PyObject *py_uv_islands(PyObject * /*self*/, PyObject *args, PyObject *kw
 PyMethodDef mesh_health_methods[] = {
     {"mesh_health", (PyCFunction)py_mesh_health, METH_VARARGS | METH_KEYWORDS, py_mesh_health_doc},
     {"uv_islands", (PyCFunction)py_uv_islands, METH_VARARGS | METH_KEYWORDS, py_uv_islands_doc},
+    {"uv_face_priority",
+     (PyCFunction)py_uv_face_priority,
+     METH_VARARGS | METH_KEYWORDS,
+     py_uv_face_priority_doc},
     {nullptr, nullptr, 0, nullptr},
 };
 
