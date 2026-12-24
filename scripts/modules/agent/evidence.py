@@ -238,6 +238,8 @@ def measure(obj: bpy.types.Object, part: str, *, kind: str, gates: Mapping[str, 
     return {"surface": surface, "silhouette": _outline(gates), "material": _material(obj, part), "regions": places}
 
 
+@returns("surface", "silhouette", "material",
+         nested={domain: ("verdict", "why") for domain in ("surface", "silhouette", "material")})
 def verdicts(measured: Mapping[str, Any], answers: Mapping[str, str]) -> dict[str, dict[str, str]]:
     """
     Each domain's verdict once a critic has answered and named no flaw: ``measured`` is

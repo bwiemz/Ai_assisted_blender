@@ -1660,7 +1660,9 @@ def _sphere(value: object, what: str) -> tuple[Vector, float]:
         size = float(radius)
     except (TypeError, ValueError):
         raise TypeError(f"{what}: bounds must be ((x, y, z), radius), not {shown(value)}") from None
-    if not all(math.isfinite(v) for v in (x, y, z, size)) or size <= 0.0:
+    except OverflowError:  # an int too large to be a float
+        raise ValueError(f"{what}: bounds must be finite with a radius above 0, not {shown(value)}") from None
+    if not all(finite(v) for v in (x, y, z, size)) or size <= 0.0:
         raise ValueError(f"{what}: bounds must be finite with a radius above 0, not {shown(value)}")
     return Vector((x, y, z)), size
 
