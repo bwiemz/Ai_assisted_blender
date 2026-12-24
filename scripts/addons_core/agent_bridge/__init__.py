@@ -12,7 +12,8 @@ explicit verdicts on assets for BlenderAgent's label store; its Picture to 3D pa
 (``generate_panel``) makes models of pictures on this computer, one (``landscape_panel``) builds
 landscapes, the Create panel (``create_panel``) makes towns, buildings, characters and more, the
 Recipes panel (``recipes_panel``) makes again what an agent made well, and in the Show the AI
-panel (``pointing_panel``) the person draws on the model to say which part they mean.
+panel (``pointing_panel``) the person draws on the model to say which part they mean. The Chat tab
+(``chat_panel``) talks to the person's own Claude Code, which works in this Blender through the bridge.
 """
 
 bl_info = {
@@ -34,6 +35,7 @@ __all__ = (
 import bpy  # pylint: disable=import-error
 from bpy.props import (
     BoolProperty,
+    EnumProperty,
     FloatProperty,
     IntProperty,
     StringProperty,
@@ -41,7 +43,7 @@ from bpy.props import (
 
 from . import mcp_to_blender_server
 from . import animal_panel, create_panel, generate_panel, landscape_panel
-from . import labels_panel, pointing_panel, recipes_panel
+from . import chat_panel, labels_panel, pointing_panel, recipes_panel
 
 _PORT_MIN = 1024
 _PORT_MAX = 65535
@@ -214,6 +216,30 @@ class _BlenderMCPPreferences(bpy.types.AddonPreferences):  # type: ignore[misc]
         subtype="DIR_PATH",
     )
 
+    chat_model: EnumProperty(  # type: ignore[valid-type]
+        name="Model",
+        description="Which Claude model answers in the Chat tab",
+        items=chat_panel.MODELS,
+    )
+    chat_ask: BoolProperty(  # type: ignore[valid-type]
+        name="Ask Before It Runs Code",
+        description=(
+            "Ask before the assistant in the Chat tab runs code it wrote itself, writes a picture where it chose to,\n"
+            "or spends money. Its other tools only make and change things in the file, which can be undone"
+        ),
+        default=True,
+    )
+    chat_program: StringProperty(  # type: ignore[valid-type]
+        name="Claude Code",
+        description="The claude program the Chat tab runs. Leave empty to look for it in the usual places",
+        subtype="FILE_PATH",
+    )
+    chat_server: StringProperty(  # type: ignore[valid-type]
+        name="Tools",
+        description="The blender-agent-mcp program the Chat tab uses. Leave empty for the one installed beside this Blender",
+        subtype="FILE_PATH",
+    )
+
     def draw(self, context: bpy.types.Context) -> None:
         del context
         layout = self.layout
@@ -226,6 +252,8 @@ class _BlenderMCPPreferences(bpy.types.AddonPreferences):  # type: ignore[misc]
         layout.prop(self, "timer_interval_idle_delay")
         layout.prop(self, "use_log")
         layout.prop(self, "export_dir")
+        column = layout.column(heading="Chat")
+        chat_panel.draw_settings(column, self)
 
         if mcp_to_blender_server.is_running():
             layout.operator("agent_bridge.server_stop", icon="CANCEL")
@@ -346,6 +374,7 @@ _classes = (
     _BlenderMCPPreferences,
     _AGENT_BRIDGE_OT_server_start,
     _AGENT_BRIDGE_OT_server_stop,
+    *chat_panel.classes,
     *labels_panel.classes,
     *create_panel.classes,
     *animal_panel.classes,
@@ -359,6 +388,7 @@ _classes = (
 def register() -> None:
     for cls in _classes:
         bpy.utils.register_class(cls)
+    chat_panel.register()
     create_panel.register()
     animal_panel.register()
     pointing_panel.register()
@@ -400,5 +430,6 @@ def unregister() -> None:
     pointing_panel.unregister()
     animal_panel.unregister()
     create_panel.unregister()
+    chat_panel.unregister()
     for cls in reversed(_classes):
         bpy.utils.unregister_class(cls)

@@ -1006,7 +1006,10 @@ def checkpoint(
         else:
             (_checkpoint.restore if action == "restore" else _checkpoint.drop)(name)
     elif action == "clear":
-        _checkpoint.clear()
+        # Not the internal ones: the chat in Blender's window goes back by them, for the person.
+        for kept, _ in _checkpoint.list():
+            if not kept.startswith("__"):
+                _checkpoint.drop(kept)
     elif action != "list":
         raise ValueError(f"unknown action {action!r}; actions: push, restore, drop, list, clear, diff")
     listing = [{"name": n, "bytes": size} for n, size in _checkpoint.list()]

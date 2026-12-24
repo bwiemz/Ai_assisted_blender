@@ -203,7 +203,8 @@ The two builds run side by side:
 The folders carry Blender's version, so an install of the 5.3 BlenderAgent stays as it is beside
 this one until you delete it (`~/BlenderAgent/build` and `~/BlenderAgent/install/blender-5.3-agent`).
 
-The Agent MCP Bridge add-on is enabled in the portable config and starts when the GUI starts.
+The Agent MCP Bridge add-on is enabled in the portable config and starts when the GUI starts. When
+another Blender has its port, the Chat tab uses the next free one for this Blender.
 When no bridge answers, the MCP server's first live call starts a headless one itself:
 `blender-agent --background --online-mode --command agent_bridge --port <port>`. The first
 response after that carries a `notice` saying so. That bridge has no window, so the screenshot
@@ -644,6 +645,43 @@ filmstrip.measure("Hero", action="Run")["ok"]   # only the numbers
   first). What is too small to see for the figure's size is left out, and so is what is fast all along.
 - **Every frame is played** as the scene has it, so constraints, drivers, NLA strips and physics count. A humanoid's
   and an `agent.animal`'s feet are known; name another rig's with `feet=[...]`.
+
+### The chat
+
+Talk to the AI without leaving Blender: open the 3D view's sidebar (`N`), *Chat* tab, type what you
+want and press Enter (Shift+Enter begins a new line). It works in the file you have open, and you see
+the scene change while it does.
+
+![The Chat tab](img/chat.png)
+
+(The answer in this picture was written for it.)
+
+The chat runs your own [Claude Code](https://code.claude.com/docs/en/quickstart), with the account you
+signed in to it. Install it and run `claude` once in a terminal to sign in; the tab says so when it is
+missing or signed out. BlenderAgent asks for no key and keeps none. What you type, the pictures you add
+and what the tools tell about your file go to Claude, as they do when you use Claude Code.
+
+- **"This" and "here"** are what you have selected or drawn on the model (below). With each message goes
+  a line about the file: its name, the mode, the frame, and what is active and selected.
+- **Pictures**: the button beside *Send* adds photos or drawings of what you want.
+- **What it did**: under each answer stands what is different in the file, measured and not taken from
+  what the AI says. The arrow beside your message goes back to how the file was before it, for the last
+  six messages; what you did yourself since then is undone too, and Ctrl+Z brings it back. An answer
+  that changed something is also one step of Blender's undo.
+- **It asks first** before it runs code it wrote itself, writes files to a place of its choosing, or
+  spends money: *Allow*, *Don't*, or *Allow in This Chat*. Its other tools only make and change things in
+  the file. It has none of Claude Code's own tools, so it does not read your files or run commands
+  unless you allow code that does.
+- **Stop** ends an answer, and what was done stays. A message typed while it works is sent when the
+  answer is there.
+- **The gear** has the model, whether it asks, and where the two programs are when they are not found.
+  The same settings are in the add-on's preferences.
+
+The conversation is kept for *Go On with the Last Chat* after Blender was closed, in
+`portable/datafiles/agent_chat` and among Claude Code's own conversations, never in the .blend file.
+Claude Code runs in that folder, so settings that came with a downloaded project do not reach it. It is
+put away after a quarter of an hour without a word, and takes the conversation up again with the next
+message.
 
 ### Showing the AI what you mean
 
