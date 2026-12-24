@@ -13,7 +13,7 @@ import os
 import struct
 import tempfile
 import unittest
-from typing import Any, override
+from typing import Any, cast, override
 
 import _agent
 import agent
