@@ -474,7 +474,7 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
   and spray for each fall; a sea; the caves; and one object of instances for each kind of plant, whose
   few models are shared by every landscape in the file. The water moves with the timeline.
 - **Detail**: `LOW` (257 x 257 vertices), `MEDIUM` (513), `HIGH` (1025) and `ULTRA` (2049). Here, on
-  four cores, `MEDIUM` takes about 6 seconds and `HIGH` about 17.
+  four cores, `MEDIUM` takes 8 to 10 seconds and `HIGH` 15 to 19.
 - **For an engine**: `export_dir` writes a 16-bit heightmap with its manifest, a weight map for every
   biome and for rock, sand, snow and water, and the plants as points with their kind and height
   (`terrain.export_points`). The caves' and waters' meshes go as any other (`agent.export`).
