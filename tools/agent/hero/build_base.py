@@ -48,7 +48,9 @@ if TYPE_CHECKING:
     import bpy.types
     import numpy.typing as npt
 
-BLENDER = Path.home() / "BlenderAgent/install/blender-5.3-agent/blender"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from agent_paths import BLENDER  # noqa: E402 # pyright: ignore[reportImplicitRelativeImport]
+
 MPFB_VERSION = "2.0.18"
 MPFB_URL = "https://github.com/makehumancommunity/mpfb2/tree/v2.0.18/src/mpfb/data"
 HEAD_SHA256 = "5fb27e381f878720099b2eeacaa7092b26d375f42dd97c269b537b2da92e3fc9"

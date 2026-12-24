@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""The BlenderAgent install is branded, portable and has Cycles GPU kernels."""
+"""The BlenderAgent install is branded, portable, and its Cycles GPU kernels, if any, are whole."""
 
 import unittest
 from pathlib import Path
@@ -20,7 +20,10 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(user, portable)
         self.assertNotIn(".config/blender", str(user))
 
-    def test_cycles_gpu_kernels_present(self) -> None:
+    def test_cycles_gpu_kernels_are_whole(self) -> None:
         lib = Path(bpy.utils.resource_path('LOCAL')) / "scripts" / "addons_core" / "cycles" / "lib"
-        self.assertTrue((lib / "kernel_sm_120.cubin.zst").exists(), lib)
+        if not any(lib.glob("kernel_*.zst")):
+            self.skipTest("installed without Cycles GPU kernels (install.sh said so): Cycles renders on the CPU")
+        # CUDA's for some GPU, and OptiX's.
+        self.assertTrue(any(lib.glob("kernel_sm_*.cubin.zst")) or any(lib.glob("kernel_compute_*.ptx.zst")), lib)
         self.assertTrue((lib / "kernel_optix.ptx.zst").exists(), lib)

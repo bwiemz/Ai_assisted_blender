@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 from typing import Any, override
 
+import bpy
 from agent import pdg
 
 SQUARE = """
@@ -165,7 +166,7 @@ class PdgTest(unittest.TestCase):
         report = pdg.run_graph([square, each], cache_dir=self.cache)
         results = report["tasks"]["each"]["results"]
         self.assertEqual([r["echo"]["square"] for r in results], [4, 9])
-        self.assertTrue(results[0]["version"].startswith("5.3"))
+        self.assertEqual(results[0]["version"], bpy.app.version_string)
 
     def test_timeout(self) -> None:
         slow = self.script("slow", """

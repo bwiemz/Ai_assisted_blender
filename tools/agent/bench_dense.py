@@ -46,6 +46,9 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from agent_paths import BLENDER  # noqa: E402 # pyright: ignore[reportImplicitRelativeImport]
+
 # ---------------------------------------------------------------------------------------------
 # Inside Blender
 
@@ -463,8 +466,7 @@ def shell_main(argv: list[str]) -> None:
     _ = prof.add_argument("--samples", type=int, default=200)
     _ = prof.add_argument("--interval", type=float, default=0.02)
     _ = prof.add_argument("--warmup", type=float, default=3.0)
-    root = Path(os.environ.get("BLENDER_AGENT_ROOT", Path.home() / "BlenderAgent"))
-    _ = prof.add_argument("--blender", type=Path, default=root / "install" / "blender-5.3-agent" / "blender")
+    _ = prof.add_argument("--blender", type=Path, default=BLENDER)
     args = parser.parse_args(argv)
     print(profile(str(args.operation), int(args.faces), int(args.objects), int(args.samples), float(args.interval),
                   Path(args.blender), float(args.warmup)))

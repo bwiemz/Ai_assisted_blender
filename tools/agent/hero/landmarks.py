@@ -49,7 +49,9 @@ if TYPE_CHECKING:
     Point = Sequence[float] | npt.NDArray[np.float64]
     Ints = npt.NDArray[np.int64]
 
-BLENDER = Path.home() / "BlenderAgent/install/blender-5.3-agent/blender"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from agent_paths import BLENDER  # noqa: E402 # pyright: ignore[reportImplicitRelativeImport]
+
 WORKTREE = Path(__file__).resolve().parents[3]
 OUT = WORKTREE / "scripts/modules/agent/hero/landmarks.json"
 MIDDLE = ("lip_top", "lip_bottom", "nose_tip", "chin", "forehead", "crown", "neck_front", "neck_back", "crotch")

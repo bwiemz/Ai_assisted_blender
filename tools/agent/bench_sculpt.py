@@ -52,8 +52,9 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(os.environ.get("BLENDER_AGENT_ROOT", Path.home() / "BlenderAgent"))
-BLENDER = ROOT / "install" / "blender-5.3-agent" / "blender"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from agent_paths import BLENDER, ROOT  # noqa: E402 # pyright: ignore[reportImplicitRelativeImport]
+
 #: Benchmark files: on disk, since /tmp is memory here.
 OUT = ROOT / "bench-out"
 STROKE_VERTS = 200_000

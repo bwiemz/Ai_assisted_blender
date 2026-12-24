@@ -1,6 +1,6 @@
-# BlenderAgent: Blender 5.3 for agent-made game assets
+# BlenderAgent: Blender 5.4 for agent-made game assets
 
-BlenderAgent is a source build of Blender 5.3.0, installed apart from the stock 5.3. It is for
+BlenderAgent is a source build of Blender 5.4 alpha, installed apart from the stock Blender. It is for
 building anime game characters headlessly over MCP, and for checking them by measurement:
 modelling, retopology, rigging, skinning, spring bones, texturing and UVs. The second gap list
 added the rest of a game's assets: garments, procedural textures, terrain and foliage, VFX,
@@ -12,15 +12,17 @@ The sixth added gates that judge an asset's art, polish that fixes one part at a
 character shaped from one base, and the assembly of the exports inside Unreal.
 
 It adds the three parts below, and the stock install is untouched. Outside those parts, Blender
-itself changes in only two places:
+itself changes in only three places:
 
 - The version string ends in `Agent`.
 - The bundled QuadriFlow takes optional guide and density inputs. Blender's own remesh leaves
   them unset, so it behaves as before.
+- The Minimum Stretch unwrap (SLIM) fits its charts to each other side by side on all cores.
+  Each chart comes out as it did.
 
 | Part | Where | What |
 |---|---|---|
-| `_agent` | `source/blender/python/agent/` | A native module compiled into the binary for the heavy work: mesh health, CPU raster views, memfile checkpoints, a headless sculpt kernel, guided QuadriFlow, UV rasterizing and distance transforms, voxel skinning, mesh-map ray baking, an XPBD cloth and soft-body solver, 2D texture kernels, erosion and flow kernels, dense-mesh region editing |
+| `_agent` | `source/blender/python/agent/` | A native module compiled into the binary for the heavy work: mesh health, CPU raster views, memfile checkpoints, a headless sculpt kernel, guided QuadriFlow, UV rasterizing and distance transforms, voxel skinning, mesh-map ray baking, an XPBD cloth and soft-body solver, spring bones, searches over a mesh's edges, trial unwraps side by side, 2D texture kernels, erosion and flow kernels, dense-mesh region editing |
 | `agent` | `scripts/modules/agent/` | A Python package of workflows built on `_agent` and bpy |
 | MCP | `scripts/addons_core/agent_bridge/`, `tools/agent/mcp_server/` | A fork of Blender Lab's MCP bridge add-on and server, on port **9877**, with `agent_*` tools and rollback around code execution |
 
@@ -34,6 +36,8 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 |---|---|
 | `health` | Topology, poles, self-intersections, UV overlaps and flips, texel density |
 | `snapshot` | Multi-view sheets: clay, normals, attributes, UV checker, islands, depth, wireframe (skipped where edges are under 4 px on screen); labelled QA sheets of poses, expressions and before/after |
+| `render` | Renders with the real materials: the GPU found and used when there is one, three qualities (adaptive sampling and denoising), beauty sheets of an asset under studio lights, stills, and frame ranges that resume where they stopped |
+| `memory` | Where a file's memory goes, copies of images, materials and meshes merged, unused data and reloadable pixels let go, and textures shrunk |
 | `schema` | Live node and RNA schema reflection, and a validated node-tree builder |
 | `checkpoint` | In-memory checkpoints, rollback transactions, and what changed since a checkpoint |
 | `sculpt` | Headless sculpt strokes along world-space paths, sculpt layers as shape keys, VDM brushes (bake, stamp, use by hand), and a kept index that makes strokes on 2M+-face meshes cheap |
@@ -109,6 +113,12 @@ The MCP server adds these tools to the stock set:
 
 - `agent_mesh_health`
 - `agent_snapshot` (returns a PNG)
+- `agent_run`: runs code like `execute_blender_code`, and returns with it what changed in the
+  file, a picture of the objects it touched, and what is wrong with their meshes. A run that
+  fails is rolled back. One call in place of four
+- `agent_render` (objects under studio lights, or the scene from its camera, with the real
+  materials, as a PNG)
+- `agent_memory`: where Blender's memory goes, and freeing it without changing how anything looks
 - `agent_qa_sheet` (a labelled PNG of every range-of-motion pose, or of each shape key, and its panel list)
 - `agent_reference_match` (the model's silhouettes against a concept turnaround sheet: an overlay PNG and per-view scores)
 - `agent_toon_snapshot` (the toon look as the engine material shows it, as a PNG) and `agent_style_check` (an asset
@@ -147,10 +157,10 @@ The bridge runs any code it is sent, so it is locked down in two ways:
 
 | What | Path |
 |---|---|
-| Source (worktree) | `~/BlenderAgent/blender/.claude/worktrees/agent`, branch `feat/agent-toolkit`, based on tag `v5.3.0` |
-| Build | `~/BlenderAgent/build` |
-| Install | `~/BlenderAgent/install/blender-5.3-agent` (`blender --version` reads `Blender 5.3.0 Agent`) |
-| Config | `~/BlenderAgent/install/blender-5.3-agent/portable/`. The stock 5.3's `~/.config/blender/5.3` is never read. |
+| Source | Your checkout of this repository. The scripts find it from where they are. |
+| Build | `~/BlenderAgent/build-5.4` |
+| Install | `~/BlenderAgent/install/blender-5.4-agent` (`blender --version` reads `Blender 5.4.0 Alpha Agent`) |
+| Config | `~/BlenderAgent/install/blender-5.4-agent/portable/`. The stock build's `~/.config/blender/5.4` is never read. |
 | Launcher | `~/.local/bin/blender-agent` |
 | MCP server | `~/BlenderAgent/install/mcp_server`. Its command is `.venv/bin/blender-agent-mcp`. |
 | Critic worker, triage app | `~/BlenderAgent/install/critic`, `~/BlenderAgent/install/triage` |
@@ -162,9 +172,12 @@ The two builds run side by side:
 | | Stock | BlenderAgent |
 |---|---|---|
 | Launcher | `blender` | `blender-agent` |
-| Config | `~/.config/blender/5.3` | `portable/` |
+| Config | `~/.config/blender/5.4` | `portable/` |
 | MCP bridge port | 9876 | 9877 |
 | MCP entry | `blender` | `blender-agent` |
+
+The folders carry Blender's version, so an install of the 5.3 BlenderAgent stays as it is beside
+this one until you delete it (`~/BlenderAgent/build` and `~/BlenderAgent/install/blender-5.3-agent`).
 
 The Agent MCP Bridge add-on is enabled in the portable config and starts when the GUI starts.
 When no bridge answers, the MCP server's first live call starts a headless one itself:
@@ -228,8 +241,8 @@ known limits. The plan is [2026-12-02-gap-list-3-plan.md](2026-12-02-gap-list-3-
 
 [validation.md](validation.md) has G15's measurements: the agent's steps and sculpt mode by hand
 at 25, 50 and 100M faces, baseline beside final, and the third-gap steps run on shipped assets.
-The `.blend` files these modules make open in stock 5.3. They use only 5.3's own nodes,
-modifiers and NLA. Only the `agent` helpers are custom.
+The `.blend` files these modules make open in stock Blender of the same version. They use only
+its own nodes, modifiers and NLA. Only the `agent` helpers are custom.
 
 ## The fourth gap list
 
@@ -432,17 +445,29 @@ seeded defects), `validate_gap6_hero.py` (the hero core on Lyra) and `validate_g
 ## Building, testing, installing
 
 ```sh
-cd ~/BlenderAgent/blender/.claude/worktrees/agent
 tools/agent/build.sh        # configure on the first run, then Ninja
 tools/agent/install.sh      # install, portable config, MCP server copy, API reference
-tools/agent/run_tests.sh    # every tests/python/agent/test_*.py; or give one name
+tools/agent/run_tests.sh    # every tests/python/agent/test_*.py, several at once; or give one name
 tools/agent/typecheck.sh    # basedpyright over the package, tools and MCP server
 ~/BlenderAgent/install/mcp_server/.venv/bin/python tools/agent/mcp_smoke.py   # end to end over MCP
 ```
 
-The tests use the worktree's `scripts/modules`, so a Python change needs no reinstall. A C++
+The tests use the checkout's `scripts/modules`, so a Python change needs no reinstall. A C++
 change needs `build.sh`, then `install.sh`. `mcp_smoke.py` and the tests bind private ports,
 never 9876 or 9877.
+
+`run_tests.sh` runs one test file per four threads and per 6 GB of free memory at once;
+`BLENDER_AGENT_TEST_JOBS` sets another number.
+
+`build.sh` needs Blender's precompiled libraries for 5.4, in `~/BlenderAgent/lib/linux_x64` or
+`lib/linux_x64` (`make update` fetches them). 5.3's do not fit, and it stops when it finds them:
+`BLENDER_AGENT_ANY_LIBS=1` tries another version anyway.
+
+Rendering in Cycles on the GPU needs kernels made from the same source as the build. When the
+stock build beside it has the same Cycles, `install.sh` copies its kernels. Otherwise `build.sh`
+compiles them for the NVIDIA GPU it finds, given the CUDA toolkit (`nvcc`);
+`BLENDER_AGENT_CUDA_ARCH` names another architecture (`sm_89`), and `none` leaves them out.
+Without kernels, `agent.render` and the bakes use the CPU. EEVEE needs none.
 
 `tools/agent/validate_hero.py` runs every stage over a real character. See
 [validation.md](validation.md) for what it found on one.
@@ -453,10 +478,9 @@ Until you switch, nothing changes for the stock setup. Switching takes two steps
 undone on its own.
 
 1. **The `blender` command.** Point it at this build:
-   `ln -sfn ~/BlenderAgent/install/blender-5.3-agent/blender ~/.local/bin/blender`.
-   To undo, point the link back at
-   `~/Downloads/blender-5.3.0-linux-x64/blender-5.3.0-linux-x64/blender`. You can also skip this
-   step and use `blender-agent`.
+   `ln -sfn ~/BlenderAgent/install/blender-5.4-agent/blender ~/.local/bin/blender`.
+   To undo, point the link back at the stock build's `blender`. You can also skip this step and
+   use `blender-agent`.
 2. **MCP.** The `blender-agent` entry is registered beside `blender`, at user scope. Open
    BlenderAgent, so its bridge listens on 9877, and use the `blender-agent` tools. To make it
    the only Blender MCP, remove the stock entry (`claude mcp remove blender -s user`). To undo,
@@ -465,7 +489,7 @@ undone on its own.
 
 Preferences, add-ons and recent files are not shared: the portable config starts from the
 build's defaults. To bring the stock settings across, copy `userpref.blend` from
-`~/.config/blender/5.3/config/` into `portable/config/`, then run `install.sh` again. It
+`~/.config/blender/5.4/config/` into `portable/config/`, then run `install.sh` again. It
 reapplies the agent settings (online access, Python auto-exec, the bridge) over the copied file.
 Add-ons and extensions installed into the stock config do not come across with it.
 
@@ -482,8 +506,8 @@ Add-ons and extensions installed into the stock config do not come across with i
   the object's average scale. `uv.texel_density` applies the full world matrix per face.
 - **Per-texel bakes over stacked or mirrored UVs** need an ownership rule. The face SDF has one;
   mesh maps do not yet.
-- **The spring preview simulation** steps in Python: 129 chains over 60 frames take about 16 s.
-  The exported springs are evaluated by the engine at run time and do not depend on this preview.
+- **The spring preview simulation** is a preview: the exported springs are evaluated by the
+  engine at run time and do not depend on it.
 - **Garments** drape by XPBD with self-collision, as a settle rather than a cloth animation; for
   motion, `sim` runs the same solver per frame. On Lyra (see [validation.md](validation.md)):
   - A skirt copies the body's weights, so it stretches between the legs as the body's own skirt
@@ -510,7 +534,7 @@ Add-ons and extensions installed into the stock config do not come across with i
   toe's lowest end. On such a rig these estimates are off.
 - **Dense-mesh edits** refuse meshes with shape keys where positions change, and `dense.select`
   reads only point-domain attributes.
-- **Animation layers are NLA tracks**, because a 5.3 Action has one layer. Engine exports refuse
+- **Animation layers are NLA tracks**, because an Action has one layer. Engine exports refuse
   a rig with unmerged layers ("merge first"). Keying, merging and extracting refuse bones in
   axis-angle rotation, NLA tracks the module does not manage, and NLA tweak mode; `evaluate`
   reads an axis-angle bone as (angle, x, y, z).
@@ -521,7 +545,7 @@ Add-ons and extensions installed into the stock config do not come across with i
 - **Chamfers pick edges** by angle, sharp, seam or a `modstack` selection, because the Bevel modifier
   reads only an angle, a vertex group or a float edge attribute. An angle chamfer at 30° leaves a
   20° crease alone.
-- **VDM brushes** use 5.3's own VDM support: an image texture in `AREA_PLANE` mapping on a Draw
+- **VDM brushes** use Blender's own VDM support: an image texture in `AREA_PLANE` mapping on a Draw
   brush. A stamp that needs `densify` adds its vertices before it moves any, so a stamp that then
   fails leaves the added density behind. On a mesh of 2M faces (`DENSE_FACES`) or more a stamp
   densifies only when asked (`densify=True`): densify reads every edge and splits through bmesh

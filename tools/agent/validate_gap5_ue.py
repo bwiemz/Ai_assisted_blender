@@ -141,10 +141,10 @@ TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS / "unreal"))
 
 import ue
+from agent_paths import BLENDER  # pyright: ignore[reportImplicitRelativeImport]
 
 ROOT = TOOLS.parent.parent
 MODULES = ROOT / "scripts" / "modules"
-BLENDER = Path(os.environ.get("BLENDER_AGENT_BIN", "~/BlenderAgent/install/blender-5.3-agent/blender")).expanduser()
 DEFAULT_PROJECT = Path("~/BlenderAgent/ue/AgentCheck").expanduser()
 DEFAULT_OUT = Path("~/BlenderAgent/bench-out/gap5_ue").expanduser()
 #: The exported asset's name (``MI_<NAME>``, ``import_<NAME>.py``).

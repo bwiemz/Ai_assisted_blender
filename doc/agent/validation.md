@@ -4,6 +4,9 @@ The unit tests use small, purpose-built meshes. This page records what happened 
 toolkit ran over a shipped game character, what that run found wrong, and what it still finds
 wrong. All numbers come from `tools/agent/validate_hero.py` on 2026-12-02, at commit 0bb17d98.
 
+The measurements on this page were taken on the Blender 5.3 build of the toolkit unless a section
+says otherwise. The commands name the 5.4 install, which runs the same scripts.
+
 ## The character
 
 Lyra from the Wanderlight project (`SK_Lyra.fbx`), copied to scratch first; the original was
@@ -21,7 +24,7 @@ length, and the rolls are arbitrary. Several of the findings below come from tha
 ## Running it
 
 ```sh
-~/BlenderAgent/install/blender-5.3-agent/blender -b --factory-startup \
+~/BlenderAgent/install/blender-5.4-agent/blender -b --factory-startup \
     --python tools/agent/validate_hero.py -- <character.fbx> <out_dir> [--blend]
 ```
 
@@ -306,7 +309,7 @@ Task 50 ran gap list 2's character steps on the same scratch copy of Lyra:
 ## Running it
 
 ```sh
-~/BlenderAgent/install/blender-5.3-agent/blender -b --factory-startup \
+~/BlenderAgent/install/blender-5.4-agent/blender -b --factory-startup \
     --python tools/agent/validate_gap2.py -- <character.fbx> <out_dir> \
     [--name NAME] [--body Body] [--cell 320] [--blend]
 ```
@@ -956,7 +959,7 @@ machine of Task 59's setup, with 22.5 GB of RAM available when the sphere was ma
 ## Running it
 
 ```sh
-~/BlenderAgent/install/blender-5.3-agent/blender -b --factory-startup \
+~/BlenderAgent/install/blender-5.4-agent/blender -b --factory-startup \
     --python tools/agent/validate_gap3.py -- <assets_dir> <out_dir> \
     [--dense-faces 100000000] [--cell 320] [--blend]
 ```
@@ -1128,7 +1131,7 @@ rest of gap 4's tools to the script, and a driver that runs the characters as MC
 ## Running it
 
 ```sh
-~/BlenderAgent/install/blender-5.3-agent/blender -b --factory-startup \
+~/BlenderAgent/install/blender-5.4-agent/blender -b --factory-startup \
     --python tools/agent/validate_gap4.py -- <assets_dir> <out_dir> \
     [--target-faces 12000] [--texture-size 2048] [--height H] [--blend]
 ```
@@ -1256,7 +1259,7 @@ rest runs in Blender:
     <assets_dir> <out_dir> [--characters lyra,kaelen]
 
 # The rest, step by step (default: all of them).
-~/BlenderAgent/install/blender-5.3-agent/blender -b --factory-startup --python-exit-code 1 \
+~/BlenderAgent/install/blender-5.4-agent/blender -b --factory-startup --python-exit-code 1 \
     --python tools/agent/validate_gap4.py -- <assets_dir> <out_dir> \
     [--only karst,hair,shapes,motion,keys,head] [--env-builder PATH] \
     [--target-faces 12000] [--texture-size 2048] [--blend]
@@ -1431,7 +1434,7 @@ master with hair's parity, ran through `tools/agent/validate_gap5_ue.py` (see
 ## Running it
 
 ```sh
-~/BlenderAgent/install/blender-5.3-agent/blender -b --factory-startup --python-exit-code 1 \
+~/BlenderAgent/install/blender-5.4-agent/blender -b --factory-startup --python-exit-code 1 \
     --python tools/agent/validate_gap5.py -- <assets_dir> <out_dir> \
     [--only head,eyes,shapes,hair,outfit,sweep] [--blend]
 ```
@@ -1587,7 +1590,7 @@ code at 160f4c92, with the defaults the script passes. Phase C has no Unreal hal
 ## Running it
 
 ```sh
-~/BlenderAgent/install/blender-5.3-agent/blender -b --factory-startup --python-exit-code 1 \
+~/BlenderAgent/install/blender-5.4-agent/blender -b --factory-startup --python-exit-code 1 \
     --python tools/agent/validate_gap5.py -- <out_dir> --only district,interior,city_look
 ```
 
@@ -1743,7 +1746,7 @@ pass, on scratch copies of `SK_Lyra.fbx`, its textures and `concept_lyra_front.p
 ## Running it
 
 ```sh
-~/BlenderAgent/install/blender-5.3-agent/blender -b --factory-startup --python-exit-code 1 \
+~/BlenderAgent/install/blender-5.4-agent/blender -b --factory-startup --python-exit-code 1 \
     --python tools/agent/validate_gap5.py -- <assets_dir> <out_dir> [--only ...]
 python3 tools/agent/validate_gap5_ue.py --only lyra --lyra <out_dir>/ue   # alone, with the engine's own Zen running
 ```
@@ -1898,7 +1901,7 @@ The seventh asset is one block of gap list 5's Phase C district (11 VICTORIAN bu
 ## Running it
 
 ```sh
-B=~/BlenderAgent/install/blender-5.3-agent/blender
+B=~/BlenderAgent/install/blender-5.4-agent/blender
 V="-b --factory-startup --python-exit-code 1 --python tools/agent/validate_gap6.py --"
 $B $V <rh_copy> <out> --only import,parts,gate,sheets,bible --no-critic         # part A
 BLENDER_AGENT_LABELS=<out>/labels ~/BlenderAgent/install/critic/.venv/bin/python \
@@ -2076,7 +2079,7 @@ Credits spent: $0. A regeneration the loop asks for is counted against its cap a
 ## Running it
 
 ```sh
-B=~/BlenderAgent/install/blender-5.3-agent/blender
+B=~/BlenderAgent/install/blender-5.4-agent/blender
 V="-b --factory-startup --python-exit-code 1 --python tools/agent/validate_gap6_loop.py --"
 $B $V <phaseA_out>/assets <out>                  # writes <out>/rounds/01 for the critic
 # the critic writes <out>/rounds/01/answers.json; run again for round 02, and so on
@@ -2217,7 +2220,7 @@ The first integration of the mesh failed and was rolled back (see below). After 
 ## Running it
 
 ```sh
-B=~/BlenderAgent/install/blender-5.3-agent/blender
+B=~/BlenderAgent/install/blender-5.4-agent/blender
 V="-b --factory-startup --python-exit-code 1 --python tools/agent/validate_gap6_hero.py --"
 $B $V <concept_lyra_front.png> <out>   # writes <out>/rounds/01 for the critic
 # the critic writes <out>/rounds/01/answers.json ({item id: answer}); run again for round 02, and so on

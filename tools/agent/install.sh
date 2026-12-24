@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Install the BlenderAgent build next to (never over) the stock Blender 5.3.
+# Install the BlenderAgent build next to (never over) a stock Blender.
 #
 #   tools/agent/install.sh
 #
 # - installs the build into ${BLENDER_AGENT_INSTALL_DIR}
-# - copies Cycles GPU kernels from the stock 5.3.0 release (Cycles is unmodified)
-# - creates the portable config folder so this build never reads ~/.config/blender/5.3
+# - copies Cycles GPU kernels from a stock build of the same Cycles source, unless build.sh made them
+# - creates the portable config folder so this build never reads ~/.config/blender
 # - applies the build's preferences (online access, auto-exec, Agent MCP Bridge enabled);
 #   other preferences are loaded and kept
 # - installs the MCP server copy with API docs generated from this build
@@ -16,12 +16,18 @@
 # - links ~/.local/bin/blender-agent
 set -euo pipefail
 
-src_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-readonly src_dir
-readonly root="${BLENDER_AGENT_ROOT:-${HOME}/BlenderAgent}"
-readonly build_dir="${BLENDER_AGENT_BUILD_DIR:-${root}/build}"
-readonly install_dir="${BLENDER_AGENT_INSTALL_DIR:-${root}/install/blender-5.3-agent}"
-readonly stock_dir="${BLENDER_AGENT_STOCK_DIR:-${HOME}/Downloads/blender-5.3.0-linux-x64/blender-5.3.0-linux-x64}"
+# shellcheck source=common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+# A stock build of this version, whose Cycles kernels can be used if its Cycles is the same.
+stock_dir="${BLENDER_AGENT_STOCK_DIR:-}"
+if [[ -z "${stock_dir}" ]]; then
+  for candidate in "${HOME}/Downloads/blender-${version}"*linux* "${HOME}/Downloads/blender-${version}"*linux*/blender-*; do
+    if [[ -d "${candidate}/${version}/scripts" ]]; then
+      stock_dir="${candidate}"
+    fi
+  done
+fi
+readonly stock_dir
 readonly mcp_dst="${root}/install/mcp_server"
 readonly unreal_dst="${root}/install/unreal"
 readonly critic_dst="${root}/install/critic"
@@ -29,23 +35,6 @@ readonly triage_dst="${root}/install/triage"
 # Stock Blender MCP extension: only read, to copy its bundled user manual.
 readonly stock_mcp_dir="${BLENDER_AGENT_STOCK_MCP_DIR:-${HOME}/.config/Claude/Claude Extensions/ant.dir.gh.blender.blender-mcp}"
 
-# Never install over the stock 5.3, its config or its MCP extension, whatever the environment says.
-refuse_protected() {
-  local path protected
-  path="$(realpath -m "$1")"
-  if [[ "${path}" == "/" || "${path}" == "$(realpath -m "${HOME}")" ]]; then
-    echo "refusing $2: ${path}" >&2
-    exit 1
-  fi
-  for protected in "${HOME}/Downloads/blender-5.3.0-linux-x64" "${HOME}/.config/blender" \
-      "${HOME}/.config/Claude/Claude Extensions" "${HOME}/.local/bin/blender" "${HOME}/UE5.9-src"; do
-    protected="$(realpath -m "${protected}")"
-    if [[ "${path}" == "${protected}" || "${path}" == "${protected}/"* ]]; then
-      echo "refusing $2: ${path} is inside ${protected}, which belongs to the stock Blender setup or the engine source" >&2
-      exit 1
-    fi
-  done
-}
 refuse_protected "${install_dir}" "the install directory"
 refuse_protected "${mcp_dst}" "the MCP server directory"
 refuse_protected "${unreal_dst}" "the Unreal tools directory"
@@ -58,16 +47,27 @@ agent_blender=(env -u BLENDER_USER_RESOURCES -u BLENDER_USER_CONFIG -u BLENDER_U
 
 cmake --install "${build_dir}" >/dev/null
 
-# Cycles GPU kernels: same Cycles source as the stock 5.3.0, so its kernels are binary compatible.
-readonly kernel_src="${stock_dir}/5.3/scripts/addons_core/cycles/lib"
-readonly kernel_dst="${install_dir}/5.3/scripts/addons_core/cycles/lib"
-mkdir -p "${kernel_dst}"
-shopt -s nullglob
-for kernel in "${kernel_src}"/kernel_sm_*.cubin.zst "${kernel_src}"/kernel_compute_*.ptx.zst \
-    "${kernel_src}"/kernel_optix*.ptx.zst; do
-  [[ -e "${kernel_dst}/$(basename "${kernel}")" ]] || cp "${kernel}" "${kernel_dst}/"
-done
-shopt -u nullglob
+# Cycles GPU kernels run only with the Cycles source they were compiled from: with another's, a
+# render crashes or draws garbage. build.sh compiles them when it can; else a stock build's are
+# copied, if its kernel source is this build's; else there are none, and Cycles uses the CPU.
+readonly cycles_dst="${install_dir}/${version}/scripts/addons_core/cycles"
+readonly cycles_src="${stock_dir}/${version}/scripts/addons_core/cycles"
+if ! grep -q '^WITH_CYCLES_CUDA_BINARIES:BOOL=ON$' "${build_dir}/CMakeCache.txt"; then
+  # Ones left by an earlier install may be of an older source.
+  rm -f "${cycles_dst}"/lib/kernel_*.zst
+  if [[ -n "${stock_dir}" ]] && same_cycles_source "${cycles_dst}/source" "${cycles_src}/source"; then
+    mkdir -p "${cycles_dst}/lib"
+    cp "${cycles_src}"/lib/kernel_sm_*.cubin.zst "${cycles_src}"/lib/kernel_compute_*.ptx.zst \
+      "${cycles_src}"/lib/kernel_optix*.ptx.zst "${cycles_dst}/lib/" 2>/dev/null || true
+    echo "copied Cycles GPU kernels from ${stock_dir}"
+  else
+    cat >&2 <<EOF
+No Cycles GPU kernels: Cycles renders on the CPU (EEVEE still draws on the GPU). To get them, either
+- install a CUDA toolkit (12.9 or 13) and run tools/agent/build.sh and this script again, or
+- set BLENDER_AGENT_STOCK_DIR to a stock Blender ${version} built from the same Cycles source.
+EOF
+  fi
+fi
 
 # A folder named "portable" next to the binary makes Blender keep its config there.
 mkdir -p "${install_dir}/portable"
