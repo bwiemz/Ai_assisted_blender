@@ -4,11 +4,20 @@
 
 """
 Landscapes: mountains, canyons, volcanoes, islands and coasts, with rivers, waterfalls, lakes,
-caves, biomes and what grows in them.
+caves, biomes and what grows in them, roads and villages, seasons and the time of day.
 
 ``build`` makes a whole one in a call::
 
     made = agent.landscape.build("ALPINE", size=800, climate="BOREAL", rivers=4, waterfalls=3, caves=2, seed=7)
+
+or one after a map (``painted``), what is where as shapes or a picture::
+
+    agent.landscape.build(painted=[{"what": "MOUNTAINS", "at": (-120, 150), "radius": 95},
+                                   {"what": "RIVER", "path": [(-60, 150), (70, 40), (90, -130)]},
+                                   {"what": "VILLAGE", "at": (110, -40), "radius": 40}])
+
+``change`` builds it again with other settings; ``season`` and ``daylight`` set the time of the year and
+the day at once, and can be keyframed.
 
 The steps are there to use alone, on grids (``terrain.Heightfield``) until the last:
 
@@ -16,20 +25,52 @@ The steps are there to use alone, on grids (``terrain.Heightfield``) until the l
 - ``rivers.carve`` works rivers, lakes and waterfalls into it; ``water.build`` makes their surfaces.
 - ``biomes.cover`` lays the biomes of a climate on it, or those you name; ``biomes.plant`` says what
   stands where; ``plants.place`` puts it there.
+- ``roads.settle`` lays out villages and roads and levels the land for them; ``roads.build`` makes them.
+- ``painted.sketch`` makes the land a map shows.
 - ``caves.dig`` digs a cave under it, or one that stands alone.
 - ``make_land`` does all but making it in the file; ``export`` writes that for a game engine.
 """
 
-from . import assemble, biomes, caves, ground, plants, rivers, water
-from .assemble import DETAIL, Land, build, export, make_land, read, remove
+from . import (
+    assemble,
+    biomes,
+    caves,
+    ground,
+    painted,
+    plants,
+    rivers,
+    roads,
+    seasons,
+    sky,
+    water,
+)
+from .assemble import (
+    DETAIL,
+    Land,
+    build,
+    change,
+    export,
+    make_land,
+    read,
+    remove,
+    replaced,
+    sculpted,
+    settings_of,
+)
 from .biomes import BIOMES, CLIMATES, Biome, Plant
 from .caves import dig
+from .painted import LEGEND
 from .rivers import carve
+from .roads import settle
+from .seasons import SEASONS
+from .sky import daylight, season
 
 __all__ = (
     "BIOMES",
     "CLIMATES",
     "DETAIL",
+    "LEGEND",
+    "SEASONS",
     "Biome",
     "Land",
     "Plant",
@@ -38,13 +79,24 @@ __all__ = (
     "build",
     "carve",
     "caves",
+    "change",
+    "daylight",
     "dig",
     "export",
     "ground",
     "make_land",
+    "painted",
     "plants",
     "read",
     "remove",
+    "replaced",
     "rivers",
+    "roads",
+    "sculpted",
+    "season",
+    "seasons",
+    "settings_of",
+    "settle",
+    "sky",
     "water",
 )

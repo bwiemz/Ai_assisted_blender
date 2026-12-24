@@ -19,6 +19,7 @@ each, counted as floors), ``corner`` (how ``building.mass`` dresses a building's
 - ``GOTHIC``: bays between buttresses, tracery windows in pointed arches, a pointed-arch door in
   the ground floor's second bay of every three; a string course per floor; floors 4 m; quoins at
   the corners.
+- ``COTTAGE``: low plain floors, small windows either side of a door;
 - ``INDUSTRIAL``: bays between brick piers, steel-framed windows of many panes, roller doors in
   every other ground-floor bay under a string course; a parapet with a coping; floors 4 m; a
   pilaster at each corner.
@@ -232,9 +233,38 @@ _INDUSTRIAL: dict[str, Any] = {
     },
 }
 
+_COTTAGE: dict[str, Any] = {
+    "start": "facade",
+    "floor_height": 2.7,
+    "floor_rules": ["ground", "upper_floor"],
+    "corner": "NONE",
+    "rules": {
+        "facade": {"split": "Y", "parts": [{"size": "2.7m", "rule": "ground"}, {"size": "~2.7m", "rule": "upper_floor"}]},
+        "ground": {"split": "X", "parts": [
+            {"size": "~2.6m", "rule": "window_bay"},
+            {"size": "1.7m", "rule": "door_bay"},
+            {"size": "~2.6m", "rule": "window_bay"}]},
+        "door_bay": {"split": "X", "parts": [
+            {"size": "1r", "rule": "WALL"},
+            {"size": "1.0m", "rule": "door_column"},
+            {"size": "1r", "rule": "WALL"}]},
+        "door_column": {"split": "Y", "parts": [{"size": "2.1m", "rule": "DOOR"}, {"size": "1r", "rule": "WALL"}]},
+        "upper_floor": {"split": "X", "parts": [{"size": "~2.8m", "rule": ["window_bay", "blank_bay", "window_bay"]}]},
+        "blank_bay": {"split": "X", "parts": [{"size": "1r", "rule": "WALL"}]},
+        "window_bay": {"split": "X", "parts": [
+            {"size": "1r", "rule": "WALL"},
+            {"size": "1.0m", "rule": "window_column"},
+            {"size": "1r", "rule": "WALL"}]},
+        "window_column": {"split": "Y", "parts": [
+            {"size": "0.9m", "rule": "WALL"},
+            {"size": "1.2m", "rule": "WINDOW"},
+            {"size": "1r", "rule": "WALL"}]},
+    },
+}
+
 #: The built-in facade styles, by name.
 STYLES: dict[str, dict[str, Any]] = {"VICTORIAN": _VICTORIAN, "MODERN": _MODERN, "EAST_ASIAN": _EAST_ASIAN,
-                                     "GOTHIC": _GOTHIC, "INDUSTRIAL": _INDUSTRIAL}
+                                     "GOTHIC": _GOTHIC, "INDUSTRIAL": _INDUSTRIAL, "COTTAGE": _COTTAGE}
 
 
 @dataclass(frozen=True)

@@ -124,6 +124,22 @@ class CycleTest(unittest.TestCase):
         self.assertAlmostEqual(max(heights) - min(heights), 0.02 * length, delta=0.3 * 0.02 * length)
         self.check_plants(obj, body, slow)
 
+    def test_knees_bend_forward(self) -> None:
+        for rig in (ue, mixamo):
+            body = Body(arm_angle=45.0)
+            obj = build("Rig", rig, body)
+            for gait in motion.GAITS:
+                action = motion.locomotion(obj, gait=gait, in_place=False)
+                first, last = frame_range(action)
+                for frame in range(first, last + 1):
+                    for side in "lr":
+                        hip, knee, ankle = (world(obj, body.slots[f"{part}_{side}"][0], frame)
+                                            for part in ("thigh", "calf", "foot"))
+                        line = (ankle - hip).normalized()
+                        ahead = (knee - hip) - line * (knee - hip).dot(line)
+                        # The character faces -Y; its knees are ahead of the line from hip to ankle.
+                        self.assertLess(ahead.y, 0.0, f"{gait} {side} frame {frame}")
+
     def test_toes_stay_above_the_floor(self) -> None:
         # The toe bends as the foot rolls off it; through the swing that follows its tip must not
         # dip under the floor, however long the toe or however it slopes from a raised ball.

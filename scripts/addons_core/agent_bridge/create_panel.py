@@ -421,7 +421,8 @@ class AGENT_BRIDGE_PT_made(bpy.types.Panel):  # type: ignore[misc]
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
-        return _selected(context) is not None
+        obj = _selected(context)
+        return obj is not None and read(obj)["kind"] != "ANIMAL"  # it has a panel of its own
 
     def draw_header(self, context: bpy.types.Context) -> None:
         obj = _selected(context)

@@ -118,6 +118,10 @@ class McpApiTest(unittest.TestCase):
         mcp_api.checkpoint("restore", "before")
         self.assertIn("Cube", bpy.data.objects)
         self.assertEqual(mcp_api.checkpoint("drop", "before")["checkpoints"], [])
+        for name in ("mine", "__chat__"):
+            _ = mcp_api.checkpoint("push", name)
+        self.assertEqual([entry["name"] for entry in mcp_api.checkpoint("clear")["checkpoints"]], ["__chat__"])
+        _ = mcp_api.checkpoint("drop", "__chat__")
         with self.assertRaises(ValueError):
             mcp_api.checkpoint("restore")
 

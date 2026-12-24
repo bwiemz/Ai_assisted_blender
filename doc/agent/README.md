@@ -81,15 +81,19 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `eyes` | Anime eyes: an eye texture (iris, pupil, limbal ring, lid shadow, highlights), eye surfaces that close a head's eye holes, gaze, and highlight cards |
 | `expressions` | Expressions drawn as textures: eye expression cells in an atlas the toon material shows one at a time, and overlays a shape key brings on (blush, gloom lines, a sweat drop, an anger mark, tears) |
 | `kit` | Modular building kits made to one grid: walls, openings, floors, stairs and pillars with their pivots and world-aligned UVs, checked against the grid and assembled cell by cell |
-| `building` | Facades from a split grammar in a style (VICTORIAN, MODERN, EAST_ASIAN, GOTHIC, INDUSTRIAL or your own), whole buildings on a footprint with interior cards behind their windows, and floor plans of rooms and doors |
+| `building` | Facades from a split grammar in a style (VICTORIAN, MODERN, EAST_ASIAN, GOTHIC, INDUSTRIAL, COTTAGE or your own), whole buildings on a footprint with interior cards behind their windows, and floor plans of rooms and doors |
 | `city` | Road networks (a grid, rings and spokes, or organic streets grown over the terrain), blocks and lots, terrain levelled for the roads, road, sidewalk and marking meshes, street furniture, bridges and railways, and a building on every lot |
 | `dressing` | Set dressing: where props can go (table tops, along walls, corners, walls at hand height, ceilings), props placed there by rules without overlaps, and moss, dirt, wet and snow masks |
 | `decals` | Decal pictures (grime, cracks, puddles, posters, graffiti), decals projected onto a mesh, and decals scattered by rules (convex edges, wall bases, walls, ground) |
 | `cinematic` | Cutscenes: shots framed on a head by shot size with a camera move, a timeline of shots, dialogue keyed on heads, and their export as OpenTimelineIO and as an Unreal Level Sequence |
 | `variants` | Character variants on one skeleton for crowds: outfit parts by slot, recoloured materials, body morphs, generated combinations, LOD chains that keep shape keys, and crowd VAT textures |
-| `create` | A town, building, roof, stairs, arch, plant, rock, railing, bridge, railway, pipe, character, hair or clothes from a few settings, and changed in place later: what the Create panel makes (below, "The Create panel") |
+| `create` | A town, building, roof, stairs, arch, plant, rock, railing, bridge, railway, pipe, character, animal, hair or clothes from a few settings, and changed in place later: what the Create panel makes (below, "The Create panel") |
 | `pointing` | What the person at Blender means by "this": what they selected, their viewpoint, and what they circled or drew an arrow to (below, "Showing the AI what you mean") |
-| `landscape` | Whole landscapes in a call: mountains to islands with rivers, waterfalls, lakes, caves, and the biomes of a climate with their plants, and their files for an engine (below, "Landscapes") |
+| `animal` | Four-legged animals: a dog, cat, horse, cow, deer or bear to start from, a skeleton with controls for any model of one, and gaits that suit its size (below, "Animals") |
+| `recipes` | Sequences of steps that worked, kept under a name to be made again with other settings (below, "Recipes") |
+| `scenemap` | Where everything is, which places on floors, tables and shelves are free, and where a thing fits (below, "What is where, and what fits") |
+| `filmstrip` | An animation in one picture, many frames over a floor that stays still, and measured: sliding feet, joints that jump or shake, a broken loop (below, "Checking an animation") |
+| `landscape` | Whole landscapes in a call: mountains to islands with rivers, waterfalls, lakes, caves, the biomes of a climate with their plants, roads and villages, after a painted map if you like, through the seasons and hours, and their files for an engine (below, "Landscapes") |
 | `rocks` | Faceted stylized rocks: chiselled hulls with soft normals and box-mapped UVs |
 | `water` | Rivers on a terrain heightfield: the course along its flow, a water surface that never rises downstream, and flow and shoreline-foam maps |
 | `gameplay` | Gameplay metadata for a level: ledges, climbable surfaces, grapple points and vaults, tags, written for an engine in its axes and units |
@@ -142,8 +146,14 @@ The MCP server adds these tools to the stock set:
   `agent_loop_rebase` and `agent_loop_abandon`: the refinement loop (see below)
 - `agent_generate_3d`, `agent_generate_status`, `agent_generate_load` and `agent_generate_cancel`: pictures to
   3D models on this computer (see below)
-- `agent_landscape` (a whole landscape) and `agent_cave` (see below)
+- `agent_landscape` (a whole landscape, of a kind or after a map), `agent_landscape_change` (its settings,
+  season and hour) and `agent_cave` (see below)
 - `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
+- `agent_animal`: gives a four-legged model a skeleton, or makes a new animal, and has it walk or run (see below)
+- `agent_recipes`, `agent_recipe_save`, `agent_recipe_make`: what worked, kept and made again with other settings (see below)
+- `agent_scene_map`: the scene's things and its free places, listed and as a numbered plan (see below)
+- `agent_find_space`: where a thing fits (against a wall, on a table, near another), and puts it there (see below)
+- `agent_film_strip`: an animation as one picture of many frames, with its sliding feet and jumps measured (see below)
 - `agent_pointed_at`: what the person selected, sees and has drawn on the model, as a picture and in
   names and face indices (see below)
 - `agent_spend_reserve`, `agent_spend_result` and `agent_spend_status`: paid generation, reserved
@@ -194,7 +204,8 @@ The two builds run side by side:
 The folders carry Blender's version, so an install of the 5.3 BlenderAgent stays as it is beside
 this one until you delete it (`~/BlenderAgent/build` and `~/BlenderAgent/install/blender-5.3-agent`).
 
-The Agent MCP Bridge add-on is enabled in the portable config and starts when the GUI starts.
+The Agent MCP Bridge add-on is enabled in the portable config and starts when the GUI starts. When
+another Blender has its port, the Chat tab uses the next free one for this Blender.
 When no bridge answers, the MCP server's first live call starts a headless one itself:
 `blender-agent --background --online-mode --command agent_bridge --port <port>`. The first
 response after that carries a `notice` saying so. That bridge has no window, so the screenshot
@@ -470,6 +481,27 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
 - **Places decide.** Counts are the most there may be: rivers run where the land drains, a fall is a
   river's steepest run taken in one step, a cave's mouth needs a hillside. `notes` says what found no
   place; another `seed` is another land.
+- **After a map.** `painted=[{"what": "MOUNTAINS", "at": (-100, 120), "radius": 90}, {"what": "RIVER",
+  "path": [...]}, ...]` puts seas, lakes, rivers, plains, hills, mountains, plateaus, biomes, roads and
+  villages where you say, in metres from the middle (`landscape.LEGEND` has the names); or give a picture
+  in the legend's colours. In the panel choose *A Painted Map* and *Paint a Map*: pick what to paint,
+  paint it on the sheet from above, press *Build Landscape*. The map stays with the landscape, to go on
+  painting and build again. What is left unpainted is gentle country.
+- **Roads and villages.** `villages`, `houses` and `roads` lay out villages on level ground near water,
+  roads between them and out to the edges, with beds cut into the slopes and bridges over the rivers;
+  `house_style` is any of `building.STYLES`.
+- **Changing it.** `landscape.change(villages=2)` (`agent_landscape_change`) builds it again with the
+  rest as it was; what you added to its collection stays, and ground you sculpted is not undone unless
+  you say so. In the panel, *Take Settings of ...* brings a landscape's settings back to change.
+- **Replacing and removing** take one landscape and what it made, which its collection's record refers to,
+  whatever anything is called: `build(replace=True)` that of the very name (not `Landscape.001` for
+  `Landscape`), `replace="Landscape.001"` that one. Your own objects and collections in it, copies of its
+  objects, and a landscape inside it move to the collection it was in. One built before records held
+  references is told by names and marks; what of it has no mark, such as the mist at its falls, stays.
+- **Seasons and hours** change at once, without building: `landscape.season("AUTUMN")` (or a month, 1 to
+  12) turns the leaves, bares the trees, lays snow and freezes rivers as far as each place's climate has
+  it; `landscape.daylight(19.5)` moves the sun, and the moon and stars at night. With `frame=` they are
+  keyframed; in the panel, *Month*, *Hour* and *Keyframe Month and Hour*.
 - **Climates and biomes.** A climate (`TEMPERATE`, `TROPICAL`, `SAVANNA`, `ARID`, `MEDITERRANEAN`,
   `BOREAL`, `ARCTIC`, or a temperature and a moisture) lays its biomes by height, water and the lee of
   the hills. `biomes=[...]` names them instead, sharing the land evenly, the fantastic ones among
@@ -513,6 +545,149 @@ agent.create.change(house["object"], {"floors": 5})
 
 `agent.create.describe()` lists every kind's settings with their ranges and choices. Either of you can
 change what the other made.
+
+### Animals
+
+A model of a four-legged animal, bought, sculpted or made of a picture, gets a skeleton and walks. Select it and
+open *Animal* in the 3D view's *Agent* tab: *Give It a Skeleton*, then *Walk*, *Trot*, *Pace*, *Canter*, *Gallop* or
+*Stand*. *Create > Animal* makes a plain dog, cat, horse, cow, deer or bear to start from. An agent calls
+`agent_animal`; in Python:
+
+```python
+from agent import animal
+
+made = animal.rig(bpy.data.objects["Fox"], "DOG")  # the kind most like it; told from its legs if left out
+rig = bpy.data.objects[made["armature"]]
+animal.gait(rig, "TROT")                           # a loop, at the speed that suits its size
+animal.gait(rig, "WALK", speed=0.8, in_place=False)  # going on over the ground
+```
+
+- **The model** stands on its four feet, legs apart, in one object, any size and facing any way. Its feet, the
+  slices of its legs, the line of its back and the way to its nose and its tail's tip give the joints; the kind
+  gives what a skin does not show. `rig(joints={"stifle_l": (x, y, z)})` puts one right.
+- **The skeleton** has 30 or so bones that move the skin, those of the belly and ribs among them, and controls: a box at
+  each foot, a ring to lift its heel, balls the knees and elbows point to, and a box for the body, which moves
+  while the feet stay. Turn the back's, neck's, head's, ears' and tail's bones themselves (*Pose It*).
+- **The gaits** key those controls, one stride as a loop that goes on for ever. Which foot lands when is the gait;
+  stride and pace follow from the legs' length, as in real animals, so a cat's steps are quick and a horse's long.
+  Feet on the ground stay exactly where they are, the trunk sinks as far as the legs need, and the back bends as a
+  cat's or a horse's does. Without `in_place=False` it stays in its place, for games: the action's `agent_speed` is the
+  speed to move it at.
+
+### Recipes
+
+When something came out well, it can be kept: `agent_recipe_save` takes the numbers of the requests that made it (the
+bridge remembers what worked, so no code is sent twice), says which numbers in them are settings, and gives it a name.
+`agent_recipe_make` then makes it in one call, with other settings, in any file, and changes one that is there. A
+person has them in the **Recipes** panel (3D view sidebar, *Agent* tab), with a picture of each, and sliders for the
+one that is selected. In Python:
+
+```python
+from agent import recipes
+
+recipes.steps()                                   # what worked so far, numbered
+recipes.save("Market Stall", steps=[4, 5, 7], about="A stall with a striped awning",
+             settings={"width": {"low": 1, "high": 8}, "rows": {"default": 3, "low": 1, "high": 9}},
+             edits=[("range(3)", "range(rows)")])  # "width = 2.0" in the code is that setting's default
+made = recipes.make("Market Stall", {"width": 3.5}, at=(4, 0, 0))
+recipes.change(bpy.data.objects[made["object"]], {"rows": 5})   # made again where it stands
+```
+
+A recipe is **tried before it is kept**, in a separate Blender: in an empty file, twice over, beside something that is
+none of its business, and with each setting at the ends of its range. So one that needs something from the old file,
+clears the scene, reaches for `bpy.data.objects` as a whole or cannot be made twice is refused, with the line; and a
+setting that changes nothing, or fails at an end of its range, is told. Names of things already in the file do not
+get in a recipe's way.
+
+Each recipe is one Python file with its settings at the head, in `agent_recipes` in Blender's user data folder (or
+where `AGENT_RECIPES` in the environment says). Reading the list runs none of them, and a .blend holds only a
+recipe's name, never its code. Making one runs its code: put only recipes there that you trust.
+
+### What is where, and what fits
+
+An agent that places things by guessed numbers puts chairs into tables. `agent_scene_map` tells it in one answer what
+is where and what is free, and `agent_find_space` where a thing fits. In Python:
+
+```python
+from agent import scenemap
+
+seen = scenemap.survey()                              # seen["items"], seen["floors"], a plan at seen["filepath"]
+scenemap.survey(near="Table", reach=2.0)              # only what is around the table
+scenemap.fit("Sofa", against="WALL", place=True)      # its back to a wall, and put there
+scenemap.fit("Vase", on="Bookcase")["spots"]          # where on the shelves there is height for it
+scenemap.fit((1.2, 0.6, 2.2), against="WALL", front=0.7)  # a wardrobe's size, with room for its doors
+```
+
+- **`items`**: each thing with its place, its size along its own axes, what it stands on (or hangs from), and what is
+  next to it, how far off and which way. A rig with its figure, a made house or an imported chair's parts under an
+  Empty are one thing; four or more alike are one entry. The numbers are those on the plan.
+- **`floors`**: all that can be stood on, table tops and shelves too, with how much of it is free, how high, and the
+  largest empty rectangles. The inside of a solid thing, a wall or a lake is no free place.
+- **The plan** is seen from above, with metres along its sides, and cut open under a ceiling; free floor is blue.
+- **`fit`** looks for places square to the walls (whichever way the room is turned) that are level, clear on all
+  sides and high enough. It tells how far it is to what is on each side; when nothing fits, `why` tells the largest
+  place there is. A thing's front is its -Y side. Grass is not in a house's way; trees are.
+
+### Checking an animation
+
+One screenshot does not show whether an animation is good. `agent_film_strip` draws many of its frames in one
+picture and measures every frame; in Python:
+
+```python
+from agent import filmstrip
+
+seen = filmstrip.strip("Hero")                  # seen["filepath"], seen["problems"]
+filmstrip.strip("Hero", frames=[14, 15, 16, 17])  # the frames of a problem, close together
+filmstrip.measure("Hero", action="Run")["ok"]   # only the numbers
+```
+
+- **The picture** has a cell for each frame. The floor's lines stay where they are in the scene (under a figure that
+  walks on the spot, they run by as the ground would), so a foot that stands stays by its line. A blue dot is a
+  foot that stands, an orange one a foot that slides, an orange ring a joint that jumps or shakes. The time line
+  under the cells shows when each foot stands, and when something goes wrong.
+- **`problems`**, the worst first, each says what, where, when and how much: `SLIDE` (`agent.mocap.foot_lock` holds a
+  foot still), `TWITCH` (one frame out of line), `JUMP` (from one frame to the next), `SHAKE` (`agent.mocap.smooth`
+  calms it), `STEPS` (the pose holds and jumps), `UNDER` (the ground) and `LOOP` (the last frame of a cycle is not its
+  first). What is too small to see for the figure's size is left out, and so is what is fast all along.
+- **Every frame is played** as the scene has it, so constraints, drivers, NLA strips and physics count. A humanoid's
+  and an `agent.animal`'s feet are known; name another rig's with `feet=[...]`.
+
+### The chat
+
+Talk to the AI without leaving Blender: open the 3D view's sidebar (`N`), *Chat* tab, type what you
+want and press Enter (Shift+Enter begins a new line). It works in the file you have open, and you see
+the scene change while it does.
+
+![The Chat tab](img/chat.png)
+
+(The answer in this picture was written for it.)
+
+The chat runs your own [Claude Code](https://code.claude.com/docs/en/quickstart), with the account you
+signed in to it. Install it and run `claude` once in a terminal to sign in; the tab says so when it is
+missing or signed out. BlenderAgent asks for no key and keeps none. What you type, the pictures you add
+and what the tools tell about your file go to Claude, as they do when you use Claude Code.
+
+- **"This" and "here"** are what you have selected or drawn on the model (below). With each message goes
+  a line about the file: its name, the mode, the frame, and what is active and selected.
+- **Pictures**: the button beside *Send* adds photos or drawings of what you want.
+- **What it did**: under each answer stands what is different in the file, measured and not taken from
+  what the AI says. The arrow beside your message goes back to how the file was before it, for the last
+  six messages; what you did yourself since then is undone too, and Ctrl+Z brings it back. An answer
+  that changed something is also one step of Blender's undo.
+- **It asks first** before it runs code it wrote itself, writes files to a place of its choosing, or
+  spends money: *Allow*, *Don't*, or *Allow in This Chat*. Its other tools only make and change things in
+  the file. It has none of Claude Code's own tools, so it does not read your files or run commands
+  unless you allow code that does.
+- **Stop** ends an answer, and what was done stays. A message typed while it works is sent when the
+  answer is there.
+- **The gear** has the model, whether it asks, and where the two programs are when they are not found.
+  The same settings are in the add-on's preferences.
+
+The conversation is kept for *Go On with the Last Chat* after Blender was closed, in
+`portable/datafiles/agent_chat` and among Claude Code's own conversations, never in the .blend file.
+Claude Code runs in that folder, so settings that came with a downloaded project do not reach it. It is
+put away after a quarter of an hour without a word, and takes the conversation up again with the next
+message.
 
 ### Showing the AI what you mean
 
@@ -762,8 +937,8 @@ Add-ons and extensions installed into the stock config do not come across with i
   straight, but where sections differ in size its density does not hold: on a vase whose neck
   is 0.4 of its belly's width, the checker comes out about 1.5 times finer on the neck. An open
   sheet faces the way its input order turns it (see `loft` and `sweep`).
-- **Facades come in five styles**, VICTORIAN, MODERN, EAST_ASIAN, GOTHIC and INDUSTRIAL, plus styles you write
-  yourself.
+- **Facades come in six styles**, VICTORIAN, MODERN, EAST_ASIAN, GOTHIC, INDUSTRIAL and COTTAGE, plus styles you
+  write yourself.
 - **A palette read off concept art takes the backdrop as a colour.** `style.palette_from_images` reads
   every opaque pixel; mask the background first. On Lyra's concept it was 73 % of the picture.
   `style.check` measures `heads_tall` to the chin only when there is a `face` vertex group.

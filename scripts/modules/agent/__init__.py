@@ -22,6 +22,12 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``normals``     stylized custom normals, outline normals in colours/UVs
 - ``face_sdf``    face shadow SDF threshold maps
 - ``rig``         rig builder, face shapes, RBF correctives, secondary chains, spring bones
+- ``animal``      four-legged animals: bodies to start from, a skeleton for any mesh of one, gaits that suit its size
+- ``filmstrip``   an animation in one picture, many frames over a still floor, and measured: feet that slide,
+                  joints that jump or shake, a broken loop
+- ``scenemap``    where everything is, which places on floors and tables are free, and where a thing fits
+- ``recipes``     a sequence of steps that worked, kept under a name: made again with other settings, changed
+                  in place
 - ``skin``        voxel skinning, weight checks, deformation diagnostics
 - ``texture``     mesh maps, layer stacks, multi-channel bakes, channel packing
 - ``uv``          islands, texel density, straightening, packing, trim sheets
@@ -122,6 +128,10 @@ if TYPE_CHECKING:
     # Submodules load lazily through ``__getattr__`` below; this tells type checkers they exist.
     # Add each submodule here when it is created.
     from . import anim_layers as anim_layers
+    from . import animal as animal
+    from . import filmstrip as filmstrip
+    from . import scenemap as scenemap
+    from . import recipes as recipes
     from . import building as building
     from . import checkpoint as checkpoint
     from . import cinematic as cinematic
@@ -210,6 +220,10 @@ SUBMODULES: tuple[str, ...] = (
     "normals",
     "face_sdf",
     "rig",
+    "animal",
+    "filmstrip",
+    "scenemap",
+    "recipes",
     "skin",
     "texture",
     "uv",
