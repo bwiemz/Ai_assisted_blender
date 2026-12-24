@@ -26,7 +26,8 @@ SCALARS = {"ShadowSoftness", "SpecularSize", "Rim", "OutlineWidth", "RampCount",
            "HighlightUV", "AlphaUV", "EdgeWear", "AOTint", "RoughBreakup", "GradientTop", "GradientBottom"}
 VECTORS = {"ShadowTint", "OutlineColor", "RampTint0", "RampTint1", "RampTint2", "RampTint3", "FaceForward", "FaceUp",
            "AOTintColor"}
-FLAGS = {"FaceSDF", "DrawOverHair", "OutlineFromVertexColor", "AlphaFromAttribute", "AlphaFromBaseColor"}
+FEATURES = {"UseILM", "UseRamp", "UseRim", "UseHighlight", "UseHairShadow", "UsePolish"}
+FLAGS = {"FaceSDF", "DrawOverHair", "OutlineFromVertexColor", "AlphaFromAttribute", "AlphaFromBaseColor", *FEATURES}
 
 
 def saved_image(path: Path, colour: tuple[float, float, float, float], *, data: bool) -> bpy.types.Image:
@@ -139,7 +140,9 @@ class ToonExportTest(unittest.TestCase):
         self.assertEqual(set(contract["vectors"]), VECTORS)
         self.assertEqual(contract["flags"], {"FaceSDF": True, "DrawOverHair": False,
                                              "OutlineFromVertexColor": settings.outline_attribute is not None,
-                                             "AlphaFromAttribute": False, "AlphaFromBaseColor": False})
+                                             "AlphaFromAttribute": False, "AlphaFromBaseColor": False,
+                                             "UseILM": True, "UseRamp": True, "UseRim": settings.rim > 0.0,
+                                             "UseHighlight": False, "UseHairShadow": False, "UsePolish": False})
         self.assertEqual((contract["scalars"]["HighlightUV"], contract["scalars"]["AlphaUV"]), (-1.0, -1.0))
         # Blender's front (-Y) is Unreal's +Y; widths are in centimetres.
         np.testing.assert_allclose(contract["vectors"]["FaceForward"], (0.0, 1.0, 0.0, 0.0), atol=1e-6)
@@ -695,6 +698,43 @@ class ToonExportTest(unittest.TestCase):
         manifest = export.export_asset([head], target="UE5", out_dir=str(out), name="Head", textures=maps, toon=True,
                                        lods=False)
         self.assertTrue(export.verify(manifest["manifest_path"])["ok"])
+
+    def test_shader_compiles_only_what_the_asset_uses(self) -> None:
+        """A plain prop's contract switches every optional part of the shading off, whatever textures
+        the export writes; each part a mesh uses is switched on, for its own materials alone."""
+        def exported(name: str, objects: list[bpy.types.Object], maps: dict[str, str]) -> dict[str, dict[str, bool]]:
+            out = self.folder / name
+            _ = export.export_asset(objects, target="UE5", out_dir=str(out), name=name, textures=maps, toon=True,
+                                    lods=False)
+            materials = json.loads((out / f"{name}.toon.json").read_text())["materials"]
+            return {material.removeprefix("AgentToon_"): {key: entry["flags"][key] for key in FEATURES}
+                    for material, entry in materials.items()}
+
+        def on(flags: dict[str, bool]) -> set[str]:
+            return {key for key, value in flags.items() if value}
+
+        head, maps = self.head()
+        bpy.ops.mesh.primitive_cube_add(size=0.05, location=(0.1, 0.0, 1.8))
+        pin = bpy.context.active_object
+        assert pin is not None
+        pin.name = "Pin"
+        _ = agent.toon.setup(pin)
+        colour = {"base_color": maps["base_color"]}
+        self.assertEqual(on(exported("Plain", [pin], colour)["Pin"]), set())  # its ILM texture holds the defaults
+        mask = saved_image(self.folder / "maps" / "mask.png", (1.0, 1.0, 1.0, 1.0), data=True)
+        baked = {**colour, "specular_mask": mask.filepath_raw}
+        self.assertEqual(on(exported("Baked", [pin], baked)["Pin"]), {"UseILM"})
+        metal = {**colour, "metallic": mask.filepath_raw}  # packed into the ILM too, but not shaded from it
+        self.assertEqual(on(exported("Metal", [pin], metal)["Pin"]), set())
+        _ = agent.toon.setup(pin, rim=0.4, hair_shadow=mask.name)
+        both = exported("Both", [head, pin], maps)
+        self.assertEqual(on(both["Pin"]), {"UseRim", "UseHairShadow"})
+        self.assertEqual(on(both[head.name]), {"UseILM", "UseRamp"})
+        off = {"EdgeWear": 0.0, "AOTint": 0.0, "RoughBreakup": 0.0, "GradientTop": 1.0, "GradientBottom": 1.0}
+        plain = {"RampCount": 2.0, "Rim": 0.0, **off}
+        self.assertEqual(on(agent.toon.feature_flags([], plain)), set())  # no ILM to pick a tint: the first
+        self.assertEqual(on(agent.toon.feature_flags(["Highlight"], {**plain, "GradientTop": 1.3})),
+                         {"UseHighlight", "UsePolish"})
 
     def test_master_declares_the_contract(self) -> None:
         # M_AgentToon declares every contract parameter by name (build_toon_master.py's dicts); a

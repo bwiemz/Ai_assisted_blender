@@ -24,7 +24,7 @@ import re
 import shutil
 import struct
 import tempfile
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -1453,7 +1453,12 @@ def _polish_mask(obj: bpy.types.Object, path: Path) -> str | None:
     return write_png(path, pixels, bit_depth=8).name
 
 
-def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path) -> dict[str, Any]:
+#: The baked channels the toon master reads of an ILM texture (``pack.PRESETS``' ANIME_LIGHTMAP; its
+#: metallic is no part of the toon's shading): without one of them, the texture holds the defaults.
+_ILM_SHADES = ("specular_mask", "shadow_threshold", "ramp_id")
+
+
+def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path, *, baked: Container[str]) -> dict[str, Any]:
     """
     The asset's toon contract with its own files, written as ``<stem>.toon.json`` in ``staging``:
     the primary mesh's (the texture set's base colour, ILM and SDF, and copies of its other
@@ -1466,7 +1471,9 @@ def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path)
     or a flat colour, written as a texture of that colour, and the face mask's and the alpha's channels are the asset's; without an ILM image, the
     texture set's ILM, kept as ``ILMSet`` when the primary's image replaced it). A mesh with
     ``agent.polish`` material operators' strengths gets ``PolishMask``, ``T_<name>_PM`` (the
-    primary's; ``T_<name>_PM_<mesh>``), baked from them (``_polish_mask``).
+    primary's; ``T_<name>_PM_<mesh>``), baked from them (``_polish_mask``). ``baked`` holds the
+    names of the maps the export was given: a texture set's ILM none of whose shading channels is
+    among them changes nothing, and its materials' ``UseILM`` is off.
     """
     source = cast(dict[str, dict[str, Any]], toon.contract["textures"])
     others = [mesh for mesh in toon.contracts if mesh is not toon.primary]
@@ -1510,9 +1517,15 @@ def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path)
     def alpha(own: Mapping[str, Any]) -> float:
         return float(toon.alpha_index) if own["flags"]["AlphaFromAttribute"] else -1.0
 
+    set_shades = any(channel in baked for channel in _ILM_SHADES)
+
+    def flags(own: Mapping[str, Any], named: Mapping[str, Any]) -> dict[str, bool]:
+        used = [key for key in named if key != "ILM" or set_shades or "ILM" in own["textures"]]
+        return {**own["flags"], "OutlineFromVertexColor": True, **_toon_module().feature_flags(used, own["scalars"])}
+
     data: dict[str, Any] = {**toon.contract, "textures": files,
                             "scalars": {**toon.contract["scalars"], "FaceMaskUV": mask, "AlphaUV": alpha(toon.contract)},
-                            "flags": {**toon.contract["flags"], "OutlineFromVertexColor": True}}
+                            "flags": flags(toon.contract, files)}
     entries: dict[str, dict[str, Any]] = {}
     used = {f"MI_{stem}"}
     for mesh in [toon.primary, *others]:
@@ -1544,7 +1557,7 @@ def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path)
                 own_files["PolishMask"] = {"file": own_polish, "srgb": False}
             entry = {"instance": instance, "textures": own_files,
                      "scalars": {**own["scalars"], "FaceMaskUV": mask, "AlphaUV": alpha(own)}, "vectors": own["vectors"],
-                     "flags": {**own["flags"], "OutlineFromVertexColor": True}}
+                     "flags": flags(own, own_files)}
             for key in ("expressions", "view_correctives"):
                 if key in own:
                     entry[key] = own[key]
@@ -1937,7 +1950,8 @@ def export_asset(
         if springs:
             _write_springs(asset, target, stem, staging, manifest)
         manifest["textures"] = _textures(textures, target, stem, staging, "UE_STANDARD" if plan is None else "UE_ANIME")
-        contract = None if plan is None else _write_toon(plan, manifest["textures"], stem, staging)
+        contract = None if plan is None else _write_toon(plan, manifest["textures"], stem, staging,
+                                                              baked=cast(Mapping[str, str], textures))
         if contract is not None:
             manifest["toon"] = f"{stem}.toon.json"
         if physics_text is not None:
