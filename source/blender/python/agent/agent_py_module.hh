@@ -36,6 +36,7 @@ extern PyMethodDef dense_methods[];
 extern PyMethodDef attribute_hash_methods[];
 extern PyMethodDef spring_methods[];
 extern PyMethodDef graph_methods[];
+extern PyMethodDef contact_methods[];
 
 /** Register the checkpoint list's load and exit hooks (idempotent; called at module init). */
 void checkpoint_module_init();

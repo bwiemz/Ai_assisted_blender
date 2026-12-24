@@ -162,7 +162,7 @@ class McpApiTest(unittest.TestCase):
             obj.name = {"Sphere": "Ball"}.get(obj.name, obj.name)
         _ = mcp_api.checkpoint("push", "before")
         nothing = mcp_api.look(changes=mcp_api.checkpoint("diff", "before")["changes"])
-        self.assertEqual(nothing, {"objects": [], "left_out": [], "health": {}})
+        self.assertEqual(nothing, {"objects": [], "left_out": [], "health": {}, "placement": {}})
 
         mesh = bpy.data.objects["Cube"].data
         assert isinstance(mesh, bpy.types.Mesh)
@@ -190,6 +190,24 @@ class McpApiTest(unittest.TestCase):
 
         named = mcp_api.look(["Ball"], views=["front"], size=40, health=False)
         self.assertEqual((named["objects"], named["health"]), (["Ball"], {}))
+
+    def test_look_names_what_is_badly_placed(self) -> None:
+        bpy.ops.mesh.primitive_cube_add(size=0.5, location=(0.0, 0.0, 1.253))
+        lid = bpy.context.active_object
+        assert lid is not None
+        lid.name = "Lid"
+        bpy.context.view_layer.update()
+        placement = mcp_api.look(["Lid"], views=["front"], size=32)["placement"]
+        self.assertEqual([(entry["a"], entry["b"], entry["relation"]) for entry in placement["contacts"]],
+                         [("Cube", "Lid", "NEAR")])
+        self.assertEqual(placement["floating"][0]["objects"], ["Lid"])
+        self.assertEqual(mcp_api.contact("drop", ["Lid"], onto=["Cube"])["onto"], "Cube")
+        self.assertEqual(mcp_api.look(["Lid"], views=["front"], size=32)["placement"], {})
+        self.assertEqual(mcp_api.contact("report", ["Lid"])["counts"]["TOUCHING"], 1)
+        with self.assertRaises(ValueError):
+            _ = mcp_api.contact("drop")
+        with self.assertRaises(ValueError):
+            _ = mcp_api.contact("fall")  # pyright: ignore[reportArgumentType]
 
     def test_look_follows_a_material(self) -> None:
         mesh = bpy.data.objects["Cube"].data

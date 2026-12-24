@@ -37,6 +37,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `health` | Topology, poles, self-intersections, UV overlaps and flips, texel density |
 | `snapshot` | Multi-view sheets: clay, normals, attributes, UV checker, islands, depth, wireframe (skipped where edges are under 4 px on screen); labelled QA sheets of poses, expressions and before/after |
 | `render` | Renders with the real materials: the GPU found and used when there is one, three qualities (adaptive sampling and denoising), beauty sheets of an asset under studio lights, stills, and frame ranges that resume where they stopped |
+| `contact` | How objects sit against each other, measured on their surfaces: what floats, sinks into or almost touches what, faces that flicker (z-fighting), copies left in one place; and setting objects down on what is under them |
 | `memory` | Where a file's memory goes, copies of images, materials and meshes merged, unused data and reloadable pixels let go, and textures shrunk |
 | `schema` | Live node and RNA schema reflection, and a validated node-tree builder |
 | `checkpoint` | In-memory checkpoints, rollback transactions, and what changed since a checkpoint |
@@ -114,10 +115,13 @@ The MCP server adds these tools to the stock set:
 - `agent_mesh_health`
 - `agent_snapshot` (returns a PNG)
 - `agent_run`: runs code like `execute_blender_code`, and returns with it what changed in the
-  file, a picture of the objects it touched, and what is wrong with their meshes. A run that
-  fails is rolled back. One call in place of four
+  file, a picture of the objects it touched, what is wrong with their meshes, and which of them
+  float, sink into or barely miss others. A run that fails is rolled back. One call in place of
+  four
 - `agent_render` (objects under studio lights, or the scene from its camera, with the real
   materials, as a PNG)
+- `agent_contact`: what floats, intersects, almost touches or z-fights, and dropping objects onto
+  what is under them
 - `agent_memory`: where Blender's memory goes, and freeing it without changing how anything looks
 - `agent_qa_sheet` (a labelled PNG of every range-of-motion pose, or of each shape key, and its panel list)
 - `agent_reference_match` (the model's silhouettes against a concept turnaround sheet: an overlay PNG and per-view scores)

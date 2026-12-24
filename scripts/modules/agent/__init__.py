@@ -15,6 +15,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``render``      renders with the real materials: the GPU found and used, three qualities, beauty sheets,
                   stills, animations that pick up where they stopped
 - ``memory``      where a file's memory goes; copies merged, unused data and reloadable pixels let go
+- ``contact``     what floats, sinks in, almost touches or z-fights; setting objects down on others
 - ``checkpoint``  in-memory checkpoints and rollback transactions
 - ``sculpt``      headless sculpt strokes and sculpt layers
 - ``retopo``      guided quad remesh, anime head template, template fitting
@@ -117,6 +118,7 @@ if TYPE_CHECKING:
     from . import checkpoint as checkpoint
     from . import cinematic as cinematic
     from . import city as city
+    from . import contact as contact
     from . import critique as critique
     from . import decals as decals
     from . import defects as defects
@@ -188,6 +190,7 @@ SUBMODULES: tuple[str, ...] = (
     "render",
     "memory",
     "schema",
+    "contact",
     "checkpoint",
     "sculpt",
     "retopo",

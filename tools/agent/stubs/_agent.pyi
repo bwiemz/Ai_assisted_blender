@@ -316,3 +316,13 @@ def unwrap_trials(
     method: str = "MINIMUM_STRETCH",
     iterations: int = 10,
 ) -> bytes: ...
+def contact_pairs(
+    positions: Any,
+    tris: Any,
+    vert_offsets: Any,
+    tri_offsets: Any,
+    reaches: Any,
+    checked: Any,
+    tolerance: float,
+) -> tuple[bytes, bytes]: ...
+def fall_distances(positions: Any, tris: Any, vert_offsets: Any, tri_offsets: Any, allowed: float) -> bytes: ...

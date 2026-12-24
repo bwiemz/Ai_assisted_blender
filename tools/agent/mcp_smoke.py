@@ -287,7 +287,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_encoder_scores", "agent_critique_packet", "agent_critique_submit",
                      "agent_pairwise_packet", "agent_pairwise_resolve", "agent_loop_begin", "agent_loop_step",
                      "agent_loop_decide", "agent_loop_rebase", "agent_loop_take_regeneration",
-                     "agent_loop_abandon", "agent_run", "agent_render", "agent_memory"):
+                     "agent_loop_abandon", "agent_run", "agent_render", "agent_memory", "agent_contact"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -338,6 +338,9 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
         render_size = struct.unpack(">II", base64.b64decode(render_images[0].data)[16:24]) if render_images else None
         checks.check(not rendered.isError and render_size == (48, 48) and '"device": "CPU"' in text_of(rendered),
                      f"agent_render draws the cube in Cycles (got {render_size}, {text_of(rendered)[:300]})")
+        placed = json_of(await session.call_tool("agent_contact", {"objects": ["RunPlane"]}))
+        checks.check(placed.get("floating", [{}])[0].get("objects") == ["RunPlane"],
+                     f"agent_contact finds the plane floating (got {json.dumps(placed)[:300]})")
         memory = json_of(await session.call_tool("agent_memory", {}))
         checks.check(memory.get("meshes_mb") is not None and "advice" in memory,
                      f"agent_memory reports (got {json.dumps(memory)[:300]})")

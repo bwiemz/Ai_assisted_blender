@@ -16,6 +16,7 @@ set(INC_SYS
 set(SRC
   agent_attribute_hash.cc
   agent_checkpoint.cc
+  agent_contact.cc
   agent_dense.cc
   agent_distance.cc
   agent_graph.cc

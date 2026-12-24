@@ -42,6 +42,7 @@ static Span<const PyMethodDef *> feature_tables()
       attribute_hash_methods,
       spring_methods,
       graph_methods,
+      contact_methods,
   };
   return Span<const PyMethodDef *>(tables, ARRAY_SIZE(tables));
 }

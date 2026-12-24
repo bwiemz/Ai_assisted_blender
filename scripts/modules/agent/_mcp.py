@@ -25,6 +25,7 @@ from typing import Any, Literal, cast
 import bpy
 
 from . import checkpoint as _checkpoint
+from . import contact as _contact
 from . import critique as _critique
 from . import docs as _docs
 from . import health as _health
@@ -44,6 +45,7 @@ __all__ = (
     "api_reference",
     "build_node_tree",
     "checkpoint",
+    "contact",
     "critique_packet",
     "critique_submit",
     "diagnostic_sheet",
@@ -800,10 +802,36 @@ def memory(action: Literal["report", "slim"], *, top: int = 10) -> dict[str, Any
     return dict(_memory.report(top=top) if action == "report" else _memory.slim())
 
 
+def contact(
+    action: Literal["report", "drop"],
+    objects: Sequence[str] | None = None,
+    *,
+    onto: Sequence[str] | None = None,
+    direction: Sequence[float] = (0.0, 0.0, -1.0),
+    gap: float = 0.0,
+    ground: float | None = None,
+    reach: float | None = None,
+    limit: int = 40,
+) -> dict[str, Any]:
+    """``agent.contact.report`` or ``agent.contact.drop``."""
+    _check_choice("action", action, ("report", "drop"))
+    names = _names("objects", objects) if objects is not None else None
+    if action == "report":
+        return dict(_contact.report(names, reach=reach, ground=ground, limit=limit))
+    if names is None:
+        raise ValueError("drop needs objects: the names of what to move")
+    return dict(_contact.drop(names, onto=None if onto is None else _names("onto", onto), direction=direction,
+                              gap=gap, ground=ground))
+
+
 #: The most objects ``look`` shows and checks.
 _LOOK_OBJECTS = 12
 #: Meshes over this many faces are checked without the pairwise tests (self-intersections, UVs).
 _LOOK_DENSE = 200_000
+#: Scenes over this many triangles are not checked for contacts, to keep ``look`` quick.
+_LOOK_CONTACT_TRIANGLES = 3_000_000
+#: The most contacts ``look`` lists of each kind.
+_LOOK_CONTACTS = 6
 
 
 def _changed_objects(changes: Mapping[str, Any]) -> list[bpy.types.Object]:
@@ -854,6 +882,31 @@ def _problems(obj: bpy.types.Object) -> dict[str, Any]:
     return summary
 
 
+def _placement(objects: Sequence[bpy.types.Object]) -> dict[str, Any]:
+    """What of ``agent.contact.report`` may be a mistake of placing ``objects``; empty when nothing is."""
+    if sum(_contact.triangle_counts(_contact.scene_objects()).values()) > _LOOK_CONTACT_TRIANGLES:
+        return {"not_checked": "contacts (large scene: agent_contact checks them)"}
+    with_surface = [obj for obj in objects if obj.type in _CONTACT_TYPES]
+    if not with_surface:
+        return {}
+    try:
+        found = _contact.report(with_surface, limit=1000)
+    except ValueError:  # One of them has no faces (loose edges, an empty mesh): its health says so.
+        return {}
+    problems = {"contacts": [entry for entry in found["contacts"] if entry["relation"] != "TOUCHING"],
+                "floating": found["floating"], "z_fighting": found["z_fighting"]}
+    summary: dict[str, Any] = {}
+    for key, entries in problems.items():
+        if entries:
+            summary[key] = entries[:_LOOK_CONTACTS]
+        if len(entries) > _LOOK_CONTACTS:
+            summary[f"more_{key}"] = len(entries) - _LOOK_CONTACTS
+    return summary
+
+
+_CONTACT_TYPES = frozenset({"MESH", "CURVE", "SURFACE", "META", "FONT"})
+
+
 def look(
     objects: Sequence[str] | None = None,
     *,
@@ -864,18 +917,20 @@ def look(
     health: bool = True,
 ) -> dict[str, Any]:
     """
-    A contact sheet of the named objects and what is wrong with their meshes; without names, of
-    the objects ``changes`` (``agent.checkpoint.diff``) touched.
+    A contact sheet of the named objects, what is wrong with their meshes, and where they float,
+    sink into or barely miss others; without names, of the objects ``changes``
+    (``agent.checkpoint.diff``) touched.
 
-    :return: ``{"objects", "left_out", "health", ...}`` and ``snapshot``'s keys; without objects
-        to show, only the first three.
+    :return: ``{"objects", "left_out", "health", "placement", ...}`` and ``snapshot``'s keys;
+        without objects to show, only the first four.
     """
     chosen = ([resolve_object(name) for name in _names("objects", objects)] if objects
               else _changed_objects(changes or {}))
     shown, left_out = chosen[:_LOOK_OBJECTS], [obj.name for obj in chosen[_LOOK_OBJECTS:]]
     answer: dict[str, Any] = {
         "objects": [obj.name for obj in shown], "left_out": left_out,
-        "health": {obj.name: _problems(obj) for obj in shown if obj.type == 'MESH'} if health else {}}
+        "health": {obj.name: _problems(obj) for obj in shown if obj.type == 'MESH'} if health else {},
+        "placement": _placement(shown) if health and shown else {}}
     if shown:
         answer.update(snapshot([obj.name for obj in shown], views=views, modes=modes, size=size))
     return answer

@@ -141,8 +141,9 @@ def register(mcp: FastMCP) -> None:
         file goes back to what it was (``rolled_back``). When it succeeds, the answer is JSON
         (``result``, ``changes``, ``operators``, ``warnings``, and per mesh in ``health`` its face
         count and only the counts that are not zero: ngons, boundary and non-manifold edges,
-        self-intersecting pairs, bad UVs ...) and then a contact sheet, one row per mode and one
-        column per view.
+        self-intersecting pairs, bad UVs ...; in ``placement`` what floats, sinks into, almost
+        touches or z-fights with other objects, as in agent_contact) and then a contact sheet, one
+        row per mode and one column per view.
 
         ``objects``: what to show; by default the visible objects the code added or changed (up to
         12, the rest in ``left_out``). ``views`` (default three_quarter, front, right) and
@@ -164,7 +165,7 @@ def register(mcp: FastMCP) -> None:
             return [json.dumps({**answer, "look_error": str(error)})]
         image = seen.pop("png_base64", None)
         notes = {key: value for key, value in seen.items()
-                 if key in ("objects", "left_out", "health", "wire_skipped") and value}
+                 if key in ("objects", "left_out", "health", "placement", "wire_skipped") and value}
         text = json.dumps({**answer, **notes})
         return [text] if image is None else [text, Image(data=base64.b64decode(str(image)), format="png")]
 
@@ -199,6 +200,33 @@ def register(mcp: FastMCP) -> None:
         if views:
             args["views"] = list(views)
         return _image_and_notes(_as_dict(call_agent("render", args)))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Contact", destructiveHint=True))
+    def agent_contact(
+        action: Literal["report", "drop"] = "report",
+        objects: list[str] | None = None,
+        onto: list[str] | None = None,
+        direction: tuple[float, float, float] = (0.0, 0.0, -1.0),
+        gap: float = 0.0,
+        ground: float | None = None,
+        reach: float | None = None,
+        limit: int = 40,
+    ) -> dict[str, Any]:
+        """
+        How objects sit against each other, measured on their surfaces (metres, world space).
+
+        report: ``contacts`` between ``objects`` (default all) and the rest of the scene, the worst
+        first: INTERSECTING (``depth`` into each other), INSIDE, NEAR (a ``gap`` within ``reach``,
+        by default 2 % of the smaller one's size: often a part meant to touch) or TOUCHING;
+        ``floating``: groups that nothing holds up; ``z_fighting``: faces in one plane that will
+        flicker. Changes nothing.
+        drop: move ``objects`` together along ``direction`` (default down) until they meet what is
+        in the way, or only ``onto``, stopping ``gap`` short: a cup onto a table, a shelf against
+        a wall. ``ground``: the height of a floor that is not modelled.
+        """
+        args: dict[str, object] = {"action": action, "objects": objects, "onto": onto, "direction": list(direction),
+                                   "gap": gap, "ground": ground, "reach": reach, "limit": limit}
+        return _as_dict(call_agent("contact", args))
 
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Memory", destructiveHint=True))
     def agent_memory(action: Literal["report", "slim"] = "report", top: int = 10) -> dict[str, Any]:
