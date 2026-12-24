@@ -72,6 +72,16 @@ class NearestTest(unittest.TestCase):
                       if normal.dot(way) >= 0.0]
             self.assertAlmostEqual(float(hits.distance[k]), min(facing), places=5)
 
+    def test_rays(self) -> None:
+        ways = np.random.default_rng(4).normal(size=self.points.shape)
+        for reach in (math.inf, 0.8):
+            triangles, distances = self.surface.cast(self.points, ways, reach=reach)
+            self.assertTrue((triangles >= 0).any() and (triangles < 0).any())
+            for k, (point, way) in enumerate(zip(self.points.tolist(), ways.tolist(), strict=True)):
+                _location, _normal, index, distance = self.tree.ray_cast(point, way, min(reach, 1.0e6))
+                self.assertEqual(int(triangles[k]), -1 if index is None else index)
+                self.assertAlmostEqual(float(distances[k]), math.inf if distance is None else distance, places=5)
+
     def test_weights_and_faces(self) -> None:
         hits = self.surface.nearest(self.points)
         corners, weights = self.surface.weights(hits)
@@ -101,8 +111,13 @@ class NearestTest(unittest.TestCase):
             _ = _agent.surface_nearest(tree, good, ways=good[:3])
         with self.assertRaises(ValueError):
             _ = _agent.surface_nearest(tree, good, reach=-1.0)
-        with self.assertRaises(TypeError):
-            _ = _agent.surface_nearest(object(), good)
+        with self.assertRaisesRegex(ValueError, "ray 1"):
+            _ = _agent.surface_cast(tree, np.zeros(6, dtype=np.float32), np.array([1, 0, 0, 0, 0, 0], dtype=np.float32))
+        with self.assertRaises(ValueError):
+            _ = _agent.surface_cast(tree, good, good[:3])
+        for ask in (lambda: _agent.surface_nearest(object(), good), lambda: _agent.surface_cast(object(), good, good)):
+            with self.assertRaises(TypeError):
+                _ = ask()
 
 
 if __name__ == "__main__":

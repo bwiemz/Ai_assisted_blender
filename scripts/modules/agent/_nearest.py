@@ -76,6 +76,16 @@ class Surface:
                        np.frombuffer(location, dtype=np.float32).reshape(-1, 3).astype(np.float64),
                        np.frombuffer(distance, dtype=np.float32).astype(np.float64))
 
+    def cast(self, origins: npt.NDArray[np.floating], directions: npt.NDArray[np.floating], *,
+             reach: float = math.inf) -> tuple[Ints, Floats]:
+        """The first triangle each ray (n x 3 each) hits, from either side, nearer than ``reach``
+        (-1 for none), and how far along the ray it is (infinite for none)."""
+        triangle, distance = _agent.surface_cast(
+            self._tree, np.ascontiguousarray(origins, dtype=np.float32).ravel(),
+            np.ascontiguousarray(directions, dtype=np.float32).ravel(), reach=reach)
+        return (np.frombuffer(triangle, dtype=np.int32).astype(np.int64),
+                np.frombuffer(distance, dtype=np.float32).astype(np.float64))
+
     def normals(self, triangle: Ints) -> Floats:
         """The unit normals of the triangles with these indices (zero for one without area)."""
         a, b, c = (self.positions[self.triangles[triangle, k]] for k in range(3))

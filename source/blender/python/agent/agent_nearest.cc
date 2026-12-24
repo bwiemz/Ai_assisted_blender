@@ -5,9 +5,9 @@
 /** \file
  * \ingroup pyagent
  *
- * `_agent.surface_tree` and `_agent.surface_nearest`: the nearest points of a triangle surface to
- * many points at once. The same answers as `mathutils.bvhtree.BVHTree`, whose trees are built
- * from Python lists and asked one point at a time.
+ * `_agent.surface_tree`, `_agent.surface_nearest` and `_agent.surface_cast`: the points of a
+ * triangle surface nearest to many points, or first hit by many rays, at once. The same answers as
+ * `mathutils.bvhtree.BVHTree`, whose trees are built from Python lists and asked one at a time.
  */
 
 #include <algorithm>
@@ -78,12 +78,33 @@ static void nearest_tri_cb(void *userdata, int index, const float co[3], BVHTree
   copy_v3_v3(nearest->co, point);
 }
 
+static void cast_tri_cb(void *userdata, int index, const BVHTreeRay *ray, BVHTreeRayHit *hit)
+{
+  const SurfaceTree &surface = *static_cast<const SurfaceTree *>(userdata);
+  const int3 &tri = surface.tris[index];
+  float dist;
+  if (isect_ray_tri_watertight_v3(ray->origin,
+                                  ray->isect_precalc,
+                                  surface.positions[tri.x],
+                                  surface.positions[tri.y],
+                                  surface.positions[tri.z],
+                                  &dist,
+                                  nullptr) &&
+      dist >= 0.0f && dist < hit->dist)
+  {
+    hit->index = index;
+    hit->dist = dist;
+  }
+}
+
 PyDoc_STRVAR(
     /* Wrap. */
     py_surface_tree_doc,
     ".. function:: surface_tree(positions, tris)\n"
     "\n"
-    "   A tree over triangles, for :func:`surface_nearest`. It keeps its own copy of them.\n"
+    "   A tree over triangles, for :func:`surface_nearest` and :func:`surface_cast`. It keeps "
+    "its\n"
+    "   own copy of them.\n"
     "\n"
     "   :arg positions: Float32, 3 per vertex, finite.\n"
     "   :arg tris: Int32, 3 vertex indices per triangle.\n"
@@ -231,6 +252,92 @@ static PyObject *py_surface_nearest(PyObject * /*self*/, PyObject *args, PyObjec
                        bytes_from(distances.as_span()));
 }
 
+PyDoc_STRVAR(
+    /* Wrap. */
+    py_surface_cast_doc,
+    ".. function:: surface_cast(tree, origins, directions, *, reach=inf)\n"
+    "\n"
+    "   The first triangle each ray hits, from either side. Rays run in parallel.\n"
+    "\n"
+    "   :arg tree: What :func:`surface_tree` returned.\n"
+    "   :arg origins: Float32, 3 per ray, finite.\n"
+    "   :arg directions: Float32, 3 per ray, finite; of any length above 0.\n"
+    "   :arg reach: Only triangles nearer than this along the ray.\n"
+    "   :type reach: float\n"
+    "   :return: ``(tris, distances)``: per ray the triangle's index (int32, -1 for none) and "
+    "how\n"
+    "      far along it is (float32; infinity for none).\n"
+    "   :rtype: tuple[bytes, bytes]\n");
+static PyObject *py_surface_cast(PyObject * /*self*/, PyObject *args, PyObject *kwargs)
+{
+  PyObject *py_tree = nullptr, *py_origins = nullptr, *py_directions = nullptr;
+  double reach = INFINITY;
+  static const char *kwlist[] = {"tree", "origins", "directions", "reach", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args,
+                                   kwargs,
+                                   "OOO|$d:surface_cast",
+                                   const_cast<char **>(kwlist),
+                                   &py_tree,
+                                   &py_origins,
+                                   &py_directions,
+                                   &reach))
+  {
+    return nullptr;
+  }
+  if (!PyCapsule_IsValid(py_tree, SURFACE_CAPSULE)) {
+    PyErr_SetString(PyExc_TypeError, "tree must be what surface_tree returned");
+    return nullptr;
+  }
+  SurfaceTree &surface = *static_cast<SurfaceTree *>(
+      PyCapsule_GetPointer(py_tree, SURFACE_CAPSULE));
+  if (!(reach >= 0.0)) {
+    return value_error("reach must not be negative");
+  }
+  PyBuf origins_buf, directions_buf;
+  if (!origins_buf.acquire(py_origins, 'f', -1, "origins") ||
+      !directions_buf.acquire(py_directions, 'f', -1, "directions"))
+  {
+    return nullptr;
+  }
+  if (origins_buf.size() % 3 != 0 || directions_buf.size() != origins_buf.size()) {
+    return value_error("origins and directions must have 3 numbers per ray each");
+  }
+  const Span<float3> origins = origins_buf.span<float>().cast<float3>();
+  const Span<float3> directions = directions_buf.span<float>().cast<float3>();
+  for (const int64_t i : origins.index_range()) {
+    const float length_sq = math::length_squared(directions[i]);
+    if (!std::isfinite(math::length_squared(origins[i])) || !std::isfinite(length_sq)) {
+      return value_error("origins and directions must be finite numbers");
+    }
+    if (length_sq == 0.0f) {
+      return value_error("directions: ray %lld has none", static_cast<long long>(i));
+    }
+  }
+
+  Array<int> tris(origins.size());
+  Array<float> distances(origins.size());
+  const float limit = float(std::min(reach, double(BVH_RAYCAST_DIST_MAX)));
+  Py_BEGIN_ALLOW_THREADS;
+  threading::parallel_for(origins.index_range(), 256, [&](const IndexRange range) {
+    for (const int64_t i : range) {
+      BVHTreeRayHit hit;
+      hit.index = -1;
+      hit.dist = limit;
+      BLI_bvhtree_ray_cast(surface.tree,
+                           origins[i],
+                           math::normalize(directions[i]),
+                           0.0f,
+                           &hit,
+                           cast_tri_cb,
+                           &surface);
+      tris[i] = hit.index;
+      distances[i] = hit.index == -1 ? INFINITY : hit.dist;
+    }
+  });
+  Py_END_ALLOW_THREADS;
+  return Py_BuildValue("(NN)", bytes_from(tris.as_span()), bytes_from(distances.as_span()));
+}
+
 #ifdef __GNUC__
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Wcast-function-type"
@@ -245,6 +352,10 @@ PyMethodDef nearest_methods[] = {
      (PyCFunction)py_surface_nearest,
      METH_VARARGS | METH_KEYWORDS,
      py_surface_nearest_doc},
+    {"surface_cast",
+     (PyCFunction)py_surface_cast,
+     METH_VARARGS | METH_KEYWORDS,
+     py_surface_cast_doc},
     {nullptr, nullptr, 0, nullptr},
 };
 

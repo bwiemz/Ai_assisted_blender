@@ -32,13 +32,14 @@ from typing import Any
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import Vector
-from mathutils.bvhtree import BVHTree
 
+from .._nearest import Surface
 from .._numbers import shown, whole
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
+
+_RAYS = 1 << 20  # ambient occlusion casts at most about this many rays at a time
 
 
 def _mesh(obj: object) -> bpy.types.Mesh:
@@ -218,17 +219,17 @@ def ao(obj: bpy.types.Object, samples: int = 32, seed: int = 0,
     tangent = np.cross(normals, helper)
     tangent /= np.maximum(np.linalg.norm(tangent, axis=1), 1e-30)[:, None]
     bitangent = np.cross(normals, tangent)
-    tree = BVHTree.FromPolygons(co.tolist(), tris.tolist())
+    surface = Surface(co, tris)
     nudge = 1e-5 * reach
     measured = np.linalg.norm(normals, axis=1) > 0.0
     if vertices is not None:
         measured &= np.asarray(vertices, dtype=np.bool_)
-    for vertex in np.flatnonzero(measured):
-        frame = np.stack([tangent[vertex], bitangent[vertex], normals[vertex]])
-        start = Vector((co[vertex] + nudge * normals[vertex]).tolist())
-        hits = 0
-        for ray in local @ frame:
-            if tree.ray_cast(start, Vector(ray.tolist()), reach)[0] is not None:
-                hits += 1
-        found[vertex] = 1.0 - hits / count
+    chosen = np.flatnonzero(measured)
+    step = max(1, _RAYS // count)
+    for at in range(0, len(chosen), step):  # so many rays at a time: they take memory
+        some = chosen[at:at + step]
+        rays = local @ np.stack([tangent[some], bitangent[some], normals[some]], axis=1)  # vertex, ray, xyz
+        starts = np.repeat(co[some] + nudge * normals[some], count, axis=0)
+        hit = surface.cast(starts, rays.reshape(-1, 3), reach=reach)[0] >= 0
+        found[some] = 1.0 - hit.reshape(-1, count).mean(axis=1)
     return found
