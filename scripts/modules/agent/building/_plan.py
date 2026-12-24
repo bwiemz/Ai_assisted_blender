@@ -53,13 +53,17 @@ def named(prefix: str, suffix: str) -> str:
 def _crossing(corners: Floats, after: Floats) -> tuple[int, int] | None:
     """The first two sides (corner to the one ``after`` it) of an outline that cross; touching ends do not count."""
     first, second = _apart(len(corners))
-    a, b, c, d = corners[first], after[first], corners[second], after[second]
+    a, b, c, d = corners[first].T, after[first].T, corners[second].T, after[second].T
 
-    def side(p: Floats, q: Floats, r: Floats) -> Floats:
-        return (q[:, 0] - p[:, 0]) * (r[:, 1] - p[:, 1]) - (q[:, 1] - p[:, 1]) * (r[:, 0] - p[:, 0])
+    def side(p: Floats, along: Floats, r: Floats) -> Floats:
+        return along[0] * (r[1] - p[1]) - along[1] * (r[0] - p[0])
 
-    found = np.flatnonzero((side(c, d, a) * side(c, d, b) < 0.0) & (side(a, b, c) * side(a, b, d) < 0.0))
-    return (int(first[found[0]]), int(second[found[0]])) if len(found) else None
+    ab, cd = b - a, d - c
+    crossed = (side(c, cd, a) * side(c, cd, b) < 0.0) & (side(a, ab, c) * side(a, ab, d) < 0.0)
+    if not crossed.any():
+        return None
+    found = int(np.argmax(crossed))
+    return int(first[found]), int(second[found])
 
 
 @functools.lru_cache(maxsize=64)
@@ -68,6 +72,12 @@ def _apart(count: int) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
     first, second = np.triu_indices(count, 2)
     keep = second - first < count - 1
     return first[keep], second[keep]
+
+
+@functools.lru_cache(maxsize=64)
+def _around(count: int) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """The indices of an outline's following and preceding corners."""
+    return (np.arange(count) + 1) % count, (np.arange(count) - 1) % count
 
 
 def footprint(value: object, arg: str = "footprint") -> tuple[Floats, float]:
@@ -83,21 +93,23 @@ def footprint(value: object, arg: str = "footprint") -> tuple[Floats, float]:
     array = unrepeated(points(value, arg, 3 if dims == 3 else 2, least=3), 3)
     if len(array) > _MOST_CORNERS:
         raise ValueError(f"{arg} has {len(array)} corners, over the {_MOST_CORNERS} a building takes")
-    size = max(float(np.ptp(array[:, :2], axis=0).max()), 1e-9)
+    size = max(float((array[:, :2].max(axis=0) - array[:, :2].min(axis=0)).max()), 1e-9)
     level = 0.0
     if array.shape[1] == 3:
         if float(np.ptp(array[:, 2])) > 1e-6 * max(size, 1.0):
             raise ValueError(f"{arg}: its points must be level (all at one height)")
         level = float(array[0, 2])
     corners = array[:, :2].copy()
-    area = 0.5 * float(np.sum(corners[:, 0] * np.roll(corners[:, 1], -1) - np.roll(corners[:, 0], -1) * corners[:, 1]))
+    following, preceding = _around(len(corners))
+    after = corners[following]
+    area = 0.5 * float((corners[:, 0] * after[:, 1] - after[:, 0] * corners[:, 1]).sum())
     if abs(area) < 1e-9 * size * size:
         raise ValueError(f"{arg}: its points enclose no area")
     if area < 0.0:
         corners = corners[::-1].copy()
-    after = np.concatenate([corners[1:], corners[:1]])
+        after = corners[following]
     edges = after - corners
-    lengths = np.linalg.norm(edges, axis=1)
+    lengths = np.sqrt((edges * edges).sum(axis=1))
     if float(lengths.min()) < 1e-6:
         raise ValueError(f"{arg}: two of its points are in the same place")
     count = len(corners)
@@ -105,22 +117,21 @@ def footprint(value: object, arg: str = "footprint") -> tuple[Floats, float]:
         raise ValueError(f"{arg}: its sides {crossing[0]} and {crossing[1]} cross")
     # A corner (rows) on a side (columns) not its own pinches the outline (no proper crossing).
     away = corners[:, None] - corners
-    along = np.minimum(np.maximum(np.einsum("ksi,si->ks", away, edges) / lengths**2, 0.0), 1.0)
-    gaps = np.linalg.norm(along[..., None] * edges - away, axis=2)
+    along = np.minimum(np.maximum((away * edges).sum(axis=2) / lengths**2, 0.0), 1.0)
+    short = along[..., None] * edges - away
+    gaps = (short * short).sum(axis=2)  # squared
     own = np.arange(count)
-    gaps[own, own] = gaps[own, own - 1] = np.inf
-    pinched = np.flatnonzero(gaps.min(axis=1) < WELD)
-    if len(pinched):
-        k = int(pinched[0])
+    gaps[own, own] = gaps[own, preceding] = np.inf
+    if float(gaps.min()) < WELD * WELD:
+        k = int(np.flatnonzero(gaps.min(axis=1) < WELD * WELD)[0])
         side = int(np.argmin(gaps[k]))
         raise ValueError(f"{arg}: its corner {k} touches its side {side} (from corner {side} to "
                          f"{(side + 1) % count}): an outline must not pinch")
     unit = edges / lengths[:, None]
-    before = np.roll(unit, 1, axis=0)
-    turns = np.arctan2(before[:, 0] * unit[:, 1] - before[:, 1] * unit[:, 0], np.sum(before * unit, axis=1))
-    sharp = np.flatnonzero(np.abs(turns) > _SHARPEST)
-    if len(sharp):
-        raise ValueError(f"{arg}: it turns back on itself at corner {int(sharp[0])}")
+    before = unit[preceding]
+    turns = np.abs(np.arctan2(before[:, 0] * unit[:, 1] - before[:, 1] * unit[:, 0], (before * unit).sum(axis=1)))
+    if float(turns.max()) > _SHARPEST:
+        raise ValueError(f"{arg}: it turns back on itself at corner {int(np.flatnonzero(turns > _SHARPEST)[0])}")
     return corners, level
 
 

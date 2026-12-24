@@ -128,7 +128,16 @@ class UnwrapTrialsTest(unittest.TestCase):
             cuts.append(cuts[0].copy())
             cuts[-1][path] = True
         self.assertGreater(len(cuts), 1)
-        for method in ("MINIMUM_STRETCH", "ANGLE_BASED", "CONFORMAL"):
+        everything = agent._seams.part(whole, np.arange(len(whole.starts)))
+        outside = np.ones(len(whole.edges), dtype=np.bool_)
+        outside[piece.edges] = False
+        cuts_of_whole = [outside.copy() for _ in cuts]
+        for seams, cut in zip(cuts_of_whole, cuts, strict=True):
+            seams[piece.edges] = cut
+        # Conformal unwraps hold two vertices still, which Blender picks in an order that hangs on the
+        # vertices' numbers: only the whole mesh, numbered the same, gives the same.
+        for method, piece, cuts in (("MINIMUM_STRETCH", piece, cuts), ("ANGLE_BASED", piece, cuts),
+                                    ("CONFORMAL", everything, cuts_of_whole)):
             solved = agent._seams.unwrap_trials(piece.graph, cuts, method, 50)
             self.assertEqual(len(solved), len(cuts))
             for cut, uvs in zip(cuts, solved, strict=True):

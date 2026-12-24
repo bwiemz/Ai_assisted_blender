@@ -36,6 +36,7 @@
 
 #include "agent_py_module.hh"
 #include "agent_py_util.hh"
+#include "agent_rays.hh"
 #include "agent_uv_raster.hh"
 
 namespace blender::agent {
@@ -78,9 +79,8 @@ struct MeshPart {
 };
 
 /**
- * One or more meshes in world space, as one: ready for ray casts and for interpolating their
- * attributes. Vertices, corners, faces and triangles of several meshes follow each other in
- * order.
+ * One or more meshes in world space, as one: for casting rays at and interpolating their
+ * attributes. Vertices, corners, faces and triangles of several meshes follow each other in order.
  */
 struct Surface {
   Array<float3> positions;      /* World space. */
@@ -92,7 +92,8 @@ struct Surface {
   /* The joined topology of several meshes (one mesh's own arrays are used as they are). */
   Array<int> joined_corner_verts, joined_tri_faces, joined_face_offsets;
   Array<int3> joined_tris;
-  bke::BVHTreeFromMesh bvh;
+  /** The faces, for offsets into them of several meshes too. */
+  OffsetIndices<int> faces;
   float3 bounds_min, bounds_max;
   float diagonal = 0.0f;
 };
@@ -254,8 +255,7 @@ static void build_surface(const Span<MeshPart> parts, const bool need_curvature,
     s.tri_faces = s.joined_tri_faces;
     face_offsets = OffsetIndices<int>(s.joined_face_offsets);
   }
-  s.bvh = bke::bvhtree_from_mesh_corner_tris_ex(
-      s.positions, face_offsets, s.corner_verts, s.tris, IndexMask(face_start));
+  s.faces = face_offsets;
   s.bounds_min = float3(FLT_MAX);
   s.bounds_max = float3(-FLT_MAX);
   for (const float3 &p : s.positions) {
@@ -287,73 +287,65 @@ static float unit_float(const uint32_t bits)
   return float(bits >> 8) * (1.0f / 16777216.0f);
 }
 
-static float radical_inverse(uint32_t bits)
-{
-  bits = (bits << 16U) | (bits >> 16U);
-  bits = ((bits & 0x55555555U) << 1U) | ((bits & 0xAAAAAAAAU) >> 1U);
-  bits = ((bits & 0x33333333U) << 2U) | ((bits & 0xCCCCCCCCU) >> 2U);
-  bits = ((bits & 0x0F0F0F0FU) << 4U) | ((bits & 0xF0F0F0F0U) >> 4U);
-  bits = ((bits & 0x00FF00FFU) << 8U) | ((bits & 0xFF00FF00U) >> 8U);
-  return unit_float(bits);
-}
+/** Rays over the hemisphere around a direction: directions of a golden-angle spiral, which spreads
+ * them evenly for any count (less noise than Hammersley points through the polar map). */
+struct HemispherePattern {
+  /** The angle of each sample, as a unit vector. */
+  Array<float2> turns;
 
-/**
- * Sample \a i of \a count, cosine-weighted over the hemisphere around the unit \a normal: a
- * Hammersley point shifted by \a shift (a per-texel rotation, so neighbouring texels' noise
- * does not line up), on the side of the geometric normal \a facing.
- */
-static float3 hemisphere_sample(
-    const float3 &normal, const float3 &facing, const int i, const int count, const float2 &shift)
-{
-  float u1 = (float(i) + 0.5f) / float(count) + shift.x;
-  float u2 = radical_inverse(uint32_t(i)) + shift.y;
-  u1 -= std::floor(u1);
-  u2 -= std::floor(u2);
-  const float r = std::sqrt(u1);
-  const float phi = 2.0f * float(M_PI) * u2;
-  /* Orthonormal basis around the normal (Duff et al. 2017). */
-  const float sign = std::copysign(1.0f, normal.z);
-  const float a = -1.0f / (sign + normal.z);
-  const float b = normal.x * normal.y * a;
-  const float3 t(1.0f + sign * normal.x * normal.x * a, sign * b, -sign * normal.x);
-  const float3 bt(b, sign + normal.y * normal.y * a, -normal.y);
-  float3 dir = t * (r * std::cos(phi)) + bt * (r * std::sin(phi)) +
-               normal * std::sqrt(std::max(0.0f, 1.0f - u1));
-  /* Smooth normals can point a sample into the surface: mirror it out. */
-  const float below = math::dot(dir, facing);
-  if (below < 0.0f) {
-    dir -= facing * (2.0f * below);
-  }
-  return math::normalize(dir);
-}
-
-static bool cast(const Surface &s,
-                 const float3 &origin,
-                 const float3 &dir,
-                 const float max_distance,
-                 BVHTreeRayHit &hit)
-{
-  /* The BVH's box test takes direction components under FLT_EPSILON as 0 while the triangle
-   * test uses them as they are: a ray grazing a vertex (an object turned 90 degrees in float
-   * gives a 7.5e-8 component) then misses boxes it passes through. Make them really 0. */
-  float3 direction = dir;
-  for (int k = 0; k < 3; k++) {
-    if (std::abs(direction[k]) < FLT_EPSILON) {
-      direction[k] = 0.0f;
+  explicit HemispherePattern(const int count) : turns(count)
+  {
+    constexpr double golden = 0.6180339887498949;
+    for (const int i : turns.index_range()) {
+      const double turn = double(i) * golden;
+      const double angle = 2.0 * M_PI * (turn - std::floor(turn));
+      turns[i] = float2(float(std::cos(angle)), float(std::sin(angle)));
     }
   }
-  direction = math::normalize(direction);
-  hit.index = -1;
-  hit.dist = max_distance;
-  BLI_bvhtree_ray_cast(s.bvh.tree,
-                       origin,
-                       direction,
-                       0.0f,
-                       &hit,
-                       s.bvh.raycast_callback,
-                       const_cast<bke::BVHTreeFromMesh *>(&s.bvh));
-  return hit.index != -1;
-}
+};
+
+/** The cosine-weighted rays of one texel: \a shift moves every sample along the spiral (by up to
+ * one) and turns it, so neighbouring texels' noise does not line up. */
+class HemisphereRays {
+ public:
+  HemisphereRays(const HemispherePattern &pattern,
+                 const float3 &normal,
+                 const float3 &facing,
+                 const float2 &shift)
+      : pattern_(pattern), normal_(normal), facing_(facing), shift_(shift.x)
+  {
+    /* Orthonormal basis around the normal (Duff et al. 2017), turned. */
+    const float sign = std::copysign(1.0f, normal.z);
+    const float a = -1.0f / (sign + normal.z);
+    const float b = normal.x * normal.y * a;
+    const float3 t(1.0f + sign * normal.x * normal.x * a, sign * b, -sign * normal.x);
+    const float3 bt(b, sign + normal.y * normal.y * a, -normal.y);
+    const float angle = 2.0f * float(M_PI) * shift.y;
+    const float cos = std::cos(angle), sin = std::sin(angle);
+    tangent_ = t * cos + bt * sin;
+    bitangent_ = bt * cos - t * sin;
+  }
+
+  float3 operator[](const int i) const
+  {
+    const float u = (float(i) + shift_) / float(pattern_.turns.size());
+    const float r = std::sqrt(u);
+    const float2 &turn = pattern_.turns[i];
+    float3 dir = tangent_ * (r * turn.x) + bitangent_ * (r * turn.y) +
+                 normal_ * std::sqrt(std::max(0.0f, 1.0f - u));
+    /* Smooth normals can point a sample into the surface: mirror it out. */
+    const float below = math::dot(dir, facing_);
+    if (below < 0.0f) {
+      dir -= facing_ * (2.0f * below);
+    }
+    return math::normalize(dir);
+  }
+
+ private:
+  const HemispherePattern &pattern_;
+  float3 normal_, facing_, tangent_, bitangent_;
+  float shift_;
+};
 
 static float3 barycentric(const float3 &a, const float3 &b, const float3 &c, const float3 &p)
 {
@@ -431,23 +423,32 @@ static SurfacePoint surface_point(const Surface &s, const int tri, const float3 
   return p;
 }
 
-/** Fraction of hemisphere rays around \a dir from \a origin that leave without a hit within
- * \a distance (occlusion), or their mean free distance as a fraction of it (thickness). */
-static float hemisphere_rays(const Surface &s,
-                             const float3 &origin,
-                             const float3 &dir,
-                             const float3 &facing,
-                             const float distance,
-                             const int samples,
-                             const float2 &shift,
-                             const bool mean_distance)
+/** Fraction of \a rays from \a origin that meet nothing within \a distance. */
+static float open_share(const RayTree &tree,
+                        const float3 &origin,
+                        const HemisphereRays &rays,
+                        const float distance,
+                        const int samples)
+{
+  int open = 0;
+  for (int i = 0; i < samples; i++) {
+    open += tree.blocked(origin, rays[i], distance) ? 0 : 1;
+  }
+  return float(open) / float(samples);
+}
+
+/** How far \a rays from \a origin go before they meet something, on average, as a fraction of
+ * \a distance, the farthest that counts. */
+static float free_share(const RayTree &tree,
+                        const float3 &origin,
+                        const HemisphereRays &rays,
+                        const float distance,
+                        const int samples)
 {
   float total = 0.0f;
-  BVHTreeRayHit hit;
+  RayHit hit;
   for (int i = 0; i < samples; i++) {
-    const float3 ray = hemisphere_sample(dir, facing, i, samples, shift);
-    const bool blocked = cast(s, origin, ray, distance, hit);
-    total += mean_distance ? (blocked ? hit.dist / distance : 1.0f) : (blocked ? 0.0f : 1.0f);
+    total += tree.closest(origin, rays[i], distance, hit) ? hit.distance / distance : 1.0f;
   }
   return total / float(samples);
 }
@@ -534,9 +535,14 @@ static void cage_ray(const LowMesh &low,
   r_direction = -push;
 }
 
-/** Bake one texel; false where the ray from the cage missed the high mesh. */
+/**
+ * Bake one texel; false where the ray from the cage missed the high mesh. \a tree holds the
+ * measured mesh, or nothing when no ray is needed (no high mesh, no AO and no thickness).
+ */
 static bool bake_texel(const LowMesh &low,
                        const Surface *high,
+                       const RayTree &tree,
+                       const HemispherePattern &pattern,
                        const MeasuredAttributes &attributes,
                        const BakeSettings &settings,
                        const int64_t texel,
@@ -551,21 +557,21 @@ static bool bake_texel(const LowMesh &low,
     float3 origin, direction;
     cage_ray(low, settings, tri, weights, at_low, origin, direction);
     const float limit = settings.max_distance > 0.0f ? settings.max_distance :
-                                                       BVH_RAYCAST_DIST_MAX;
-    BVHTreeRayHit hit;
-    if (!cast(*high, origin, direction, limit, hit)) {
+                                                       std::numeric_limits<float>::infinity();
+    RayHit hit;
+    if (!tree.closest(origin, direction, limit, hit)) {
       if (settings.maps[MISSED]) {
         write(maps[MISSED], texel, float3(1.0f));
       }
       return false;
     }
-    const int3 &corners = high->tris[hit.index];
+    const int3 &corners = high->tris[hit.tri];
     at = surface_point(*high,
-                       hit.index,
+                       hit.tri,
                        barycentric(high->positions[high->corner_verts[corners[0]]],
                                    high->positions[high->corner_verts[corners[1]]],
                                    high->positions[high->corner_verts[corners[2]]],
-                                   float3(hit.co)));
+                                   origin + direction * hit.distance));
   }
   else {
     at = at_low;
@@ -637,28 +643,18 @@ static bool bake_texel(const LowMesh &low,
     const uint32_t key = hash(uint32_t(texel) ^ hash(settings.seed + 0x9e3779b9U));
     const float2 shift(unit_float(hash(key)), unit_float(hash(key ^ 0x68bc21ebU)));
     if (settings.maps[AO]) {
+      const HemisphereRays rays(pattern, at.normal, at.facing, shift);
       write(maps[AO],
             texel,
-            float3(hemisphere_rays(measured,
-                                   at.position + at.facing * offset,
-                                   at.normal,
-                                   at.facing,
-                                   distance,
-                                   settings.samples,
-                                   shift,
-                                   false)));
+            float3(open_share(
+                tree, at.position + at.facing * offset, rays, distance, settings.samples)));
     }
     if (settings.maps[THICKNESS]) {
+      const HemisphereRays rays(pattern, -at.normal, -at.facing, shift);
       write(maps[THICKNESS],
             texel,
-            float3(hemisphere_rays(measured,
-                                   at.position - at.facing * offset,
-                                   -at.normal,
-                                   -at.facing,
-                                   distance,
-                                   settings.samples,
-                                   shift,
-                                   true)));
+            float3(free_share(
+                tree, at.position - at.facing * offset, rays, distance, settings.samples)));
     }
   }
   return true;
@@ -816,7 +812,7 @@ PyDoc_STRVAR(
     "   sample, else 0, also where padding filled RGB; texels without a sample that padding\n"
     "   does not reach hold ``uncovered`` in RGB):\n"
     "\n"
-    "   - ``AO``: the fraction of cosine-weighted hemisphere rays (Hammersley samples, rotated\n"
+    "   - ``AO``: the fraction of cosine-weighted hemisphere rays (evenly spread, turned\n"
     "     per texel) that meet nothing within ``ao_distance``.\n"
     "   - ``THICKNESS``: the mean distance rays into the surface travel before leaving it, as a\n"
     "     fraction of ``ao_distance`` (1 for thick).\n"
@@ -1099,6 +1095,12 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
     build_surface(highs, curvature, high_surface);
   }
   const Surface *measured_high = has_high ? &high_surface : nullptr;
+  const Surface &measured = has_high ? high_surface : low_mesh.surface;
+  RayTree tree;
+  if (has_high || settings.maps[AO] || settings.maps[THICKNESS]) {
+    tree = RayTree(measured.positions, measured.corner_verts, measured.tris);
+  }
+  const HemispherePattern pattern(settings.samples);
   Array<int> texel_tri(num);
   Array<float3> texel_weights(num);
   rasterize_uv_tris(uvs,
@@ -1118,6 +1120,8 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
       in_layout[texel] = texel_tri[texel] >= 0;
       hit[texel] = in_layout[texel] && bake_texel(low_mesh,
                                                   measured_high,
+                                                  tree,
+                                                  pattern,
                                                   attributes,
                                                   settings,
                                                   texel,
@@ -1229,14 +1233,18 @@ static PyObject *py_surface_distances(PyObject * /*self*/, PyObject *args, PyObj
   Py_BEGIN_ALLOW_THREADS;
   Surface surface;
   build_surface(parts, false, surface);
+  bke::BVHTreeFromMesh bvh = bke::bvhtree_from_mesh_corner_tris_ex(surface.positions,
+                                                                   surface.faces,
+                                                                   surface.corner_verts,
+                                                                   surface.tris,
+                                                                   surface.faces.index_range());
   threading::parallel_for(IndexRange(num), 256, [&](const IndexRange range) {
     for (const int64_t i : range) {
       const float3 co(coords[i * 3], coords[i * 3 + 1], coords[i * 3 + 2]);
       BVHTreeNearest nearest;
       nearest.index = -1;
       nearest.dist_sq = FLT_MAX;
-      BLI_bvhtree_find_nearest(
-          surface.bvh.tree, co, &nearest, surface.bvh.nearest_callback, &surface.bvh);
+      BLI_bvhtree_find_nearest(bvh.tree, co, &nearest, bvh.nearest_callback, &bvh);
       distances[i] = nearest.index >= 0 ? std::sqrt(nearest.dist_sq) : FLT_MAX;
     }
   });

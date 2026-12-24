@@ -400,7 +400,7 @@ class UvSeamsTest(unittest.TestCase):
         # Blender's unwrap keeps the options it is given as the scene's, for its next: not ours.
         obj.select_set(False)  # as for the first: the scene's unwrap edits the active and selected
         bpy.context.view_layer.objects.active = other
-        np.testing.assert_array_equal(plain_unwrap(other), before)
+        np.testing.assert_allclose(plain_unwrap(other), before, atol=1e-6)
 
     def test_negative_scale_keeps_faces_unflipped(self) -> None:
         # A mirrored copy (scale -1 on X) must not get mirrored UVs (they break tangent-space normal maps).

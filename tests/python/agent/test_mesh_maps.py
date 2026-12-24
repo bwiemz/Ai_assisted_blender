@@ -707,6 +707,7 @@ class StackedUVsTest(unittest.TestCase):
         mesh = bpy.data.meshes.new("Stack")
         mesh.from_pydata(points, [], faces)
         layer = mesh.uv_layers.new(name="UVMap")
+        assert layer is not None
         for loop, uv in zip(mesh.loops, layer.uv, strict=True):
             x, y, _z = points[loop.vertex_index]
             uv.vector = (abs(x), y)

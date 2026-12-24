@@ -16,6 +16,8 @@
 #include <cstdint>
 
 #include "BLI_array.hh"
+#include "BLI_array_utils.hh"
+#include "BLI_cache_mutex.hh"
 #include "BLI_index_range.hh"
 #include "BLI_kdopbvh.hh"
 #include "BLI_math_geom.hh"
@@ -26,23 +28,59 @@
 
 #include "agent_py_module.hh"
 #include "agent_py_util.hh"
+#include "agent_rays.hh"
 
 namespace blender::agent {
 
 static const char *SURFACE_CAPSULE = "_agent.surface_tree";
 
-/** Triangles and the tree over them, owned by a Python capsule. */
+/** Triangles and the trees over them, owned by a Python capsule. */
 struct SurfaceTree {
   Array<float3> positions;
   Array<int3> tris;
-  BVHTree *tree = nullptr;
 
+  SurfaceTree(const Span<float3> positions, const Span<int3> tris)
+      : positions(positions), tris(tris)
+  {
+  }
   ~SurfaceTree()
   {
-    if (tree) {
-      BLI_bvhtree_free(tree);
+    if (nearest_) {
+      BLI_bvhtree_free(nearest_);
     }
   }
+
+  /** The tree for nearest points, built when first asked for. */
+  const BVHTree *nearest() const
+  {
+    nearest_mutex_.ensure([&]() {
+      /* The tree type and axes of #mathutils.bvhtree, so ties go to the same triangle. */
+      nearest_ = BLI_bvhtree_new(int(tris.size()), 0.0f, 4, 6);
+      for (const int64_t i : tris.index_range()) {
+        const int3 &tri = tris[i];
+        const float3 corners[3] = {positions[tri.x], positions[tri.y], positions[tri.z]};
+        BLI_bvhtree_insert(nearest_, int(i), corners[0], 3);
+      }
+      BLI_bvhtree_balance(nearest_);
+    });
+    return nearest_;
+  }
+
+  /** The tree for rays, built when first asked for. */
+  const RayTree &rays() const
+  {
+    rays_mutex_.ensure([&]() {
+      Array<int> verts(positions.size());
+      array_utils::fill_index_range(verts.as_mutable_span());
+      rays_ = RayTree(positions, verts, tris);
+    });
+    return rays_;
+  }
+
+ private:
+  mutable CacheMutex nearest_mutex_, rays_mutex_;
+  mutable BVHTree *nearest_ = nullptr;
+  mutable RayTree rays_;
 };
 
 static void surface_capsule_free(PyObject *capsule)
@@ -76,25 +114,6 @@ static void nearest_tri_cb(void *userdata, int index, const float co[3], BVHTree
   nearest->index = index;
   nearest->dist_sq = dist_sq;
   copy_v3_v3(nearest->co, point);
-}
-
-static void cast_tri_cb(void *userdata, int index, const BVHTreeRay *ray, BVHTreeRayHit *hit)
-{
-  const SurfaceTree &surface = *static_cast<const SurfaceTree *>(userdata);
-  const int3 &tri = surface.tris[index];
-  float dist;
-  if (isect_ray_tri_watertight_v3(ray->origin,
-                                  ray->isect_precalc,
-                                  surface.positions[tri.x],
-                                  surface.positions[tri.y],
-                                  surface.positions[tri.z],
-                                  &dist,
-                                  nullptr) &&
-      dist >= 0.0f && dist < hit->dist)
-  {
-    hit->index = index;
-    hit->dist = dist;
-  }
 }
 
 PyDoc_STRVAR(
@@ -147,17 +166,9 @@ static PyObject *py_surface_tree(PyObject * /*self*/, PyObject *args, PyObject *
     }
   }
 
-  SurfaceTree *surface = new SurfaceTree{Array<float3>(positions), Array<int3>(tris), nullptr};
+  SurfaceTree *surface = nullptr;
   Py_BEGIN_ALLOW_THREADS;
-  /* The tree type and axes of #mathutils.bvhtree, so ties go to the same triangle. */
-  surface->tree = BLI_bvhtree_new(int(tris.size()), 0.0f, 4, 6);
-  for (const int64_t i : surface->tris.index_range()) {
-    const int3 &tri = surface->tris[i];
-    const float3 corners[3] = {
-        surface->positions[tri.x], surface->positions[tri.y], surface->positions[tri.z]};
-    BLI_bvhtree_insert(surface->tree, int(i), corners[0], 3);
-  }
-  BLI_bvhtree_balance(surface->tree);
+  surface = new SurfaceTree(positions, tris);
   Py_END_ALLOW_THREADS;
   return PyCapsule_New(surface, SURFACE_CAPSULE, surface_capsule_free);
 }
@@ -233,13 +244,14 @@ static PyObject *py_surface_nearest(PyObject * /*self*/, PyObject *args, PyObjec
   Array<float> distances(points.size());
   const float reach_sq = float(std::min(reach * reach, double(FLT_MAX)));
   Py_BEGIN_ALLOW_THREADS;
+  const BVHTree *tree = surface.nearest();
   threading::parallel_for(points.index_range(), 256, [&](const IndexRange range) {
     for (const int64_t i : range) {
       NearestQuery query{surface, ways.is_empty() ? nullptr : &ways[i]};
       BVHTreeNearest nearest;
       nearest.index = -1;
       nearest.dist_sq = reach_sq;
-      BLI_bvhtree_find_nearest(surface.tree, points[i], &nearest, nearest_tri_cb, &query);
+      BLI_bvhtree_find_nearest(tree, points[i], &nearest, nearest_tri_cb, &query);
       tris[i] = nearest.index;
       locations[i] = nearest.index == -1 ? points[i] : float3(nearest.co);
       distances[i] = nearest.index == -1 ? INFINITY : std::sqrt(nearest.dist_sq);
@@ -288,7 +300,7 @@ static PyObject *py_surface_cast(PyObject * /*self*/, PyObject *args, PyObject *
     PyErr_SetString(PyExc_TypeError, "tree must be what surface_tree returned");
     return nullptr;
   }
-  SurfaceTree &surface = *static_cast<SurfaceTree *>(
+  const SurfaceTree &surface = *static_cast<SurfaceTree *>(
       PyCapsule_GetPointer(py_tree, SURFACE_CAPSULE));
   if (!(reach >= 0.0)) {
     return value_error("reach must not be negative");
@@ -316,22 +328,15 @@ static PyObject *py_surface_cast(PyObject * /*self*/, PyObject *args, PyObject *
 
   Array<int> tris(origins.size());
   Array<float> distances(origins.size());
-  const float limit = float(std::min(reach, double(BVH_RAYCAST_DIST_MAX)));
+  const float limit = float(reach);
   Py_BEGIN_ALLOW_THREADS;
+  const RayTree &tree = surface.rays();
   threading::parallel_for(origins.index_range(), 256, [&](const IndexRange range) {
     for (const int64_t i : range) {
-      BVHTreeRayHit hit;
-      hit.index = -1;
-      hit.dist = limit;
-      BLI_bvhtree_ray_cast(surface.tree,
-                           origins[i],
-                           math::normalize(directions[i]),
-                           0.0f,
-                           &hit,
-                           cast_tri_cb,
-                           &surface);
-      tris[i] = hit.index;
-      distances[i] = hit.index == -1 ? INFINITY : hit.dist;
+      RayHit hit;
+      const bool found = tree.closest(origins[i], math::normalize(directions[i]), limit, hit);
+      tris[i] = hit.tri;
+      distances[i] = found ? hit.distance : INFINITY;
     }
   });
   Py_END_ALLOW_THREADS;

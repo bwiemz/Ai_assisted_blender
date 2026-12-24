@@ -81,6 +81,7 @@ def _makes_instances(obj: bpy.types.Object) -> bool:
     return obj.instance_type != 'NONE' or any(m.type == 'NODES' and m.show_viewport for m in obj.modifiers)
 
 
+@returns(dynamic=True)
 def triangle_counts(objects: Sequence[bpy.types.Object]) -> dict[bpy.types.Object, int]:
     """How many triangles each mesh object has with its modifiers and instances, before any is copied."""
     depsgraph = bpy.context.evaluated_depsgraph_get()

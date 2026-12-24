@@ -834,6 +834,18 @@ def _frame(scene: bpy.types.Scene, meshes: Sequence[bpy.types.Object]) -> bpy.ty
     return camera
 
 
+def _blank(path: Path) -> bool:
+    """Whether the image at ``path`` is one flat colour (within its dither), as when a render engine did not start."""
+    image = bpy.data.images.load(str(path))
+    try:
+        pixels = np.zeros(len(image.pixels), dtype=np.float32)
+        image.pixels.foreach_get(pixels)
+        channels = max(image.channels, 1)
+    finally:
+        bpy.data.images.remove(image)
+    return not len(pixels) or float(np.ptp(pixels.reshape(-1, channels), axis=0).max()) < 2.5 / 255.0
+
+
 def render_storm(path: str, out_png: str, *, camera: str | None = None, size: int = 512) -> Path | None:
     """
     Render the USD file at ``path`` with Hydra Storm (the ``hydra_storm`` add-on, enabled if
@@ -909,6 +921,11 @@ def render_storm(path: str, out_png: str, *, camera: str | None = None, size: in
             return None
         if not target.is_file():
             _log.warning("render_storm: Storm wrote no image (without a GPU context it draws nothing)")
+            return None
+        if _blank(target):
+            _log.warning("render_storm: Storm drew nothing (its errors are in the console: this OpenUSD may lack "
+                         "Blender's GPU backend)")
+            target.unlink()
             return None
         return target
     finally:

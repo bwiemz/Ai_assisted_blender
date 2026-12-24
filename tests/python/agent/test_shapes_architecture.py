@@ -245,7 +245,7 @@ class ShapesArchitectureTest(unittest.TestCase):
                         made = shapes.roof([(x, y, 3.0) for x, y in plan.tolist()], kind=kind)
                         found = health.report(made)
                         self.assertEqual(found["non_manifold_edges"], 0)
-                        self.assertEqual(found["flipped_normals"], 0)
+                        self.assertEqual(found["inconsistent_winding_edges"], 0)
                         self.assertEqual(len(shells(made)), 1)
                         mesh = made.data
                         assert isinstance(mesh, bpy.types.Mesh)

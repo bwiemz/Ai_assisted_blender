@@ -434,7 +434,8 @@ class SculptDenseTest(unittest.TestCase):
 
     def test_checkpoint_limit_counts_shared_once(self) -> None:
         """Checkpoints sharing an array count it once between them, and only once the file no
-        longer uses it: their sizes (what the 4 GiB limit sums) split it."""
+        longer uses it: their sizes (what the 4 GiB limit sums) split it. Records two checkpoints
+        have in common are the earlier one's until it is dropped."""
         # The file's own records (window manager, screens and so on) without the mesh.
         _ = checkpoint.push("empty")
         empty = dict(checkpoint.list())["empty"]
@@ -447,9 +448,11 @@ class SculptDenseTest(unittest.TestCase):
         names = [checkpoint.push(f"shared_{k}") for k in range(3)]
         try:
             pushed = dict(checkpoint.list())
-            for n in names:  # the mesh's and object's own records, none of their arrays
-                self.assertGreater(pushed[n], empty)
-                self.assertLess(pushed[n] - empty, 16 * 1024)
+            # The mesh's and object's own records, none of their arrays; then only what changed since.
+            self.assertGreater(pushed[names[0]], empty)
+            self.assertLess(pushed[names[0]] - empty, 16 * 1024)
+            for n in names[1:]:
+                self.assertLess(pushed[n], empty // 4)
             found = sculpt.stroke(obj, "DRAW", arc(0.3, 1.2, 0.2), 0.2, 0.8)
             self.assertGreater(found["verts_moved"], 100)
             bpy.context.view_layer.update()
@@ -458,10 +461,10 @@ class SculptDenseTest(unittest.TestCase):
             self.assertAlmostEqual(sum(grown), array_bytes, delta=len(names))  # shares round down
             for share in grown:
                 self.assertAlmostEqual(share, array_bytes / 3, delta=1)
-            # Dropping two leaves the third holding the whole array.
+            # Dropping two leaves the third holding the whole array, and every record.
             for n in names[:2]:
                 checkpoint.drop(n)
-            self.assertEqual(dict(checkpoint.list())[names[2]] - pushed[names[2]], array_bytes)
+            self.assertAlmostEqual(dict(checkpoint.list())[names[2]] - pushed[names[0]], array_bytes, delta=1024)
         finally:
             checkpoint.clear()
 

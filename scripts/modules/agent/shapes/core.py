@@ -109,7 +109,7 @@ def _no_text(value: Sequence[object] | np.ndarray, arg: str) -> None:
                 raise TypeError(f"{arg} must hold numbers, not an array of {row.dtype}")
         elif isinstance(row, Sequence) and not isinstance(row, (str, bytes)):
             for item in row:
-                if isinstance(item, (str, bytes, bool, np.bool_)):
+                if type(item) is not float and isinstance(item, (str, bytes, bool, np.bool_)):
                     raise TypeError(f"{arg}[{k}] must be numbers, not {shown(item)}")
 
 

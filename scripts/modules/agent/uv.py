@@ -1403,8 +1403,9 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
             # Charts are the faces joined across uncut edges. Each cut unwraps and measures only its
             # island again: nothing it does reaches another.
             labels = charts(mesh_graph, seams)
-            uvs, _islands = unwrapper.unwrap(seams, iterations=steps)
+            uvs, islands = unwrapper.unwrap(seams, iterations=steps)
             p95, overlapping = standing(mesh_graph, uvs, labels, seams)
+            measured = True  # the whole mesh's unwrap with these very seams, not each island's trial
             warning = None
             while True:
                 # Islands overlapping themselves first, then the most stretched.
@@ -1414,7 +1415,13 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
                     sizes = np.bincount(labels)
                     over = [i for i in over if sizes[i] > _QUICK_FACES]
                 if not over:
-                    break
+                    if measured or steps == QUICK_ITERATIONS:
+                        break
+                    # An island's own trial can come out a little flatter than it does in the whole mesh.
+                    uvs, islands = unwrapper.unwrap(seams, iterations=steps)
+                    p95, overlapping = standing(mesh_graph, uvs, labels, seams)
+                    measured = True
+                    continue
                 if len(p95) >= most:
                     warning = f"stopped at max_islands ({most}) with {len(over)} islands over max_stretch"
                     spent = True
@@ -1447,10 +1454,12 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
                 pieces = np.unique(now_labels[best.piece.faces])
                 p95[pieces], overlapping[pieces] = best.p95, best.overlapping
                 labels = now_labels
+                measured = False
                 cut += 1
             if spent:
                 break
-        uvs, islands = unwrapper.unwrap(seams)
+        if not measured or steps != FULL_ITERATIONS:
+            uvs, islands = unwrapper.unwrap(seams)
     area, angle, valid = _face_distortion(mesh_graph, uvs, islands)
     count = int(islands.max()) + 1 if len(islands) else 0
     if warning is None and (left := int((island_p95(mesh_graph, area, valid, islands) > target).sum())):
