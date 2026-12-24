@@ -20,6 +20,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from .._cycles import enabled
 from .._result import returns
 from ..checkpoint import transaction
 from ._png import staged_writes, write_png
@@ -154,18 +155,7 @@ def _route(material: bpy.types.Material, channel: str, image: bpy.types.Image) -
 
 
 def _cycles_device(device: str) -> str:
-    if device == "CPU":
-        return "CPU"
-    addon = bpy.context.preferences.addons.get("cycles")
-    prefs = getattr(addon, "preferences", None)
-    if prefs is None or getattr(prefs, "compute_device_type", "NONE") == "NONE":
-        return "CPU"
-    try:
-        prefs.refresh_devices()
-    except (AttributeError, RuntimeError):
-        return "CPU"
-    usable = [d for d in getattr(prefs, "devices", ()) if d.use and d.type != "CPU"]
-    return "GPU" if usable else "CPU"
+    return "GPU" if device == "GPU" and enabled() != "NONE" else "CPU"
 
 
 @contextmanager

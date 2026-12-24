@@ -47,28 +47,6 @@ _FROZEN = "agent_frozen"
 #: Object types with geometry to draw.
 _GEOMETRY = frozenset(("MESH", "CURVE", "SURFACE", "META", "FONT", "CURVES", "POINTCLOUD", "VOLUME",
                        "GREASEPENCIL"))
-#: Attribute classes: RNA property of each value, numbers per value, numpy dtype.
-_ATTRIBUTE_LAYOUT: dict[type, tuple[str, int, type]] = {
-    bpy.types.FloatAttribute: ("value", 1, np.float32),
-    bpy.types.IntAttribute: ("value", 1, np.int32),
-    bpy.types.ByteIntAttribute: ("value", 1, np.int32),
-    bpy.types.BoolAttribute: ("value", 1, np.bool_),
-    bpy.types.Float2Attribute: ("vector", 2, np.float32),
-    bpy.types.FloatVectorAttribute: ("vector", 3, np.float32),
-    bpy.types.Float4Attribute: ("vector", 4, np.float32),
-    bpy.types.FloatColorAttribute: ("color", 4, np.float32),
-    bpy.types.ByteColorAttribute: ("color", 4, np.float32),
-    bpy.types.Int2Attribute: ("value", 2, np.int32),
-    bpy.types.Short2Attribute: ("value", 2, np.int32),
-    bpy.types.QuaternionAttribute: ("value", 4, np.float32),
-    bpy.types.Float4x4Attribute: ("value", 16, np.float32),
-}
-_LAYOUT_CLASSES = (
-    bpy.types.FloatAttribute, bpy.types.IntAttribute, bpy.types.ByteIntAttribute, bpy.types.BoolAttribute,
-    bpy.types.Float2Attribute, bpy.types.FloatVectorAttribute, bpy.types.Float4Attribute,
-    bpy.types.FloatColorAttribute, bpy.types.ByteColorAttribute, bpy.types.Int2Attribute,
-    bpy.types.Short2Attribute, bpy.types.QuaternionAttribute, bpy.types.Float4x4Attribute,
-)
 _ParentType = Literal["OBJECT", "ARMATURE", "LATTICE", "VERTEX", "VERTEX_3", "BONE"]
 _PARENT_TYPES: dict[str, _ParentType] = {
     "OBJECT": "OBJECT", "ARMATURE": "ARMATURE", "LATTICE": "LATTICE", "VERTEX": "VERTEX",
@@ -239,37 +217,31 @@ def _time_evaluation(scene: bpy.types.Scene, view_layer: bpy.types.ViewLayer,
 # Sharing geometry
 
 
-def _fingerprint(obj: bpy.types.Object, mesh: bpy.types.Mesh, tolerance: float) -> bytes | None:
-    """A hash of everything about a mesh that sharing would lose, or None (not shareable)."""
-    if mesh.shape_keys is not None:
-        return None
+def _counts(mesh: bpy.types.Mesh) -> tuple[int, int, int, int]:
+    return len(mesh.vertices), len(mesh.edges), len(mesh.polygons), len(mesh.loops)
+
+
+def _fingerprint(mesh: bpy.types.Mesh, groups: Sequence[str], tolerance: float) -> bytes:
+    """
+    A hash of everything about a mesh that sharing would lose, its weights in ``groups`` included.
+    Read where it is stored: through RNA each array would become the mesh's own copy.
+    """
     digest = hashlib.blake2b(digest_size=20)
-    counts = (len(mesh.vertices), len(mesh.edges), len(mesh.polygons), len(mesh.loops))
-    digest.update(np.asarray(counts, dtype=np.int64).tobytes())
-    positions = np.empty(counts[0] * 3, dtype=np.float32)
-    mesh.vertices.foreach_get("co", positions)
-    if tolerance > 0.0:
-        digest.update(np.round(positions / tolerance).astype(np.int64).tobytes())
-    else:
-        digest.update((positions + np.float32(0.0)).tobytes())  # -0.0 == 0.0
-    face_starts = np.empty(counts[2], dtype=np.int32)
-    mesh.polygons.foreach_get("loop_start", face_starts)
-    digest.update(face_starts.tobytes())
-    for attribute in sorted(mesh.attributes, key=lambda a: a.name):
-        if attribute.name in ("position", ".select_vert", ".select_edge", ".select_poly"):
-            continue
-        layout = _ATTRIBUTE_LAYOUT.get(type(attribute))
-        if layout is None or not isinstance(attribute, _LAYOUT_CLASSES):  # strings
-            continue
-        prop, width, dtype = layout
-        values = np.empty(len(attribute.data) * width, dtype=dtype)
-        attribute.data.foreach_get(prop, values)
-        digest.update(f"{attribute.name}:{attribute.domain}:{attribute.data_type}".encode())
-        digest.update(values.tobytes())
-    for group in obj.vertex_groups:
-        data, _kind, _width = _agent.dense_read(mesh, group.name)
-        digest.update(f"group:{group.name}".encode())
-        digest.update(data)
+    digest.update(np.asarray(_counts(mesh), dtype=np.int64).tobytes())
+    if len(mesh.vertices):
+        positions = np.frombuffer(_agent.dense_read(mesh, "position")[0], dtype=np.float32)
+        if tolerance > 0.0:
+            digest.update(np.round(positions / tolerance).astype(np.int64).tobytes())
+        else:
+            digest.update((positions + np.float32(0.0)).tobytes())  # -0.0 == 0.0
+    hashes = _agent.attribute_hashes(mesh)
+    for name in sorted(hashes):
+        if name not in ("position", ".select_vert", ".select_edge", ".select_poly"):
+            digest.update(name.encode() + b"\0" + hashes[name])
+    for group in groups:
+        digest.update(f"group:{group}".encode())
+        if group not in hashes and len(mesh.vertices):
+            digest.update(_agent.dense_read(mesh, group)[0])
     for material in mesh.materials:
         digest.update(f"material:{material.name_full if material else ''}".encode())
     return digest.digest()
@@ -289,14 +261,17 @@ def dedupe_meshes(objects: Iterable[bpy.types.Object], *, tolerance: float = 0.0
     tolerance = number(tolerance, "tolerance", low=0.0)
     candidates = [obj for obj in _objects(objects)
                   if isinstance(obj.data, bpy.types.Mesh) and _editable(obj) and obj.mode == 'OBJECT']
-    fingerprints: dict[bpy.types.Mesh, bytes | None] = {}
-    groups: dict[bytes, list[bpy.types.Mesh]] = defaultdict(list)
+    # Each mesh with its first object's vertex groups. Only meshes with another's counts are read.
+    weights: dict[bpy.types.Mesh, list[str]] = {}
     for obj in candidates:
         mesh = cast(bpy.types.Mesh, obj.data)
-        if mesh not in fingerprints:
-            key = fingerprints[mesh] = _fingerprint(obj, mesh, float(tolerance))
-            if key is not None:
-                groups[key].append(mesh)
+        if mesh not in weights and mesh.shape_keys is None:
+            weights[mesh] = [group.name for group in obj.vertex_groups]
+    alike = Counter(_counts(mesh) for mesh in weights)
+    groups: dict[bytes, list[bpy.types.Mesh]] = defaultdict(list)
+    for mesh, names in weights.items():
+        if alike[_counts(mesh)] > 1:
+            groups[_fingerprint(mesh, names, float(tolerance))].append(mesh)
     keep_for: dict[bpy.types.Mesh, bpy.types.Mesh] = {}
     for meshes in groups.values():
         if len(meshes) > 1:
@@ -341,7 +316,9 @@ def _modifier_signature(obj: bpy.types.Object) -> tuple[object, ...]:
     return tuple(signature)
 
 
-def _instance_key(obj: bpy.types.Object, by: str, tolerance: float) -> object | None:
+def _instance_key(obj: bpy.types.Object, by: str, tolerance: float,
+                  known: dict[tuple[int, tuple[str, ...]], bytes]) -> object | None:
+    """What objects must share to be instances of one prototype; ``known`` keeps each mesh's fingerprint."""
     if (not isinstance(obj.data, bpy.types.Mesh) or not _editable(obj) or obj.mode != 'OBJECT'
             or obj.children or obj.constraints or obj.particle_systems or obj.instance_type != 'NONE'
             or (obj.animation_data is not None and (obj.animation_data.action is not None
@@ -351,9 +328,13 @@ def _instance_key(obj: bpy.types.Object, by: str, tolerance: float) -> object | 
     if by == "MESH":
         geometry: object = obj.data.as_pointer()
     else:
-        geometry = _fingerprint(obj, obj.data, tolerance)
-        if geometry is None:
+        if obj.data.shape_keys is not None:
             return None
+        names = tuple(group.name for group in obj.vertex_groups)
+        mesh_key = (obj.data.as_pointer(), names)
+        if mesh_key not in known:
+            known[mesh_key] = _fingerprint(obj.data, names, tolerance)
+        geometry = known[mesh_key]
     slots = tuple((slot.link, slot.material.name_full if slot.material else "") for slot in obj.material_slots)
     looks = (obj.display_type, obj.hide_viewport, obj.hide_render, obj.visible_camera, obj.visible_shadow, obj.visible_diffuse,
              obj.visible_glossy, obj.visible_transmission, obj.visible_volume_scatter, obj.is_holdout)
@@ -384,10 +365,11 @@ def to_collection_instances(objects: Iterable[bpy.types.Object], *, by: str = "M
     candidates = [obj for obj in _objects(objects) if obj.parent is None or obj.parent_type in _PARENT_TYPES]
     referenced = _referenced(candidates)
     groups: dict[object, list[bpy.types.Object]] = defaultdict(list)
+    known: dict[tuple[int, tuple[str, ...]], bytes] = {}
     for obj in candidates:
         if obj in referenced:
             continue
-        key = _instance_key(obj, by, float(tolerance))
+        key = _instance_key(obj, by, float(tolerance), known)
         if key is not None and obj not in groups[key]:
             groups[key].append(obj)
 

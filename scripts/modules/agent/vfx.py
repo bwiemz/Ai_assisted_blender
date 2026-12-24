@@ -34,6 +34,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Vector
 
+from ._cycles import device_for
 from ._result import returns
 from .texture._png import write_png
 
@@ -506,7 +507,9 @@ def render_flipbook(target: bpy.types.Scene | bpy.types.Object, *, frame_start: 
                        (render, "resolution_percentage"), (render, "film_transparent"), (render, "filepath"),
                        # Restored last to first: the format first, then the depth and mode it allows.
                        (output, "color_mode"), (output, "color_depth"), (output, "file_format"),
-                       (cycles, "samples"), (cycles, "use_denoising"), (eevee, "taa_render_samples")):
+                       # Set back, it frees the data kept between frames, which removing a scene does not.
+                       (render, "use_persistent_data"),
+                       (cycles, "device"), (cycles, "samples"), (cycles, "use_denoising"), (eevee, "taa_render_samples")):
             if obj is not None:
                 scene.collection.objects.link(obj)
                 _framing_camera(scene, obj, frames)
@@ -520,6 +523,9 @@ def render_flipbook(target: bpy.types.Scene | bpy.types.Object, *, frame_start: 
             output.file_format = 'PNG'
             output.color_mode = 'RGBA'
             output.color_depth = '8'
+            render.use_persistent_data = True
+            if engine == "CYCLES":
+                cycles.device = device_for("AUTO")
             cycles.samples = samples
             cycles.use_denoising = False
             eevee.taa_render_samples = samples

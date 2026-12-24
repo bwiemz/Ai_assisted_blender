@@ -12,6 +12,7 @@ import unittest
 from typing import override
 
 import agent._mcp as mcp_api
+import bmesh
 import bpy
 
 
@@ -128,6 +129,77 @@ class McpApiTest(unittest.TestCase):
         self.assertEqual([c["name"] for c in answer["checkpoints"]], ["before"])
         with self.assertRaises(ValueError):
             _ = mcp_api.checkpoint("diff")
+
+    def test_render(self) -> None:
+        result = mcp_api.render(["Cube"], views=["front", "top"], size=32, engine="CYCLES", device="CPU",
+                                quality="PREVIEW", samples=2)
+        png = base64.b64decode(result["png_base64"])
+        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(list(struct.unpack(">II", png[16:24])), result["size"])
+        self.assertEqual((result["views"], result["engine"], result["device"]), (["front", "top"], "CYCLES", "CPU"))
+        self.assertNotIn("path", result, "a file that is gone")
+        with self.assertRaises(ValueError) as caught:
+            _ = mcp_api.render()
+        self.assertIn("camera", str(caught.exception))
+        for options in ({"size": 5000}, {"size": 2048, "views": ["front", "top", "left", "right"]}):
+            with self.assertRaises(ValueError):
+                _ = mcp_api.render(["Cube"], **options)  # pyright: ignore[reportArgumentType]
+        with self.assertRaises(ValueError) as caught:
+            _ = mcp_api.render(["Cub"])
+        self.assertIn("'Cube'", str(caught.exception))
+
+    def test_memory(self) -> None:
+        _ = bpy.data.materials.new("Loose")
+        self.assertEqual(mcp_api.memory("report")["unused"], {"MATERIAL": 1})
+        self.assertEqual(mcp_api.memory("slim")["unused_removed"], 1)
+        self.assertEqual(mcp_api.memory("report", top=0)["heaviest"], [])
+        with self.assertRaises(ValueError):
+            _ = mcp_api.memory("shrink")  # pyright: ignore[reportArgumentType]
+
+    def test_look_shows_what_an_edit_changed(self) -> None:
+        bpy.ops.mesh.primitive_uv_sphere_add(location=(4.0, 0.0, 0.0))
+        for obj in bpy.context.scene.objects:
+            obj.name = {"Sphere": "Ball"}.get(obj.name, obj.name)
+        _ = mcp_api.checkpoint("push", "before")
+        nothing = mcp_api.look(changes=mcp_api.checkpoint("diff", "before")["changes"])
+        self.assertEqual(nothing, {"objects": [], "left_out": [], "health": {}})
+
+        mesh = bpy.data.objects["Cube"].data
+        assert isinstance(mesh, bpy.types.Mesh)
+        mesh.vertices[0].co.z -= 0.5
+        built = bmesh.new()
+        built.from_mesh(mesh)
+        built.faces.ensure_lookup_table()
+        built.faces.remove(built.faces[0])
+        built.to_mesh(mesh)
+        built.free()
+        bpy.ops.mesh.primitive_plane_add()
+        plane = bpy.context.active_object
+        assert plane is not None
+        plane.name = "Added"
+        bpy.ops.mesh.primitive_plane_add()
+        hidden = bpy.context.active_object
+        assert hidden is not None
+        hidden.name = "Hidden"
+        hidden.hide_set(True)
+        seen = mcp_api.look(changes=mcp_api.checkpoint("diff", "before")["changes"], views=["front"], size=40)
+        self.assertEqual(sorted(seen["objects"]), ["Added", "Cube"], "not the ball, nor what is hidden")
+        self.assertEqual(seen["health"]["Cube"]["boundary_edges"], 4)
+        self.assertEqual(seen["health"]["Cube"]["faces"], 5)
+        self.assertEqual(base64.b64decode(seen["png_base64"])[:4], b"\x89PNG")
+
+        named = mcp_api.look(["Ball"], views=["front"], size=40, health=False)
+        self.assertEqual((named["objects"], named["health"]), (["Ball"], {}))
+
+    def test_look_follows_a_material(self) -> None:
+        mesh = bpy.data.objects["Cube"].data
+        assert isinstance(mesh, bpy.types.Mesh)
+        paint = bpy.data.materials.new("Paint")
+        mesh.materials.append(paint)
+        _ = mcp_api.checkpoint("push", "before")
+        paint.diffuse_color = (1.0, 0.0, 0.0, 1.0)
+        seen = mcp_api.look(changes=mcp_api.checkpoint("diff", "before")["changes"], views=["front"], size=32)
+        self.assertEqual(seen["objects"], ["Cube"])
 
     def test_api_reference(self) -> None:
         self.assertIn("health", mcp_api.api_reference()["text"])

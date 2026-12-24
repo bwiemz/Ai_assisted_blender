@@ -23,6 +23,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Vector
 
+from .._cycles import device_for
 from .._result import returns
 from ..texture._png import write_png
 from .growth import Skeleton
@@ -334,6 +335,8 @@ def bake_billboard(
         render.image_settings.color_mode = 'RGBA'
         render.image_settings.color_depth = '16'
         cycles = scene.cycles  # pyright: ignore[reportAttributeAccessIssue]
+        render.use_persistent_data = True  # Only the camera moves between views: keep the tree's BVH.
+        cycles.device = device_for("AUTO")
         cycles.samples = samples
         cycles.use_adaptive_sampling = False
         cycles.use_denoising = False
@@ -365,6 +368,7 @@ def bake_billboard(
                     if mode == "ALBEDO":
                         coverage.append(float((pixels[..., 3] > 0.5).mean()))
     finally:
+        scene.render.use_persistent_data = False  # Frees what was kept: removing the scene does not.
         bpy.data.scenes.remove(scene)
         bpy.data.objects.remove(holder)
         bpy.data.objects.remove(camera)

@@ -12,6 +12,9 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``health``      mesh health report (topology, poles, self-intersections, UVs)
 - ``snapshot``    multi-view diagnostic images (clay, wire, normals, attributes)
 - ``schema``      live node/RNA schema reflection and a validated node-tree builder
+- ``render``      renders with the real materials: the GPU found and used, three qualities, beauty sheets,
+                  stills, animations that pick up where they stopped
+- ``memory``      where a file's memory goes; copies merged, unused data and reloadable pixels let go
 - ``checkpoint``  in-memory checkpoints and rollback transactions
 - ``sculpt``      headless sculpt strokes and sculpt layers
 - ``retopo``      guided quad remesh, anime head template, template fitting
@@ -139,6 +142,7 @@ if TYPE_CHECKING:
     from . import library as library
     from . import lipsync as lipsync
     from . import loop as loop
+    from . import memory as memory
     from . import mocap as mocap
     from . import modstack as modstack
     from . import motion as motion
@@ -148,6 +152,7 @@ if TYPE_CHECKING:
     from . import polish as polish
     from . import reference as reference
     from . import regen as regen
+    from . import render as render
     from . import retopo as retopo
     from . import rig as rig
     from . import rocks as rocks
@@ -180,6 +185,8 @@ __all__ = (
 SUBMODULES: tuple[str, ...] = (
     "health",
     "snapshot",
+    "render",
+    "memory",
     "schema",
     "checkpoint",
     "sculpt",

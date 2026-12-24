@@ -31,7 +31,9 @@ from . import health as _health
 from . import image as _image
 from . import library as _library
 from . import loop as _loop
+from . import memory as _memory
 from . import reference as _reference
+from . import render as _render
 from . import schema as _schema
 from . import skin as _skin
 from . import snapshot as _snapshot
@@ -53,13 +55,16 @@ __all__ = (
     "loop_decide",
     "loop_rebase",
     "loop_step",
+    "look",
     "loop_take_regeneration",
+    "memory",
     "mesh_health",
     "node_schema",
     "pairwise_packet",
     "pairwise_resolve",
     "qa_sheet",
     "reference_match",
+    "render",
     "resolve_object",
     "rna_schema",
     "snapshot",
@@ -752,6 +757,127 @@ def checkpoint(
     answer: dict[str, Any] = {"action": action, "name": name, "checkpoints": listing}
     if changes is not None:
         answer["changes"] = changes
+    return answer
+
+
+def render(
+    objects: Sequence[str] | None = None,
+    *,
+    views: Sequence[str] = ("three_quarter",),
+    size: int = 512,
+    quality: str = "DRAFT",
+    engine: str = "AUTO",
+    device: str = "AUTO",
+    samples: int | None = None,
+    lighting: str = "STUDIO",
+    floor: bool = False,
+) -> dict[str, Any]:
+    """
+    ``agent.render.beauty`` of the named objects, or, without any, ``agent.render.still`` of the
+    scene from its camera (``views``, ``lighting`` and ``floor`` then have no part), as base64 PNG.
+    """
+    names = _names("objects", objects) if objects is not None else []
+    resolved = [resolve_object(name) for name in names]
+    wanted = _snapshot.resolve_views(_names("views", views))
+    _check_int_range("size", size, 32, 2048)
+    if size * size * (len(wanted) if resolved else 1) > _MAX_SHEET_PIXELS:
+        raise ValueError(f"{len(wanted)} views at {size} px exceed {_MAX_SHEET_PIXELS} pixels; lower size or ask for "
+                         "fewer views")
+    with tempfile.TemporaryDirectory(prefix="agent_render_") as folder:
+        path = Path(folder, "render.png")
+        if resolved:
+            info = _render.beauty(resolved, path, views=wanted, size=size, quality=quality, engine=engine, device=device,
+                                  samples=samples, lighting=lighting, floor=floor)
+        else:
+            info = _render.still(path, size=size, quality=quality, engine=engine, device=device, samples=samples)
+        png = path.read_bytes()
+    return {"png_base64": base64.b64encode(png).decode("ascii"), **{k: v for k, v in info.items() if k != "path"}}
+
+
+def memory(action: Literal["report", "slim"], *, top: int = 10) -> dict[str, Any]:
+    """``agent.memory.report`` or ``agent.memory.slim``."""
+    _check_choice("action", action, ("report", "slim"))
+    return dict(_memory.report(top=top) if action == "report" else _memory.slim())
+
+
+#: The most objects ``look`` shows and checks.
+_LOOK_OBJECTS = 12
+#: Meshes over this many faces are checked without the pairwise tests (self-intersections, UVs).
+_LOOK_DENSE = 200_000
+
+
+def _changed_objects(changes: Mapping[str, Any]) -> list[bpy.types.Object]:
+    """The visible objects an edit's ``changes`` (``agent.checkpoint.diff``) touched, added ones first."""
+    added = changes.get("added", {})
+    names = [str(name) for name in added.get("OBJECT", ())]
+    meshes = {str(name) for name in added.get("MESH", ())}
+    looks = {str(name) for name in added.get("MATERIAL", ())}
+    for key in changes.get("changed", {}):
+        kind, _, name = str(key).partition(":")
+        if kind == "OBJECT":
+            names.append(name)
+        elif kind == "MESH":
+            meshes.add(name)
+        elif kind == "MATERIAL":
+            looks.add(name)
+    found: list[bpy.types.Object | None] = [bpy.data.objects.get(name) for name in names]
+    if meshes or looks:
+        found += [obj for obj in bpy.context.scene.objects
+                  if (obj.data is not None and obj.data.name_full in meshes)
+                  or any(slot.material is not None and slot.material.name_full in looks for slot in obj.material_slots)]
+    drawn = [obj for obj in dict.fromkeys(found) if obj is not None and obj.type in _GEOMETRY_TYPES
+             and obj.name in bpy.context.view_layer.objects and obj.visible_get()]
+    return drawn
+
+
+_GEOMETRY_TYPES = frozenset({"MESH", "CURVE", "SURFACE", "META", "FONT", "CURVES", "POINTCLOUD"})
+
+
+def _problems(obj: bpy.types.Object) -> dict[str, Any]:
+    """The counts of ``agent.health.report`` that say how big a mesh is, and those that are not fine."""
+    dense = isinstance(obj.data, bpy.types.Mesh) and len(obj.data.polygons) > _LOOK_DENSE
+    found = _health.report(obj, check_uv=not dense, self_intersections=not dense, max_pairs=1)
+    summary: dict[str, Any] = {"faces": found["faces"], "tris": found["tris"]}
+    for key in ("ngons", "boundary_edges", "non_manifold_edges", "wire_edges", "loose_verts", "degenerate_faces",
+                "inconsistent_winding_edges"):
+        if found[key]:
+            summary[key] = found[key]
+    pairs = (found.get("self_intersections") or {}).get("pairs")
+    if pairs:
+        summary["self_intersecting_pairs"] = pairs
+    uv = found.get("uv") or {}
+    for key in ("flipped_faces", "overlapping_faces", "out_of_bounds_faces", "zero_area_faces"):
+        if uv.get(key):
+            summary["uv_" + key] = uv[key]
+    if dense:
+        summary["not_checked"] = "self-intersections and UVs (dense mesh: agent_mesh_health checks them)"
+    return summary
+
+
+def look(
+    objects: Sequence[str] | None = None,
+    *,
+    changes: Mapping[str, Any] | None = None,
+    views: Sequence[str] = ("three_quarter", "front", "right"),
+    modes: Sequence[str] = ("CLAY",),
+    size: int = 320,
+    health: bool = True,
+) -> dict[str, Any]:
+    """
+    A contact sheet of the named objects and what is wrong with their meshes; without names, of
+    the objects ``changes`` (``agent.checkpoint.diff``) touched.
+
+    :return: ``{"objects", "left_out", "health", ...}`` and ``snapshot``'s keys; without objects
+        to show, only the first three.
+    """
+    chosen = ([resolve_object(name) for name in _names("objects", objects)] if objects
+              else _changed_objects(changes or {}))
+    shown, left_out = chosen[:_LOOK_OBJECTS], [obj.name for obj in chosen[_LOOK_OBJECTS:]]
+    answer: dict[str, Any] = {
+        "objects": [obj.name for obj in shown], "left_out": left_out,
+        "health": {obj.name: _problems(obj) for obj in shown if obj.type == 'MESH'} if health else {}}
+    if shown:
+        answer.update(snapshot([obj.name for obj in shown], views=views, modes=modes, size=size))
     return answer
 
 

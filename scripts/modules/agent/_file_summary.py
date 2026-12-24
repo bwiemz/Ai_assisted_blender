@@ -26,11 +26,14 @@ from typing import Any
 import _agent
 import bpy
 import numpy as np
+from mathutils import Color, Euler, Matrix, Quaternion, Vector
 
 __all__ = (
     "ASPECTS",
     "Summary",
     "compare",
+    "node_tree_fingerprint",
+    "settings_fingerprint",
     "summarize",
 )
 
@@ -73,8 +76,25 @@ _SKIPPED_PROPERTIES = frozenset({
     "is_runtime_data", "is_editable", "is_missing", "is_library_indirect", "library",
     "library_weak_reference", "asset_data", "override_library", "preview", "node_tree",
     "texspace_location", "texspace_size", "use_auto_texspace",
-    # Interface state of modifiers and constraints.
-    "show_expanded", "is_active", "active",
+    # Interface state of modifiers, constraints, nodes' item lists and curves.
+    "show_expanded", "is_active", "active", "active_item", "active_index", "select",
+    # An image user's: where playing the scene has got to.
+    "frame_current",
+})
+
+# Structs a data-block points to that are not settings of it: kept by Blender or compared apart.
+_NOT_SETTINGS = frozenset({
+    "ActionSlot", "AnimData", "ClothSolverResult", "CollectionImport", "ImagePreview", "Node",
+    "NodesModifierProperties", "ParticleSystem", "PointCache", "TextboxState",
+})
+
+# Lists of settings, beside those named "..._items" (a node's repeat, capture and menu items).
+_ITEM_LISTS = frozenset({
+    "elements",  # of a colour ramp
+    "curves", "points",  # of a curve mapping or profile
+    "entries",  # of a Cryptomatte node
+    "targets",  # of an Armature constraint
+    "projectors",  # of a UV Project modifier
 })
 
 # Node layout: where a node sits says nothing about what the tree does.
@@ -82,6 +102,10 @@ _NODE_LAYOUT = frozenset({
     "location", "location_absolute", "width", "height", "dimensions", "select", "show_options",
     "show_preview", "show_texture", "hide", "parent", "color", "use_custom_color", "color_tag",
 })
+
+# Nodes with inputs that keep a setting of their own in an output, as the nodes without inputs
+# (Value, Color) do.
+_VALUES_IN_OUTPUTS = frozenset({"ShaderNodeNormal", "CompositorNodeNormal"})
 
 # Arrays larger than this are hashed in pieces of this size on several threads (hashlib lets
 # go of the GIL while it hashes): a 100M-vertex mesh holds over 4 GB of arrays to hash.
@@ -126,11 +150,21 @@ def _array(collection: Any, prop: str, width: int, dtype: type = np.float32) -> 
     return values
 
 
+_PLAIN = frozenset({str, int, float, bool, type(None)})
+_FLAT = frozenset({bpy.types.bpy_prop_array, Color, Euler, Matrix, Quaternion, Vector})
+
+
 def _plain(value: Any) -> Any:
     """A value made of tuples, numbers and strings, for ``repr``."""
+    kind = type(value)
+    if kind in _PLAIN:
+        return value
+    if kind in _FLAT:  # Vectors, colours and matrices (whose rows are vectors).
+        items = tuple(value)
+        return items if not items or type(items[0]) in _PLAIN else tuple(map(tuple, items))
     if isinstance(value, bpy.types.ID):
         return ("ID", value.name_full)
-    if isinstance(value, (str, int, float, bool)) or value is None:
+    if isinstance(value, (str, int, float)):
         return value
     if isinstance(value, (set, frozenset)):
         return tuple(sorted(str(item) for item in value))
@@ -146,29 +180,59 @@ def _plain(value: Any) -> Any:
         return repr(value)
 
 
-def _rna_values(struct: Any, skip: frozenset[str] = _NOTHING) -> tuple[Any, ...]:
-    """The editable settings of ``struct``: its own values and the IDs it points to by name."""
-    values: list[Any] = []
-    for prop in struct.bl_rna.properties:
+#: ``{StructRNA address: [(property, what to do with it)]}``, for one summary or fingerprint: an add-on
+#: can add or remove properties between two.
+_fields: dict[int, list[tuple[str, str]]] = {}
+
+
+def _fields_of(struct: Any) -> list[tuple[str, str]]:
+    """The settings of ``struct``'s type: ``(name, "VALUE", "POINTER", "NESTED" or "ITEMS")``."""
+    rna = struct.bl_rna
+    address = rna.as_pointer()
+    found = _fields.get(address)
+    if found is not None:
+        return found
+    found = []
+    for prop in rna.properties:
         ident = prop.identifier
-        if prop.is_readonly or ident in _SKIPPED_PROPERTIES or ident in skip or ident.startswith("bl_"):
+        if ident in _SKIPPED_PROPERTIES or ident.startswith("bl_"):
             continue
         if prop.type == 'COLLECTION':
+            if ident.endswith("_items") or ident in _ITEM_LISTS or (
+                    ident == "segments" and isinstance(struct, bpy.types.Modifier)):
+                found.append((ident, "ITEMS"))
+        elif prop.type == 'POINTER':
+            # Settings kept in a struct of their own (a colour ramp, a camera's depth of field) can be
+            # changed though the pointer to them cannot.
+            if prop.fixed_type.identifier not in _NOT_SETTINGS:
+                found.append((ident, "NESTED" if prop.is_readonly else "POINTER"))
+        elif not prop.is_readonly:
+            found.append((ident, "VALUE"))
+    _fields[address] = found
+    return found
+
+
+def _rna_values(struct: Any, skip: frozenset[str] = _NOTHING, depth: int = 4) -> tuple[Any, ...]:
+    """The editable settings of ``struct`` and of the structs in it, and the IDs it points to by name."""
+    values: list[Any] = []
+    for ident, kind in _fields_of(struct):
+        if ident in skip:
             continue
         try:
             value = getattr(struct, ident)
         except (AttributeError, RuntimeError, TypeError):
             continue
-        if prop.type == 'POINTER':
-            if isinstance(value, bpy.types.ColorRamp):
-                value = (value.interpolation, value.color_mode,
-                         tuple((e.position, _plain(e.color)) for e in value.elements))
-            elif isinstance(value, bpy.types.CurveMapping):
-                value = tuple(tuple((_plain(p.location), p.handle_type) for p in curve.points)
-                              for curve in value.curves)
-            elif value is not None and not isinstance(value, bpy.types.ID):
-                continue  # Other nested settings are not compared.
-        values.append((ident, _plain(value)))
+        if kind == "ITEMS":
+            value = tuple(_rna_values(item, depth=depth - 1) for item in value) if depth else None
+        elif kind != "VALUE" and value is not None:
+            if isinstance(value, bpy.types.ID):
+                if kind == "NESTED":
+                    continue  # Not a setting: it cannot be changed.
+            elif depth and not isinstance(value, bpy.types.Node):
+                value = _rna_values(value, depth=depth - 1)
+            else:
+                continue
+        values.append((ident, value if isinstance(value, tuple) else _plain(value)))
     return tuple(values)
 
 
@@ -210,6 +274,8 @@ def _node_tree(tree: bpy.types.NodeTree | None) -> bytes:
             (sock.identifier, _plain(getattr(sock, "default_value", None)), sock.hide_value)
             for sock in node.inputs
         )
+        if not inputs or node.bl_idname in _VALUES_IN_OUTPUTS:
+            inputs += tuple((sock.identifier, _plain(getattr(sock, "default_value", None))) for sock in node.outputs)
         group = getattr(node, "node_tree", None)  # Group nodes: which group they run.
         nodes.append((node.name, node.bl_idname, _rna_values(node, _NODE_LAYOUT), inputs,
                       group.name_full if group is not None else None))
@@ -227,6 +293,18 @@ def _node_tree(tree: bpy.types.NodeTree | None) -> bytes:
                               getattr(item, "socket_type", None),
                               _plain(getattr(item, "default_value", None))))
     return _digest(tree.bl_idname, nodes, links, interface)
+
+
+def node_tree_fingerprint(tree: bpy.types.NodeTree | None) -> bytes:
+    """A hash of what a node tree does: its nodes, values and links, not where the nodes sit."""
+    _fields.clear()
+    return _node_tree(tree)
+
+
+def settings_fingerprint(id_: bpy.types.ID) -> bytes:
+    """A hash of a data-block's own settings and custom properties, its name left out."""
+    _fields.clear()
+    return _digest(_rna_values(id_), _id_properties(id_))
 
 
 def _object(obj: bpy.types.Object, aspects: dict[str, bytes]) -> None:
@@ -470,6 +548,7 @@ _UNREADABLE = "__unreadable__"
 def summarize() -> Summary:
     """The summary of the file as it is now (edit-mode edits included)."""
     _flush_edit_mode()
+    _fields.clear()
     summary: Summary = {}
     for collection in _collections():
         for id_ in getattr(bpy.data, collection):
