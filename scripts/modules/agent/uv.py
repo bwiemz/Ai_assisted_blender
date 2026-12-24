@@ -18,6 +18,7 @@ data, so the object must not be in Edit Mode.
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
@@ -195,11 +196,14 @@ def _islands(data: _Data) -> list[Island]:
     face_split = np.split(face_order, np.cumsum(np.bincount(data.island, minlength=count))[:-1])
     corner_order = np.argsort(corner_island, kind="stable")
     corner_split = np.split(corner_order, np.cumsum(np.bincount(corner_island, minlength=count))[:-1])
-    for index in range(count):
-        uvs = data.uvs[corner_split[index]]
-        low, high = uvs.min(axis=0), uvs.max(axis=0)
-        result.append(Island(index, face_split[index], float(uv_area[index]), float(area_3d[index]),
-                             (float(low[0]), float(low[1]), float(high[0]), float(high[1])), corner_split[index]))
+    if not count:
+        return result
+    firsts = np.r_[0, np.cumsum(np.bincount(corner_island, minlength=count))[:-1]]
+    uvs = data.uvs[corner_order]
+    boxes = np.hstack((np.minimum.reduceat(uvs, firsts, axis=0), np.maximum.reduceat(uvs, firsts, axis=0))).tolist()
+    areas = zip(uv_area.tolist(), area_3d.tolist(), boxes, strict=True)
+    for index, (flat, solid, (u0, v0, u1, v1)) in enumerate(areas):
+        result.append(Island(index, face_split[index], flat, solid, (u0, v0, u1, v1), corner_split[index]))
     return result
 
 
@@ -324,22 +328,40 @@ def _matched_edges(data: _Data) -> dict[int, list[int]]:
     return adjacency
 
 
+def _rings(data: _Data, island: Island) -> dict[int, list[int]] | None:
+    """The island's faces, each with its four vertices in order; None when one is not a quad."""
+    if len(island.corners) != 4 * len(island.faces) or (data.counts[island.faces] != 4).any():
+        return None
+    rings = data.corner_verts[island.corners].reshape(-1, 4).tolist()  # an island's faces and corners ascend together
+    return dict(zip(island.faces.tolist(), rings, strict=True))
+
+
+def _slit(data: _Data, island: Island) -> bool:
+    """Whether a vertex of the island has two UVs in it."""
+    if len(island.corners) > 256:
+        order = np.argsort(data.corner_verts[island.corners], kind="stable")
+        verts = data.corner_verts[island.corners[order]]
+        starts = np.flatnonzero(np.r_[True, verts[1:] != verts[:-1]])
+        uvs = data.uvs[island.corners[order]]
+        spread = np.maximum.reduceat(uvs, starts, axis=0) - np.minimum.reduceat(uvs, starts, axis=0)
+        return bool(spread.max() >= _UV_EPS)
+    boxes: dict[int, list[float]] = {}  # the same, without numpy's cost per call
+    for vert, (u, v) in zip(data.corner_verts[island.corners].tolist(), data.uvs[island.corners].tolist(), strict=True):
+        box = boxes.setdefault(vert, [u, v, u, v])
+        box[:] = min(box[0], u), min(box[1], v), max(box[2], u), max(box[3], v)
+        if box[2] - box[0] >= _UV_EPS or box[3] - box[1] >= _UV_EPS:
+            return True
+    return False
+
+
 def _grid(data: _Data, island: Island, adjacency: dict[int, list[int]]) -> dict[int, tuple[int, int]] | str:
     """Grid coordinates (column, row) of the island's vertices, or why it is not a quad grid."""
-    faces = [int(f) for f in island.faces]
-    if any(data.counts[f] != 4 for f in faces):
+    rings = _rings(data, island)
+    if rings is None:
         return "not all quads"
-    # Each vertex one UV: the spread of its corners' UVs, per vertex.
-    order = np.argsort(data.corner_verts[island.corners], kind="stable")
-    verts = data.corner_verts[island.corners[order]]
-    starts = np.flatnonzero(np.r_[True, verts[1:] != verts[:-1]])
-    uvs = data.uvs[island.corners[order]]
-    if (np.maximum.reduceat(uvs, starts, axis=0) - np.minimum.reduceat(uvs, starts, axis=0)).max() >= _UV_EPS:
+    if _slit(data, island):
         return "a vertex has two UVs in the island (a slit)"
-
-    def quad(face: int) -> list[int]:
-        start = int(data.starts[face])
-        return [int(v) for v in data.corner_verts[start:start + 4]]
+    first = int(island.faces[0])
 
     grid: dict[int, tuple[int, int]] = {}
     taken: dict[tuple[int, int], int] = {}  # one vertex per grid point, so one face per cell
@@ -352,18 +374,17 @@ def _grid(data: _Data, island: Island, adjacency: dict[int, list[int]]) -> dict[
         grid[vert], taken[cell] = cell, vert
         return True
 
-    first = quad(faces[0])
-    for vert, cell in zip(first, ((0, 0), (1, 0), (1, 1), (0, 1)), strict=True):
+    for vert, cell in zip(rings[first], ((0, 0), (1, 0), (1, 1), (0, 1)), strict=True):
         _ = assign(vert, cell)
-    seen = {faces[0]}
-    queue = deque([faces[0]])
+    seen = {first}
+    queue = deque([first])
     while queue:
         face = queue.popleft()
         for neighbour in adjacency.get(face, ()):
             if neighbour in seen:
                 continue
             seen.add(neighbour)
-            ring = quad(neighbour)
+            ring = rings[neighbour]
             # An edge already placed (the one it was reached by, at least).
             p = next(p for p in range(4) if ring[p] in grid and ring[(p + 1) % 4] in grid)
             a, b = grid[ring[p]], grid[ring[(p + 1) % 4]]
@@ -376,7 +397,7 @@ def _grid(data: _Data, island: Island, adjacency: dict[int, list[int]]) -> dict[
             if not (assign(ring[(p + 2) % 4], c) and assign(ring[(p + 3) % 4], e)):
                 return "not a grid (a pole, or flipped faces)"
             queue.append(neighbour)
-    if len(seen) != len(faces):
+    if len(seen) != len(rings):
         return "not a grid"
     return grid
 
@@ -384,20 +405,18 @@ def _grid(data: _Data, island: Island, adjacency: dict[int, list[int]]) -> dict[
 def _orientation(grid_points: Floats, uvs: Floats) -> Floats:
     """The 90-degree rotation (or, for a mirrored layout, reflection) closest to the map from grid
     to the current UVs, so the straightened island keeps its rough orientation."""
-    centred_g = grid_points - grid_points.mean(axis=0)
-    centred_u = uvs - uvs.mean(axis=0)
-    fit, *_rest = np.linalg.lstsq(centred_g, centred_u, rcond=None)  # uv ~ grid @ fit
-    mirrored = np.linalg.det(fit) < 0.0
-    best, score = np.eye(2), -math.inf
-    for k in range(4):
-        c, s = round(math.cos(k * math.pi / 2)), round(math.sin(k * math.pi / 2))
-        transform = np.array([[c, s], [-s, c]], dtype=np.float64)
-        if mirrored:
-            transform = transform @ np.array([[1.0, 0.0], [0.0, -1.0]])
-        value = float(np.sum(transform * fit))
-        if value > score:
-            best, score = transform, value
-    return best
+    centred_g = grid_points - grid_points.sum(axis=0) / len(grid_points)
+    (gxx, gxy), (_gyx, gyy) = (centred_g.T @ centred_g).tolist()
+    (px, qx), (py, qy) = (centred_g.T @ uvs).tolist()
+    # Least squares, uv ~ grid @ fit, by the normal equations: a grid has two rows and columns at
+    # least, so they have one answer.
+    scale = 1.0 / (gxx * gyy - gxy * gxy)
+    a, b = (gyy * px - gxy * py) * scale, (gyy * qx - gxy * qy) * scale
+    c, d = (gxx * py - gxy * px) * scale, (gxx * qy - gxy * qx) * scale
+    flip = -1.0 if a * d - b * c < 0.0 else 1.0  # a mirrored layout
+    turns = ((1.0, 0.0, 0.0, flip), (0.0, flip, -1.0, 0.0), (-1.0, 0.0, 0.0, -flip), (0.0, -flip, 1.0, 0.0))
+    best = max(turns, key=lambda t: t[0] * a + t[1] * b + t[2] * c + t[3] * d)
+    return np.array((best[:2], best[2:]))
 
 
 def _signed_area(data: _Data, corners: Ints, points: Floats) -> float:
@@ -415,29 +434,34 @@ def _grid_layout(data: _Data, island: Island, grid: dict[int, tuple[int, int]]) 
     # Measured along the faces' own edges: grid neighbours across a notch are not joined by one.
     width: dict[int, list[float]] = {}
     height: dict[int, list[float]] = {}
-    measured: set[tuple[int, int]] = set()
-    for face in island.faces:
-        start = int(data.starts[face])
-        ring = [int(v) for v in data.corner_verts[start:start + 4]]
-        for a, b in zip(ring, ring[1:] + ring[:1], strict=True):
-            if (min(a, b), max(a, b)) in measured:
-                continue
-            measured.add((min(a, b), max(a, b)))
-            (ia, ja), (ib, jb) = grid[a], grid[b]
-            length = float(np.linalg.norm(data.positions[b] - data.positions[a]))
-            if ja == jb:
-                width.setdefault(min(ia, ib), []).append(length)
-            else:
-                height.setdefault(min(ja, jb), []).append(length)
-    columns = sorted({i for i, _j in grid.values()})
-    rows = sorted({j for _i, j in grid.values()})
-    u_at = dict(zip(columns, np.concatenate(([0.0], np.cumsum([np.mean(width.get(i, [0.0])) for i in columns[:-1]]))),
-                    strict=True))
-    v_at = dict(zip(rows, np.concatenate(([0.0], np.cumsum([np.mean(height.get(j, [0.0])) for j in rows[:-1]]))),
-                    strict=True))
     corners = island.corners
-    cells = np.array([grid[int(v)] for v in data.corner_verts[corners]], dtype=np.float64)
-    laid = np.array([[u_at[int(i)], v_at[int(j)]] for i, j in cells])
+    rings = data.corner_verts[corners].reshape(-1, 4)
+    ends = np.stack((rings, np.roll(rings, -1, axis=1)), axis=-1).reshape(-1, 2)
+    lengths = np.sqrt(((data.positions[ends[:, 1]] - data.positions[ends[:, 0]])**2).sum(axis=1)).tolist()
+    measured: set[tuple[int, int]] = set()
+    for (a, b), length in zip(ends.tolist(), lengths, strict=True):
+        edge = (a, b) if a < b else (b, a)
+        if edge in measured:
+            continue
+        measured.add(edge)
+        (ia, ja), (ib, jb) = grid[a], grid[b]
+        if ja == jb:
+            width.setdefault(min(ia, ib), []).append(length)
+        else:
+            height.setdefault(min(ja, jb), []).append(length)
+
+    def places(steps: dict[int, list[float]], along: list[int]) -> dict[int, float]:
+        at, placed = 0.0, {along[0]: 0.0}
+        for i, after in itertools.pairwise(along):
+            at += sum(steps.get(i, (0.0,))) / len(steps.get(i, (0.0,)))
+            placed[after] = at
+        return placed
+
+    u_at = places(width, sorted({i for i, _j in grid.values()}))
+    v_at = places(height, sorted({j for _i, j in grid.values()}))
+    found = [grid[v] for v in rings.ravel().tolist()]
+    cells = np.array(found, dtype=np.float64)
+    laid = np.array([(u_at[i], v_at[j]) for i, j in found])
     return corners, laid, cells
 
 

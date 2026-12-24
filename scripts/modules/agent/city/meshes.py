@@ -1049,11 +1049,6 @@ def populate(lots: Sequence[Floats | Sequence[Sequence[float]]], *, style: str |
         raise TypeError(f"lots must be a list of outlines, not {shown(lots)}")
     if len(lots) > _MOST_BUILDINGS:
         raise ValueError(f"lots: {len(lots)} lots, over the {_MOST_BUILDINGS} one call builds on; populate them in parts")
-    parsed = [footprint(lot, f"lots[{k}]") for k, lot in enumerate(lots)]
-    outlines = [corners for corners, _level in parsed]
-    field = _field(heightfield, "heightfield")
-    levels = [level for _corners, level in parsed] if field is None else \
-        [float(_sampler(field)(corners).min()) for corners in outlines]
     if isinstance(floors, str | bytes) or not isinstance(cast(object, floors), Sequence) or len(floors) != 2:
         raise TypeError(f"floors must be (fewest, most), not {shown(floors)}")
     fewest, most = (whole(value, f"floors[{k}]", low=1, high=200) for k, value in enumerate(floors))
@@ -1063,12 +1058,21 @@ def populate(lots: Sequence[Floats | Sequence[Sequence[float]]], *, style: str |
     if storey is None:
         raise ValueError("style: it gives no floor_height, which populate builds every lot's floors with")
     chance = seeded(seed)
-    draws = [(chance.randint(fewest, most), chance.randrange(2**31)) for _ in outlines]  # floors, facade seed
-    wall = sum(float(np.linalg.norm(np.roll(outline, -1, axis=0) - outline, axis=1).sum()) * count * storey
-               for outline, (count, _facades) in zip(outlines, draws, strict=True))
-    if wall > _MOST_WALL:
-        raise ValueError(f"lots: buildings on these {len(outlines)} lots would have about {wall:.3g} m^2 of facade, over "
-                         f"the {_MOST_WALL:.0f} one call builds; populate them in parts or give fewer floors")
+    parsed: list[tuple[Floats, float]] = []
+    draws: list[tuple[int, int]] = []  # floors, facade seed
+    wall = 0.0
+    for k, lot in enumerate(lots):
+        parsed.append(footprint(lot, f"lots[{k}]"))
+        draws.append((chance.randint(fewest, most), chance.randrange(2**31)))
+        corners = cast("list[tuple[float, float]]", parsed[-1][0].tolist())
+        wall += sum(map(math.dist, corners, corners[1:] + corners[:1])) * draws[-1][0] * storey
+        if wall > _MOST_WALL:
+            raise ValueError(f"lots: buildings on the first {k + 1} of these {len(lots)} lots would already have {wall:.3g} m^2 "
+                             f"of facade, over the {_MOST_WALL:.0f} one call builds; populate them in parts or give fewer floors")
+    outlines = [corners for corners, _level in parsed]
+    field = _field(heightfield, "heightfield")
+    levels = [level for _corners, level in parsed] if field is None else \
+        [float(_sampler(field)(corners).min()) for corners in outlines]
     label = name_arg(name)
     known = set(bpy.data.materials)
     parent = bpy.data.collections.new(label)
