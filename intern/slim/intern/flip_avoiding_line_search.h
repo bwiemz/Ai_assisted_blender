@@ -35,11 +35,12 @@ namespace slim {
  *		cur_v  						#V by dim list of variables at the new location
  * Returns the energy at the new point.
  */
-inline double flip_avoiding_line_search(const Eigen::MatrixXi F,
-                                        Eigen::MatrixXd &cur_v,
-                                        Eigen::MatrixXd &dst_v,
-                                        std::function<double(Eigen::MatrixXd &)> energy,
-                                        double cur_energy = -1);
+inline double flip_avoiding_line_search(
+    const Eigen::MatrixXi &F,
+    Eigen::MatrixXd &cur_v,
+    const Eigen::MatrixXd &dst_v,
+    const std::function<double(const Eigen::MatrixXd &)> &energy,
+    double cur_energy = -1);
 
 }  // namespace slim
 

@@ -133,7 +133,6 @@ void GeometryData::construct_slim_data(SLIMData &slim_data,
 
   double penalty_for_violating_pinned_positions = 10.0e100;
   slim_data.soft_const_p = penalty_for_violating_pinned_positions;
-  slim_data.slim_energy = SLIMData::SYMMETRIC_DIRICHLET;
 
   initialize_if_needed(slim_data);
 
@@ -144,7 +143,6 @@ void GeometryData::construct_slim_data(SLIMData &slim_data,
                   slim_data.F,
                   slim_data.V_o,
                   slim_data,
-                  slim_data.slim_energy,
                   slim_data.b,
                   slim_data.bc,
                   slim_data.soft_const_p);

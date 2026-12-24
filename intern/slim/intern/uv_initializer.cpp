@@ -120,6 +120,7 @@ void convex_border_parameterization(const Eigen::MatrixXi &f,
   Eigen::SparseMatrix<double> aint(n_unknowns, n_unknowns);
   Eigen::SparseMatrix<double> abnd(n_unknowns, n_knowns);
   Eigen::VectorXd z(n_knowns);
+  Eigen::VectorXd diagonal = Eigen::VectorXd::Zero(n_unknowns);
 
   std::vector<Eigen::Triplet<double>> int_triplet_vector;
   std::vector<Eigen::Triplet<double>> bnd_triplet_vector;
@@ -158,6 +159,7 @@ void convex_border_parameterization(const Eigen::MatrixXi &f,
       }
 
       int_triplet_vector.emplace_back(rowindex, rowindex, edge_weight);
+      diagonal(rowindex) += edge_weight;
 
       if (second_vertex >= n_knowns) {
         /* Also an unknown point in the interior. */
@@ -173,17 +175,20 @@ void convex_border_parameterization(const Eigen::MatrixXi &f,
     }
   }
 
+  /* Scale each row to have 1 on the diagonal. */
+  const auto scale_rows = [&](std::vector<Eigen::Triplet<double>> &triplets) {
+    for (Eigen::Triplet<double> &triplet : triplets) {
+      triplet = {triplet.row(), triplet.col(), triplet.value() / diagonal(triplet.row())};
+    }
+  };
+  scale_rows(int_triplet_vector);
+  scale_rows(bnd_triplet_vector);
+
   aint.setFromTriplets(int_triplet_vector.begin(), int_triplet_vector.end());
   aint.makeCompressed();
 
   abnd.setFromTriplets(bnd_triplet_vector.begin(), bnd_triplet_vector.end());
   abnd.makeCompressed();
-
-  for (int i = 0; i < n_unknowns; i++) {
-    double factor = aint.coeff(i, i);
-    aint.row(i) /= factor;
-    abnd.row(i) /= factor;
-  }
 
   Eigen::SparseLU<Eigen::SparseMatrix<double>> solver;
   solver.compute(aint);

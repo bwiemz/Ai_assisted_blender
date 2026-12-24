@@ -9,7 +9,12 @@
 
 #include "flip_avoiding_line_search.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include <Eigen/Dense>
+
+#include "BLI_task.hh"
 
 namespace slim {
 
@@ -19,6 +24,7 @@ namespace slim {
  *
  * Inputs:
  *   x  						#X by dim list of variables
+ *   destination  			#X by dim list of variables at the end of a step of size 1
  *   d  						#X by dim list of a given search direction
  *   step_size  			initial step size
  *   energy       			A function to compute the mesh-based energy (return an energy that is
@@ -30,9 +36,10 @@ namespace slim {
  * Returns the energy at the new point 'x'.
  */
 static inline double line_search(Eigen::MatrixXd &x,
+                                 const Eigen::MatrixXd &destination,
                                  const Eigen::MatrixXd &d,
                                  double step_size,
-                                 std::function<double(Eigen::MatrixXd &)> energy,
+                                 const std::function<double(const Eigen::MatrixXd &)> &energy,
                                  double cur_energy = -1)
 {
   double old_energy;
@@ -45,16 +52,23 @@ static inline double line_search(Eigen::MatrixXd &x,
   double new_energy = old_energy;
   int cur_iter = 0;
   int MAX_STEP_SIZE_ITER = 12;
+  Eigen::MatrixXd new_x;
 
   while (new_energy >= old_energy && cur_iter < MAX_STEP_SIZE_ITER) {
-    Eigen::MatrixXd new_x = x + step_size * d;
+    /* The full step goes to the destination exactly: pins have to be right in their place. */
+    if (step_size == 1.0) {
+      new_x = destination;
+    }
+    else {
+      new_x = x + step_size * d;
+    }
 
     double cur_e = energy(new_x);
     if (cur_e >= old_energy) {
       step_size /= 2;
     }
     else {
-      x = new_x;
+      x.swap(new_x);
       new_energy = cur_e;
     }
     cur_iter++;
@@ -62,46 +76,33 @@ static inline double line_search(Eigen::MatrixXd &x,
   return new_energy;
 }
 
+/** The smallest positive solution of `a * t^2 + b * t + c = 0`, or infinity. */
 static inline double get_smallest_pos_quad_zero(double a, double b, double c)
 {
-  using namespace std;
-  double t1, t2;
-  if (a != 0) {
-    double delta_in = pow(b, 2) - 4 * a * c;
-    if (delta_in < 0) {
-      return INFINITY;
-    }
-    double delta = sqrt(delta_in);
-    t1 = (-b + delta) / (2 * a);
-    t2 = (-b - delta) / (2 * a);
-  }
-  else {
-    t1 = t2 = -b / c;
-  }
-
-  if (!std::isfinite(t1) || !std::isfinite(t2)) {
+  if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c)) {
     throw SlimFailedException();
   }
-
-  double tmp_n = min(t1, t2);
-  t1 = max(t1, t2);
-  t2 = tmp_n;
+  const double discriminant = b * b - 4 * a * c;
+  if (discriminant < 0) {
+    return INFINITY;
+  }
+  /* Adding numbers of the same sign keeps the precision, also when `a` is nearly zero: that is
+   * the case when a single vertex of a triangle moves. */
+  const double q = -0.5 * (b + std::copysign(std::sqrt(discriminant), b));
+  if (q == 0.0) {
+    return INFINITY; /* The area does not change. */
+  }
+  const double t1 = c / q;
+  const double t2 = a != 0.0 ? q / a : INFINITY;
   if (t1 == t2) {
     return INFINITY; /* Means the orientation flips twice = doesn't flip. */
   }
-  /* Return the smallest negative root if it exists, otherwise return infinity. */
-  if (t1 > 0) {
-    if (t2 > 0) {
-      return t2;
-    }
-    return t1;
-  }
-  return INFINITY;
+  return std::min(t1 > 0 ? t1 : INFINITY, t2 > 0 ? t2 : INFINITY);
 }
 
 static inline double get_min_pos_root_2D(const Eigen::MatrixXd &uv,
                                          const Eigen::MatrixXi &F,
-                                         Eigen::MatrixXd &d,
+                                         const Eigen::MatrixXd &d,
                                          int f)
 {
   using namespace std;
@@ -134,31 +135,34 @@ static inline double get_min_pos_root_2D(const Eigen::MatrixXd &uv,
 
 static inline double compute_max_step_from_singularities(const Eigen::MatrixXd &uv,
                                                          const Eigen::MatrixXi &F,
-                                                         Eigen::MatrixXd &d)
+                                                         const Eigen::MatrixXd &d)
 {
-  using namespace std;
-  double max_step = INFINITY;
-
-  /* The if statement is outside the for loops to avoid branching/ease parallelizing. */
-  for (int f = 0; f < F.rows(); f++) {
-    double min_positive_root = get_min_pos_root_2D(uv, F, d, f);
-    max_step = min(max_step, min_positive_root);
-  }
-  return max_step;
+  return blender::threading::parallel_reduce(
+      blender::IndexRange(F.rows()),
+      4096,
+      double(INFINITY),
+      [&](const blender::IndexRange range, double max_step) {
+        for (const int64_t f : range) {
+          max_step = std::min(max_step, get_min_pos_root_2D(uv, F, d, int(f)));
+        }
+        return max_step;
+      },
+      [](const double a, const double b) { return std::min(a, b); });
 }
 
-inline double flip_avoiding_line_search(const Eigen::MatrixXi F,
-                                        Eigen::MatrixXd &cur_v,
-                                        Eigen::MatrixXd &dst_v,
-                                        std::function<double(Eigen::MatrixXd &)> energy,
-                                        double cur_energy)
+inline double flip_avoiding_line_search(
+    const Eigen::MatrixXi &F,
+    Eigen::MatrixXd &cur_v,
+    const Eigen::MatrixXd &dst_v,
+    const std::function<double(const Eigen::MatrixXd &)> &energy,
+    double cur_energy)
 {
   using namespace std;
 
-  Eigen::MatrixXd d = dst_v - cur_v;
+  const Eigen::MatrixXd d = dst_v - cur_v;
   double min_step_to_singularity = compute_max_step_from_singularities(cur_v, F, d);
   double max_step_size = min(1., min_step_to_singularity * 0.8);
-  return line_search(cur_v, d, max_step_size, energy, cur_energy);
+  return line_search(cur_v, dst_v, d, max_step_size, energy, cur_energy);
 }
 
 }  // namespace slim
