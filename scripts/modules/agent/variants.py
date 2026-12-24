@@ -69,7 +69,12 @@ _MOST_PALETTES = 64
 _MOST_TEXELS = 16_777_216  # an image recoloured: 4096 x 4096
 _ID_DISTANCE = 0.2  # an ID map texel farther than this (RGB) from every ID's colour is in no region
 
+_CHUNK = 1 << 16  # colours recoloured at a time
+
 F64 = npt.NDArray[np.float64]
+#: A picture's values: float32 as an 8-bit image is read, float64 where they were converted.
+Texels = npt.NDArray[np.float32] | npt.NDArray[np.float64]
+Distinct = tuple[F64, npt.NDArray[np.int32]]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -265,7 +270,7 @@ class _GuideColours:
     def __init__(self, guide: Guide, seed: int) -> None:
         self.allowed: F64 = _lab(np.array(guide.palette))
         self.start: float = float(np.random.default_rng([seed, 1]).uniform(0.0, 360.0))
-        self.bases: dict[str, tuple[_Base, F64, F64] | None] = {}  # source name: base, texels, mean Lab
+        self.bases: dict[str, tuple[_Base, Texels, F64] | None] = {}  # source name: base, texels, mean Lab
         self.made: dict[tuple[str, tuple[float, ...]], bpy.types.Material] = {}
 
     def material(self, source: bpy.types.Material, index: int) -> bpy.types.Material | None:
@@ -273,8 +278,7 @@ class _GuideColours:
         if source.name not in self.bases:
             base = _Base(source)
             pixels = base.texels() if base.usable else None
-            self.bases[source.name] = None if pixels is None else (
-                base, pixels, _mean(_lab(pixels[..., :3].reshape(-1, 3)), pixels[..., 3].ravel()))
+            self.bases[source.name] = None if pixels is None else (base, pixels, _mean_texel(pixels))
         entry = self.bases[source.name]
         if entry is None:
             return None
@@ -415,12 +419,53 @@ def _mean(lab: F64, alpha: F64) -> F64:
     return lab.mean(axis=0) if total <= 0.0 else (lab * alpha[:, None]).sum(axis=0) / total
 
 
-def _recolour(srgb: F64, target: F64, alpha: F64) -> F64:
+def _distinct(srgb: Texels) -> Distinct | None:
+    """The different colours among ``srgb`` (n, 3) and which of them each is, when they are an 8-bit
+    image's as they were read: a texture of millions of texels has a few thousand. None otherwise."""
+    if srgb.dtype != np.float32:
+        return None
+    packed = np.zeros(len(srgb), dtype=np.uint32)
+    for channel in range(3):
+        level = np.rint(srgb[:, channel] * np.float32(255.0))
+        if not np.array_equal(level * np.float32(1.0 / 255.0), srgb[:, channel]):
+            return None
+        packed |= level.astype(np.uint32) << np.uint32(8 * channel)
+    there = np.zeros(1 << 24, dtype=bool)
+    there[packed] = True
+    colours = np.flatnonzero(there).astype(np.uint32)
+    place = np.empty(1 << 24, dtype=np.int32)
+    place[colours] = np.arange(len(colours), dtype=np.int32)
+    levels = np.stack([(colours >> np.uint32(8 * channel)) & np.uint32(255) for channel in range(3)], axis=1)
+    return (levels.astype(np.float32) * np.float32(1.0 / 255.0)).astype(np.float64), place[packed]
+
+
+def _mean_of(srgb: Texels, alpha: Texels, found: Distinct | None) -> F64:
+    """The mean Lab colour (``_mean``) of ``srgb`` colours (n, 3), ``found`` their ``_distinct``."""
+    if found is None:
+        return _mean(_lab(srgb), alpha.astype(np.float64))
+    colours, which = found
+    weights = np.bincount(which, alpha, minlength=len(colours))
+    return _mean(_lab(colours), weights if weights.sum() > 0.0 else np.bincount(which, minlength=len(colours)).astype(np.float64))
+
+
+def _mean_texel(pixels: Texels) -> F64:
+    """The mean Lab colour of a picture (..., 4)."""
+    flat = pixels.reshape(-1, 4)
+    return _mean_of(flat[:, :3], flat[:, 3], _distinct(flat[:, :3]))
+
+
+def _recolour(srgb: Texels, target: F64, alpha: Texels) -> npt.NDArray[np.float32]:
     """``srgb`` colours (n, 3) moved in a* and b* so their mean (weighted by ``alpha``, ``_mean``)
     is ``target``'s, keeping each one's L*."""
-    lab = _lab(srgb)
-    lab[:, 1:] += target[1:] - _mean(lab, alpha)[1:]
-    return _srgb(_fit(lab))
+    found = _distinct(srgb)
+    step = target[1:] - _mean_of(srgb, alpha, found)[1:]
+    colours = srgb if found is None else found[0]
+    out = np.empty((len(colours), 3), dtype=np.float32)
+    for start in range(0, len(colours), _CHUNK):  # in pieces, as each colour takes some thirty numbers on its way
+        lab = _lab(colours[start:start + _CHUNK])
+        lab[:, 1:] += step
+        out[start:start + _CHUNK] = _srgb(_fit(lab))
+    return out if found is None else out[found[1]]
 
 
 #: Byte images' colour spaces whose values are linear (Blender keeps a byte image's values as the
@@ -476,8 +521,9 @@ class _Base:
     def usable(self) -> bool:
         return self.image is not None or self.value is not None
 
-    def texels(self) -> F64:
-        """The base colour, sRGB-encoded, (rows, columns, 4): the image's, or the value as one texel."""
+    def texels(self) -> Texels:
+        """The base colour, sRGB-encoded, (rows, columns, 4): the image's (float32 as an 8-bit one has it, for
+        ``_distinct``), or the value as one texel."""
         if self.value is not None:
             return np.array([[[*_encode(np.array(self.value)), 1.0]]])
         image = self.image
@@ -488,11 +534,13 @@ class _Base:
                              f"most {_MOST_TEXELS} texels")
         try:
             linear = _linear(image)
-            pixels = read_image(image, origin="BOTTOM").astype(np.float64)
+            pixels = read_image(image, origin="BOTTOM")
         except ValueError as ex:
             raise ValueError(f"{self.material.name!r}'s base colour: {ex}") from None
         if linear:
-            pixels[..., :3] = _encode(pixels[..., :3])
+            exact = pixels.astype(np.float64)
+            exact[..., :3] = _encode(exact[..., :3])
+            return exact
         return pixels
 
 
@@ -604,8 +652,8 @@ def _turned(means: Mapping[str, F64], degrees: float, allowed: F64 | None) -> di
     return palette
 
 
-def _store(base: _Base, pixels: F64, name: str) -> bpy.types.Image:
-    """A new image like ``base``'s of sRGB-encoded ``pixels``, packed into the file."""
+def _store(base: _Base, pixels: Texels, name: str) -> bpy.types.Image:
+    """A new image like ``base``'s of sRGB-encoded ``pixels`` (which it may change), packed into the file."""
     image = base.image
     assert image is not None
     height, width = pixels.shape[:2]
@@ -614,33 +662,33 @@ def _store(base: _Base, pixels: F64, name: str) -> bpy.types.Image:
     assert source is not None and settings is not None
     settings.name = source.name
     made.alpha_mode = image.alpha_mode
-    out = pixels.copy()
     if _linear(image):
-        out[..., :3] = _decode(out[..., :3])
-    made.pixels.foreach_set(cast(Sequence[float], cast(object, out.astype(np.float32).ravel())))
+        pixels[..., :3] = _decode(pixels[..., :3].astype(np.float64))
+    made.pixels.foreach_set(cast(Sequence[float], cast(object, pixels.astype(np.float32, copy=False).ravel())))
     made.pack()
     return made
 
 
-def _apply(base: _Base, pixels: F64, palette: Mapping[str, F64], labels: npt.NDArray[np.int64] | None,
+def _apply(base: _Base, pixels: Texels, palette: Mapping[str, F64], labels: npt.NDArray[np.int64] | None,
            ids: Mapping[str, int] | None, index: int) -> bpy.types.Material | None:
     """A copy of ``base``'s material, its base colour ``pixels`` (``_Base.texels``) recoloured by
     ``palette`` (None when it names none of it)."""
     flat = pixels[..., :3].reshape(-1, 3)
     alpha = pixels[..., 3].ravel()
-    out = flat.copy()
+    recoloured = pixels.copy()
+    out = recoloured.reshape(-1, 4)
     changed = False
     if labels is None:
         target = palette.get(base.material.name)
         if target is not None:
-            out = _recolour(flat, target, alpha)
+            out[:, :3] = _recolour(flat, target, alpha)
             changed = True
     else:
         assert ids is not None
         for name, target in palette.items():
             chosen = labels.ravel() == ids[name]
             if chosen.any():
-                out[chosen] = _recolour(flat[chosen], target, alpha[chosen])
+                out[chosen, :3] = _recolour(flat[chosen], target, alpha[chosen])
                 changed = True
     if not changed:
         return None
@@ -650,11 +698,9 @@ def _apply(base: _Base, pixels: F64, palette: Mapping[str, F64], labels: npt.NDA
     assert tree is not None and base.node is not None
     socket = tree.nodes[base.node.name].inputs["Base Color"]
     if base.value is not None:
-        linear = _decode(out[0])
+        linear = _decode(out[0, :3].astype(np.float64))
         cast(Any, socket).default_value = (*map(float, linear), 1.0)
     else:
-        recoloured = pixels.copy()
-        recoloured[..., :3] = out.reshape(pixels.shape[0], pixels.shape[1], 3)
         assert base.image is not None
         texture = _feeding(socket)
         assert isinstance(texture, bpy.types.ShaderNodeTexImage)
@@ -727,14 +773,13 @@ def palette_variants(obj: bpy.types.Object, palettes: Sequence[Mapping[str, Sequ
     if isinstance(checked, int):
         means: dict[str, F64] = {}
         if ids is None:
-            means = {name: _mean(_lab(pixels[..., :3].reshape(-1, 3)), pixels[..., 3].ravel())
-                     for name, pixels in texels.items()}
+            means = {name: _mean_texel(pixels) for name, pixels in texels.items()}
         else:
             for name in names:
                 chosen = [pixels[labels[m] == ids[name]] for m, pixels in texels.items()]
                 found = np.concatenate([c.reshape(-1, 4) for c in chosen]) if chosen else np.zeros((0, 4))
                 if len(found):
-                    means[name] = _mean(_lab(found[:, :3]), found[:, 3])
+                    means[name] = _mean_texel(cast(Texels, found))
         checked = _generated(checked, means, guide, chance)
     made: list[bpy.types.Material] = []
     try:
