@@ -925,7 +925,7 @@ def _counter(k: Kit, *, w: float = 1.2, d: float = 0.62, h: float = 0.9, kind: s
         slot = "STEEL" if k.name != "CLASSIC" else "CERAMIC"
         for (ax, ay), (bx, by) in basin:
             _ = s.quad([(at + bx * 0.92, cy + by * 0.92, h - deep), (at + ax * 0.92, cy + ay * 0.92, h - deep),
-                        (at + ax, cy + ay, h - 0.002), (at + bx, cy + by, h - 0.002)][::-1], slot)
+                        (at + ax, cy + ay, h - 0.002), (at + bx, cy + by, h - 0.002)], slot)
         _ = s.quad([(at - hw * 0.92, cy - hd * 0.92, h - deep), (at + hw * 0.92, cy - hd * 0.92, h - deep),
                     (at + hw * 0.92, cy + hd * 0.92, h - deep),
                     (at - hw * 0.92, cy + hd * 0.92, h - deep)], slot)
@@ -1162,6 +1162,7 @@ def _bath(k: Kit, *, w: float = 1.7, d: float = 0.75, h: float = 0.58) -> Piece:
         outer = [oval(x - 0.03, y - 0.03, 0.0, 0.34), oval(x - 0.02, y - 0.02, h - 0.03, 0.34),
                  oval(x, y, h - 0.024, 0.34), oval(x, y, h, 0.36), *inner]
     _ = s.sheet(np.array(outer), c)
+    _ = s.disc((0.0, 0.0, h - 0.42), 0.02, c, sides=count)
     px = -x + 0.05 if k.style.legs in ("TAPER", "STEEL") else -x + 0.02
     _ = s.rod([(px, 0.0, h - 0.02), (px, 0.0, h + 0.12), (px + 0.06, 0.0, h + 0.17), (px + 0.17, 0.0, h + 0.13)],
               0.014, "tap", sides=10)

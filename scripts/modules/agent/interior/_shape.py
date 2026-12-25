@@ -109,6 +109,29 @@ def _smooth(co: Array, quads: Array) -> Array:
     return _unit(total)
 
 
+def _joined(co: Array, loops: Array, sizes: Array) -> tuple[Array, Array]:
+    """The points and corners with what ends in the same place sharing its points, and none that no face uses."""
+    ends = np.cumsum(sizes)
+    after = np.arange(len(loops)) + 1
+    after[ends - 1] = ends - sizes
+    low, high = np.minimum(loops, loops[after]), np.maximum(loops, loops[after])
+    edge, times = np.unique(low * len(co) + high, return_counts=True)
+    rim = np.unique(np.concatenate(np.divmod(edge[times == 1], len(co))))
+    if len(rim):
+        _, first, same = np.unique(np.round(co[rim] / 1e-5).astype(np.int64), axis=0, return_index=True,
+                                   return_inverse=True)
+        onto = np.arange(len(co))
+        onto[rim] = rim[first][same.reshape(-1)]
+        made = onto[loops]
+        face = np.repeat(np.arange(len(sizes)), sizes)
+        order = np.lexsort((made, face))
+        twice = (np.diff(made[order]) == 0) & (np.diff(face[order]) == 0)
+        if not twice.any():  # else a face would lose a corner
+            loops = made
+    used, loops = np.unique(loops, return_inverse=True)
+    return co[used], loops.reshape(-1).astype(np.int32)
+
+
 def turned(*rows: tuple[float, float]) -> list[tuple[float, float]]:
     """A profile to turn on a lathe: (radius, height) from the bottom up."""
     return list(rows)
@@ -471,6 +494,14 @@ class Shape:
         a, b, c, d = (np.array(corner, dtype=np.float64) for corner in corners)
         return self.sheet(np.array([[a, b], [d, c]]), slot, colour=colour, uv=uv)
 
+    def disc(self, at: Point, radius: float, slot: str, *, sides: int = 16) -> Shape:
+        """One round face, looking up."""
+        angles = np.arange(sides) * 2.0 * math.pi / sides
+        flat = np.column_stack((np.cos(angles), np.sin(angles))) * radius
+        self._add(np.column_stack((flat, np.zeros(sides))) + np.array(at, dtype=np.float64), np.arange(sides),
+                  np.array([sides], dtype=np.int32), np.tile((0.0, 0.0, 1.0), (sides, 1)), flat, slot, _WHITE)
+        return self
+
     # -- The end ----------------------------------------------------------------------------------
 
     def bounds(self) -> tuple[Array, Array]:
@@ -495,9 +526,8 @@ class Shape:
 
     def mesh(self, name: str, materials: Sequence[bpy.types.Material]) -> bpy.types.Mesh:
         """One mesh of all the parts; ``materials`` are the ``slots``'."""
-        co = np.concatenate(self._co).astype(np.float32)
-        loops = np.concatenate(self._loops).astype(np.int32)
         sizes = np.concatenate(self._sizes)
+        co, loops = _joined(np.concatenate(self._co).astype(np.float32), np.concatenate(self._loops), sizes)
         mesh = bpy.data.meshes.new(name)
         try:
             mesh.vertices.add(len(co))
