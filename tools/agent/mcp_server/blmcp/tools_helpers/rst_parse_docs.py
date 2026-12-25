@@ -37,6 +37,7 @@ import json
 import os
 import sqlite3
 import threading
+import zlib
 from collections.abc import (
     Iterable,
     Iterator,
@@ -611,7 +612,12 @@ def _walk_paragraphs_with_sections(
 # it (a read-only folder, a damaged file) pages are parsed as before.
 
 # Raise it when the paragraphs of an unchanged page would come out differently.
-_PAGES_VERSION = 1
+_PAGES_VERSION = 2
+
+
+def _digest(path: str) -> int:
+    with open(path, "rb") as fh:
+        return zlib.crc32(fh.read())
 
 
 class _Pages:
@@ -622,11 +628,23 @@ class _Pages:
         self._path = ""
         self._db: sqlite3.Connection | None = None
 
+    def close(self) -> None:
+        """Let go of the file; the next search opens it again."""
+        with self._lock:
+            self._forget()
+
+    def _forget(self) -> None:
+        if self._db is not None:
+            self._db.close()
+        self._path, self._db = "", None
+
     def _open(self) -> sqlite3.Connection | None:
         path = os.path.join(data_dir(), "pages.sqlite")
         if path == self._path:
             return self._db
-        self._path, self._db = path, None
+        self._forget()
+        self._path = path
+        db: sqlite3.Connection | None = None
         try:
             db = sqlite3.connect(path, timeout=0.5, isolation_level=None, check_same_thread=False)
             db.execute("PRAGMA journal_mode=WAL")
@@ -634,10 +652,12 @@ class _Pages:
             if db.execute("PRAGMA user_version").fetchone()[0] != _PAGES_VERSION:
                 db.execute("DROP TABLE IF EXISTS pages")
                 db.execute("PRAGMA user_version={:d}".format(_PAGES_VERSION))
-            db.execute("CREATE TABLE IF NOT EXISTS pages (path TEXT PRIMARY KEY, mtime REAL, paragraphs TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS pages (path TEXT PRIMARY KEY, mtime REAL, digest INTEGER, "
+                       "paragraphs TEXT)")
             self._db = db
         except sqlite3.Error:
-            pass
+            if db is not None:
+                db.close()
         return self._db
 
     def get(self, key: tuple[str, float]) -> tuple[tuple[str, tuple[str, ...]], ...] | None:
@@ -646,22 +666,25 @@ class _Pages:
             if db is None:
                 return None
             try:
-                row = db.execute("SELECT mtime, paragraphs FROM pages WHERE path=?", (self._name(key),)).fetchone()
+                row = db.execute("SELECT mtime, digest, paragraphs FROM pages WHERE path=?",
+                                 (self._name(key),)).fetchone()
             except sqlite3.Error:
                 return None
-        if row is None or row[0] != key[1]:
+        # An archive does not keep a file's time exactly: then the content decides.
+        if row is None or (row[0] != key[1] and row[1] != _digest(key[0])):
             return None
-        return tuple((text, tuple(sections)) for text, sections in json.loads(row[1]))
+        return tuple((text, tuple(sections)) for text, sections in json.loads(row[2]))
 
     def put(self, entries: Iterable[tuple[tuple[str, float], tuple[tuple[str, tuple[str, ...]], ...]]]) -> None:
-        rows = [(self._name(key), key[1], json.dumps(value, ensure_ascii=False)) for key, value in entries]
+        rows = [(self._name(key), key[1], _digest(key[0]), json.dumps(value, ensure_ascii=False))
+                for key, value in entries]
         with self._lock:
             db = self._open()
             if db is None:
                 return
             try:
                 db.execute("BEGIN IMMEDIATE")
-                db.executemany("INSERT OR REPLACE INTO pages VALUES (?, ?, ?)", rows)
+                db.executemany("INSERT OR REPLACE INTO pages VALUES (?, ?, ?, ?)", rows)
                 db.execute("COMMIT")
             except sqlite3.Error:
                 if db.in_transaction:

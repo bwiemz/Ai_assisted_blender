@@ -350,6 +350,7 @@ def quad_remesh(
     try:
         mesh.name = f"{obj.name}_retopo"
         _project_mesh(mesh, obj, Matrix.Identity(4))
+        _unfold(mesh, obj)
         if symmetry_x:
             bm = bmesh.new()
             try:
@@ -430,6 +431,68 @@ def _project_mesh(mesh: bpy.types.Mesh, target: bpy.types.Object, to_target: Mat
             shape = np.zeros(len(block.data) * 3, dtype=np.float64)
             block.data.foreach_get("co", shape)
             block.data.foreach_set("co", (shape.reshape(-1, 3) + delta).reshape(-1))
+    mesh.update()
+
+
+def _unfold(mesh: bpy.types.Mesh, source: bpy.types.Object, rounds: int = 48) -> None:
+    """
+    Turn back the few faces that QuadriFlow's layout folds over their neighbours, so that they face
+    into the shape: their corners go to the middle of the vertices round them, on ``source``'s surface,
+    and with every few rounds those of more faces round them do. A vertex of an open boundary goes to
+    the middle of the two beside it there.
+    """
+    surface = Surface.evaluated(source, bpy.context.evaluated_depsgraph_get())
+    count = len(mesh.vertices)
+    if surface is None or not count:
+        return
+    edges = edge_pairs(mesh)
+    corners = np.zeros(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", corners)
+    totals = np.zeros(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", totals)
+    face_of = np.repeat(np.arange(len(totals)), totals)
+    loop_edges = np.zeros(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("edge_index", loop_edges)
+    border = np.bincount(loop_edges, minlength=len(edges)) == 1
+    on_border = np.zeros(count, dtype=np.bool_)
+    on_border[edges[border].ravel()] = True
+    pulls = edges[border | ~on_border[edges].any(axis=1)]
+    inward = edges[~border & on_border[edges].any(axis=1)]  # these pull only their inner end
+
+    def folded() -> npt.NDArray[np.bool_]:
+        normals, centers = (np.zeros(3 * len(totals), dtype=np.float64) for _ in range(2))
+        mesh.polygons.foreach_get("normal", normals)
+        mesh.polygons.foreach_get("center", centers)
+        there = surface.normals(surface.nearest(centers.reshape(-1, 3)).triangle)
+        return np.einsum("ij,ij->i", normals.reshape(-1, 3), there) <= 0.0
+
+    first = best = positions(mesh)
+    bad = folded()
+    least = start = int(bad.sum())
+    if not start:
+        return
+    to = np.concatenate([pulls[:, 0], pulls[:, 1], *(inward[~on_border[inward[:, k]], k] for k in (0, 1))])
+    by = np.concatenate([pulls[:, 1], pulls[:, 0], *(inward[~on_border[inward[:, k]], 1 - k] for k in (0, 1))])
+    around = np.bincount(to, minlength=count)
+    for turn in range(rounds):
+        if not least:
+            break
+        moved = np.zeros(count, dtype=np.bool_)
+        moved[corners[bad[face_of]]] = True
+        for _ in range(1 + turn // 8):  # and those next to them, to make room
+            moved[edges[moved[edges].any(axis=1)].ravel()] = True
+        moved &= around > 0
+        co = positions(mesh)
+        for _ in range(1 + turn // 8):
+            middle = np.zeros_like(co)
+            np.add.at(middle, to, co[by])
+            co[moved] = surface.nearest(middle[moved] / around[moved][:, None]).location
+        mesh.vertices.foreach_set("co", co.reshape(-1))
+        mesh.update()
+        bad = folded()
+        if int(bad.sum()) < least:
+            least, best = int(bad.sum()), co
+    mesh.vertices.foreach_set("co", (best if least < start else first).reshape(-1))
     mesh.update()
 
 

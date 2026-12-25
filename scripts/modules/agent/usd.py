@@ -614,6 +614,8 @@ def override_layer(base_path: str, edited_objects: Sequence[bpy.types.Object], o
     # Hidden objects are exported (to find their prims) and made invisible instead.
     hidden = [o for o in objects if o.hide_render]
     out = Sdf.Layer.CreateAnonymous(".usda")
+    edited_layer: Any = None
+    edited: Any = None
     try:
         for obj in hidden:
             obj.hide_render = False
@@ -640,6 +642,7 @@ def override_layer(base_path: str, edited_objects: Sequence[bpy.types.Object], o
     finally:
         for obj in hidden:
             obj.hide_render = True
+        edited_layer = edited = None  # let go of the file: Windows deletes none that is open
         raw.unlink(missing_ok=True)
     out.defaultPrim = default.GetName()
     _timing(out, animated=department == "anim")

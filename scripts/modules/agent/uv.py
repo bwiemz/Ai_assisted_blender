@@ -1182,6 +1182,8 @@ _HIDE = 4.0
 _QUICK_FACES = 500
 #: On full unwraps, a large island's trials beyond this many are first ranked on quick ones.
 _SHORTLIST = 2
+#: Cuts made beyond ``iterations``, only in islands that still overlap themselves.
+_MENDS = 8
 
 
 def _small_creases(mesh_graph: Graph, creases: npt.NDArray[np.bool_], most: int) -> npt.NDArray[np.bool_]:
@@ -1319,8 +1321,9 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
     ``place_seams``).
 
     It stops when every island meets the target (``met``), or, with ``met`` false and a
-    ``warning``, at ``max_islands`` islands, after ``iterations`` cuts, or when no cut betters an
-    island over the target; the warning also counts islands left overlapping themselves. Area
+    ``warning``, at ``max_islands`` islands, after ``iterations`` cuts (and up to 8 more, unless
+    that is 0, in islands that still overlap themselves), or when no cut betters an island over
+    the target; the warning also counts islands left overlapping themselves. Area
     distortion is ``|log2(r / R)|`` per face (r its UV to world area ratio, R its island's): 0.08
     is about 6 %. World space: the object's scale counts.
 
@@ -1396,8 +1399,16 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
                     break
                 if cut >= rounds:
                     warning = f"stopped after {rounds} iterations with {len(over)} islands over max_stretch"
-                    spent = True
-                    break
+                    if steps == QUICK_ITERATIONS:
+                        break  # on to a full unwrap, which can fold an island that lay flat on a quick one
+                    over = [i for i in over if overlapping[i]]
+                    if not over and not measured:
+                        uvs, islands = unwrapper.unwrap(seams, iterations=steps)
+                        p95, overlapping = standing(mesh_graph, uvs, labels, seams)
+                        measured = True
+                        continue
+                    if not over or not rounds or cut >= rounds + _MENDS:
+                        break
                 best: _Cut | None = None
                 for island in over:
                     piece = part(mesh_graph, np.flatnonzero(labels == island))

@@ -51,6 +51,8 @@
   ],
   "extraPaths": ["tools/agent/typing", "scripts/addons_core", "tests/python/agent", "tools/agent/unreal"],
   "stubPath": "tools/agent/stubs",
+  // What is found and known, mostly where the bpy stubs miss something: only what is new fails.
+  "baselineFile": "tools/agent/typing-baseline.json",
   "pythonVersion": "3.13",
 
   // _agent, bpy, mathutils and bmesh are compiled into Blender: only stubs exist.

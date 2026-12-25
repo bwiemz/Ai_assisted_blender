@@ -8,7 +8,8 @@ Paid generation's reservation step: before calling ``meshy_image_to_3d``,
 lets a paid call through only when it matches a live reservation, within the caps.
 
 The ledger code is the installed copy in ``~/BlenderAgent/install/spend`` (the one the hook
-runs), not this server's: the gate and its reservations always agree.
+runs), not this server's: the gate and its reservations always agree. Where it is not installed, as
+beside a download, there is nothing to reserve with, and the tools are not offered.
 """
 
 __all__ = (
@@ -73,6 +74,9 @@ def _check_inputs(inputs: object) -> None:
 
 
 def register(mcp: FastMCP) -> None:
+    if not (_spend_dir() / "ledger.py").is_file():
+        return
+
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Reserve a Paid Generation", destructiveHint=False))
     def agent_spend_reserve(service: str, tool: str, inputs: dict[str, Any], tier: int, asset: str,
                             part: str | None = None, loop: str | None = None) -> dict[str, Any]:
