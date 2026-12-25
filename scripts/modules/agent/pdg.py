@@ -237,8 +237,8 @@ def _attempts(run: _Run, task: Task, item: _Item, inputs: dict[str, list[dict[st
         result.unlink(missing_ok=True)
         start = time.monotonic()
         try:
-            process = subprocess.run(command, cwd=files, env=run.environment, capture_output=True, text=True,
-                                     errors="replace", timeout=task.timeout, check=False)
+            process = subprocess.run(command, cwd=files, env=run.environment, stdin=subprocess.DEVNULL,
+                                     capture_output=True, text=True, errors="replace", timeout=task.timeout, check=False)
         except subprocess.TimeoutExpired as ex:
             error = f"timed out after {task.timeout:g} s\n{_tail(ex.stderr) or _tail(ex.stdout)}"
             continue

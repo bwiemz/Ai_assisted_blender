@@ -126,8 +126,8 @@ def report(*, top: int = 10) -> dict[str, Any]:
         if size:
             images += size
             pixels: Any = image.size
-            blocks.append((size, "IMAGE", image.name_full, f"{pixels[0]} x {pixels[1]}, "
-                           f"{image.channels} {'float' if image.is_float else 'byte'} channels"))
+            blocks.append((size, "IMAGE", image.name_full, (
+                f"{pixels[0]} x {pixels[1]}, {image.channels} {'float' if image.is_float else 'byte'} channels")))
     for mesh in bpy.data.meshes:
         size = _mesh_bytes(mesh)
         meshes += size
@@ -296,7 +296,7 @@ def shrink_textures(max_size: int, *, out_dir: str | Path, images: Iterable[bpy.
     for item in bpy.data.images if images is None else images:
         found = bpy.data.images.get(item) if isinstance(item, str) else item
         if not isinstance(found, bpy.types.Image):
-            raise ValueError(f"images: there is no image {shown(item)}")
+            raise ValueError(f"images: there is no image {shown(item)}")  # noqa: TRY004
         if images is not None or found.source == 'FILE':
             chosen.append(found)
     shrunk: list[dict[str, Any]] = []

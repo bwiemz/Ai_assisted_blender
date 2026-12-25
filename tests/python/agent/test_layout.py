@@ -305,7 +305,8 @@ class LayoutTest(unittest.TestCase):
     def test_layout_file_name_stays_text(self) -> None:
         """A file name that would end the script's docstring and run code is written as text."""
         objects = level()
-        path = self.folder / 'Level"""\nimport os\n""".json'
+        # Windows has no such file names: there the quotes that it does allow.
+        path = self.folder / ("Level''';import os;'''.json" if os.name == "nt" else 'Level"""\nimport os\n""".json')
         result = layout.export_layout(objects, str(path))
         text = Path(result["script"]).read_text()
         tree = ast.parse(text)

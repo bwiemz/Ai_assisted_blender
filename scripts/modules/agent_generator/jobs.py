@@ -16,7 +16,6 @@ from __future__ import annotations
 __all__ = ("ENDED", "Cancelled", "Worker", "cancel", "create", "find", "read", "recent", "spawn", "write")
 
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -29,6 +28,8 @@ from collections.abc import Generator, Mapping
 from pathlib import Path
 from types import FrameType
 from typing import Any, NoReturn, cast
+
+from agent_labels import locks
 
 from . import places
 
@@ -56,12 +57,12 @@ def _alive(folder: Path) -> bool:
     except FileNotFoundError:
         return False
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return True
+        if not locks.lock(fd, shared=True):
+            return True
+        locks.unlock(fd)
+        return False
     finally:
-        os.close(fd)  # and with it the lock, when it was free
-    return False
+        os.close(fd)
 
 
 def read(folder: Path) -> dict[str, Any]:
@@ -215,10 +216,8 @@ class Worker:
 
         fd = os.open(self.folder / "alive.lock", os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise RuntimeError(f"another process works on {self.folder}") from None
+            if not locks.lock(fd):
+                raise RuntimeError(f"another process works on {self.folder}")
             started = time.monotonic()
             signal.signal(signal.SIGTERM, stop)
             signal.signal(signal.SIGINT, stop)
