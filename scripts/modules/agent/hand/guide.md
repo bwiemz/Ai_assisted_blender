@@ -10,7 +10,8 @@ place; `undo` takes a call back. What looks right comes from many small correcti
 Never do ten things unseen. Never add detail to a form that is still wrong. Go round: a form is right only when it is right from
 the front, the side, the back and three quarters; `also: ["right", "back"]` draws those beside each picture, small, so that a mistake there shows at once.
 Things face the "front" view, toward -Y; "right" sees their left cheek. Pictures after `do` are drawn as the view was last looked at: CLAY while you shape,
-TOON or FLAT while you paint. Topics, each with `guide(topic)`: order, character, face, hair, creature, clothes, props, landscape, painting, finishing, judging.
+TOON or FLAT while you paint. Read the topics of what you are making, each with `guide(topic)`: order, character, face, hair, creature, clothes, props, landscape,
+painting, finishing, judging. Name things so that one name with a star means a group (`Hair1`, `Hair2`: `"Hair*"`), and hide what is in the way with `without: ["Hair*"]`.
 
 ## order
 - Reference first: give `look` a drawing or photo as `reference` ("OVER" to trace, "OUTLINE" to compare). It measures where the outlines
@@ -29,25 +30,31 @@ TOON or FLAT while you paint. Topics, each with `guide(topic)`: order, character
   above the middle. Small hands and feet for a youth; a neck thinner than a real one; a waist well in from ribs and hips.
 - The figure reads in curves that never face each other: where one side bulges, the other is flatter or bulges elsewhere.
 - From the side it is an S: chest forward, belly back, thighs forward, calves back.
+- Pose it before you dress it: weight on one leg, the hips tipped down to the free side and the shoulders the other way, the free knee `bend` a little and that foot set out
+  and forward, elbows never straight, wrists and fingers curved. Straight parallel legs and level shoulders look like a doll.
+- Shoulders are not balls stuck on: start the arm well inside the chest, FUSE it with the torso, or cover the joint with a sleeve or a pauldron.
 - Body under clothes: model it only where it shows. Leave a gap of 5 to 10 mm between skin and cloth, or it shines through.
 
 ## face
 - An egg, narrow at the chin, with the eye line at or just under the middle of the head. Eyes are wide, about a fifth of the
   head's width each, one eye's width or a little more apart. Nose and mouth are small and low; the nose is a point, not a bridge.
 - From the side: brow, a dip at the eyes, the nose's point, lips behind it, a clear chin. The cheek runs flat from eye to chin at
-  three quarters; that line makes or breaks an anime face, so check it at az30 and az45 more often than from the front.
+  three quarters; that line makes or breaks an anime face, so check it from `az30` and `az45` more often than from the front.
 - Start from one `block` of the whole skull and jaw, sockets as wide shallow dents. Paint eyes, brows and blush on one side with
   `mirror: "X"`; an upper lash is one stroke whose `width` list swells in the middle ([3, 11, 14, 10, 2]).
 - Keep it smooth: large SMOOTH strokes, no lumps under the light from the side (`light`). Eyes, brows and mouth are painted or thin
   forms laid on, not carved.
 
 ## hair
-- A cap a little larger than the skull, then locks on it, in this order: back, sides, fringe, then a few loose ones.
+- A cap a little larger than the skull, then locks on it, in this order: back, sides, fringe, then a few loose ones. `draw` them `onto` the cap: from its edge on they hang by
+  themselves. Draw back and sides from the "top" view or `az180el40`, the fringe from `az0el40`, where whorl and tips both show; look at each from the side.
 - A lock is `draw` with section LOCK, wide in its upper third and pointed (`width` [30, 44, 26, 3]), its path an S or C and never
   straight. Start it from the whorl or the parting. Neighbours overlap by a third.
 - Three sizes: a few large locks make the shape, middle ones break its edge, thin ones fall across. About 60 : 30 : 10. No two next to
   each other alike in length, width or curve: a row of equal spikes is the commonest mistake.
 - The outline of the hair is what one sees. Look at it as SILHOUETTE.
+- Colour: one `gradient` over `"Hair*"`, dark at the roots to light at the tips. The sheen is one bright band round the head a third of the way down, broken at each lock: on each lock a short
+  upright wedge or two, wide at the top and pointed below, not a curved dash, which looks like an eyebrow. Then a darker line or two down the large locks (`width` [0, 4, 0]).
 
 ## creature
 - Decide the pose first and draw its one long curve: from the nose over the back to the tail's tip. Then proportions: for a cute one the head is as large as the
@@ -66,8 +73,9 @@ TOON or FLAT while you paint. Topics, each with `guide(topic)`: order, character
 ## clothes
 - Large quiet areas against small busy ones: detail belongs at collar, cuffs, belt, hem and one shoulder. Leave the rest plain.
 - What lies close (bodice, sleeves, gloves, stockings) is `faces` COVER: an `area` over the limb with `through`, lifted 3 to 6 mm. What
-  hangs (skirt, coat, cape) is `revolve` or `block` from the waist or shoulder, then pulled into folds with `move` and CREASE.
-- Every edge has thickness: `surface` SHELL, or a trim drawn along it (section FLAT, `onto`). Trims, buckles and seams make it look made.
+  hangs is `cloth` with `folds` (cape, coat tails, sash) or `revolve` with `pleats` (skirt), its folds modelled, not painted on.
+- What goes round (belt, cuffs, hems, collar, choker, garter) is a `band`: one line across the thing. Every hem and cuff gets one, in the accent colour, thin.
+- Every edge has thickness: `surface` SHELL, or a `band` or a trim drawn along it (section FLAT, `onto`). Trims, buckles and seams make it look made.
 - Cloth falls from where it is held (shoulder, elbow, belt): few folds, long and tapering, each a pair of a sharp ridge and a soft valley.
 - Repeat one motif in three sizes. Put one thing on one side only.
 
@@ -112,6 +120,8 @@ TOON or FLAT while you paint. Topics, each with `guide(topic)`: order, character
 - `grain` 0.2 to 0.4 on stone, wood and ground takes the plastic look off. None on skin and metal.
 
 ## finishing
+- TOON is only a way of looking: the file has plain materials until the step `toon` gives everything (`"*"`) its bands of light and its outline. Do it last, and render to see it.
+- Fewer things: JOIN all locks to one, a garment with its trims to one, left and right to one. A character is five to ten things, not sixty.
 - A fused or sculpted form has far more faces than a game wants. When its shape is right, `surface` QUADS for what bends (a head 3,000 to 6,000 faces, a body 6,000 to
   12,000, a tail 1,500) and REDUCE for what does not (a rock 200 to 800, a lantern 1,500 to 3,000); the paint stays. Look again: thin tips and creases suffer first.
 - Paint fine things after that, not before: a new mesh takes the old paint from a picture of the same size, and each time a little sharpness goes.

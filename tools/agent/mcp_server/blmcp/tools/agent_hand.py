@@ -33,7 +33,7 @@ def _answer(found: object) -> list[Image | str]:
 def register(mcp: FastMCP) -> None:
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Look, To Work By Hand", readOnlyHint=True), structured_output=False)
     def agent_hand_look(
-            view: str = "three_quarter", objects: list[str] | None = None, at: list[float] | str | None = None,
+            view: str = "three_quarter", objects: list[str] | None = None, without: list[str] | None = None, at: list[float] | str | None = None,
             across: float | None = None, box: list[float] | None = None, stand: list[float] | None = None,
             toward: list[float] | str | None = None, lens: float = 50.0, size: int | list[int] = 768,
             mode: Literal["COLOUR", "CLAY", "FLAT", "TOON", "NORMAL", "SILHOUETTE"] = "COLOUR", wire: bool = False,
@@ -50,10 +50,11 @@ def register(mcp: FastMCP) -> None:
         landscapes. reference (a file's path, or {"path", "how": "OVER"|"OUTLINE"|"BESIDE", "fit":
         "FRAME"|"SUBJECT", "opacity", "crop"}) lays a picture to work from over it and measures where
         the outlines part. also: up to 4 more views drawn small beside it, such as ["right", "back"],
-        each with a name to work in ("also" in the answer). Returns the picture, then JSON: "view", "shows" (what is where), "notes".
+        each with a name to work in ("also" in the answer). objects: show just these; without: leave these
+        out ("Hair*" is all whose names begin so). Returns the picture, then JSON: "view", "shows" (what is where), "notes".
         """
         return _answer(call_agent("hand_look", {"options": {
-            "view": view, "objects": objects, "at": at, "across": across, "box": box, "stand": stand, "toward": toward,
+            "view": view, "objects": objects, "without": without, "at": at, "across": across, "box": box, "stand": stand, "toward": toward,
             "lens": lens, "size": size, "mode": mode, "wire": wire, "grid": grid, "light": light, "reference": reference,
             "also": also}}))
 
@@ -65,17 +66,18 @@ def register(mcp: FastMCP) -> None:
         Model, sculpt, cut and paint at the pixels [x, y] of an agent_hand_look view, then see it again
         from there. All or nothing: if a step fails, the error names it and nothing is changed.
 
-        steps: a list of {"do": verb, ...}. Verbs: sculpt, move, outline (bring the silhouette to a
-        drawn line), detail, draw (limbs, hair locks, ribbons along a line), form (a solid from its
+        steps: a list of {"do": verb, ...}. Verbs: sculpt, move, bend (an elbow, a knee), outline (bring the
+        silhouette to a drawn line), detail, draw (limbs, hair locks, ribbons along a line), form (a solid from its
         outline), block (from its front and side outlines), revolve (pots, skirts with pleats), add,
-        poly, ridge (hills by their skyline), faces (extrude, inset, COVER with cloth ...), edges,
-        slice, surface, merge, paint, gradient, sky (one to paint clouds on), place, scatter, coat
+        poly, band (belt, cuff, hem: fitted right round), cloth (a cape in folds), ridge (hills by their
+        skyline), faces (extrude, inset, COVER with cloth ...), edges,
+        slice, surface, merge, paint, gradient, sky (one to paint clouds on), toon (the cel look in the file), place, scatter, coat
         (a crown with leaves, a wing with feathers), remove.
         agent_hand_guide("steps") says what each takes. Lengths are pixels. Example:
         [{"do": "draw", "path": [[300, 80], [280, 200], [310, 330]], "width": [30, 44, 4],
         "section": "LOCK", "ends": ["ROUND", "POINT"], "onto": "Head", "name": "Lock", "mirror": "X"}]
 
-        view: default the latest. on: the object, where a step does not say. mirror: "X" does each
+        view: default the latest. on: the object, where a step does not say ("Hair*" for a group). mirror: "X" does each
         step on both sides. marks: draw where the steps went. also: other views to draw small beside the
         picture, such as ["right", "back"]: a mistake there shows at once.
         """
@@ -93,7 +95,8 @@ def register(mcp: FastMCP) -> None:
     def agent_hand_guide(topic: str | None = None) -> str:
         """
         How to make a character, prop or landscape by hand so that it looks right: the order to work in,
-        proportions, hair, faces, painting, and what to check. "steps" lists every step agent_hand_do
-        takes with its arguments, and a step's name gives that one. Read it before starting.
+        proportions, hair, faces, painting, and what to check. Without a topic: how to go about it, and
+        which topics there are; read those of what you make. "steps" lists every step agent_hand_do takes
+        with its arguments, and a step's name gives that one. Read it before starting.
         """
         return str(call_agent("hand_guide", {"topic": topic}))

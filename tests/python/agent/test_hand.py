@@ -166,6 +166,11 @@ class Looking(Case):
         told = hand.look(view="front", at=(0, 0, 0), across=4.0, size=SIZE)["shows"]
         self.assertEqual([(entry["name"], entry.get("copies")) for entry in told], [("Tuft", 6), ("Alone", None)])
 
+    def test_a_view_level_with_it_needs_no_height(self) -> None:
+        _ = ball()
+        level, short = (shown(hand.look(view=view, size=128, grid=False)) for view in ("az30el0", "az30"))
+        np.testing.assert_array_equal(level, short)
+
     def test_only_named_things_show(self) -> None:
         _ = ball("A"), ball("B", at=(3, 0, 0))
         self.assertEqual([entry["name"] for entry in hand.look("A", "front")["shows"]], ["A"])
@@ -278,6 +283,15 @@ class Forming(Case):
         self.assertAlmostEqual(float(after[:, 2].max()), 1.4, delta=0.06)
         self.assertLess(float(np.abs(after - before)[before[:, 2] < 0.0].max()), 1e-5)
 
+    def test_a_steep_pull_is_told_of(self) -> None:
+        _ = ball()
+        view = self.canvas()
+        told = self.do({"do": "move", "from": [200, 200], "to": [203, 200], "nearer": 4, "width": 80}, view=view)
+        self.assertEqual(told["steps"][0]["moved_px"], 5.0)
+        self.assertFalse(told["notes"])
+        told = self.do({"do": "move", "from": [200, 200], "to": [200, 200], "nearer": 30, "width": 80}, view=view)
+        self.assertTrue(any("knob" in note for note in told["notes"]), told["notes"])
+
     def test_outline_brings_the_edge_to_the_line(self) -> None:
         """The right half of a ball's edge brought out to a circle 20 pixels larger."""
         obj = ball()
@@ -381,7 +395,7 @@ class Making(Case):
 
     def test_a_pleated_skirt(self) -> None:
         """As many folds as asked for, none at the waist and as deep as asked at the hem."""
-        _ = self.do({"do": "revolve", "profile": [[240, 120], [270, 200], [300, 280]], "axis": [[200, 100], [200, 300]], "close": False,
+        _ = self.do({"do": "revolve", "profile": [[240, 120], [270, 200], [300, 280]], "axis": [[200, 100], [200, 300]],
                      "pleats": 12, "fold": 20, "smooth": False, "name": "Skirt"}, view=self.canvas())
         spots = places(bpy.data.objects["Skirt"])
         away = np.linalg.norm(spots[:, :2], axis=1)
@@ -391,6 +405,7 @@ class Making(Case):
         self.assertAlmostEqual(float(away[hem].min()), 0.8, delta=0.01)
         ring = away[hem][np.argsort(np.arctan2(spots[hem, 1], spots[hem, 0]))]
         self.assertEqual(int(((ring > np.roll(ring, 1)) & (ring > np.roll(ring, -1))).sum()), 12)
+        self.assertEqual(max(len(face.vertices) for face in bpy.data.objects["Skirt"].data.polygons), 4)  # no lid under it
 
     def test_what_is_named_is_not_hidden(self) -> None:
         """A line laid onto a named thing follows it where something else is in front."""
@@ -617,6 +632,16 @@ class Painting(Case):
                 np.testing.assert_allclose(pixels[180, 255, :3], (1, 0, 0), atol=0.1)
                 np.testing.assert_allclose(pixels[180, 145, :3], (1, 0, 0), atol=0.1)
                 np.testing.assert_allclose(pixels[245, 200, :3], (0.5, 0.5, 0.5), atol=0.1)
+
+    def test_widths_are_spread_along_the_path(self) -> None:
+        _ = plane(cuts=1)
+        view = self.canvas(view="top")
+        _ = self.do({"do": "paint", "path": [[60, 200], [130, 200], [200, 200], [270, 200], [340, 200]], "width": [4, 60, 4], "hardness": 1,
+                     "smooth": False, "colour": "#ff0000", "into": "TEXTURE"}, view=view)
+        red = shown(hand.look(view=view, mode="FLAT", grid=False))
+        high = [int((red[:, x, 1] < 0.4).sum()) for x in (70, 200, 330)]
+        self.assertGreater(high[1], 45)
+        self.assertLess(max(high[0], high[2]), 20)
 
     def test_a_width_for_each_pixel(self) -> None:
         _ = ball()
@@ -1018,6 +1043,10 @@ class Placing(Case):
         np.testing.assert_allclose(np.abs(place[[0, 2]]), (0.25, 0.5), atol=0.03)
         with self.assertRaisesRegex(ValueError, "around"):
             _ = self.do({"do": "place", "on": "Ball", "around": [200, 250], "to": [200, 200], "rest": True}, view=view)
+        # Turned upright round a pixel, a thing turns about its middle there and not about its front.
+        boot = ball("Boot", at=(1.0, 0.3, 0.0), radius=0.4)
+        _ = self.do({"do": "place", "on": "Boot", "turn": 90, "about": "Z", "around": [300, 200]}, view=view)
+        np.testing.assert_allclose(boot.matrix_world.translation[:], (1.0, 0.3, 0.0), atol=0.02)
 
     def coated(self, **how: Any) -> tuple[dict[str, Any], bpy.types.Object]:
         """A ball, red on its left and blue on its right, with small leaves on it."""
@@ -1133,7 +1162,242 @@ EVERY: dict[str, dict[str, Any]] = {
     "scatter": {"what": "Box", "area": [[20, 180], [380, 180], [380, 380], [20, 380]], "count": 5, "on": "Ground"},
     "coat": {"what": "Box", "on": "Ball", "count": 20, "size": 0.2},
     "remove": {"on": "Ball"},
+    "bend": {"at": [200, 200], "from": [200, 280], "turn": 20, "on": "Ball"},
+    "band": {"path": [[90, 200], [310, 200]], "on": "Ball"},
+    "cloth": {"lines": [[[40, 40], [90, 40]], [[30, 160], [100, 160]]], "folds": 3},
+    "toon": {"on": "Ball"},
 }
+
+
+class Dressing(Case):
+    """Hair, bands, cloth, bent limbs and the toon look: what a character is finished with."""
+
+    def test_a_lock_hangs_from_the_edge_of_what_it_lies_on(self) -> None:
+        _ = ball("Cap", at=(0.0, 0.0, 0.5), radius=1.0)
+        for name, view, path in (("Fringe", "front", [[200, 90], [205, 150], [200, 260], [195, 360]]),
+                                 ("Side", "top", [[200, 200], [240, 200], [300, 205], [345, 210]])):
+            with self.subTest(view=view):
+                _ = self.do({"do": "draw", "section": "LOCK", "path": path, "width": [20, 40, 30, 4], "ends": ["ROUND", "POINT"], "onto": "Cap", "name": name},
+                            view=self.canvas(view=view))
+                here = places(bpy.data.objects[name])
+                self.assertGreater(np.linalg.norm(here - (0.0, 0.0, 0.5), axis=1).min(), 0.93)  # nowhere through it
+                self.assertLess(here[:, 2].min(), 0.2 if view == "top" else -1.5)  # the cap's own edge is at 0.5
+        fringe, side = places(bpy.data.objects["Fringe"]), places(bpy.data.objects["Side"])
+        tip = fringe[fringe[:, 2].argmin()]
+        self.assertTrue(-1.35 < tip[1] < -0.85, tip)  # straight down from where it left the cap, not under it nor out in front
+        self.assertAlmostEqual(side[:, 0].max(), 1.45, delta=0.05)
+
+    def test_a_lock_goes_in_front_of_the_face(self) -> None:
+        _ = ball("Cap", at=(0.0, 0.0, 1.0), radius=0.6)
+        _ = ball("Face", at=(0.0, -0.1, 0.2), radius=0.6)
+        _ = self.do({"do": "draw", "section": "LOCK", "path": [[200, 60], [200, 110], [200, 160], [200, 190]], "width": [20, 30, 20, 4], "onto": "Cap", "name": "Lock"},
+                    view=self.canvas())
+        away = np.linalg.norm(places(bpy.data.objects["Lock"]) - (0.0, -0.1, 0.2), axis=1)
+        self.assertGreater(away.min(), 0.55)
+
+    def test_lines_between_joined_pieces(self) -> None:
+        _, _ = ball("A", at=(-0.4, 0.0, 0.0), radius=0.6), ball("B", at=(0.4, 0.0, 0.0), radius=0.6)
+        view = self.canvas()
+        apart = shown(hand.look(view=view, mode="TOON", grid=False))
+        _ = self.do({"do": "merge", "op": "JOIN", "on": "A", "with": "B"}, view=view)
+        joined = shown(hand.look(view=view, mode="TOON", grid=False))
+        between = np.s_[180:220, 190:210, :3]
+        self.assertLess(apart[between].min(), 0.6)
+        self.assertLess(np.abs(apart - joined).max(), 0.02)
+
+    def test_a_band_goes_right_round(self) -> None:
+        bpy.ops.mesh.primitive_cylinder_add(vertices=96, radius=0.5, depth=3.0)
+        bpy.context.object.name = "Post"
+        bpy.context.object.scale = (1.0, 0.6, 1.0)
+        bpy.context.view_layer.update()
+        view = self.canvas()
+        told = self.do({"do": "band", "path": [[140, 200], [260, 200]], "on": "Post", "width": 20, "name": "Belt"}, view=view)
+        belt = places(bpy.data.objects["Belt"])
+        round_ = np.hypot(belt[:, 0] / 0.5, belt[:, 1] / 0.3)
+        self.assertGreater(round_.min(), 0.9)
+        self.assertLess(round_.max(), 1.3)
+        self.assertAlmostEqual(float(np.ptp(belt[:, 2])), 0.2, delta=0.02)
+        self.assertLess(np.abs(belt[:, 2]).max(), 0.12)
+        self.assertGreater(belt[:, 1].max(), 0.3)  # behind too
+        self.assertEqual(told["steps"][0]["round"], "Post")
+        self.assertEqual(len([edge for edge in bpy.data.objects["Belt"].data.edges if edge.is_loose]), 0)
+        # One that dips in front dips behind, and a flare stands off at its upper rim.
+        _ = self.do({"do": "band", "path": [[150, 100], [200, 130], [250, 100]], "on": "Post", "width": 10, "name": "Collar", "flare": 20}, view=view)
+        collar = places(bpy.data.objects["Collar"])
+        for side in (-1.0, 1.0):
+            middle = collar[(np.abs(collar[:, 0]) < 0.05) & (side * collar[:, 1] > 0.0)]
+            self.assertAlmostEqual(middle[:, 2].mean(), 0.7, delta=0.04)
+        high = np.abs(collar[:, 0]) > 0.45
+        upper = collar[high][:, 2] > np.median(collar[high][:, 2])
+        self.assertGreater(np.abs(collar[high][upper][:, 0]).mean(), np.abs(collar[high][~upper][:, 0]).mean() + 0.05)
+        with self.assertRaisesRegex(ValueError, "does not run across"):
+            _ = self.do({"do": "band", "path": [[300, 200], [380, 200]], "on": "Post"}, view=view)
+
+    def test_a_band_takes_the_leg_it_is_drawn_across(self) -> None:
+        _, _ = ball("Legs", at=(-0.6, 0.0, 0.0), radius=0.4), ball("Other", at=(0.6, 0.0, 0.0), radius=0.4)
+        view = self.canvas()
+        _ = self.do({"do": "merge", "op": "JOIN", "on": "Legs", "with": "Other"}, view=view)
+        _ = self.do({"do": "band", "path": [[90, 200], [190, 200]], "on": "Legs", "width": 8, "name": "One"},
+                    {"do": "band", "path": [[90, 180], [190, 180]], "on": "Legs", "width": 8, "name": "Both", "mirror": "X"},
+                    {"do": "band", "path": [[60, 220], [340, 220]], "on": "Legs", "width": 8, "name": "Across", "mirror": "X"}, view=view)
+        one, both, across = (places(bpy.data.objects[name])[:, 0] for name in ("One", "Both", "Across"))
+        self.assertLess(one.max(), 0.0)
+        self.assertAlmostEqual(both.max(), -both.min(), places=4)
+        self.assertEqual(len(across), len(both))  # it was on both sides already
+
+    def test_a_taut_band_spans_a_hollow(self) -> None:
+        _, _ = ball("Two", at=(-0.4, 0.0, 0.0), radius=0.6), ball("Other", at=(0.4, 0.0, 0.0), radius=0.6)
+        view = self.canvas()
+        _ = self.do({"do": "merge", "op": "FUSE", "on": "Two", "with": "Other", "cell": 5}, view=view)
+        _ = self.do({"do": "band", "path": [[80, 200], [320, 200]], "on": "Two", "width": 10, "name": "Loose"},
+                    {"do": "band", "path": [[80, 200], [320, 200]], "on": "Two", "width": 10, "name": "Taut", "taut": True}, view=view)
+        depth = {}
+        for name in ("Loose", "Taut"):
+            here = places(bpy.data.objects[name])
+            depth[name] = -here[np.abs(here[:, 0]) < 0.06][:, 1].min()
+        self.assertGreater(depth["Taut"], 0.58)
+        self.assertLess(depth["Loose"], 0.52)
+
+    def test_cloth_hangs_over_what_is_there(self) -> None:
+        _ = ball("Body", radius=0.6)
+        view = self.canvas()
+        told = self.do({"do": "cloth", "lines": [[[160, 150], [200, 145], [240, 150]], [[120, 300], [200, 310], [280, 300]]], "folds": 5, "onto": "Body",
+                        "name": "Cape", "thick": 0, "colour": "#304060"}, view=view)
+        self.assertEqual(told["steps"][0]["made"], "Cape")
+        here = places(bpy.data.objects["Cape"])
+        self.assertGreater(np.linalg.norm(here, axis=1).min(), 0.6)
+        self.assertLess(here[:, 1].max(), 0.0)  # in front of it, on the side it was drawn from
+        hem, top = here[here[:, 2] < here[:, 2].min() + 0.15], here[here[:, 2] > here[:, 2].max() - 0.1]
+        crests = {}
+        for name, line in (("hem", hem), ("top", top)):
+            order = np.argsort(line[:, 0])
+            bent = np.polyfit(line[order, 0], line[order, 1], 2)
+            crests[name] = float(np.std(line[order, 1] - np.polyval(bent, line[order, 0])))
+        self.assertGreater(crests["hem"], 3.0 * crests["top"])
+        for step, words in (({"lines": [[[100, 100], [200, 100]]]}, "two or more"), ({"lines": [[[100, 100], [200, 100]], [[200, 200], [100, 200]]]}, "other way")):
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, words):
+                _ = self.do({"do": "cloth", **step}, view=view)
+
+    def test_bend_an_elbow(self) -> None:
+        view = self.canvas()
+        _ = self.do({"do": "draw", "path": [[240, 100], [240, 300]], "width": 24, "name": "Arm", "steps": 60, "mirror": "X"},
+                    {"do": "draw", "path": [[240, 270], [240, 310]], "width": 34, "name": "Glove", "mirror": "X"}, view=view)
+        before = {name: places(bpy.data.objects[name]) for name in ("Arm", "Glove")}
+        told = self.do({"do": "bend", "at": [240, 200], "from": [240, 290], "to": [330, 200], "on": "Arm", "with": ["Glove"]}, view=view)
+        self.assertAlmostEqual(told["steps"][0]["degrees"], 90.0, places=1)
+        for name, old in before.items():
+            now = places(bpy.data.objects[name])
+            still = (old[:, 2] > 0.2) | (old[:, 0] < 0.0)  # the upper arm, and the other one
+            self.assertLess(np.abs(now[still] - old[still]).max(initial=0.0), 1e-5, name)
+            swung = (old[:, 2] < -0.2) & (old[:, 0] > 0.0)
+            wanted = np.column_stack([0.4 - old[swung][:, 2], old[swung][:, 1], old[swung][:, 0] - 0.4])
+            self.assertLess(np.abs(now[swung] - wanted).max(), 1e-3, name)
+        _ = hand.undo()
+        for name, old in before.items():
+            self.assertLess(np.abs(places(bpy.data.objects[name]) - old).max(), 1e-6)
+        with self.assertRaisesRegex(ValueError, "'to'"):
+            _ = self.do({"do": "bend", "at": [240, 200], "from": [240, 290]}, view=view)
+
+    def test_the_toon_look_stays_with_the_thing(self) -> None:
+        from agent import toon
+        _, _ = ball("One", at=(-0.8, 0.0, 0.0), radius=0.5), ball("Two", at=(0.8, 0.0, 0.0), radius=0.5)
+        view = self.canvas()
+        _ = self.do({"do": "paint", "all": True, "on": "One", "colour": "#c04020"}, {"do": "paint", "area": [[320, 100], [400, 100], [400, 300], [320, 300]],
+                     "on": "Two", "colour": "#2040c0"}, view=view)
+        before = state()
+        told = self.do({"do": "toon", "on": "*", "width": 2, "line": "#101010", "shadow": "#8080ff"}, view=view)
+        self.assertEqual(sorted(told["steps"][0]["on"]), ["One", "Two"])
+        for name in ("One", "Two"):
+            settings = toon.settings_of(bpy.data.objects[name])
+            assert settings is not None
+            self.assertAlmostEqual(settings.outline_width, 0.02, delta=0.001)
+            self.assertIsInstance(settings.base_color, str)
+        seen = shown(hand.look(view=view, mode="TOON", grid=False))
+        self.assertGreater(seen[180, 90, 0], 0.6)  # its own colour, lit
+        self.assertLess(np.abs(seen[200, 70] - (0.06, 0.06, 0.06, 1.0)).max(), 0.35)  # a dark line round it
+        # Painted on, it keeps the look and shows the paint.
+        _ = self.do({"do": "paint", "path": [[120, 200]], "width": 40, "hardness": 1, "on": "One", "colour": "#20c040"}, view=view)
+        seen = shown(hand.look(view=view, mode="FLAT", grid=False))
+        self.assertGreater(seen[200, 120, 1], 0.7)
+        _ = hand.undo(2)
+        self.assertEqual(state(), before)
+
+    def test_toon_of_plain_and_of_several_colours(self) -> None:
+        from agent import toon
+        view = self.canvas()
+        _ = self.do({"do": "add", "kind": "BALL", "at": [120, 200], "size": 80, "name": "Plain", "colour": "#c04020"},
+                    {"do": "add", "kind": "BALL", "at": [260, 200], "size": 80, "name": "Red", "colour": "#c02020"},
+                    {"do": "add", "kind": "BALL", "at": [320, 200], "size": 80, "name": "Blue", "colour": "#2020c0"},
+                    {"do": "merge", "op": "JOIN", "on": "Red", "with": ["Blue"]}, view=view)
+        before = state()
+        _ = self.do({"do": "toon", "on": ["Plain", "Red"]}, view=view)
+        plain, two = (toon.settings_of(bpy.data.objects[name]) for name in ("Plain", "Red"))
+        assert plain is not None and two is not None
+        self.assertNotIsInstance(plain.base_color, str)  # one colour needs no picture
+        self.assertIsInstance(two.base_color, str)
+        seen = shown(hand.look(view=view, mode="FLAT", grid=False))
+        for x, channel in ((120, 0), (250, 0), (330, 2)):
+            self.assertGreater(seen[200, x, channel], 0.6, x)
+        # Paint on the plain one gives it a picture, which the look takes up.
+        _ = self.do({"do": "paint", "path": [[120, 200]], "width": 20, "hardness": 1, "colour": "#20c040", "on": "Plain"}, view=view)
+        settings = toon.settings_of(bpy.data.objects["Plain"])
+        assert settings is not None
+        self.assertIsInstance(settings.base_color, str)
+        self.assertGreater(shown(hand.look(view=view, mode="TOON", grid=False))[195, 118, 1], 0.6)
+        _ = hand.undo()
+        settings = toon.settings_of(bpy.data.objects["Plain"])
+        assert settings is not None
+        self.assertNotIsInstance(settings.base_color, str)
+        _ = self.do({"do": "toon", "on": "*", "off": True}, view=view)
+        self.assertIsNone(toon.settings_of(bpy.data.objects["Plain"]))
+        _ = hand.undo(2)
+        self.assertEqual(state(), before)
+
+
+class Groups(Case):
+    def test_a_name_with_a_star(self) -> None:
+        for k, x in enumerate((-1.0, 0.0, 1.0)):
+            _ = ball(f"Hair{k}", at=(x, 0.0, 0.0), radius=0.4)
+        _ = ball("Head", at=(0.0, 2.0, 0.0), radius=0.4)
+        view = self.canvas()
+        told = self.do({"do": "gradient", "from": [60, 200], "to": [340, 200], "colours": ["#000000", "#ffffff"], "on": "Hair*", "texture": 256}, view=view)
+        self.assertEqual(told["steps"][0]["on"], ["Hair0", "Hair1", "Hair2"])
+        seen = shown(hand.look(view=view, mode="FLAT", grid=False))
+        left, middle, right = (float(seen[200, x, 0]) for x in (100, 200, 300))
+        self.assertLess(left, 0.25)
+        self.assertAlmostEqual(middle, 0.5, delta=0.12)
+        self.assertGreater(right, 0.75)
+        # A stroke over two of them leaves the third alone, and says so.
+        told = self.do({"do": "paint", "path": [[80, 200], [220, 200]], "width": 6, "colour": "#ff0000", "on": "Hair*"}, view=view)
+        self.assertEqual(told["steps"][0]["on"], ["Hair0", "Hair1"])
+        self.assertTrue(any("Hair2" in note for note in told["notes"]), told["notes"])
+        with self.assertRaisesRegex(ValueError, "Hare"):
+            _ = self.do({"do": "remove", "on": "Hare*"}, view=view)
+        self.assertEqual(self.do({"do": "remove", "on": "Hair*"}, view=view)["steps"][0]["removed"], ["Hair0", "Hair1", "Hair2"])
+
+    def test_views_that_leave_things_out(self) -> None:
+        _, _ = ball("Head", radius=0.5), ball("Hair1", radius=0.7)
+        told = hand.look(view="front", at=(0, 0, 0), across=4.0, size=SIZE, without="Hair*")
+        self.assertEqual([entry["name"] for entry in told["shows"]], ["Head"])
+        view = told["view"]
+        _ = self.do({"do": "add", "kind": "BALL", "at": [320, 200], "size": 40, "name": "Pin"}, view=view)
+        _ = ball("Hair2", at=(1.0, 0.0, 0.0), radius=0.7)
+        _ = ball("Hat", at=(0.0, 0.0, 1.0), radius=0.3)
+        told = hand.look(view=view)
+        self.assertEqual(sorted(entry["name"] for entry in told["shows"]), ["Hat", "Head", "Pin"])
+        told = hand.look(objects="Hair*", view="front", at=(0, 0, 0), across=4.0, size=SIZE)
+        _ = ball("Hair3", at=(-1.0, 0.0, 0.0), radius=0.3)
+        self.assertEqual(sorted(entry["name"] for entry in hand.look(view=told["view"])["shows"]), ["Hair1", "Hair2", "Hair3"])
+
+    def test_only_what_matters_is_told_after_steps(self) -> None:
+        for k in range(20):
+            _ = ball(f"B{k:02d}", at=(-1.6 + 0.32 * (k % 10), 0.0, 0.5 * (k // 10)), radius=0.15)
+            bpy.data.objects[f"B{k:02d}"].data.name = f"M{k}"
+        told = hand.look(view="front", at=(0, 0, 0), across=4.0, size=SIZE)
+        self.assertEqual(len(told["shows"]), 20)
+        told = self.do({"do": "add", "kind": "BALL", "at": [200, 320], "size": 4, "name": "Tiny"}, draw=True)
+        self.assertEqual(told["shows"][0]["name"], "Tiny")
+        self.assertLess(len(told["shows"]), 16)
 
 
 class Together(Case):
@@ -1222,6 +1486,9 @@ class Together(Case):
                 with self.subTest(verb=verb, argument=name):
                     self.assertIn(f"`{ {'everything': 'all', 'with_': 'with', 'start': 'from'}.get(name, name)}", text)
         self.assertGreater(len(hand.guide()), 1000)
+        self.assertIn("## judging", hand.guide())
+        self.assertNotIn("## landscape", hand.guide())  # only what is asked for
+        self.assertIn("## landscape", hand.guide("all"))
 
 
 if __name__ == "__main__":

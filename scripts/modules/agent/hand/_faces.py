@@ -27,6 +27,7 @@ from .._strokes import inside
 from ..retopo import quad_remesh
 from ..schema import suggest
 from ._carry import carried, is_pictured
+from ._eyes import things
 from ._form import offset, take_over
 from ._layout import lay_out
 from ._paint import new_material, own_material, pixel_sizes, shows_at
@@ -881,10 +882,10 @@ def _take_off(work: Work, obj: bpy.types.Object, modifier: Any) -> None:
 def merge(work: Work, *, op: str, on: str, with_: object, cell: float | None = None, smooth: int = 0, keep: bool = False) -> dict[str, Any]:
     """Put forms together: JOIN (one object), FUSE (one skin, by remeshing), CUT (take the others out), INTERSECT."""
     kind = _one_of(op, "op", MERGE_OPS)
-    names = [with_] if isinstance(with_, str) else list(cast("Sequence[object]", with_))
-    others = [work.named(name) for name in names]
     obj = work.named(on)
-    if not others or obj in others:
+    others = [other for other in things(with_, "with") if other != obj]
+    names = [other.name for other in others]
+    if not others:
         raise ValueError("with: name the other objects, not the one itself")
     mesh = work.editable(obj)
     for other in others:

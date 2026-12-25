@@ -14,7 +14,7 @@ changes, so keeping a mesh costs only what a step then alters. Of a picture the 
 
 from __future__ import annotations
 
-__all__ = ("LAID_OUT", "Journal", "Work", "check_colour", "flips", "history", "linear", "path_arg", "point_arg", "replaced", "resampled",
+__all__ = ("LAID_OUT", "Journal", "Missed", "Work", "check_colour", "flips", "history", "linear", "path_arg", "point_arg", "replaced", "resampled",
            "smoothed", "symmetry")
 
 import math
@@ -123,6 +123,10 @@ def smoothed(points: Floats, *, closed: bool = False, each: int = 8) -> Floats:
     if not closed:
         pieces.append(points[-1:])
     return np.concatenate(pieces)
+
+
+class Missed(ValueError):
+    """A step found nothing of a thing where it was to work."""
 
 
 # -- Putting things back --------------------------------------------------------------------------
@@ -241,7 +245,7 @@ class Work:
 
     held: Held
     journal: Journal
-    on: str | None = None
+    on: Any = None  # a name, or names for the steps that take several
     mirror: str = ""
     notes: list[str] = field(default_factory=list[str])
     changed: list[str] = field(default_factory=list[str])
@@ -413,6 +417,39 @@ class Work:
         if good.any():
             return float(np.median(self.view.project(places[good])[1]))
         return self.held.focus_depth
+
+    def middle_of(self, obj: bpy.types.Object, point: Floats) -> Floats | None:
+        """The place inside a thing halfway from where it shows at a pixel to its back there; None where it does not show."""
+        spot = self.snapped(point[None], obj)[0]
+        if not np.isfinite(spot).all():
+            return None
+        rows, columns = self._pixels(spot[None])
+        index = int(self.sight.part[rows[0], columns[0]])
+        own = [k for k, part in enumerate(self.sight.parts) if part.source == obj or part.owner == obj]
+        if index not in own:
+            return None
+        table, matrix = self.sight.table(index), self.sight.parts[index].matrix
+        pixels, depths = self.view.project(table.positions.astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3])
+        near = np.nan_to_num(pixels, nan=1e9)[table.verts] - spot
+        a, b, c = near[:, 0], near[:, 1], near[:, 2]
+        # The corners' shares of the pixel, and which way round the triangle is seen: into the form, or out of it.
+        one, two, three = (p[:, 0] * q[:, 1] - p[:, 1] * q[:, 0] for p, q in ((b, c), (c, a), (a, b)))
+        whole = one + two + three
+        hit = (np.abs(whole) > 1e-12) & ((np.minimum(np.minimum(one, two), three) >= 0.0) | (np.maximum(np.maximum(one, two), three) <= 0.0))
+        front = float(self.sight.depth[rows[0], columns[0]])
+        back = front
+        if hit.any():
+            corners = depths[table.verts[hit]]
+            away = (one[hit] * corners[:, 0] + two[hit] * corners[:, 1] + three[hit] * corners[:, 2]) / whole[hit]
+            order = np.argsort(away)
+            deep = 0
+            first = np.sign(whole[hit][order[0]])
+            for far, way in zip(away[order].tolist(), np.sign(whole[hit][order]).tolist(), strict=True):
+                deep += 1 if way == first else -1
+                if deep <= 0:
+                    back = max(back, far)
+                    break
+        return self.on_plane(spot[None], 0.5 * (front + back))[0]
 
     def parts_at(self, points: Floats) -> list[int]:
         """The parts of the view's sight that show at pixels."""

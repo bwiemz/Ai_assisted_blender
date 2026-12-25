@@ -28,9 +28,10 @@ from mathutils.bvhtree import BVHTree
 
 from .._numbers import number, shown, whole
 from .._strokes import inside
+from ._eyes import things
 from ._paint import shows_at
 from ._picture import paints_of
-from ._place import apart_from, named_things, size_range
+from ._place import apart_from, size_range
 from ._work import LAID_OUT, Work, path_arg, resampled
 
 Floats = npt.NDArray[np.float64]
@@ -229,7 +230,7 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
          vary: float = 0.3, area: object = None, path: object = None, width: float = 60, through: bool = False,
          where: str | None = None, name: str = "Coat", on: str | None = None, seed: int = 0) -> dict[str, Any]:
     """Lay copies of a small thing all over a form, as one mesh that is shaded and coloured as the form is."""
-    sources = named_things(work, what, "what")
+    sources = things(what, "what")
     outline = None if area is None else path_arg(area, "area", least=3)
     stroke = None if path is None else path_arg(path, "path")
     if outline is not None and stroke is not None:
@@ -253,8 +254,8 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     like, stray = number(shade, "shade", low=0.0, high=1.0), number(vary, "vary", low=0.0, high=10.0)
     swing = math.radians(number(turn, "turn", low=0.0, high=180.0) if turn is not None else 180.0 if toward is None else 12.0)
     rng = np.random.default_rng(whole(seed, "seed", low=0, high=2**31))
-    things = [_thing(work, source) for source in sources]
-    if many * max(len(thing.faces) for thing in things) > _MOST_CORNERS:
+    copied = [_thing(work, source) for source in sources]
+    if many * max(len(thing.faces) for thing in copied) > _MOST_CORNERS:
         raise ValueError(f"that is over {_MOST_CORNERS:,} face corners: give a smaller 'count', or draw 'what' with fewer faces")
 
     paints = [paints_of(slot.material) for slot in form.material_slots]
@@ -329,7 +330,7 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     shares = _shares(skin.world[skin.tris[colour_tris]], colour_at)
 
     # One mesh of them all.
-    kinds = rng.integers(len(things), size=count_)
+    kinds = rng.integers(len(copied), size=count_)
     verts: list[Floats] = []
     corners: list[Ints] = []
     starts: list[Ints] = []
@@ -340,7 +341,7 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     tints: list[Any] = []
     materials: list[bpy.types.Material | None] = [slot.material for slot in form.material_slots] if from_form else []
     first_vert = first_corner = 0
-    for kind, thing in enumerate(things):
+    for kind, thing in enumerate(copied):
         mine = np.flatnonzero(kinds == kind)
         if not len(mine):
             continue

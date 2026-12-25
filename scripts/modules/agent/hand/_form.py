@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-__all__ = ("detail", "move", "outline", "sculpt")
+__all__ = ("bend", "detail", "move", "outline", "sculpt")
 
 import math
 from collections.abc import Sequence
@@ -20,9 +20,11 @@ import numpy as np
 import numpy.typing as npt
 
 from .. import sculpt as _sculpt
+from .._links import components
 from .._numbers import number, shown, whole
 from ..schema import suggest
 from ._carry import carried, is_pictured
+from ._eyes import things
 from ._picture import outline_of
 from ._work import (
     LAID_OUT,
@@ -86,8 +88,10 @@ def sculpt(work: Work, *, path: object, brush: str = "CLAY", width: float = 60, 
     pressures = None
     if pressure is not None:
         given = np.array([number(v, "pressure", low=0.0, high=10.0) for v in cast("Sequence[object]", pressure)])
-        if len(given) != len(points):
-            raise ValueError(f"pressure has {len(given)} values for a path of {len(points)} pixels: give one for each")
+        if not len(given):
+            raise ValueError("pressure is empty")
+        if len(given) != len(points):  # spread evenly along the path
+            given = np.interp(np.linspace(0.0, 1.0, len(points)), np.linspace(0.0, 1.0, len(given)), given)
         far = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1)))) if len(points) > 1 else np.zeros(1)
         pressures = np.interp(along, far / max(float(far[-1]), 1e-9), given)[good]
     radius, force = 0.5 * across * work.view.pixel_size(depth), number(strength, "strength", low=0.0, high=10.0)
@@ -185,8 +189,107 @@ def move(work: Work, *, start: object, to: object, width: float = 120, through: 
 
     moved = offset(work, obj, _pulled(work, obj, axes, pull))
     _coarse(work, obj, moved)
+    if abs(ahead) > 0.5 * reach:
+        work.note(f"{abs(ahead):g} pixels {'out of' if ahead > 0 else 'into'} a place only {2.0 * reach:g} across is a knob with a rim: for a nose, a cheek or a dent take "
+                  "a finer mesh there ('detail' LOCAL) and a 'sculpt' stroke with DRAW, or a wider pull")
     work.marks.append(np.array([first, last]))
-    return {"on": obj.name, "vertices": moved, "moved_px": round(float(np.linalg.norm(last - first)), 1)}
+    return {"on": obj.name, "vertices": moved, "moved_px": round(math.hypot(float(np.linalg.norm(last - first)), ahead), 1)}
+
+
+def _pieces(mesh: bpy.types.Mesh, moving: npt.NDArray[np.bool_]) -> npt.NDArray[np.int64]:
+    """The vertices past a joint by what holds together there: a number for each vertex."""
+    ends = np.empty(2 * len(mesh.edges), dtype=np.int32)
+    mesh.edges.foreach_get("vertices", cast(Any, ends))
+    pairs = ends.reshape(-1, 2)
+    return components(len(moving), pairs[moving[pairs].all(axis=1)])
+
+
+def _along(label: npt.NDArray[np.int64], moving: npt.NDArray[np.bool_], world: Floats, box: tuple[Floats, Floats]) -> npt.NDArray[np.bool_]:
+    """Of the vertices past a joint, those of the pieces that sit on the limb: a sleeve, a glove, its fingers."""
+    past = np.flatnonzero(moving)
+    if not len(past):
+        return moving
+    kinds, index = np.unique(label[past], return_inverse=True)
+    middles = np.column_stack([np.bincount(index, world[past, k]) for k in range(3)]) / np.bincount(index)[:, None]
+    return moving & np.isin(label, kinds[((middles > box[0]) & (middles < box[1])).all(axis=1)])
+
+
+def bend(work: Work, *, at: object, start: object, to: object = None, turn: float | None = None, about: str = "VIEW",
+         width: float | None = None, with_: object = None, on: str | None = None, mirror: object = None) -> dict[str, Any]:
+    """Bend a limb at a joint: what lies past it, on the side of ``start``, swings round it as one."""
+    joint, first = point_arg(at, "at"), point_arg(start, "from")
+    if (to is None) == (turn is None):
+        raise ValueError("bend needs 'to', the pixel that what is at 'from' swings toward, or 'turn' degrees")
+    if np.linalg.norm(first - joint) < 2.0:
+        raise ValueError("from: give a pixel on the part that swings, well away from the joint 'at'")
+    axes = work.mirror if mirror is None else symmetry(mirror)
+    obj = work.target(first[None], on)
+    pivot, held = work.middle_of(obj, joint), work.middle_of(obj, first)
+    if pivot is None or held is None:
+        spot, arg = (joint, "at") if pivot is None else (first, "from")
+        raise ValueError(f"{arg}: {obj.name!r} does not show at [{spot[0]:g}, {spot[1]:g}]; give a pixel on it")
+    ways = {"VIEW": -work.view.direction, "X": np.array((1.0, 0.0, 0.0)), "Y": np.array((0.0, 1.0, 0.0)), "Z": np.array((0.0, 0.0, 1.0))}
+    way = ways[_choice(about, "about", tuple(ways))]
+    if to is not None:
+        if way is not ways["VIEW"]:
+            raise ValueError("to: it swings in the plane of the picture; for another axis give 'turn' degrees")
+        goal = point_arg(to, "to")
+        if np.linalg.norm(goal - joint) < 1.0:
+            raise ValueError("to is the joint itself: give the pixel to swing toward")
+        old, new = first - joint, goal - joint
+        angle = -math.atan2(float(old[0] * new[1] - old[1] * new[0]), float(old @ new))  # pixels run down
+    else:
+        angle = math.radians(number(turn, "turn", low=-360.0, high=360.0))
+    limb = held - pivot
+    limb = limb / max(float(np.linalg.norm(limb)), 1e-12)
+    size = work.view.pixel_size(float(work.view.project(pivot[None])[1][0]))
+    reach = (_across(work, obj, joint, first - joint) if width is None else number(width, "width", low=1.0, high=8000.0)) * size
+    others = [] if with_ is None else [other for other in things(with_, "with") if other != obj]
+
+    def shares(world: Floats) -> Floats:
+        share = np.clip((world - pivot) @ limb / reach + 0.5, 0.0, 1.0)
+        return share * share * (3.0 - 2.0 * share)
+
+    # The limb itself: what holds together with the place at 'from', past the joint.
+    mesh = work.editable(obj)
+    world = work.world(obj, mesh)
+    past = shares(world) > 0.0
+    if not past.any():
+        raise ValueError(f"nothing of {obj.name!r} lies past the joint")
+    label, there = _pieces(mesh, past), np.flatnonzero(past)
+    own = world[past & (label == label[there[int(np.linalg.norm(world[there] - held, axis=1).argmin())]])]
+    low, high = own.min(axis=0), own.max(axis=0)
+    room = 0.1 * float(np.linalg.norm(high - low))
+    swung = 0
+    for thing in (obj, *others):
+        mesh = work.editable(thing)
+
+        def pull(world: Floats, mesh: bpy.types.Mesh = mesh) -> tuple[Floats, Floats]:
+            share = shares(world)
+            moving = _along(_pieces(mesh, share > 0.0), share > 0.0, world, (low - room, high + room))
+            turned = angle * share
+            arm = world - pivot
+            cos, sin = np.cos(turned)[:, None], np.sin(turned)[:, None]
+            swing = arm * cos + np.cross(way, arm) * sin + way * (arm @ way)[:, None] * (1.0 - cos)
+            return swing - arm, moving.astype(np.float64)
+
+        swung += offset(work, thing, _pulled(work, thing, axes, pull))
+    work.marks.append(np.array([joint, first]))
+    return {"on": [obj.name, *(other.name for other in others)], "vertices": swung, "degrees": round(math.degrees(angle), 1)}
+
+
+def _across(work: Work, obj: bpy.types.Object, joint: Floats, limb: Floats) -> float:
+    """How many pixels wide a limb is at a joint, square to the way it runs."""
+    mask = work.parts_of(obj)
+    side = np.array((-limb[1], limb[0])) / max(float(np.linalg.norm(limb)), 1e-9)
+    total = 0
+    for way in (side, -side):
+        for step in range(1, 400):
+            column, row = np.floor(joint + way * step).astype(int)
+            if not (0 <= row < mask.shape[0] and 0 <= column < mask.shape[1] and mask[row, column]):
+                break
+            total += 1
+    return min(max(float(total), 8.0), float(np.linalg.norm(limb)))
 
 
 def outline(work: Work, *, path: object, width: float = 120, strength: float = 1.0, smooth: bool = True, on: str | None = None,

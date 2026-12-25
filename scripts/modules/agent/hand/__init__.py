@@ -32,6 +32,7 @@ from __future__ import annotations
 __all__ = ("BLENDS", "MODES", "VERBS", "do", "guide", "look", "undo", "verbs")
 
 import inspect
+import re
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -48,27 +49,42 @@ from .._numbers import number, shown, whole
 from .._result import returns
 from ..schema import suggest
 from . import _eyes, _faces, _form, _make, _paint, _place
+from ._cel import toon
+from ._cloth import band, cloth
 from ._coat import coat
 from ._compare import Reference, gaps, laid, over, reference_arg
 from ._eyes import Held
 from ._paint import BLENDS, keep_painted
-from ._picture import MODES, draw, line, rulers, seen_colours, skin
+from ._picture import MODES, draw, is_simple_toon, line, rulers, seen_colours, skin
 from ._sky import behind, sky
-from ._work import Journal, Work, history, point_arg, symmetry
+from ._work import (
+    Journal,
+    Missed,
+    Work,
+    history,
+    path_arg,
+    point_arg,
+    resampled,
+    smoothed,
+    symmetry,
+)
 
 _KEPT = 8  # calls of ``do`` that can be undone
 _ALSO = 4  # views beside the first in one picture
+_TOLD, _TOLD_AFTER = 40, 12  # things told of in ``shows``: after a look, and after steps
 _GROUPED = 4  # copies of a thing named together in ``shows``
 
 #: Each step ``do`` takes, by the name to give as "do".
 VERBS: dict[str, Callable[..., dict[str, Any]]] = {
-    "sculpt": _form.sculpt, "move": _form.move, "outline": _form.outline, "detail": _form.detail,
+    "sculpt": _form.sculpt, "move": _form.move, "bend": _form.bend, "outline": _form.outline, "detail": _form.detail,
     "draw": _make.draw, "form": _make.form, "block": _make.block, "revolve": _make.revolve, "add": _make.add,
-    "poly": _make.poly, "ridge": _make.ridge,
+    "poly": _make.poly, "ridge": _make.ridge, "band": band, "cloth": cloth,
     "faces": _faces.faces, "edges": _faces.edges, "slice": _faces.slice_, "surface": _faces.surface, "merge": _faces.merge,
-    "paint": _paint.paint, "gradient": _paint.gradient, "sky": sky,
+    "paint": _paint.paint, "gradient": _paint.gradient, "sky": sky, "toon": toon,
     "place": _place.place, "scatter": _place.scatter, "coat": coat, "remove": _place.remove,
 }
+#: Steps done to each of several things when ``on`` names more than one.
+_EACH = frozenset({"paint", "gradient", "surface", "detail", "slice", "band"})
 #: Names a step may use for an argument that cannot, or need not, be spelled so in Python.
 _ALIASES = {"all": "everything", "from": "start", "with": "with_", "color": "colour", "colors": "colours"}
 
@@ -88,23 +104,6 @@ def _size(value: object, *, square: bool) -> tuple[int, int]:
     return (longer, longer) if square else (longer, max(64, round(longer * 9 / 16)))
 
 
-def _objects(value: object) -> list[bpy.types.Object] | None:
-    if value is None:
-        return None
-    names = [value] if isinstance(value, (str, bpy.types.Object)) else value
-    if not isinstance(names, (list, tuple)):
-        raise TypeError(f"objects must be names of objects, not {shown(value)}")
-    out: list[bpy.types.Object] = []
-    for name in names:
-        obj = name if isinstance(name, bpy.types.Object) else bpy.data.objects.get(name) if isinstance(name, str) else None
-        if obj is None:
-            raise ValueError(f"objects: there is no object {name!r}{suggest(str(name), bpy.data.objects.keys())}")
-        out.append(obj)
-    if not out:
-        raise ValueError("objects is empty: name some, or leave it out for all that shows")
-    return out
-
-
 def _place_arg(value: object, arg: str) -> Any:
     """A place in the world: [x, y, z], or the middle of the object of that name."""
     if isinstance(value, str):
@@ -116,6 +115,14 @@ def _place_arg(value: object, arg: str) -> Any:
     if not isinstance(value, (list, tuple, np.ndarray)) or len(value) != 3:
         raise TypeError(f"{arg} must be a place, [x, y, z] in metres, or an object's name, not {shown(value)}")
     return np.array([number(v, arg) for v in value])
+
+
+def _listed(value: object, arg: str) -> tuple[str, ...]:
+    """Names given alone or in a list, as they were given."""
+    names = () if value is None else [value] if isinstance(value, (str, bpy.types.Object)) else value
+    if not isinstance(names, (list, tuple)):
+        raise TypeError(f"{arg} must be names of objects, not {shown(value)}")
+    return tuple(name.name if isinstance(name, bpy.types.Object) else str(name) for name in cast("Sequence[object]", names))
 
 
 def _view_of(chosen: list[bpy.types.Object] | None, view: object, at: object, across: object, stand: object, toward: object,
@@ -135,6 +142,8 @@ def _view_of(chosen: list[bpy.types.Object] | None, view: object, at: object, ac
         return _eyes.hold(_eyes.free(eye, target, number(lens, "lens", low=1.0, high=1000.0), width, height), only, target)
     if not isinstance(view, str):
         raise TypeError(f"view must be a view's name, not {shown(view)}")
+    if re.fullmatch(r"az-?\d+(\.\d+)?", view):  # level with it
+        view += "el0"
     if view.upper() in {"CAMERA", "PERSON"}:
         seen = _eyes.through(view.upper(), max(_size(size, square=False)))
         bounds = _eyes.scene_bounds(chosen or everything)
@@ -148,7 +157,7 @@ def _view_of(chosen: list[bpy.types.Object] | None, view: object, at: object, ac
 
 @returns("view", "size", "metres_across", "shows", "notes", "picture", optional=("reference", "also"),
          nested={"shows": ("name", "box", "share", "copies?"), "reference": ("overlap", "mean_px", "largest"), "also": ("view", "box")})
-def look(objects: str | Sequence[str] | None = None, view: str = "three_quarter", *, at: Sequence[float] | str | None = None,
+def look(objects: str | Sequence[str] | None = None, view: str = "three_quarter", *, without: str | Sequence[str] | None = None, at: Sequence[float] | str | None = None,
          across: float | None = None, box: Sequence[float] | None = None, stand: Sequence[float] | None = None,
          toward: Sequence[float] | str | None = None, lens: float = 50.0, size: int | Sequence[int] = 768, mode: str = "COLOUR",
          wire: bool = False, grid: bool = True, light: Sequence[float] | None = None,
@@ -156,9 +165,11 @@ def look(objects: str | Sequence[str] | None = None, view: str = "three_quarter"
     """
     A picture to work in: its view is kept, so that ``do`` knows what its pixels are.
 
-    :param objects: Show just these; the rest is hidden from this view only. None: all that is visible.
+    :param objects: Show just these; the rest is hidden from this view only. ``"Hair*"`` is all whose names begin so, those made
+        later too. None: all that is visible.
+    :param without: Leave these out of the view, named likewise.
     :param view: ``"front"``, ``"back"``, ``"left"``, ``"right"``, ``"top"``, ``"bottom"``, ``"three_quarter"`` or
-        ``"az30el20"`` (degrees round from the front, and up), all without perspective, so that a pixel is as long
+        ``"az30el20"`` (degrees round from the front, and up; ``"az30"`` is level), all without perspective, so that a pixel is as long
         everywhere; ``"camera"``, the scene's; ``"person"``, what the person at Blender sees; or the name of a view had
         before (``"v3"``), to look from there again.
     :param at: The middle of the view: a place [x, y, z] or an object's name. Default: the middle of what shows.
@@ -182,15 +193,22 @@ def look(objects: str | Sequence[str] | None = None, view: str = "three_quarter"
         it takes up and its ``share`` of the picture (``copies``: how many copies of it are counted together); ``notes``;
         ``picture``; ``reference``; ``also``, each view beside it with the ``box`` of the picture it is drawn in.
     """
-    chosen = _objects(objects)
+    asked, hidden = _listed(objects, "objects"), _listed(without, "without")
+    if objects is not None and not asked:
+        raise ValueError("objects is empty: name some, or leave it out for all that shows")
+    left_out = set() if not hidden else {obj.session_uid for obj in _eyes.things(list(hidden), "without")}
+    chosen = _eyes.things(list(asked), "objects") if asked else _eyes.visible() if left_out else None
+    if chosen is not None:
+        chosen = [obj for obj in chosen if obj.session_uid not in left_out]
     if isinstance(cast(object, view), str) and view in _eyes.names():
         held = _eyes.held(view)
         if any(entry is not None for entry in (at, across, stand, toward)):
             raise ValueError(f"view {view!r} is kept as it is: leave out at, across, stand and toward, or name another view")
         if chosen is not None:
-            held.only = frozenset(obj.session_uid for obj in chosen)
+            held.only, held.asked, held.without = frozenset(obj.session_uid for obj in chosen), asked, hidden
     else:
         held = _view_of(chosen, view, at, across, stand, toward, lens, size)
+        held.asked, held.without = asked, hidden
     if box is not None:
         if isinstance(box, str) or not isinstance(cast(object, box), (Sequence, np.ndarray)) or len(box) != 4:
             raise TypeError(f"box must be [left, top, right, bottom], not {shown(box)}")
@@ -199,7 +217,9 @@ def look(objects: str | Sequence[str] | None = None, view: str = "three_quarter"
             raise ValueError("box must be at least 4 pixels wide and high, [left, top, right, bottom]")
         closer = _eyes.inner(held.view, (left, top, right, bottom), max(_size(size, square=False)))
         focus = _eyes.place_at(held.view, np.array([[0.5 * (left + right), 0.5 * (top + bottom)]]), held.focus_depth)[0]
+        wide = held
         held = _eyes.hold(closer, held.only, focus)
+        held.asked, held.without = wide.asked, wide.without
     held.drawn = {"mode": _mode(mode), "wire": bool(wire), "grid": bool(grid), "light": None if light is None else _place_arg(light, "light"),
                   "reference": reference_arg(reference)}
     return _drawn(held, picture, [], others=_beside(held, also))
@@ -249,6 +269,7 @@ def _beside(held: Held, also: object) -> list[Held]:
             other = _view_of(chosen, name, held.focus.tolist(), wide, None, None, 50.0, half)
         kept[name] = other.name
         other.drawn = {**held.drawn, "reference": None, "beside": {}}
+        other.asked, other.without = held.asked, held.without
         out.append(other)
     _ = _eyes.held(held.name)  # the latest is still the one worked in
     return out
@@ -292,8 +313,9 @@ def _seen(held: Held, sight: Any) -> Any:
     return top
 
 
-def _drawn(held: Held, picture: str | None, notes: list[str], marks: Sequence[Any] = (), others: Sequence[Held] = ()) -> dict[str, Any]:
-    """Draw a view as it was asked for, and say what is in it."""
+def _drawn(held: Held, picture: str | None, notes: list[str], marks: Sequence[Any] = (), others: Sequence[Held] = (),
+           changed: Sequence[str] | None = None) -> dict[str, Any]:
+    """Draw a view as it was asked for, and say what is in it (``changed``: these before the rest, of which only the largest)."""
     view, how = held.view, held.drawn
     sight = see(view, only=held.only, extra=skin)
     covered = sight.part >= 0
@@ -309,11 +331,12 @@ def _drawn(held: Held, picture: str | None, notes: list[str], marks: Sequence[An
         old = shows.get(name)
         shows[name] = [box, len(here)] if old is None else [
             [min(old[0][0], box[0]), min(old[0][1], box[1]), max(old[0][2], box[2]), max(old[0][3], box[3])], old[1] + len(here)]
-    order = sorted(shows, key=lambda name: -shows[name][1])
+    order = sorted(shows, key=lambda name: (changed is not None and name not in changed, -shows[name][1]))
+    most = _TOLD if changed is None else max(_TOLD_AFTER, min(sum(name in shows for name in changed) + 4, _TOLD))
     found["shows"] = [{"name": name, "box": shows[name][0], "share": round(shows[name][1] / covered.size, 4),
-                       **({"copies": copies[name]} if name in copies else {})} for name in order[:40]]
-    if len(order) > 40:
-        notes = [*notes, f"{len(order) - 40} smaller things show too"]
+                       **({"copies": copies[name]} if name in copies else {})} for name in order[:most]]
+    if len(order) > most:
+        notes = [*notes, f"{len(order) - most} smaller things show too"]
     if not order:
         notes = [*notes, "nothing shows in this view: it is an empty canvas to draw on"]
     if sight.left_out:
@@ -350,10 +373,11 @@ def _folder() -> Path:
 
 
 def _has_toon(sight: Any) -> bool:
-    """Whether anything in the view has a toon material's settings, which only ``agent.toon`` draws."""
+    """Whether anything in the view has a toon look that only ``agent.toon`` can draw."""
     from .. import toon
 
-    return any(toon.settings_of(part.owner) is not None for part in sight.parts)
+    settings = ((part.owner, toon.settings_of(part.owner)) for part in sight.parts)
+    return any(own is not None and not is_simple_toon(own, obj) for obj, own in settings)
 
 
 def _toon(held: Held, covered: Any) -> Any:
@@ -420,13 +444,66 @@ def _arguments(work: Work, verb: str, step: Mapping[str, Any]) -> dict[str, Any]
     return out
 
 
+def _step(work: Work, verb: str, step: Mapping[str, Any]) -> dict[str, Any]:
+    """Do one step, to each thing when ``on`` names several."""
+    on: object = step.get("on", work.on)
+    if verb not in _EACH or on is None or (isinstance(on, str) and "*" not in on):
+        return VERBS[verb](work, **_arguments(work, verb, step))
+    found = _eyes.things(on, "on")
+    given = _arguments(work, verb, step)
+    told: list[dict[str, Any]] = []
+    missed: list[str] = []
+    for obj in found:
+        if verb in {"paint", "gradient"} and not _is_under(work, obj, given):
+            missed.append(obj.name)
+            continue
+        work.alone = None
+        try:
+            told.append(VERBS[verb](work, **{**given, "on": obj.name}))
+        except Missed:
+            missed.append(obj.name)
+    if not told:
+        raise ValueError(f"on: none of these {len(found)} things is there")
+    if missed:
+        work.note(f"{verb}: {len(missed)} of {len(found)} things were not under it: {', '.join(missed[:6])}{' ...' if len(missed) > 6 else ''}")
+    if len(told) == 1:
+        return told[0]
+    added = {key: sum(entry[key] for entry in told) for key in ("texels", "vertices", "faces") if all(key in entry for entry in told)}
+    names = [name for name in (entry.get("on", entry.get("made")) for entry in told) if name is not None]
+    return {"on" if "on" in told[0] else "made": names, **added}
+
+
+def _is_under(work: Work, obj: bpy.types.Object, given: Mapping[str, Any]) -> bool:
+    """Whether a stroke or an area lies on any of a thing, seen alone."""
+    if given.get("path") is None and given.get("area") is None:
+        return True
+    from .._strokes import inside
+
+    if obj.type != 'MESH':
+        return False
+    work.alone = obj
+    rows, columns = np.nonzero(work.parts_of(obj))
+    if not len(rows):
+        return False
+    pixels = np.column_stack([columns, rows]).astype(np.float64) + 0.5
+    if given.get("area") is not None:
+        outline = path_arg(given["area"], "area", least=3)
+        near = ((pixels >= outline.min(axis=0)) & (pixels <= outline.max(axis=0))).all(axis=1)
+        return bool(inside(pixels[near], outline).any())
+    line, _along = resampled(smoothed(path_arg(given["path"], "path")), 4.0)
+    width = given.get("width", 30)
+    reach = 0.5 * float(np.max(cast(Any, width))) if isinstance(width, (int, float, list, tuple)) else 15.0
+    near = ((pixels >= line.min(axis=0) - reach) & (pixels <= line.max(axis=0) + reach)).all(axis=1)
+    return any(bool((np.abs(pixels[near] - spot).max(axis=1) < max(reach, 1.0)).any()) for spot in line)
+
+
 def _spelled(name: str) -> str:
     return {"everything": "all", "with_": "with"}.get(name, name)
 
 
 @returns("view", "size", "metres_across", "shows", "notes", "picture", "steps", "changed", "undoable", optional=("reference", "also"),
          nested={"shows": ("name", "box", "share", "copies?"), "reference": ("overlap", "mean_px", "largest"), "also": ("view", "box")})
-def do(steps: Sequence[Mapping[str, Any]] | Mapping[str, Any], view: str | None = None, *, on: str | None = None,
+def do(steps: Sequence[Mapping[str, Any]] | Mapping[str, Any], view: str | None = None, *, on: str | Sequence[str] | None = None,
        mirror: str | None = None, marks: bool = False, also: str | Sequence[str] | None = None, draw: bool = True,
        picture: str | None = None) -> dict[str, Any]:
     """
@@ -435,7 +512,8 @@ def do(steps: Sequence[Mapping[str, Any]] | Mapping[str, Any], view: str | None 
 
     :param steps: A list of ``{"do": verb, ...}``; ``verbs()`` lists the verbs and what each takes.
     :param view: The view the pixels are of (``look``'s ``view``); default the latest.
-    :param on: The object to work on where a step does not say; default what is under its first pixel.
+    :param on: The object to work on where a step does not say; default what is under its first pixel. ``"Hair*"``, or a list: each
+        of several, for the steps that take that.
     :param mirror: Do each step on the other side too, across these axes of the object (``"X"``); a step may say its own.
     :param marks: Draw the lines the steps followed on the new picture.
     :param also: As for ``look``: other views to draw beside the new picture, to see the form from all round at once.
@@ -464,7 +542,7 @@ def do(steps: Sequence[Mapping[str, Any]] | Mapping[str, Any], view: str | None 
                 raise ValueError(f"'do' must be one of {', '.join(VERBS)}, not {shown(verb)}{suggest(str(verb), VERBS)}")
             journal.steps.append(verb)
             work.alone = None
-            told.append({"do": verb, **VERBS[verb](work, **_arguments(work, verb, step))})
+            told.append({"do": verb, **_step(work, verb, step)})
         except Exception as ex:
             history.remove(journal)
             _ = journal.put_back()
@@ -480,7 +558,7 @@ def do(steps: Sequence[Mapping[str, Any]] | Mapping[str, Any], view: str | None 
     while len(history) > _KEPT:
         history.pop(0).let_go()
     if draw:
-        found = _drawn(held, picture, work.notes, work.marks if marks else (), others)
+        found = _drawn(held, picture, work.notes, work.marks if marks else (), others, work.changed)
     else:
         found = {"view": held.name, "size": [held.view.width, held.view.height],
                  "metres_across": float(f"{held.view.pixel_size(held.focus_depth) * held.view.width:.4g}"), "shows": [],
@@ -538,10 +616,12 @@ def verbs(name: str | None = None) -> str:
 
 
 def guide(topic: str | None = None) -> str:
-    """How to work by hand and get it to look right: the whole way of going about it, or one topic."""
+    """How to work by hand and get it to look right: how to go about it, in what order and what to check, or one topic; "all" is all of them."""
     text = (Path(__file__).parent / "guide.md").read_text(encoding="utf-8")
-    if topic is None:
+    if topic is not None and isinstance(cast(object, topic), str) and topic.lower() == "all":
         return text
+    if topic is None:
+        return "\n".join((text.split("\n## ", 1)[0], guide("order"), guide("judging")))
     parts = {part.split("\n", 1)[0].strip().lower(): "## " + part for part in text.split("\n## ")[1:]}
     if not isinstance(cast(object, topic), str) or topic.lower() not in parts:
         raise ValueError(f"there is no topic {shown(topic)}{suggest(str(topic).lower(), parts)}; topics: {', '.join(parts)}")

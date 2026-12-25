@@ -18,7 +18,7 @@ import itertools
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import bpy
 import numpy as np
@@ -26,8 +26,12 @@ import numpy.typing as npt
 
 from .. import image
 from .._eye import Sight, by_part
+from .._links import components
 from ._pixels import read_part
 from ._work import linear
+
+if TYPE_CHECKING:
+    from ..toon import ToonSettings
 
 Floats = npt.NDArray[np.float64]
 Bools = npt.NDArray[np.bool_]
@@ -41,6 +45,8 @@ MODES = ("CLAY", "COLOUR", "FLAT", "TOON", "NORMAL", "SILHOUETTE")
 JUMP = 14.0
 BACKGROUND = (0.23, 0.24, 0.26)
 _PLAIN = np.array((0.8, 0.8, 0.8))
+_FEW_PIECES = 256  # a mesh of more is a crown of leaves or a field of grass, not things joined
+_MOST_JOINED = 1_000_000  # vertices
 
 
 # -- Colours of materials -------------------------------------------------------------------------
@@ -288,9 +294,25 @@ def goes_on(places: Floats, normals: Floats, others: Floats, their_normals: Floa
     return (np.einsum("nk,nk->n", normals, their_normals) > 0.9) & (gap < 3.0 * fine)
 
 
+def _pieces(sight: Sight) -> npt.NDArray[np.int64]:
+    """A number for each pixel's thing, another for each piece of a mesh that is joined from a few, such as locks of hair."""
+    ids = sight.part.astype(np.int64) * _FEW_PIECES
+    for k, here in by_part(sight.part.reshape(-1)):
+        verts = sight.table(k).verts
+        count = len(sight.table(k).positions)
+        if count > _MOST_JOINED:
+            continue
+        label = components(count, np.concatenate([verts[:, :2], verts[:, 1:]]))
+        kinds, piece = np.unique(label[verts[sight.triangle.reshape(-1)[here], 0]], return_inverse=True)
+        if len(kinds) < _FEW_PIECES:
+            ids.reshape(-1)[here] += piece
+    return ids
+
+
 def _edges(sight: Sight, covered: Bools, places: Floats, normals: Floats) -> Bools:
-    """Where one thing ends in front of another; ``places`` and ``normals`` are those of the covered pixels."""
-    ids = sight.part
+    """Where one thing, or one piece of a joined one, ends in front of another; ``places`` and ``normals`` are those of the
+    covered pixels."""
+    ids = _pieces(sight)
     depth = np.where(covered, sight.depth, 1e30)
     view = sight.view
     pixel = depth * view.pixel_size(1.0) if view.perspective else np.full(depth.shape, view.pixel_size(1.0))
@@ -364,20 +386,56 @@ def draw(sight: Sight, mode: str, *, wire: bool, light: Sequence[float] | None =
     return top
 
 
-def _as_toon(sight: Sight, top: Picture, covered: Bools, colours: Floats, places: Floats, facing: Floats, light: Sequence[float] | None) -> Picture:
-    """Two bands of light and thin outlines, by the formulas of the toon material and its settings as they start."""
+def is_simple_toon(settings: ToonSettings, obj: bpy.types.Object) -> bool:
+    """Whether a toon look is no more than bands of light, a rim and an outline, which ``draw`` does by itself."""
     from .. import toon
 
-    own = toon.ToonSettings()
+    return not any((settings.ilm, settings.sdf, settings.highlight, settings.alpha_attribute, settings.hair_shadow, settings.ramp_tints,
+                    settings.draw_over, settings.alpha_from_base_color, toon.POLISH_KEY in obj)) and not any(
+        slot.material is not None and toon.OVERLAY_KEY in slot.material for slot in obj.material_slots)
+
+
+def _as_toon(sight: Sight, top: Picture, covered: Bools, colours: Floats, places: Floats, facing: Floats, light: Sequence[float] | None) -> Picture:
+    """Two bands of light and thin outlines, by the formulas of the toon material: with each thing's own settings, and as they
+    start for what has none."""
+    from .. import toon
+
     main = np.asarray(toon._toon_light_direction() if light is None else light, dtype=np.float64)  # pyright: ignore[reportPrivateUsage]
-    x = np.clip((0.5 * (facing @ (main / np.linalg.norm(main))) + own.shadow_softness) / (2.0 * own.shadow_softness), 0.0, 1.0)
+    main = main / np.linalg.norm(main)
+    part = sight.part[covered]
+    plain = toon.ToonSettings()
+    looks = [toon.settings_of(entry.owner) or plain for entry in sight.parts]
+    soft = np.array([max(own.shadow_softness, 1e-4) for own in looks])[part]
+    x = np.clip((0.5 * (facing @ main) + soft) / (2.0 * soft), 0.0, 1.0)
     lit = (x * x * (3.0 - 2.0 * x))[:, None]
-    tint = np.array(own.shadow_tint[:3])
-    top[covered, :3] = encoded(linear(colours) * (tint + (1.0 - tint) * lit))
+    tint = np.array([own.shadow_tint[:3] for own in looks])[part]
+    base = linear(colours)
+    shaded = base * (tint + (1.0 - tint) * lit)
+    rims = np.array([own.rim for own in looks])
+    if rims[part].any():
+        view = sight.view
+        away = view.eye - places if view.perspective else np.broadcast_to(-view.direction, places.shape)
+        turned = 1.0 - np.einsum("nk,nk->n", facing, away) / np.maximum(np.linalg.norm(away, axis=1), 1e-12)
+        x = np.clip((turned - 0.55) / 0.2, 0.0, 1.0)[:, None]
+        shaded += x * x * (3.0 - 2.0 * x) * lit * rims[part][:, None] * base
+    top[covered, :3] = encoded(np.clip(shaded, 0.0, 1.0))
     ends = _edges(sight, covered, places, facing)
     crowd = blurred(ends.astype(np.float32), max(3, max(ends.shape) // 160))[ends]
-    thick = 1.0 - np.clip(4.0 * crowd - 0.8, 0.0, 1.0)[:, None]  # fine things, such as grass, would be all outline
-    top[ends, :3] += thick * (encoded(np.array(own.outline_color[:3])) - top[ends, :3])
+    thick = 1.0 - np.clip(4.0 * crowd - 0.8, 0.0, 1.0)  # fine things, such as grass, would be all outline
+    ink = encoded(np.array([own.outline_color[:3] for own in looks]))[sight.part[ends]]
+    drawn = np.array([own.outline_width for own in looks])
+    thick *= drawn[sight.part[ends]] > 0.0
+    top[ends, :3] += thick[:, None] * (ink - top[ends, :3])
+    wide = drawn[part].max(initial=0.0) / max(sight.view.pixel_size(float(np.median(sight.depth[covered]))), 1e-12)
+    for _round in range(min(int(0.5 * (wide - 0.5)), 6)):  # a line as wide as it will be, half of it on each side
+        grown = blurred(ends.astype(np.float32), 1) > 0.05
+        rows, columns = np.nonzero(grown & ~ends & covered)
+        away = [(r, c) for r in (-1, 0, 1) for c in (-1, 0, 1) if r or c]
+        for r, c in away:
+            from_r, from_c = np.clip(rows + r, 0, ends.shape[0] - 1), np.clip(columns + c, 0, ends.shape[1] - 1)
+            inked = ends[from_r, from_c]
+            top[rows[inked], columns[inked], :3] = np.minimum(top[rows[inked], columns[inked], :3], top[from_r[inked], from_c[inked], :3])
+        ends = ends | (grown & covered)
     return top
 
 

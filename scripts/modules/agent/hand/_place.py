@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-__all__ = ("apart_from", "named_things", "place", "remove", "scatter", "size_range", "taken_out")
+__all__ = ("apart_from", "place", "remove", "scatter", "size_range", "taken_out")
 
 import math
 from collections.abc import Sequence
@@ -21,7 +21,7 @@ from mathutils import Matrix, Quaternion, Vector
 
 from .._numbers import number, shown, whole
 from .._strokes import inside
-from ._eyes import visible
+from ._eyes import things, visible
 from ._work import Work, path_arg, point_arg, resampled
 
 Floats = npt.NDArray[np.float64]
@@ -59,16 +59,9 @@ def taken_out(work: Work, obj: bpy.types.Object) -> None:
     work.moved()
 
 
-def named_things(work: Work, value: object, arg: str) -> list[bpy.types.Object]:
-    names = [value] if isinstance(value, str) else value
-    if not isinstance(names, (list, tuple)) or not names:
-        raise TypeError(f"{arg} must be an object's name, or several, not {shown(value)}")
-    return [work.named(name) for name in names]
-
-
 def remove(work: Work, *, on: object) -> dict[str, Any]:
     """Take things out of the scene."""
-    found = named_things(work, on, "on")
+    found = things(on, "on")
     names = [obj.name for obj in found]
     for obj in found:
         taken_out(work, obj)
@@ -110,7 +103,7 @@ def place(work: Work, *, on: object, to: object = None, start: object = None, re
           turn: float = 0.0, about: str = "Z", around: object = None, tilt: bool = False, scale: object = None, metres: object = None,
           copy: bool = False, name: str | None = None) -> dict[str, Any]:
     """Move, turn and size things: ``to`` a pixel, or standing on what shows there (``rest``)."""
-    found = named_things(work, on, "on")
+    found = things(on, "on")
     if copy:
         found = [_copy(work, obj, name if len(found) == 1 else None, own=True) for obj in found]
         bpy.context.view_layer.update()
@@ -126,7 +119,7 @@ def place(work: Work, *, on: object, to: object = None, start: object = None, re
         if rest:
             raise ValueError("around: what is put to rest on something turns on its own middle; do the turn in a step before")
         hold = point_arg(around, "around")[None]
-        on_it = [place_ for place_ in (work.places(hold, obj)[0][0] for obj in found) if np.isfinite(place_).all()]
+        on_it = [place_ for place_ in (work.middle_of(obj, hold[0]) for obj in found) if place_ is not None]
         pivot = Vector((on_it[0] if on_it else work.on_plane(hold, float(work.view.project(np.array([pivot[:]]))[1][0]))[0]).tolist())
     change = Matrix.Identity(4)
     if scale is not None:
@@ -233,7 +226,7 @@ def scatter(work: Work, *, what: object, area: object = None, path: object = Non
             apart: float | None = None, size: object = (0.8, 1.2), turn: float = 180, tilt: float = 0.0, sink: float = 0.0,
             where: str | None = None, on: str | None = None, seed: int = 0) -> dict[str, Any]:
     """Copies of things over what shows in an area, or along a stroke; they share their meshes."""
-    sources = named_things(work, what, "what")
+    sources = things(what, "what")
     if (area is None) == (path is None):
         raise ValueError("scatter needs 'area' (an outline) or 'path' (a stroke)")
     many = whole(count, "count", low=1, high=_MOST_COPIES)

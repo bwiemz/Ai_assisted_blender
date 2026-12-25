@@ -301,6 +301,9 @@ async def check_hand(session: ClientSession, checks: Checks) -> None:
         "code": "import bpy\nresult = {'names': [o.name for o in bpy.data.objects]}"}))).get("names", [])
     checks.check(refused.isError and "sculpt" in text_of(refused) and "HandLost" not in names and "HandBall" in names,
                  f"a wrong step is named and nothing of its call stays (got {text_of(refused)[:300]}, {names})")
+    left_out = await session.call_tool("agent_hand_look", {"view": seen.get("view"), "without": ["HandB*"]})
+    shows = [entry.get("name") for entry in json_of(left_out).get("shows", [])]
+    checks.check(not left_out.isError and "HandBall" not in shows, f"agent_hand_look leaves out what it is told to (got {text_of(left_out)[:300]})")
     undone = json_of(await session.call_tool("agent_hand_undo", {}))
     names = result_of(json_of(await session.call_tool("execute_blender_code", {
         "code": "import bpy\nresult = {'names': [o.name for o in bpy.data.objects]}"}))).get("names", [])

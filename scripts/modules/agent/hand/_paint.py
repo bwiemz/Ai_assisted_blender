@@ -16,7 +16,7 @@ is read, kept for undoing and written (``_agent.image_read`` and ``image_write``
 from __future__ import annotations
 
 __all__ = ("BLENDS", "TILE", "bleed", "filled", "gradient", "keep_painted", "new_image", "new_material", "noise_at", "own_material", "paint", "pixel_sizes",
-           "shows_at", "with_image")
+           "shows_at", "textured", "with_image")
 
 import math
 import os
@@ -43,6 +43,7 @@ from ._pixels import PAINTED, read_part, write_part
 from ._sky import FAR, SKY, colour_runs, directions, painted_sky
 from ._work import (
     LAID_OUT,
+    Missed,
     Work,
     check_colour,
     flips,
@@ -262,7 +263,38 @@ def _is_torn(obj: bpy.types.Object) -> bool:
     return float(room.sum()) * _CHECKED ** 2 > 1.03 * covered + 200.0
 
 
+def textured(work: Work, obj: bpy.types.Object, size: int) -> set[bpy.types.Image]:
+    """The pictures that hold all of a thing's colours, made and filled where it had none."""
+    mesh = work.editable(obj)
+    named = [paints_of(slot.material).attribute for slot in obj.material_slots]
+    if any(name is not None for name in named):
+        raise ValueError(f"on: {obj.name!r} is painted by its vertices, and the toon look needs a picture: paint it with 'into': 'TEXTURE'")
+    found = {slot.image for slot in _slots(work, obj, "TEXTURE", size) if slot.image is not None}
+    mesh.update()
+    return found
+
+
 def _slots(work: Work, obj: bpy.types.Object, into: str, size: int) -> list[_Slot]:
+    """Where each material of an object keeps its colour, made where there is no such place yet."""
+    from .. import toon
+
+    settings = toon.settings_of(obj)
+    if settings is None or isinstance(settings.base_color, str):
+        return _own_slots(work, obj, into, size)
+    # The toon look of one plain colour: it is to take the picture that is made now.
+    def back() -> None:
+        _ = toon.setup(obj, settings)
+
+    toon.remove(obj)
+    work.journal.ways.append(back)
+    out = _own_slots(work, obj, "TEXTURE", size)
+    assert out[0].image is not None
+    _ = toon.setup(obj, settings, base_color=out[0].image.name)
+    work.journal.ways.append(lambda: toon.remove(obj))
+    return out
+
+
+def _own_slots(work: Work, obj: bpy.types.Object, into: str, size: int) -> list[_Slot]:
     """Where each material of an object keeps its colour, made where there is no such place yet."""
     mesh = cast(bpy.types.Mesh, obj.data)
     paints = [paints_of(slot.material) for slot in obj.material_slots] or [Paints()]
@@ -1095,7 +1127,7 @@ def _paint(work: Work, obj: bpy.types.Object | None, cover: _Cover | None, ink: 
         if slots[0].image is not None and _is_torn(obj):
             raise ValueError(f"nothing of {obj.name!r} was painted: its UV map lies over itself or has no room for some faces; "
                              "the step {'do': 'surface', 'op': 'UNWRAP'} lays it out anew and keeps its paint")
-        raise ValueError(f"nothing of {obj.name!r} was painted: it does not show there"
+        raise Missed(f"nothing of {obj.name!r} was painted: it does not show there"
                          + ("" if ink.where is None else f", or nothing there is {ink.where.lower()}")
                          + ("" if cover is None or cover.facing is None else ", or all of it is turned away further than 'facing'"))
     work.touch(obj, moved=False)
@@ -1161,8 +1193,10 @@ def paint(work: Work, *, colour: object = None, path: object = None, area: objec
         weights = np.array([number(v, "pressure", low=0.0, high=4.0) for v in cast("Sequence[object]", pressure)]) if pressure is not None else None
         for arg, given in (("width", widths / across if listed else None), ("pressure", weights)):
             if given is not None:
-                if len(given) != len(points):
-                    raise ValueError(f"{arg} has {len(given)} values for a path of {len(points)} pixels: give one for each")
+                if not len(given):
+                    raise ValueError(f"{arg} is empty")
+                if len(given) != len(points):  # spread evenly along the path, as 'draw' does
+                    given = np.interp(np.linspace(0.0, 1.0, len(points)), np.linspace(0.0, 1.0, len(given)), given)
                 radii *= np.interp(along, knots, given)
         if taper:
             radii *= np.sqrt(np.clip(4.0 * along * (1.0 - along), 0.0, 1.0)) * 0.95 + 0.05

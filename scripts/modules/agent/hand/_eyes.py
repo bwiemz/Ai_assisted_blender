@@ -12,9 +12,10 @@ means the same place when something is done there. Pixels are (x, y) from the pi
 from __future__ import annotations
 
 __all__ = ("Held", "beside", "direct", "forget", "framed", "free", "held", "hold", "inner", "names", "place_at",
-           "scene_bounds", "through")
+           "scene_bounds", "things", "through", "visible")
 
 import itertools
+import re
 from collections import OrderedDict
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
@@ -30,7 +31,7 @@ from ..schema import suggest
 
 Floats = npt.NDArray[np.float64]
 
-_MOST = 24  # views remembered
+_MOST = 200  # views remembered
 _SURFACES = frozenset({"MESH", "CURVE", "SURFACE", "META", "FONT", "CURVES", "POINTCLOUD"})
 _MARGIN = 1.05  # as agent.snapshot frames a sphere, so a toon picture of it lies pixel on pixel
 
@@ -49,6 +50,9 @@ class Held:
     sphere: tuple[Floats, float] | None = None
     #: How it was drawn last: what a picture after ``do`` is drawn like.
     drawn: dict[str, Any] = field(default_factory=dict[str, Any])
+    #: Names it was asked to show and to leave out ("Hair*" for all that begin so): what is made later is shown by them too.
+    asked: tuple[str, ...] = ()
+    without: tuple[str, ...] = ()
 
     @property
     def focus_depth(self) -> float:
@@ -80,7 +84,44 @@ def held(name: str | None) -> Held:
     if found is None:
         raise ValueError(f"there is no view {name!r} (any more){suggest(name, _held)}: call look for a new picture")
     _held.move_to_end(name)
+    found.only = _shown_by(found)
     return found
+
+
+def _called(name: str, pattern: str) -> bool:
+    """Whether a name is one with a ``*`` for any characters."""
+    return re.fullmatch(".*".join(map(re.escape, pattern.split("*"))), name) is not None
+
+
+def _shown_by(kept: Held) -> frozenset[int] | None:
+    """What a view shows of the scene as it is now."""
+    if not kept.without and not any("*" in name for name in kept.asked):
+        return kept.only
+    seen = {obj.name: obj.session_uid for obj in visible()}
+    only = set(seen.values()) if not kept.asked or kept.only is None else kept.only | {
+        uid for name, uid in seen.items() if any(_called(name, pattern) for pattern in kept.asked)}
+    return frozenset(only - {uid for name, uid in seen.items() if any(_called(name, pattern) for pattern in kept.without)})
+
+
+def things(value: object, arg: str) -> list[bpy.types.Object]:
+    """The objects that names mean: each its own, or with a ``*`` all that are called so ("Hair*")."""
+    names = [value] if isinstance(value, (str, bpy.types.Object)) else value
+    if not isinstance(names, (list, tuple)) or not names:
+        raise TypeError(f"{arg} must be an object's name, or several, not {shown(value)}")
+    out: dict[int, bpy.types.Object] = {}
+    for name in cast("Iterable[object]", names):
+        if isinstance(name, bpy.types.Object):
+            found = [name]
+        elif not isinstance(name, str):
+            raise TypeError(f"{arg} must be an object's name, not {shown(name)}")
+        elif "*" in name:
+            found = [obj for obj in visible() if _called(obj.name, name)]
+        else:
+            found = [obj for obj in (bpy.data.objects.get(name),) if obj is not None]
+        if not found:
+            raise ValueError(f"{arg}: there is no object {name!r}{suggest(str(name).replace('*', ''), bpy.data.objects.keys())}")
+        out.update((obj.session_uid, obj) for obj in found)
+    return list(out.values())
 
 
 def names() -> tuple[str, ...]:
