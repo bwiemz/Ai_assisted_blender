@@ -48,6 +48,7 @@ TOOLS = (
     "tools/agent/test_agent_labels.py",
     "tools/agent/test_ci.py",
     "tools/agent/test_install.py",
+    "tools/agent/test_upstream.py",
     "tools/agent/spend/test_spend.py",
     "tools/agent/test_validate_gap6_ue.py",
     "tools/agent/unreal/test_perf.py",
