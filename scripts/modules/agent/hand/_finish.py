@@ -40,7 +40,7 @@ from ._eyes import things, visible
 from ._paint import in_pieces, noise_at, used_elsewhere
 from ._picture import encoded, paints_of
 from ._pixels import PAINTED, read_part, write_part
-from ._work import Work, box_of, check_colour, linear
+from ._work import HEWN, Work, box_of, check_colour, linear
 
 Floats = npt.NDArray[np.float64]
 Floats32 = npt.NDArray[np.float32]
@@ -71,13 +71,15 @@ class _Kind:
     metal: float = 0.0
     #: How thick its outline is, of what a figure's would be: a landscape has none.
     line: float = 1.0
+    #: How much of its small folds the border of its shade leaves out.
+    even: float = 0.0
 
 
 KINDS: dict[str, _Kind] = {
     "SKIN": _Kind((0.86, 0.6, 0.57), (0.88, 0.62, 0.58), edge=0.0, soft=0.05),
-    "CLOTH": _Kind((0.58, 0.54, 0.74), (0.62, 0.55, 0.74), edge=0.3, ridges=False),
-    "SILK": _Kind((0.55, 0.5, 0.74), (0.6, 0.5, 0.74), edge=0.35, ridges=False, shine=0.3, size=0.1, soft=0.08, rim=0.15),
-    "LEATHER": _Kind((0.5, 0.42, 0.52), (0.5, 0.4, 0.48), edge=0.45, shine=0.2, size=0.035),
+    "CLOTH": _Kind((0.58, 0.54, 0.74), (0.62, 0.55, 0.74), edge=0.3, ridges=False, even=0.7),
+    "SILK": _Kind((0.55, 0.5, 0.74), (0.6, 0.5, 0.74), edge=0.35, ridges=False, shine=0.3, size=0.1, soft=0.08, rim=0.15, even=0.7),
+    "LEATHER": _Kind((0.5, 0.42, 0.52), (0.5, 0.4, 0.48), edge=0.45, shine=0.2, size=0.035, even=0.5),
     "METAL": _Kind((0.62, 0.47, 0.5), (0.5, 0.36, 0.36), edge=0.8, white=0.75, shine=0.8, size=0.03, metal=1.0),
     "GEM": _Kind((0.7, 0.62, 0.8), (0.55, 0.45, 0.65), edge=0.5, white=0.7, shine=1.0, size=0.02),
     "HAIR": _Kind((0.6, 0.5, 0.7), (0.6, 0.48, 0.68), edge=0.0, soft=0.04, line=0.6),
@@ -106,7 +108,7 @@ class _Laid:
     normals: Floats
 
 
-def _corners_of(obj: bpy.types.Object, mesh: bpy.types.Mesh) -> tuple[Floats32, Floats32]:
+def _corners_of(obj: bpy.types.Object, mesh: bpy.types.Mesh, *, plain: bool = False) -> tuple[Floats32, Floats32]:
     """Every corner's place and normal, in the world."""
     matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
     verts = np.empty(len(mesh.loops), dtype=np.int32)
@@ -114,14 +116,20 @@ def _corners_of(obj: bpy.types.Object, mesh: bpy.types.Mesh) -> tuple[Floats32, 
     co = np.empty(3 * len(mesh.vertices), dtype=np.float32)
     mesh.vertices.foreach_get("co", co)
     normals = np.empty(3 * len(mesh.loops), dtype=np.float32)
-    mesh.corner_normals.foreach_get("vector", normals)
+    if plain:
+        own = np.empty(3 * len(mesh.vertices), dtype=np.float32)
+        cast(Any, mesh.vertex_normals).foreach_get("vector", own)
+        normals = own.reshape(-1, 3)[verts]
+    else:
+        mesh.corner_normals.foreach_get("vector", normals)
     places = (co.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3])[verts]
     return places.astype(np.float32), (normals.reshape(-1, 3) @ np.linalg.pinv(matrix[:3, :3])).astype(np.float32)
 
 
-def _laid(obj: bpy.types.Object, uv_map: str, size: int) -> _Laid:
+def _laid(obj: bpy.types.Object, uv_map: str, size: int, *, plain: bool = False) -> _Laid:
+    """``plain``: with the normals of its form, not those it is shaded by."""
     mesh = cast(bpy.types.Mesh, obj.data)
-    places, normals = _corners_of(obj, mesh)
+    places, normals = _corners_of(obj, mesh, plain=plain)
     raw, covers = _agent.uv_rasterize(mesh, uv_map, np.concatenate([places, normals], axis=1), 6, size, size, padding=1)
     texels = np.flatnonzero(np.frombuffer(covers, dtype=np.uint8))
     values = np.frombuffer(raw, dtype=np.float32).reshape(-1, 6)[texels].astype(np.float64)
@@ -309,32 +317,100 @@ def _jewel(colours: Floats, middle: Floats, span: Floats, places: Floats) -> Flo
     return out
 
 
-def _weathered(colours: Floats, normals: Floats, places: Floats, low: Floats, size: float) -> Floats:
-    """Rock, as it is painted: a tone for each plane, pale and warm above and cool under what stands over, a few broad washes
-    of a brush within a plane, thin layers here and there, and dark where water runs down or the foot is wet."""
+def _cells(places: Floats, seed: int) -> tuple[Floats32, Floats32, npt.NDArray[np.int64]]:
+    """Space broken into cells about 1 wide: how far each place is from the nearest wall between two of them; how much that wall is
+    a ceiling to it, 1, or a floor, -1; and a number for the cell and for the wall."""
+    rng = np.random.default_rng(seed)
+    own = rng.random((4096, 3)).astype(np.float32) * 0.8 + 0.1
+    first = np.floor(places - 0.5).astype(np.int64)
+    spots = (places - first).astype(np.float32)
+    many = len(places)
+    near, next_ = np.full(many, 1e9, dtype=np.float32), np.full(many, 1e9, dtype=np.float32)
+    to, beside = np.zeros((many, 3), dtype=np.float32), np.zeros((many, 3), dtype=np.float32)
+    number_, other = np.zeros(many, dtype=np.int64), np.zeros(many, dtype=np.int64)
+    for k in range(8):
+        way = np.array((k & 1, k >> 1 & 1, k >> 2), dtype=np.int64)
+        cell = first + way
+        index = (cell[:, 0] * 73856093 ^ cell[:, 1] * 19349663 ^ cell[:, 2] * 83492791) & 4095
+        across = own[index] + way.astype(np.float32) - spots
+        far = np.einsum("nk,nk->n", across, across)
+        nearer = far < near
+        second = np.where(nearer, near, far)
+        better = second < next_
+        next_ = np.where(better, second, next_)
+        beside = np.where(better[:, None], np.where(nearer[:, None], to, across), beside)
+        other = np.where(better, np.where(nearer, number_, index), other)
+        near = np.where(nearer, far, near)
+        to = np.where(nearer[:, None], across, to)
+        number_ = np.where(nearer, index, number_)
+    between = beside - to
+    apart = np.maximum(np.sqrt(np.einsum("nk,nk->n", between, between)), 1e-4)
+    return (next_ - near) / (2.0 * apart), between[:, 2] / apart, np.stack([number_, (number_ * 31 + other * 31) & 4095], axis=1)
+
+
+def _weathered(colours: Floats, normals: Floats, places: Floats, low: Floats, size: float, slab: float, least: float) -> Floats:
+    """Rock, as it is painted: a tone for each plane, pale and warm above and cool under what stands over; cracks across the planes,
+    dark with a lit lip under them; beds that show in some places; a few broad washes of a brush; and dark where water runs down or
+    the foot is wet. ``slab`` is how large its blocks are, and no line is thinner than ``least``."""
     up = normals[:, 2]
     # A plane's tone goes with the way it faces, coarsely: neighbours differ, and one plane is one tone.
     way = np.round(normals * 2.2)
     own = np.modf(np.abs(np.sin(way @ np.array((12.9898, 78.233, 37.719))) * 43758.5453))[0] - 0.5
     broad = noise_at(places / (0.5 * size), 21) - 0.5
     across = np.column_stack([places[:, 0] + 0.6 * places[:, 1], places[:, 1] - 0.6 * places[:, 0], np.zeros(len(places))])
-    steep = np.clip(1.0 - np.abs(up) * 1.6, 0.0, 1.0)
+    steep = np.clip(1.4 - np.abs(up) * 1.6, 0.0, 1.0)
+    dice = np.random.default_rng(97).random((4096, 3))
+
+    # Cracks in two sizes. Their walls are planes, bent a little; many of them are shut, and each opens and closes along its way.
+    bent = np.stack([noise_at(places / (0.45 * slab), 31 + k) - 0.5 for k in range(3)], axis=1)
+    fine = np.stack([noise_at(places / (0.1 * slab), 41 + k) - 0.5 for k in range(3)], axis=1)
+    lines, lips, chips = np.zeros(len(places)), np.zeros(len(places)), np.zeros(len(places))
+    for k, (wide, tall, open_, thick, much) in enumerate(((1.3, 0.9, 0.3, 0.011, 1.0), (0.45, 0.34, 0.0, 0.008, 0.8))):
+        warped = places + slab * wide * (0.16 * bent + 0.05 * fine)
+        off, above, numbers = _cells(warped / (slab * np.array((wide, wide, tall))), 51 + k)
+        off = off * slab * wide * tall / np.sqrt((above * wide) ** 2 + (1.0 - above ** 2) * tall ** 2)  # in metres, though the cells are flat
+        there = np.clip((noise_at(places / (0.7 * wide * slab), 61 + k) - 0.36) * 4.0, 0.0, 1.0) * (dice[numbers[:, 1], 0] < open_)
+        broken = np.clip(1.7 * noise_at(places / (0.16 * wide * slab), 63 + k) - 0.2, 0.0, 1.0)
+        width = np.maximum(thick * slab * (0.4 + 1.1 * broken), least)
+        lines = np.maximum(lines, much * there * np.clip(1.0 - off / width, 0.0, 1.0) ** 0.7 * np.minimum(thick * slab / least, 1.0))
+        lips = np.maximum(lips, much * there * np.clip(above, 0.0, 1.0) * np.clip(1.0 - np.abs(off - 1.6 * width) / (1.4 * width), 0.0, 1.0) * broken)
+        lips = np.maximum(lips - lines, 0.0)
+        chips += much * (dice[numbers[:, 0], 1] - 0.5) * np.clip((noise_at(places / (1.3 * slab), 67 + k) - 0.4) * 5.0, 0.0, 1.0)
+
+    # The beds it was laid down in: thick and thin, each a tone of its own, seen where the wall is worn.
+    level = (places[:, 2] + 0.10 * places[:, 0] - 0.06 * places[:, 1]) / (0.17 * slab) + 1.5 * bent[:, 0] + 0.35 * fine[:, 1]
+    level += 1.3 * (noise_at(np.column_stack([np.zeros(len(places)), np.zeros(len(places)), 0.45 * level]), 71) - 0.5)
+    bed = np.floor(level).astype(np.int64)
+    height = (level - bed) * 0.17 * slab  # over the foot of the bed
+    top = 0.17 * slab - height
+    worn = steep * _eased(np.clip((noise_at(np.column_stack([across[:, :2] / (1.2 * slab), places[:, 2] / (0.6 * slab)]), 73) - 0.52) * 7.0, 0.0, 1.0))
+    thin = np.maximum(0.01 * slab, least)
+    spots = np.column_stack([across[:, :2] / (0.25 * slab), 0.37 * bed.astype(np.float64)])
+    gone = np.clip(2.6 * noise_at(spots, 75) - 0.8, 0.0, 1.0)
+    beds = worn * 0.5 * (dice[bed & 4095, 2] - 0.5)
+    lines = np.maximum(lines, 0.8 * worn * gone * (dice[bed & 4095, 1] < 0.7) * np.clip(1.0 - height / thin, 0.0, 1.0))
+    lips = np.maximum(lips, 0.8 * worn * gone * (dice[bed + 1 & 4095, 1] < 0.7) * np.clip(1.0 - top / (2.2 * thin), 0.0, 1.0))
+
     # Washes: the edge of each stroke is crisp on one side, and all of them slant one way.
-    slant = np.column_stack([across[:, 0] + 0.8 * places[:, 2], across[:, 1], places[:, 2] - 0.5 * across[:, 0]]) / (0.11 * size)
+    slant = np.column_stack([across[:, 0] + 0.8 * places[:, 2], across[:, 1], places[:, 2] - 0.5 * across[:, 0]]) / (0.5 * slab)
     wash = noise_at(slant * (1.0, 1.0, 0.45), 25) + 0.25 * (noise_at(slant * 3.1, 26) - 0.5)
     wash = _eased(np.clip((wash - 0.5) / 0.05, 0.0, 1.0)) * 0.5 + _eased(np.clip((wash - 0.62) / 0.04, 0.0, 1.0)) * 0.5 - 0.4
-    side = across / (0.05 * size)
-    side[:, 2] = places[:, 2] / (0.45 * size)
-    run = np.clip(noise_at(side, 22) - 0.66, 0.0, 1.0) * steep * np.clip(2.0 * broad + 0.6, 0.0, 1.0)
-    # The layers it was laid down in show in some places only.
-    level = across / (0.9 * size)
-    level[:, 2] = (places[:, 2] + 0.07 * places[:, 0] + 0.05 * size * broad) / (0.05 * size)
-    layer = -_eased(np.clip((noise_at(level, 24) - 0.6) / 0.05, 0.0, 1.0)) * steep * _eased(np.clip(3.0 * noise_at(places / (0.3 * size), 27) - 1.5, 0.0, 1.0))
+    side = across / (0.22 * slab)
+    side[:, 2] = places[:, 2] / (2.0 * slab)
+    run = np.clip(noise_at(side, 22) - 0.62, 0.0, 1.0) * steep * np.clip(2.0 * broad + 0.6, 0.0, 1.0)
     foot = np.clip(1.0 - (places[:, 2] - low[2]) / (0.3 * size), 0.0, 1.0) ** 1.5
     under = np.clip(-up, 0.0, 1.0)
-    tone = 1.0 + 0.26 * np.clip(up, 0.0, 1.0) - 0.3 * under + 0.24 * own + 0.26 * broad + 0.12 * wash + 0.12 * layer - 0.7 * run - 0.16 * foot
-    warm = np.clip(0.55 * up + 1.1 * broad + 0.5 * own - 0.4 * foot, -0.6, 0.7)[:, None] * np.array((0.10, 0.02, -0.13))
-    return np.clip(colours * (tone[:, None] + warm), 0.0, 1.0)
+    tone = (1.0 + 0.22 * np.clip(up, 0.0, 1.0) - 0.3 * under + 0.2 * own + 0.24 * broad + 0.12 * wash + 0.16 * chips + 0.36 * beds
+            - 0.8 * run - 0.2 * foot)
+    warm = np.clip(0.55 * up + 1.1 * broad + 0.5 * own + 0.5 * chips - 0.4 * foot, -0.6, 0.7)[:, None] * np.array((0.10, 0.02, -0.13))
+    out = colours * (tone[:, None] + warm)
+    # Some of it is another stone, greyer and cooler, whose border follows the beds.
+    grey = _eased(np.clip((noise_at(np.column_stack([across[:, :2] / (2.2 * slab), level / 7.0]), 81) + 0.12 * (fine[:, 2] + bent[:, 2]) - 0.5) / 0.09, 0.0, 1.0))
+    even = out @ np.array((0.3, 0.55, 0.15))
+    out = out + 0.5 * grey[:, None] * (even[:, None] * np.array((0.9, 0.93, 1.04)) - out)
+    out = out * (1.0 + np.clip(lines, 0.0, 1.0)[:, None] * (np.array((0.34, 0.33, 0.45)) - 1.0))
+    out = out + 0.55 * np.clip(lips, 0.0, 1.0)[:, None] * (np.minimum(1.5 * out + 0.06, 1.0) - out)
+    return np.clip(out, 0.0, 1.0)
 
 
 def _sheer(colours: Floats, normals: Floats, under: Floats) -> Floats:
@@ -354,15 +430,24 @@ def _ring(places: Floats, normals: Floats, middle: Floats, radius: float, at: fl
     level = np.column_stack([np.cos(round_), np.sin(round_), np.zeros(len(round_))])
     aside = np.abs(np.einsum("nk,nk->n", normals, level))
     ridge = np.clip(1.0 - aside / 0.62, 0.0, 1.0)
-    wave = 0.03 * np.sin(5.0 * round_ + 0.7) + 0.02 * np.sin(11.0 * round_)
+    wave = 0.03 * np.sin(5.0 * round_ + 0.7) + 0.02 * np.sin(11.0 * round_) + 0.1 * (_strands(places, middle, radius) - 0.5)  # in teeth, along the strands
     top, foot = at + 0.07 + wave - 0.05 * (1.0 - ridge), at - 0.02 + wave - 0.17 * ridge ** 1.5
     inside = _eased(np.clip((top - up) / 0.02, 0.0, 1.0)) * _eased(np.clip((up - foot) / 0.03, 0.0, 1.0))
     return np.where((ridge > 0.12) & (away > 0.6 * radius), inside, 0.0)
 
 
+def _strands(places: Floats, middle: Floats, radius: float) -> Floats:
+    """The strands of hair that falls from the top of a head: streaks, 0 to 1, that run down and break off here and there."""
+    out_from = (places - middle) / max(radius, 1e-9)
+    round_ = np.arctan2(out_from[:, 0], -out_from[:, 1])
+    down = np.where(out_from[:, 2] > 0.0, np.hypot(out_from[:, 0], out_from[:, 1]) - 1.0, -out_from[:, 2])
+    fine: Floats = np.column_stack([np.cos(round_), np.sin(round_), np.zeros(len(round_))])
+    return 0.62 * noise_at(fine * 9.0 + (0.0, 0.0, 1.0) * (0.7 * down)[:, None], 91) + 0.38 * noise_at(fine * 24.0 + (0.0, 0.0, 1.0) * (1.3 * down)[:, None], 92)
+
+
 def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None = None, edges: float | None = None, shine: float | None = None,
            part: object = None, under: object = None, ring: float | None = None, line: object = None, width: float | None = None,
-           shadow: object = None) -> dict[str, Any]:
+           shadow: object = None, even: float | None = None) -> dict[str, Any]:
     """What things are made of, painted and set."""
     from .. import toon
 
@@ -378,6 +463,7 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
     tint = np.array(look.shadow) if shadow is None else linear(check_colour(shadow, "shadow"))
     gloss = look.shine if shine is None else number(shine, "shine", low=0.0, high=1.0)
     height = None if ring is None else number(ring, "ring", low=-1.0, high=1.0)
+    calm = None if even is None else number(even, "even", low=0.0, high=1.0)
     if height is None and name == "HAIR":
         height = 0.62
     for obj in found:
@@ -413,11 +499,13 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
         size = int(image.size[0])
         uv_map = settings.get("uv_map") or next((layer.name for layer in mesh.uv_layers if layer.active_render), mesh.uv_layers[0].name)
         _turned_out(work, obj, mesh)
+        again = _DONE in obj
+        if (calm is not None or not (again or only is not None)) and (look.even if calm is None else calm) > 0.0:
+            _evened(work, obj, look.even if calm is None else calm)
         laid = _laid(obj, uv_map, size)
         if not len(laid.texels) or image.size[0] != image.size[1]:
             work.note(f"finish: {obj.name!r} has no square picture laid out: it only got its shadow and line")
             laid = None
-        again = _DONE in obj
         much = (0.0 if again else 0.75) if corners is None else number(corners, "corners", low=0.0, high=1.0)
         bright = (0.0 if again else look.edge) if edges is None else number(edges, "edges", low=0.0, high=1.0)
         masks = None
@@ -441,6 +529,33 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
         work.touch(obj, moved=False)
         done.append(obj.name)
     return {"on": done, "texels": texels}
+
+
+def _evened(work: Work, obj: bpy.types.Object, much: float) -> None:
+    """Shade a thing partly as if it had no small folds, so that the border of its shade is one clean line, as it is drawn: the
+    folds are still there to see, by what is painted in them. Sharp edges stay."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    if not len(mesh.edges):
+        return
+    ways, own = np.empty(3 * len(mesh.vertices), dtype=np.float32), np.empty(3 * len(mesh.loops), dtype=np.float32)
+    cast(Any, mesh.vertex_normals).foreach_get("vector", ways)
+    cast(Any, mesh.corner_normals).foreach_get("vector", own)
+    ends, verts = np.empty(2 * len(mesh.edges), dtype=np.int32), np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.edges.foreach_get("vertices", ends)
+    mesh.loops.foreach_get("vertex_index", verts)
+    ways, own, ends = ways.reshape(-1, 3), own.reshape(-1, 3), ends.reshape(-1, 2)
+    places = work.world(obj, mesh)
+    share = np.clip((np.einsum("nk,nk->n", ways[ends[:, 0]], ways[ends[:, 1]]) - 0.3) / 0.4, 0.0, 1.0)
+    each = max(float(np.median(np.linalg.norm(places[ends[:, 0]] - places[ends[:, 1]], axis=1))), 1e-9)
+    times = min(max(round((0.09 * float(np.median(np.ptp(places, axis=0))) / each) ** 2), 2), 160)
+    a, b, twice = np.concatenate([ends[:, 0], ends[:, 1]]), np.concatenate([ends[:, 1], ends[:, 0]]), np.concatenate([share, share])
+    met = 1.0 + np.bincount(a, twice, len(ways))
+    wide = ways.astype(np.float64)
+    for _ in range(times):
+        wide = np.column_stack([(wide[:, k] + np.bincount(a, twice * wide[b, k], len(ways))) / met for k in range(3)])
+    wide /= np.maximum(np.linalg.norm(wide, axis=1), 1e-9)[:, None]
+    mixed = own + much * (wide - ways)[verts]
+    mesh.normals_split_custom_set((mixed / np.maximum(np.linalg.norm(mixed, axis=1), 1e-9)[:, None]).tolist())
 
 
 def _turned_out(work: Work, obj: bpy.types.Object, mesh: bpy.types.Mesh) -> None:
@@ -541,10 +656,14 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
     low, high = box_of(laid.obj)
     middle, span = 0.5 * (low + high), high - low
     rock = name == "ROCK"
+    slab = float(cast(Any, laid.obj.data).get(HEWN, 0.5 * float(np.median(span))))
     ends = None if bright <= 0.0 else _ends(laid.obj, ridges=look.ridges, rock=rock)
     cracks = _ends(laid.obj, ridges=True, rock=True, folds=True) if rock and much > 0.0 else None
     whole = max(float(span.max()), 1e-6)
-    width = max(0.0065 * whole if rock else 0.0035 * min(1.0, max(laid.obj.dimensions[:]) / 0.12), 1.5 * _texel(laid))
+    width = max(0.035 * slab if rock else 0.0035 * min(1.0, max(laid.obj.dimensions[:]) / 0.12), (3.0 if rock else 1.5) * _texel(laid))
+
+    # A lock has its own light on its ridge, whichever way it is shaded.
+    plain = laid.normals if head[2] is None else _laid(laid.obj, laid.uv_map, size, plain=True).normals
 
     def colour(piece: slice) -> None:
         texels, places, normals = laid.texels[piece], laid.places[piece], laid.normals[piece]
@@ -555,7 +674,7 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
         elif name == "GEM":
             out = _jewel(out, middle, span, places)
         elif name == "ROCK":
-            out = _weathered(out, normals, places, low, whole)
+            out = _weathered(out, normals, places, low, whole, slab, 0.75 * _texel(laid))
         elif name == "SHEER":
             out = _sheer(out, normals, skin)
         if look.metal <= 0.0:  # light from the sky, and none from below: what faces down is a little deeper
@@ -564,20 +683,23 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
             shaded = np.clip(1.5 * (_at(hidden, texels, size) - 0.12), 0.0, 1.0)[:, None] * much
             out = out * (1.0 + shaded * (np.array(look.corner) - 1.0))
         worn: Any = 1.0
-        if rock:  # chipped here and whole there, as a dry brush leaves it
-            worn = np.clip(2.2 * noise_at(places / (0.03 * whole), 26) - 0.35, 0.0, 1.0)
+        if rock:  # chipped here and whole there, as a dry brush leaves it, and for whole stretches not at all
+            worn = np.clip(2.6 * noise_at(places / (0.12 * slab), 26) - 0.6, 0.0, 1.0) * np.clip(4.0 * noise_at(places / (0.9 * slab), 28) - 1.3, 0.0, 1.0)
         if cracks is not None:
             deep = np.clip(1.0 - cracks.nearest(places, reach=0.7 * width).distance / (0.7 * width * (0.35 + 0.65 * worn)), 0.0, 1.0)
             out = out * (1.0 + (_eased(deep) * much)[:, None] * (np.array(look.corner) * 0.8 - 1.0))
         if ends is not None:
-            off = ends.nearest(places, reach=width).distance / (width * (0.3 + 0.7 * worn))
+            off = ends.nearest(places, reach=width).distance / (width * (0.4 + 0.6 * worn))
             near = _eased(np.clip((1.5 if rock else 1.0) * (1.0 - off), 0.0, 1.0))[:, None] * bright
             if rock:  # an edge catches the sky more than one that looks down
-                near *= np.clip(0.75 + 0.6 * normals[:, [2]], 0.2, 1.0)
+                near *= np.clip(0.75 + 0.6 * normals[:, [2]], 0.2, 1.0) * np.clip(2.0 * worn, 0.0, 1.0)[:, None]
             pale = out + look.white * (1.0 - out)
             out = out + near * (np.minimum(1.35 * pale, 1.0) - out)
         if head[2] is not None:
-            sheen = _ring(places, normals, head[0], head[1], head[2])[:, None]
+            streak = _strands(places, head[0], head[1])
+            dark, pale = _eased(np.clip((0.43 - streak) / 0.05, 0.0, 1.0)), _eased(np.clip((streak - 0.6) / 0.05, 0.0, 1.0))
+            out = out * (1.0 + much * (dark[:, None] * (np.array(look.shadow) ** 0.45 - 1.0) + 0.1 * pale[:, None]))
+            sheen = _ring(places, plain[piece], head[0], head[1], head[2])[:, None]
             light = np.clip(out * 1.5 + 0.3 * (1.0 - out), 0.0, 1.0)
             out = out + 0.85 * sheen * (light - out)
         out = was + here[piece, None] * (out - was)

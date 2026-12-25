@@ -23,6 +23,7 @@ import numpy.typing as npt
 
 from .. import uv
 from .._links import components
+from ._work import HEWN
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -96,6 +97,9 @@ def lay_out(obj: bpy.types.Object, size: int) -> int:
     if len(mesh.polygons) <= _FEW:
         return int(uv.unwrap(obj, seams="AUTO", texture_size=size)["islands"])
     edges, faces, normals, areas, lengths = _around(obj, mesh)
+    if HEWN in mesh:  # its faces are planes: seen from its side, each lies as it is, which no unfolding does better
+        charts = _charts(faces, normals, areas, lengths, rounds=0, least=3e-4)
+        return _pressed(obj, charts, faces, normals * areas[:, None], size, slant=0.5)
     charts = _charts(faces, normals, areas, lengths, rounds=round(0.12 * len(normals) ** 0.5), least=_LEAST)
     pieces, filled = 0, 0.0
     for attempt in range(3):
@@ -125,13 +129,14 @@ def _looks(charts: Ints, sides: Floats) -> tuple[Ints, Floats]:
     return which, looks / np.maximum(np.linalg.norm(looks, axis=1, keepdims=True), 1e-12)
 
 
-def _pressed(obj: bpy.types.Object, charts: Ints, faces: Ints, sides: Floats, size: int) -> int:
-    """Lay each piece out as it is seen from the side it looks to, which always comes out; how many pieces there are."""
+def _pressed(obj: bpy.types.Object, charts: Ints, faces: Ints, sides: Floats, size: int, *, slant: float = 0.2) -> int:
+    """Lay each piece out as it is seen from the side it looks to, which always comes out; how many pieces there are. ``slant``: how
+    far its faces may turn from there, as the share of their width that is still seen."""
     mesh = cast(bpy.types.Mesh, obj.data)
     places = _read(mesh.vertices, "co", np.float32, 3).astype(np.float64) @ np.array(cast(Any, obj.matrix_world), dtype=np.float64)[:3, :3].T
     which, looks = _looks(charts, sides)
     for _ in range(3):  # what is turned away from the side its piece is seen from is a piece of its own
-        away = np.einsum("nk,nk->n", sides, looks[which]) < 0.2 * np.linalg.norm(sides, axis=1)
+        away = np.einsum("nk,nk->n", sides, looks[which]) < slant * np.linalg.norm(sides, axis=1)
         parts = 2 * which + away
         which, looks = _looks(components(len(which), faces[parts[faces[:, 0]] == parts[faces[:, 1]]]), sides)
     aside = np.cross(np.eye(3)[np.argmin(np.abs(looks), axis=1)], looks)
@@ -143,6 +148,8 @@ def _pressed(obj: bpy.types.Object, charts: Ints, faces: Ints, sides: Floats, si
     flat -= flat.min(axis=0)
     flat /= max(float(flat.max()), 1e-12)
     flat[:, 0] += 1.5 * of_corner  # each by itself, not touching the next
+    if not mesh.uv_layers:
+        _ = mesh.uv_layers.new(name="UVMap")
     name = next((layer.name for layer in mesh.uv_layers if layer.active), mesh.uv_layers[0].name)
     cast(Any, mesh.uv_layers[name].uv).foreach_set("vector", flat.astype(np.float32).ravel())
     return int(uv.pack([obj], name, texture_size=size)["islands"])

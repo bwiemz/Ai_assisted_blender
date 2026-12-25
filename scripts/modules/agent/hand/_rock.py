@@ -8,8 +8,10 @@
 The step of ``agent.hand.do`` that hews a form into rock: slabs with clean edges, ledges one above the other, chips.
 
 Rock breaks into blocks that lie in layers, their joints beside those of the layer under them. The form is filled with such
-blocks: some at its sides stand out a little and some are missing, which makes ledges, and planes take off their edges. All of
-a rock's faces are then parts of planes, its corners lie where those meet, and the mesh is given as few faces as that needs.
+blocks: some at its sides stand out a little and some are missing, which makes ledges, and planes take off their edges. Weather
+then has some blocks stand in beds, one farther out than the next, and takes pieces from their corners: what is large needs small
+forms beside its great ones, or it looks like a pebble. All of a rock's faces are then parts of planes, its corners lie where
+those meet, and the mesh is given as few faces as that needs.
 """
 
 from __future__ import annotations
@@ -32,12 +34,15 @@ from ._carry import carried, is_pictured
 from ._eyes import things
 from ._faces import fewer
 from ._form import take_over
-from ._work import LAID_OUT, Work
+from ._paint import in_pieces, noise_at
+from ._work import HEWN, LAID_OUT, Work
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
 
-_MOST = 160_000  # faces, before it is given fewer
+_HOLD = 0.45  # of what is under a block has to carry it
+_MOST = 260_000  # faces, before it is given fewer
+_AT_ONCE = 15_000  # places, on each processor
 _ROUND = np.array([(x, y, z) for x in (-2, -1, 0, 1) for y in (-2, -1, 0, 1) for z in (-1, 0, 1)])  # the cells whose blocks may reach a place
 
 
@@ -64,8 +69,8 @@ def rock(work: Work, *, on: object, size: float = 60, rough: float = 0.5, ledges
             box = np.ptp(work.world(obj, mesh), axis=0)
             slab = min(slab, 0.5 * float(box.min()))  # a boulder is no smaller than what it is made of
             area = 2.0 * float(np.sum(box * box[[1, 2, 0]]))
-            fine = max(slab / 8.0, math.sqrt(area / _MOST))
-            _sculpt.remesh(obj, 2.5 * fine)  # one skin, whatever it was put together from
+            fine = max(slab / 17.0, math.sqrt(area / _MOST))
+            _sculpt.remesh(obj, max(2.5 * fine, 0.3 * slab))  # one skin, whatever it was put together from
             mesh = cast(bpy.types.Mesh, obj.data)
             mesh.calc_loop_triangles()
             own = np.empty(3 * len(mesh.loop_triangles), dtype=np.int32)
@@ -73,11 +78,12 @@ def rock(work: Work, *, on: object, size: float = 60, rough: float = 0.5, ledges
             form = Surface(work.world(obj, mesh), own)
             places, quads = _without_crumbs(*_hewn(form, slab, fine, much, steps, np.random.default_rng(chance + 31 * index)), 0.02 * slab ** 3)
             take_over(work, mesh, _meshed(obj, places, quads))
-            many = max(200, min(24_000, round(34.0 * area / slab ** 2))) if faces is None else whole(faces, "faces", low=20, high=200_000)
+            many = max(200, min(40_000, round(90.0 * area / slab ** 2))) if faces is None else whole(faces, "faces", low=20, high=200_000)
             if len(cast(bpy.types.Mesh, obj.data).polygons) * 2 > many:
                 fewer(work, obj, many, quads=False, alike=False)
             mesh = cast(bpy.types.Mesh, obj.data)
             mesh[LAID_OUT] = 0
+            mesh[HEWN] = slab
             if before is not None:
                 carried(work, obj, before)
                 mesh = cast(bpy.types.Mesh, obj.data)
@@ -162,21 +168,23 @@ class _Blocks:
         """The number of the block that each place belongs to, kept or not."""
         out = np.empty(len(places), dtype=np.int64)
         dims, points, reach = np.array(self.kept.shape), self.points.reshape(-1, 3), self.reach
-        for start in range(0, len(places), 40_000):
-            here = slice(start, start + 40_000)
+
+        def found(here: slice) -> None:
             spots = (places[here] @ self.turn.T - self.first).astype(np.float32)
             index = _index(spots, _ROUND, dims)
             out[here] = index[np.arange(len(spots)), (((points[index] - spots[:, None]) ** 2).sum(axis=2) - reach[index]).argmin(axis=1)]
+
+        _ = in_pieces(len(places), found, _AT_ONCE)
         return out
 
-    def inside(self, places: Floats, *, whole_: bool = False) -> tuple[npt.NDArray[np.float32], Floats]:
-        """How far within the blocks that are kept places are, in blocks' widths and below 0 outside; and which way that grows,
-        in the world. ``whole_``: as if nothing were taken off the blocks."""
-        out, way = np.empty(len(places), dtype=np.float32), np.empty((len(places), 3))
+    def inside(self, places: Floats, *, whole_: bool = False) -> tuple[npt.NDArray[np.float32], Floats, Ints]:
+        """How far within the blocks that are kept places are, in blocks' widths and below 0 outside; which way that grows, in the
+        world; and the number of the kept block that is nearest. ``whole_``: as if nothing were taken off the blocks."""
+        out, way, whose = np.empty(len(places), dtype=np.float32), np.empty((len(places), 3)), np.empty(len(places), dtype=np.int64)
         dims = np.array(self.kept.shape)
         points, kept = self.points.reshape(-1, 3), self.kept.ravel()
-        for start in range(0, len(places), 40_000):
-            here = slice(start, start + 40_000)
+
+        def found(here: slice) -> None:
             spots = (places[here] @ self.turn.T - self.first).astype(np.float32)
             index = _index(spots, _ROUND, dims)
             far = ((points[index] - spots[:, None]) ** 2).sum(axis=2) - self.reach[index]
@@ -198,11 +206,84 @@ class _Blocks:
                 taken = np.maximum(least, floor) < value
                 value = np.where(taken, np.maximum(least, floor), value)
                 grows = np.where((taken & (least > floor))[:, None], -planes[line, first, :3], grows)
-            out[here], way[here] = value, grows @ self.turn
-        return out, way / np.maximum(np.linalg.norm(way, axis=1), 1e-12)[:, None]
+            grows = grows @ self.turn
+            out[here], way[here], whose[here] = value, grows / np.maximum(np.linalg.norm(grows, axis=1), 1e-12)[:, None], one
+
+        _ = in_pieces(len(places), found, _AT_ONCE)
+        return out, way, whose
 
 
-def _skin(values: npt.NDArray[np.float32], low: Floats, step: float, blocks: _Blocks) -> tuple[Floats, Ints]:
+@dataclass(frozen=True)
+class _Broken:
+    """Blocks as weather leaves them: some in beds that stand out more and less, and corners from which pieces are gone."""
+
+    blocks: _Blocks
+    pieces: _Blocks | None
+    each: float  # metres of the blocks' own unit, and of the pieces'
+    small: float
+    level: Floats  # which way is up through the beds, and the heights of their feet
+    feet: Floats
+    back: npt.NDArray[np.float32]  # blocks x 64: how far a bed stands back, in metres
+
+    def inside(self, places: Floats) -> tuple[npt.NDArray[np.float32], Floats]:
+        """How far within the rock places are, in metres, and which way that grows."""
+        out, way, one = self.blocks.inside(places)
+        out *= np.float32(self.each)
+        near = np.flatnonzero(np.abs(out) < 2.5 * float(self.back.max()) + self.small)
+        at, own, height = out[near].astype(np.float64), one[near], places[near] @ self.level
+        bed = np.clip(np.searchsorted(self.feet, height, side="right") - 1, 1, len(self.feet) - 3)
+        value, grows = at - self.back[own, bed & 63], way[near]
+        for step, off in ((1, self.feet[bed + 1] - height), (-1, height - self.feet[bed])):
+            beside = at - self.back[own, (bed + step) & 63]
+            ledge, notch = np.minimum(beside, -off), np.maximum(beside, off)  # what the next bed adds, and what it leaves bare
+            more, less = ledge > value, notch < value
+            flat = np.where(more, -off < beside, off > beside)
+            grows = np.where(((more | less) & flat)[:, None], np.where(more, step, -step)[:, None] * self.level, grows)
+            value = np.where(more, ledge, np.where(less, notch, value))
+        out[near], way[near] = value, grows
+        if self.pieces is not None:
+            near = np.flatnonzero(out > -self.small)
+            piece, grows, _one = self.pieces.inside(places[near])
+            piece *= np.float32(self.small)
+            less = piece < out[near]
+            out[near[less]], way[near[less]] = piece[less], grows[less]
+        return out, way
+
+
+def _weathered(blocks: _Blocks, each: float, low: Floats, high: Floats, margin: Floats, slab: float, much: float, noise: np.random.Generator) -> _Broken:
+    """Blocks with beds and broken corners."""
+    lean = np.radians(noise.normal(size=2) * 5.0)
+    level = np.array((lean[0], lean[1], 1.0))
+    level /= np.linalg.norm(level)
+    reach = float(np.abs(level) @ np.maximum(np.abs(low), np.abs(high))) + slab
+    feet = np.cumsum(slab * (0.13 + 0.34 * noise.random(max(8, round(2.0 * reach / (0.1 * slab)))) ** 1.5)) - reach
+    many = blocks.kept.size
+    much *= float(np.clip((np.min(high - low - 2.0 * margin) / slab - 1.0) / 1.5, 0.25, 1.0))  # a pillar would not stand
+    back = np.where(noise.random((many, 64)) < 0.45, 0.0, slab * (0.05 + 0.17 * much) * noise.random((many, 64)) ** 0.5)
+    back[noise.random(many) > 0.3 + 0.6 * much] = 0.0  # a whole block now and then: the eye rests on it
+
+    size = slab * np.array((0.55, 0.45, 0.3))
+    pieces = _Blocks.over(low - slab, high + slab, size, 0.35, noise)
+    pieces.kept[...] = True
+    middles = pieces.middles()
+    # On a plane, as much of a ball round a place lies outside as its depth says; where more does, there is an edge or a corner.
+    ball = 0.6 * float(size.max())
+    ways = np.array([(x, y, z) for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1) if (x, y, z) != (0, 0, 0)], dtype=np.float64)
+    ways *= ball / np.linalg.norm(ways, axis=1)[:, None]
+    depth, grows, _one = blocks.inside(middles)
+    depth = depth * np.linalg.norm(grows @ blocks.back, axis=1)
+    near = np.flatnonzero(np.abs(depth) < ball)
+    out = (blocks.inside((middles[near][:, None] + ways).reshape(-1, 3))[0] < 0.0).reshape(len(near), -1).mean(axis=1)
+    corner = np.zeros(len(middles), dtype=np.bool_)
+    corner[near] = (out - 0.5 * (1.0 - depth[near] / ball) > 0.14) & (depth[near] > -0.5 * ball)
+    zone = noise_at(middles / (1.2 * slab), int(noise.integers(1 << 16))) > 0.62 - 0.24 * much
+    gone = corner & zone & (noise.random(len(middles)) < 0.25 + 0.7 * much)
+    pieces.kept.reshape(-1)[gone] = False
+    pieces.planes[~(corner & zone), :, 3] = 9.0  # whole, and so nothing of them shows
+    return _Broken(blocks, pieces if gone.any() else None, each, 0.3 * slab, level, feet, back.astype(np.float32))
+
+
+def _skin(values: npt.NDArray[np.float32], low: Floats, step: float, blocks: _Broken) -> tuple[Floats, Ints]:
     """The surface where a grid of values goes through 0, as quads; each corner is where the planes that pass its cell meet,
     so that edges are sharp."""
     inside = values > 0.0
@@ -253,7 +334,7 @@ def _without_crumbs(places: Floats, quads: Ints, least: float) -> tuple[Floats, 
     label = np.asarray(components(len(places), np.concatenate([quads[:, :2], quads[:, 1:3], quads[:, 2:]])), dtype=np.int64)
     a, b, c, d = (places[quads[:, k]] for k in range(4))
     volume = np.bincount(label[quads[:, 0]], np.einsum("nk,nk->n", a, np.cross(b, c) + np.cross(c, d)) / 6.0, len(places))
-    quads = quads[volume[label[quads[:, 0]]] > min(least, 0.5 * float(volume.max()))]
+    quads = quads[volume[label[quads[:, 0]]] > max(min(least, 0.5 * float(volume.max())), 0.08 * float(volume.max()))]
     used, quads = np.unique(quads, return_inverse=True)
     return places[used], quads.reshape(-1, 4)
 
@@ -291,7 +372,29 @@ def _piled(form: Surface, low: Floats, high: Floats, size: Floats, slab: float, 
     many = blocks.kept.size
     share = np.bincount(owner[near], _is_in(form, spots[near]), many) / np.maximum(np.bincount(owner, minlength=many), 1)
     wild = (0.1 + 0.35 * much) * (noise.random(many) - 0.55)
-    return blocks, share + np.where(blocks.middles()[:, 2] > high[2] - 0.6 * size[2], np.minimum(wild, 0.0), wild) > 0.55
+    kept = share + np.where(blocks.middles()[:, 2] > high[2] - 0.6 * size[2], np.minimum(wild, 0.0), wild) > 0.55
+    return blocks, _held(owner.reshape([len(entry) for entry in grid]), kept, int((grid[2] < foot).sum()) + 1)
+
+
+def _held(owner: Ints, kept: npt.NDArray[np.bool_], ground: int) -> npt.NDArray[np.bool_]:
+    """The blocks that stay where they are: what lies under a block, and half as much what is beside it, holds it, and one that too
+    little of holds is taken away whole, and then what it held. ``owner``: the block at each place of a grid, ``ground`` layers of
+    which are under the foot; what reaches down there stands."""
+    many = len(kept)
+    under = (owner[:, :, 1:] != owner[:, :, :-1]).nonzero()
+    above, below = owner[:, :, 1:][under], owner[:, :, :-1][under]
+    stands = np.bincount(owner[:, :, :ground].ravel(), minlength=many) > 0
+    beside = [(a[a != b], b[a != b]) for a, b in ((owner[1:], owner[:-1]), (owner[:, 1:], owner[:, :-1]))]
+    one, two = np.concatenate([part for a, b in beside for part in (a, b)]), np.concatenate([part for a, b in beside for part in (b, a)])
+    foot, sides = np.maximum(np.bincount(above, minlength=many), 1), np.maximum(np.bincount(one, minlength=many), 1)
+    kept = kept.copy()
+    for _ in range(owner.shape[2]):
+        hold = np.bincount(above, kept[below], many) / foot + 0.5 * np.bincount(one, kept[two], many) / sides
+        falls = kept & ~stands & (hold < _HOLD)
+        if not falls.any():
+            break
+        kept &= ~falls
+    return kept
 
 
 def _hewn(form: Surface, slab: float, step: float, much: float, steps: float, noise: np.random.Generator) -> tuple[Floats, Ints]:
@@ -319,10 +422,11 @@ def _hewn(form: Surface, slab: float, step: float, much: float, steps: float, no
     rough_at = np.stack(np.meshgrid(*(np.arange(n) for n in few), indexing="ij"), axis=-1).reshape(-1, 3)
     known = blocks.inside(low + (rough_at * coarse + 1.5) * step, whole_=True)[0].reshape(tuple(few)) * each
     values = np.repeat(np.repeat(np.repeat(known, coarse, 0), coarse, 1), coarse, 2)[:dims[0], :dims[1], :dims[2]].copy()
-    fine = np.argwhere((values > -3.5 * step) & (values < 3.5 * step + blocks.deep * float(size.max())))
-    values[tuple(fine.T)] = blocks.inside(low + fine * step)[0] * each
+    fine = np.argwhere((values > -3.5 * step) & (values < 3.5 * step + max(blocks.deep * float(size.max()), 0.45 * slab)))
+    broken = _weathered(blocks, each, low, high, margin, slab, much, noise)
+    values[tuple(fine.T)] = broken.inside(low + fine * step)[0]
     values[[0, -1]] = values[:, [0, -1]] = values[:, :, [0, -1]] = -1.0
-    return _skin(values, low, step, blocks)
+    return _skin(values, low, step, broken)
 
 
 def _is_in(form: Surface, spots: Floats) -> npt.NDArray[np.bool_]:

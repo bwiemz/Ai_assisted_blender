@@ -28,6 +28,7 @@ import numpy as np
 import numpy.typing as npt
 
 from .._eye import Sight, View, by_part, shadow_maps
+from ._paint import in_pieces
 from ._picture import (
     BACKGROUND,
     Picture,
@@ -53,6 +54,8 @@ Bools = npt.NDArray[np.bool_]
 KEY = "agent_hand_light"
 _MAP = 2048  # texels: how wide a picture of what the sun sees is
 _CASCADES = 4
+_LOOKS = 28  # places round each, to see how much of them the sun reaches
+_ROUNDED = 0.007  # of the picture's height: how wide the brush is that shadows are drawn with
 _CORNER = np.array((0.42, 0.34, 0.5))  # what is left of the light in a deep corner: a warm violet, never grey
 
 
@@ -136,31 +139,37 @@ def _shadowed(sight: Sight, places: Floats, normals: Floats, away: Floats, towar
     for (here, flat, centre, half), depth in zip(chosen, maps, strict=True):
         texel = 2.0 * half / _MAP
         # Off the surface by a texel or two, so that nothing shades itself.
-        lifted = flat + (normals[here] @ basis.T) * (1.6 * texel * (1.0 + 1.5 * np.sqrt(1.0 - slope[here] ** 2)))[:, None]
+        ways = normals[here] @ basis.T
+        lifted = flat + ways * (1.6 * texel * (1.0 + 1.5 * np.sqrt(1.0 - slope[here] ** 2)))[:, None]
         x = (lifted[:, 0] - centre[0]) / texel + 0.5 * _MAP - 0.5
         y = (lifted[:, 1] - centre[1]) / texel + 0.5 * _MAP - 0.5
         height = (lifted[:, 2] + 0.6 * texel).astype(np.float32)
-        out[here] = _soft(depth, x.astype(np.float32), y.astype(np.float32), height)
+        reach = _ROUNDED * sight.view.height * sight.view.pixel_size(1.0) * (away[here] if sight.view.perspective else np.ones(len(here))) / texel
+        falls = np.clip(-ways[:, :2] / np.maximum(ways[:, [2]], 0.2), -3.0, 3.0) * texel  # how much higher the surface is, a texel on
+        out[here] = _drawn(depth, x.astype(np.float32), y.astype(np.float32), height, reach.astype(np.float32), falls.astype(np.float32), texel)
     return out
 
 
-def _soft(depth: Floats32, x: Floats32, y: Floats32, height: Floats32) -> Floats32:
-    """The share of the four by four texels round each spot that see the sun, the outer ones by how much of them is covered."""
-    left, low = np.floor(x), np.floor(y)
-    fx, fy = x - left, y - low
-    i, j = left.astype(np.int64), low.astype(np.int64)
-    size = depth.shape[0]
-    total = np.zeros(len(x), dtype=np.float32)
-    ways_x = (1.0 - fx, np.float32(1.0), np.float32(1.0), fx)
-    ways_y = (1.0 - fy, np.float32(1.0), np.float32(1.0), fy)
-    flat = depth.reshape(-1)
-    for b in range(4):
-        row = np.clip(j + b - 1, 0, size - 1) * size
-        line = np.zeros(len(x), dtype=np.float32)
-        for a in range(4):
-            line += ways_x[a] * (flat[row + np.clip(i + a - 1, 0, size - 1)] <= height)
-        total += ways_y[b] * line
-    return total / np.float32(9.0)
+def _drawn(depth: Floats32, x: Floats32, y: Floats32, height: Floats32, reach: Floats32, falls: Floats32, texel: float) -> Floats32:
+    """Shadows as they are drawn: their borders are as smooth as a brush of ``reach`` texels leaves them, and what is smaller than
+    that is not there. A place is lit when more than half of what lies round it sees the sun."""
+    size, flat = depth.shape[0], depth.reshape(-1)
+    out = np.empty(len(x), dtype=np.float32)
+    turn, far = np.arange(_LOOKS) * 2.39996, np.sqrt((np.arange(_LOOKS) + 0.5) / _LOOKS)
+    ways = np.column_stack([np.cos(turn) * far, np.sin(turn) * far]).astype(np.float32)
+
+    def part(here: slice) -> None:
+        wide = np.maximum(reach[here], 1.5)
+        total = np.zeros(len(wide), dtype=np.float32)
+        at, up, high, fall = x[here] + np.float32(0.5), y[here] + np.float32(0.5), height[here], falls[here]
+        for one, two in ways:
+            across, along = one * wide, two * wide
+            index = np.clip((up + along).astype(np.int32), 0, size - 1) * size + np.clip((at + across).astype(np.int32), 0, size - 1)
+            total += flat[index] <= high + fall[:, 0] * across + fall[:, 1] * along + np.float32(0.12 * texel) * wide
+        out[here] = _step(0.38, 0.62, total / np.float32(_LOOKS))
+
+    _ = in_pieces(len(x), part, 60_000)
+    return out
 
 
 # -- Shading --------------------------------------------------------------------------------------

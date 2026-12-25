@@ -14,7 +14,7 @@ changes, so keeping a mesh costs only what a step then alters. Of a picture the 
 
 from __future__ import annotations
 
-__all__ = ("LAID_OUT", "LOCK", "Journal", "Missed", "Work", "box_of", "check_colour", "flips", "history", "linear", "off_line", "path_arg", "point_arg", "replaced", "resampled",
+__all__ = ("HEWN", "LAID_OUT", "LOCK", "Journal", "Missed", "Work", "box_of", "check_colour", "flips", "history", "linear", "off_line", "path_arg", "point_arg", "replaced", "resampled",
            "smoothed", "symmetry")
 
 import math
@@ -37,10 +37,12 @@ Ints = npt.NDArray[np.int64]
 Bools = npt.NDArray[np.bool_]
 
 _KEPT = ".hand_kept"
-#: The property of a mesh made here: how many faces its own UVs were laid out for; 0 for none yet, -1 for not all of them.
 #: The object's property that says it is a lock of hair.
 LOCK = "agent_hand_lock"
+#: The property of a mesh made here: how many faces its own UVs were laid out for; 0 for none yet, -1 for not all of them.
 LAID_OUT = "agent_hand_faces"
+#: The mesh property with the size of the blocks that a rock was hewn into, in metres.
+HEWN = "agent_hand_hewn"
 _REACH = 14  # pixels: a point this near a thing's edge is meant to be on it
 
 
@@ -429,8 +431,21 @@ class Work:
         rows, columns = self._pixels(np.where(good[:, None], spots, 0.0))
         good &= self.parts_of(obj)[rows, columns]
         if good.any():
-            _part, _face, places[good], normals[good] = self.sight.at(rows[good], columns[good])
+            _part, _face, there, ways = self.sight.at(rows[good], columns[good])
+            places[good], normals[good] = self._within(spots[good], there, ways), ways
         return places, normals
+
+    def _within(self, spots: Floats, places: Floats, normals: Floats) -> Floats:
+        """What shows at the middles of pixels, moved along its surface to where in them the spots are: a line that is laid on a thing
+        would have steps as large as a pixel otherwise."""
+        depths = self.view.project(places)[1]
+        near = place_at(self.view, spots, depths)
+        ahead = place_at(self.view, spots, depths + 0.01 * np.maximum(np.abs(depths), 1e-3)) - near
+        ahead /= np.maximum(np.linalg.norm(ahead, axis=1, keepdims=True), 1e-12)
+        falls = np.einsum("nk,nk->n", normals, ahead)
+        steep = np.abs(falls) < 0.25  # there a surface runs away from the eye: its depth is only known where it was looked at
+        far = np.einsum("nk,nk->n", normals, places - near) / np.where(steep, 1.0, falls)
+        return near + np.where(steep, 0.0, far)[:, None] * ahead
 
     def depth_near(self, points: Floats, obj: bpy.types.Object | None = None) -> float:
         """How far off what shows at pixels is; the view's own depth when they are on nothing."""

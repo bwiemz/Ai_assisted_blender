@@ -94,7 +94,7 @@ Shape a ground mesh from any view. An `area` or a `path` of `width` 60; `by` met
 which it goes over into what is round it; `rough` 0 to 1; `smooth` false keeps corners; `on` the ground; `seed`. From `view: "top"` a pixel is a place on a map.
 
 ## rock
-Hew a `form` or `block` that has about the right outline into rock: blocks that lie in layers, with flat sides, ledges and broken edges. `on` one name or several; `size` 60 pixels, how large
+Hew a `form` or `block` that has about the right outline into rock: blocks that lie in layers, with flat sides, ledges, worn beds and broken corners; what could not stand is left out. `on` one name or several; `size` 60 pixels, how large
 the blocks are (a cliff three to five of them high); `ledges` 0 tall columns to 1 low slabs; `rough` 0 to 1, how uneven; `faces` in all; `seed`. Then `finish` ROCK, then `paint` with `where` UP for grass on its ledges.
 
 ## water
@@ -166,10 +166,11 @@ default as wide as those it had, or fit for its size.
 ## finish
 What a thing is made of: its toon look, set and painted as studios do it. Darker corners, light worn edges, the shadow's own tint, a line in a deep tone of the colour, and the shine of its kind. `on` one name or several; `kind` SKIN, CLOTH,
 SILK, LEATHER, METAL, GEM, HAIR (with a ring of light), ROCK, GLOW (shines of itself: runes, falling water), SHEER (thin over skin, `under` its colour); `corners`, `edges`, `shine` 0 to 1; `part` a colour: only what is
-painted so, for a dress with gold on it; `ring` -1 to 1, how high the light on hair lies; `line` a colour and `width` pixels of the outline; `shadow` a colour. After the flat colours, instead of `toon`. JOIN many small things of one kind first.
+painted so, for a dress with gold on it; `ring` -1 to 1, how high the light on hair lies; `line` a colour and `width` pixels of the outline; `shadow` a colour;
+`even` 0 to 1, how much of the small folds the border of the shade leaves out (cloth 0.7). After the flat colours, instead of `toon`. JOIN many small things of one kind first.
 
 ## pose
-Pose a figure that has a skeleton; what it wears is tied to the skin under it and comes along, so dress it first. `stance` STAND, POISE, READY, WALK, CAST, LEAP, SIT or KNEEL; then `at` a pixel on a hand, a foot, the head or the
+Pose a figure that has a skeleton; what it wears is tied to the skin under it and comes along, so dress it first (the skin under tight clothes is then left out, so it cannot come through; a skirt hangs from the hips and goes with a leg only as far as that swings). `stance` STAND, POISE, READY, WALK, CAST, LEAP, SIT or KNEEL; then `at` a pixel on a hand, a foot, the head or the
 hips and `to` the pixel it goes to, `nearer` pixels as well; `toward` a pixel the elbow or knee of that limb points at; `turn` parts by their motions, such as `{"forearm_l": ["flex", 40], "head": [["twist", 15], ["tilt", 5]]}`;
 `hands` OPEN, RELAXED, GRACEFUL, SPREAD, FIST, GRIP, POINT or PEACE, or `{"L": ..., "R": ...}`; `wear` names to tie, where it does not find them; `rest` true first puts it back as it was built; `on`.
 It tells where the joints are in the picture.

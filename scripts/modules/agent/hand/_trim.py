@@ -29,6 +29,7 @@ Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
 
 _NEAR = 40.0  # pixels an open edge may be from where it is asked for
+_EACH = 3.0  # pixels from one place of a drawn line to the next
 _MOST = 4000  # copies in a row
 _MOST_CORNERS = 4_000_000
 
@@ -112,19 +113,32 @@ def _nearest_rim(work: Work, obj: bpy.types.Object, points: Floats) -> _Line:
     return _Line(rim.places[one], rim.normals[one], rim.inward[one], False)
 
 
-def _drawn(work: Work, obj: bpy.types.Object, points: Floats) -> _Line:
-    """A line drawn on a thing, laid on it."""
+def _drawn(work: Work, obj: bpy.types.Object, points: Floats, wide: float) -> _Line:
+    """A line drawn on a thing, laid on it as piping is sewn: it goes with the form, but over folds as small as it is ``wide`` it is taut."""
     if len(points) < 2:
         raise ValueError("path must have at least 2 pixels when 'rim' is false")
-    line, _along = resampled(smoothed(points), 3.0)
+    line, _along = resampled(smoothed(points), _EACH)
     places, normals = work.places(line, obj)
     good = np.isfinite(places).all(axis=1)
     if good.sum() < 2:
         raise ValueError(f"path: the line is not on {obj.name!r}")
-    ahead = np.gradient(places[good], axis=0)
-    across = np.cross(normals[good], ahead)
+    places, normals = places[good], normals[good]
+    reach = min(max(2.0 * wide, 14.0) / _EACH, 0.2 * len(places))
+    if reach >= 1.0:
+        normals = softened(normals, reach, closed=False)
+        normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+        high = np.einsum("nk,nk->n", places - softened(places, reach, closed=False), normals)
+        # Fill the folds: as high as the lowest that a stretch of that length lies over them. An end that falls away is no fold.
+        half = round(reach)
+        over = np.lib.stride_tricks.sliding_window_view(np.pad(high, 2 * half, constant_values=-np.inf), 2 * half + 1).max(axis=1)
+        most = np.lib.stride_tricks.sliding_window_view(over, 2 * half + 1).min(axis=1)
+        far = min(half + 1, len(places) - 1)
+        eased = softened(np.pad(most, far, mode="reflect", reflect_type="odd")[:, None], 0.5 * reach, closed=False)[far:-far, 0]
+        places = places + (eased - high)[:, None] * normals
+    ahead = np.gradient(places, axis=0)
+    across = np.cross(normals, ahead)
     up = work.view.view_to_world[:3, 1] if abs(points[-1][0] - points[0][0]) >= abs(points[-1][1] - points[0][1]) else work.view.view_to_world[:3, 0]
-    return _Line(places[good], normals[good], across * (1.0 if float((across @ up).sum()) >= 0.0 else -1.0), False)
+    return _Line(places, normals, across * (1.0 if float((across @ up).sum()) >= 0.0 else -1.0), False)
 
 
 def _framed(line: _Line, step: float, soft: float) -> tuple[Floats, Floats, Floats, Floats]:
@@ -160,7 +174,7 @@ def trim(work: Work, *, path: object, rim: bool = True, what: object = None, wid
     obj = work.target(points, on, edit=False, reach=_NEAR)
     if not isinstance(obj.data, bpy.types.Mesh):
         raise TypeError(f"on: {obj.name!r} is a {obj.type.lower()}, not a mesh")
-    line = _nearest_rim(work, obj, points) if rim else _drawn(work, obj, points)
+    line = _nearest_rim(work, obj, points) if rim else _drawn(work, obj, points, wide)
     pixels, depths = work.view.project(line.places)
     pixel = work.view.pixel_size(float(np.nanmedian(depths)))
     if np.isfinite(pixels).all():

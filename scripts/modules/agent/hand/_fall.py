@@ -105,8 +105,8 @@ def _sheet(work: Work, cliff: bpy.types.Object, line: Floats, half: Floats) -> t
         across = -across
     side = np.linspace(-1.0, 1.0, _ACROSS + 1)
     pixels = line[:, None] + side[None, :, None] * half[:, None, None] * across[:, None]
-    # It comes over its lip in the middle first, and a little unevenly.
-    bent = 0.5 * side ** 2 + 0.1 * np.sin(5.0 * side + 0.7) + 0.06 * np.sin(11.0 * side)
+    # It comes over its lip where the rock is lowest first: in two or three tongues, not in a round whole.
+    bent = 0.16 + 0.13 * np.sin(4.0 * side + 0.7) + 0.09 * np.sin(9.0 * side + 2.0) + 0.1 * side ** 2
     pixels += (half[:, None] * np.maximum(bent, 0.0) * np.linspace(1.0, 0.0, len(line))[:, None] ** 3)[..., None] * along[:, None]
     found = work.places(pixels.reshape(-1, 2), cliff)[0].reshape(len(line), -1, 3)
     good = np.isfinite(found).all(axis=2)
@@ -183,24 +183,36 @@ def _strand(places: Floats, lift: float, noise: np.random.Generator) -> tuple[Fl
 
 
 def _foam(foot: Floats, eye: Floats | None, wide: float, spray: float, noise: np.random.Generator) -> list[tuple[Floats, Ints, Floats]]:
-    """Puffs of foam in a row along the foot of a fall, the smaller ones farther out."""
+    """Foam at the foot of a fall: heaped up where it strikes, drops thrown out of it, and rafts that drift away from it."""
     middle, along = foot.mean(axis=0), foot[-1] - foot[0]
+    along = along / max(float(np.linalg.norm(along)), 1e-9)
     toward = np.cross(along, (0.0, 0.0, 1.0))
     toward /= max(float(np.linalg.norm(toward)), 1e-9)
     if eye is not None and toward @ (eye - middle) < 0.0:
         toward = -toward
+    floor = float(foot[:, 2].min())
     ball, faces = _ball()
     out: list[tuple[Floats, Ints, Floats]] = []
-    for _ in range(round(26 * spray)):
-        beside = noise.normal() * 0.38
-        away = abs(noise.normal()) * 0.2
-        size = wide * (0.08 + 0.17 * noise.random()) * math.exp(-0.8 * abs(beside) - 1.4 * away) * min(spray, 1.5) ** 0.5
-        at = middle + along * beside + toward * away * wide
-        at[2] = foot[:, 2].min() + 0.2 * size
-        spots = ball * size * (1.0 + 0.4 * noise.random(), 1.0 + 0.4 * noise.random(), 0.75 + 0.35 * noise.random())
-        # White above and a little blue below.
-        tone = np.where(ball[:, 2] > -0.1, 0.985, _WHITE + 0.035)
-        out.append((spots + at, faces, np.column_stack([tone, np.full(len(ball), 0.5)])))
+    grown = min(spray, 2.0) ** 0.5
+
+    def puff(beside: float, away: float, up: float, size: float, flat: float, long: float) -> None:
+        at = middle + wide * (along * beside + toward * away)
+        at[2] = floor + wide * up
+        spots = ball * (1.0, 1.0, flat)
+        spots = spots[:, [0]] * long * along + spots[:, [1]] * toward + spots[:, [2]] * (0.0, 0.0, 1.0)
+        tone = np.where(ball[:, 2] > (0.3 if flat > 0.2 else -2.0), 0.985, _WHITE + 0.035)  # white above and a little blue below
+        out.append((at + wide * size * spots, faces, np.column_stack([tone, np.full(len(ball), 0.5)])))
+
+    for _ in range(round(38 * spray)):
+        beside = 1.6 * (noise.random() - 0.5) + 0.08 * noise.normal()
+        far = min(abs(beside) / 0.8, 1.0)
+        size = (0.08 + 0.16 * noise.random()) * (1.0 - 0.55 * far) * grown
+        puff(beside, abs(noise.normal()) * 0.16, 0.2 * size + 0.3 * noise.random() ** 1.5 * (1.0 - far) * grown, size, 0.75 + 0.3 * noise.random(), 1.0 + 0.4 * noise.random())
+    for _ in range(round(16 * spray)):
+        puff(1.5 * (noise.random() - 0.5), 0.1 + 0.3 * noise.random(), 0.1 + 0.4 * noise.random() ** 2, 0.012 + 0.022 * noise.random(), 1.0, 1.0)
+    for _ in range(round(22 * spray)):
+        away = 0.15 + 1.5 * noise.random() ** 1.4
+        puff((1.1 + 1.1 * away) * (noise.random() - 0.5) * 1.6, away, 0.006, (0.05 + 0.16 * noise.random()) / (0.7 + away), 0.05, 1.6 + 1.6 * noise.random())
     return out
 
 

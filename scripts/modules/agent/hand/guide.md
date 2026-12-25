@@ -58,6 +58,7 @@ painting, finishing, judging. Name things so that one name with a star means a g
   to the back: drawn from the side it lies down on the shoulder. Then look at all of it from the front, both sides and the "top".
 - Tips make the fringe: never level nor all alike. The middle one longest, down between the eyes; those beside it to the brows; the outer ones along the cheeks. `part` 0.55 to
   0.7 for a fringe, 0.7 to 0.8 for sides and back.
+- The temple, in front of the ear, is where skin or the cap's edge shows: lay a lock of its own over it, from the parting down past the jaw.
 - Large, middle and small locks about 60 : 30 : 10. A row of equal spikes is the commonest mistake, single threads the next.
 - The outline of the hair is what one sees. Look at it as SILHOUETTE.
 - Colour: one `gradient` over `"Hair*"`, a second hue toward the tips; then `finish` HAIR, which gives it its line and its ring of light.
@@ -86,6 +87,8 @@ painting, finishing, judging. Name things so that one name with a star means a g
   small rich things where one looks: a brooch at the collar, a buckle, a row of buttons (`trim` with `what`), a chain with a charm, a bow or an ornament in the hair.
 - Then `finish` each by what it is made of: METAL trims, CLOTH or SILK, LEATHER boots and gloves, GEM stones. Three or four materials that answer light differently are half of the look of such games.
 - Cloth falls from where it is held (shoulder, elbow, belt): few folds, long and tapering, each a pair of a sharp ridge and a soft valley.
+- What hangs in front (a cravat, a bow, a brooch) keeps the depth of the cloth it is fixed to: look from `az60` too, for from the front a bow that floats a hand's breadth away looks right.
+- Boots and gloves are read by their parts: a sole and a heel of another tone, a toe cap, a cuff that fits the arm.
 - Repeat one motif in three sizes. Put one thing on one side only.
 
 ## props
