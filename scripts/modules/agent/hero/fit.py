@@ -32,6 +32,7 @@ from __future__ import annotations
 
 __all__ = ("DEFAULT_KEYS", "REGIONS", "measure", "to_concept")
 
+import math
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from itertools import pairwise
@@ -45,6 +46,7 @@ from mathutils import Matrix
 from .._numbers import number, real, shown, whole
 from .._outline import outline_off
 from .._result import returns
+from ..garment.layers import tucked_by
 from ..gate import _concepts  # pyright: ignore[reportPrivateUsage]  # gate.check's concept, read as gate reads it
 from ..parts import faces_of
 from ..parts import mask as _part_mask
@@ -63,6 +65,7 @@ from .base import (
     _landmarks_of,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one landmark reader)
     _mesh_object,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one mesh-object check)
 )
+from .marks import Marked
 from .sliders import get as _slider_values
 from .sliders import ranges as _slider_ranges
 
@@ -214,7 +217,8 @@ def measure(obj: bpy.types.Object) -> dict[str, Any]:
         just above the armpit, so ``arm_length`` moves the chest a few millimetres),
         ``shoulder_width`` (shoulder to
         shoulder landmark), ``arm_length`` (shoulder to elbow to wrist) and ``leg_length`` (hip to
-        knee to ankle), the limbs' the mean of both sides.
+        knee to ankle), the limbs' the mean of both sides. Skin drawn in under clothes (``agent.garment.tuck``) is
+        measured where it was.
     :raises TypeError: For an ``obj`` that is not a mesh object.
     :raises ValueError: For an ``obj`` in Edit mode, or without the landmarks or the arm and hand
         parts.
@@ -229,7 +233,10 @@ def measure(obj: bpy.types.Object) -> dict[str, Any]:
         _ = outline_off(obj, cleanup)
         _at_rest(obj, cleanup)
         # The hero's own axes, so its height and cut planes follow its up as it is turned.
-        co = _positions(obj) @ np.array(cast(Any, obj.matrix_world.to_3x3().normalized()), dtype=np.float64)
+        co = _positions(obj)
+        if (by := tucked_by(obj)) is not None:  # drawn in under its clothes: measured without that
+            co -= by @ np.array(cast(Any, obj.matrix_world), dtype=np.float64)[:3, :3].T
+        co = co @ np.array(cast(Any, obj.matrix_world.to_3x3().normalized()), dtype=np.float64)
     starts = np.zeros(len(mesh.polygons), dtype=np.int64)
     mesh.polygons.foreach_get("loop_start", starts)
     totals = np.zeros(len(mesh.polygons), dtype=np.int64)
@@ -345,7 +352,8 @@ class _Scorer:
     """Renders the hero's silhouettes and projects its regions; counts the renders."""
 
     def __init__(self, obj: bpy.types.Object, views: list[str], concepts: Mapping[str, Mapping[str, Any]],
-                 boxes: dict[str, dict[str, Box]], points: dict[str, Ints], yaws: dict[str, float]) -> None:
+                 boxes: dict[str, dict[str, Box]], points: dict[str, Ints], yaws: dict[str, float],
+                 marked: Marked | None) -> None:
         self.obj: bpy.types.Object = obj
         self.views: list[str] = views
         self.frames: dict[str, Any] = {view: _concept_frames({"all": concepts[view]["all"]}, view) for view in views}
@@ -353,6 +361,7 @@ class _Scorer:
         self.boxes: dict[str, dict[str, Box]] = boxes
         self.points: dict[str, Ints] = points
         self.yaws: dict[str, float] = yaws
+        self.marked: Marked | None = marked
         self.renders: int = 0
 
     def __call__(self) -> tuple[float, dict[str, float], dict[str, dict[str, float]]]:
@@ -374,6 +383,8 @@ class _Scorer:
         marked = [iou for found in region_ious.values() for iou in found.values()]
         if marked:
             score += _REGION_WEIGHT * float(np.mean(marked))
+        if self.marked is not None:
+            score += _REGION_WEIGHT * self.marked.closeness(_slider_values(self.obj), math.radians(15.0))
         return score, ious, region_ious
 
     def _project(self, co: Floats, region: str, view: str, yaw: float, mirrored: bool, scale: float,
@@ -457,18 +468,24 @@ def _set_values(obj: bpy.types.Object, values: Mapping[str, float]) -> None:
 def to_concept(obj: bpy.types.Object, concept: Mapping[str, Any], *, views: Sequence[str] | None = None,
                regions: Mapping[str, Mapping[str, Any]] | None = None, keys: Sequence[str] | None = None,
                budget: int = 300, seed: int = 0, top_k: int = 4, origin: str | None = None,
-               yaw_range: float = 15.0) -> dict[str, Any]:
+               yaw_range: float = 15.0, marks: Mapping[str, Mapping[str, Sequence[float]]] | None = None
+               ) -> dict[str, Any]:
     """
     Fit the hero's sliders to a concept sheet, from their current values. The objective is the
     mean over ``views`` of the silhouette IoU (as ``agent.gate.check`` measures it, after
     ``agent.reference.align`` turns the hero to each view), plus 0.5 times the mean IoU of the
-    marked regions' boxes with the boxes of their landmarks (or parts) as projected. The search is
+    marked regions' boxes with the boxes of their landmarks (or parts) as projected, and 0.5 times how well the landmarks
+    fit their marks. The search is
     coordinate descent over the keys, the furthest-reaching first: each tries a step up and down
     (a quarter of its range at first) and keeps one that scores better, else halves its step
     (down to 1/64 of its range). When every step is spent, ``align`` finds each view's yaw again
     from where it settled (the neutral hero's proportions can mislead it into a turn), and the
     steps start over while that turns the hero or the last round moved it, until ``budget``
     renders are spent. The hero's sliders are left as they were.
+
+    The sliders reach a few centimetres. For a figure built differently, and for one whose hair, skirt or hat hides its
+    outline, mark its landmarks and give it what :func:`agent.hero.marks.fit` finds first; then refine it here, with the same
+    ``marks``, which keep the outline from pulling it out of place.
 
     :param obj: The hero's mesh object with its sliders (:func:`agent.hero.sliders.build`).
     :param concept: The concept's views, as ``agent.gate.check`` takes them: ``{view: mask}`` or
@@ -488,6 +505,7 @@ def to_concept(obj: bpy.types.Object, concept: Mapping[str, Any], *, views: Sequ
     :param yaw_range: The most ``align`` turns the hero either way, in degrees (0 to 180); 0 holds
         each view straight on, for a sheet drawn without a turn whose costume or pose would
         otherwise mislead ``align`` into one.
+    :param marks: Landmarks marked on drawings, as ``agent.hero.marks.fit`` takes them: of these views or others.
     :returns: ``values`` ({key: value}, the best), ``iou`` ({view: IoU} at the best),
         ``region_iou`` ({view: {region: IoU}} at the best; {} without regions), ``candidates``
         (the ``top_k`` best distinct sets, best first: {"values", "score", "iou"}) and
@@ -518,6 +536,7 @@ def to_concept(obj: bpy.types.Object, concept: Mapping[str, Any], *, views: Sequ
     rng = np.random.default_rng(whole(seed, "seed", low=0))
     best_k = whole(top_k, "top_k", low=1, high=1000)
     points = _region_points(obj, boxes)
+    marked = None if marks is None else Marked(obj, marks)
     with ExitStack() as cleanup:
         cleanup.callback(_set_values, obj, start)
         _ = outline_off(obj, cleanup)
@@ -526,7 +545,7 @@ def to_concept(obj: bpy.types.Object, concept: Mapping[str, Any], *, views: Sequ
         reach = _sensitivity(obj, names or list(DEFAULT_KEYS), fitted, yaws, points)
         order = sorted(names or [name for name, (rows, pixels) in reach.items() if rows >= 1.0 or pixels >= 1.0],
                        key=lambda name: -max(reach[name]))
-        score = _Scorer(obj, fitted, concepts, boxes, points, yaws)
+        score = _Scorer(obj, fitted, concepts, boxes, points, yaws, marked)
         score.renders = steps * len(fitted)
         current = {name: start[name] for name in order}
         best, ious, region_ious = score()

@@ -45,11 +45,11 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `retopo` | Guided quad remesh (loop guides, density), an anime head template, and template fitting |
 | `normals` | Stylized custom normals from proxies, and outline normals baked into colours or UVs |
 | `face_sdf` | Face shadow SDF threshold maps |
-| `rig` | UE5-mannequin rig builder, ARKit-52 and anime face shapes, RBF correctives, secondary chains, spring bones with capsules, VRMC_springBone and UE export, a preview simulation, ragdolls with joint limits, and cloth masks |
+| `rig` | UE5-mannequin rig builder, ARKit-52 and anime face shapes, RBF correctives, joints that keep their form when they bend, secondary chains, spring bones with capsules, VRMC_springBone and UE export, a preview simulation, ragdolls with joint limits, and cloth masks |
 | `skin` | Geodesic voxel binding, weight checks, and range-of-motion deformation checks |
 | `texture` | Mesh maps (AO, curvature, thickness, position, normals), layer stacks, one-call multi-channel bakes, channel packing, engine texture sets, trim-sheet kits, and bake groups with quick previews and a cage view |
 | `uv` | Islands, texel density, straightening, packing, distortion, trim-sheet alignment, seams cut automatically to a stretch target, a one-call unwrap at a texel density, and lightmap UVs |
-| `garment` | 2D pattern garments: panels and seams, templates, arranging round a body, draping with fabric presets, welding, binding to the body's skeleton, and details: pleated skirts, frills and ruffles, bows, belts, buttons and lace |
+| `garment` | 2D pattern garments: panels and seams, templates, arranging round a body, draping with fabric presets, welding, binding to the body's skeleton, layers that do not come through one another in any pose, and details: pleated skirts, frills and ruffles, bows, belts, buttons and lace |
 | `texgraph` | Tiling texture graphs (Substance-style) evaluated to PBR maps, materials, and packages with MaterialX and engine texture sets |
 | `terrain` | Heightfields, hydraulic and thermal erosion, masks, engine heightmaps, terrain meshes, Poisson-disc scattering, terraces and flow maps |
 | `foliage` | Trees and plants grown from rules, bark and junctions, leaf cards, LOD chains down to billboards, wind data, and painted leaf atlases for the cards |
@@ -73,6 +73,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `ingest` | Meshes from image-to-3D services (Meshy, Tripo): imported as one object, cleaned, stood upright at a known height, mirrored to symmetry, split into parts by colour, retopologized with their colour baked across, painted-in lighting taken out, and on to rigging and skinning in one call |
 | `generate` | Pictures to textured 3D models on this computer's own graphics card, in the background (below, "Pictures to 3D") |
 | `hair` | Anime hair from guide curves: ribbons or clumps with the attributes a toon shader and a hair rig read, a check against the head, a bone chain per strand, and shading data: angel-ring UVs and texture, tip alpha and shadow masks |
+| `hairstyle` | A whole head of anime hair fitted to a character: loose, short, a ponytail, twin tails or bun, in locks that go in clumps and narrow to points, with a fringe, side locks and wisps |
 | `motion` | Keyframe animation from intent: pose assets (blended, mirrored), blocking with eases, anticipation, overshoot and holds, walk and run cycles and ready-made actions for any humanoid rig, follow-through on spring bones, and combat moves (attacks with startup, active and recovery frames, cancel windows and events, combos, root motion, animating on twos, smears and weapon trails) |
 | `lipsync` | Words to phonemes (no network), viseme tracks from a text-to-speech timing alignment or straight from a WAV file, keyed onto ARKit or viseme shape keys with the sound, and the inside of the mouth |
 | `shapes` | Lofts, sweeps, lathes and tubes, and arches, roofs, stairs and railings, as clean quads with UVs, seams and sharp edges laid as they are built; `rebuild` makes one again with new arguments |
@@ -112,7 +113,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `evidence` | What can be measured of a part's quality without a critic: how uneven its surface is and where, its outline against a concept, a plastic-looking material; and how far a critic's answers and those measures bear each other out |
 | `polish` | Bounded operators that fix one part (shape, surface and topology, material), undone when they fail or touch another part, and the router from a critique's flaw to them |
 | `loop` | The refinement loop: critique a part, polish it with the repair that measures best of several, and keep the step only when Gate 1 holds and an A/B judgement in both orders prefers it |
-| `hero` | The hero character core: a CC0 base (MPFB2's body, a Human Base Meshes head), a rigged and skinned base character, 50-100 shape-key sliders, a fit to a concept, and dressing |
+| `hero` | The hero character core: a CC0 base body with a stylised or an anime head, rigged and skinned, 2 to 10 heads tall, with 50-100 shape-key sliders, a fit to a concept or to points marked on it, dressing, and colours picked as for cel shading (below, "Characters") |
 | `regen` | Part regeneration: a concept crop for one paid image-to-3D call, and its result integrated in the part's place |
 
 The conventions:
@@ -691,6 +692,40 @@ lighting.clear()
 
 The exposure indoors is measured with a very small Cycles render, up to two seconds the first time. EEVEE shows less of
 the light that walls throw back, so a room lit by its window alone is darker in it.
+
+### Characters
+
+*Create > Character*, *Hair* and *Clothes* make a whole dressed anime figure. In Python there is more to set:
+
+```python
+from agent import hairstyle, hero, skin
+
+made = hero.base_character(style="ANIME", height=1.6, face={"jaw": 0.3, "eye_height": 1.1})
+body, rig = bpy.data.objects[made["mesh"]], bpy.data.objects[made["armature"]]
+hero.proportions.set(body, heads_tall=6.5)       # 2.5 is a chibi, 8 a hero; {"legs": 1.1} sets one part
+hair = hairstyle.build(body, style="TWIN_TAILS", bangs="PARTED")
+skin.attach(hair, rig)
+hero.looks.shade(body, skin=(0.93, 0.68, 0.56))  # what suits each surface's colour: shadow, outline, shine
+```
+
+- **The head** (`style="ANIME"`) is made for drawing: large eye openings and a small mouth in rings of quads, a point of a
+  nose, a pointed chin, simple ears. It has eyes in layers, lashes, lid creases and brows that follow the face, and
+  takes the same face shapes, expressions and lip sync as any template head. `style="BASE"` is the plain one.
+- **The mouth** shows a dark inside with teeth and a tongue when it opens, drawn flat behind the lips (`hero.drawn.mouth` sets
+  the colours, or leaves out the teeth). For a modelled one take it off with `hero.drawn.erase(body)` and use
+  `lipsync.mouth_interior`.
+- **Proportions** lengthen, widen or enlarge the parts of the body along their bones. The skeleton, the shape keys, the
+  eyes, and the hair and clothes it wears go along, and it can be set again at any time.
+- **From drawings**: mark where the chin, eye corners, shoulders, knees and so on are, in one view or several, and
+  `hero.marks.fit(body, marks)` finds the proportions and sliders that put them there in all of them at once. It draws nothing,
+  and hair, a skirt or a hat do not mislead it. It says which marks contradict the others. `hero.marks.names(body)` lists
+  what can be marked. `hero.fit.to_concept(body, concept, marks=marks)` starts from there and goes on to the outline.
+- **Joints** keep their thickness. The skin of the shoulders, elbows, hips and knees has shapes the bones bring on, so that a
+  bent knee is not thin and a raised arm does not stretch the shoulder. `rig.joints.correct` gives them to any skinned
+  mesh, and `rig.joints.follow` to what is worn on it. They are exported as other pose drivers are.
+- **Clothes** are cut and draped on the figure as it is built, then fitted over one another: `garment.layers.clear` presses
+  cloth out where the skin or a shirt is too near, and `garment.layers.tuck` draws in what is covered, as far as it would come
+  through in a set of poses. `garment.layers.check` counts what still shows. `hero.outfit.fit` does it all.
 
 ### Check and fix
 

@@ -204,7 +204,9 @@ def arrange(garment: bpy.types.Object, panel: str, *, around: bpy.types.Object, 
     tree = BVHTree.FromPolygons(body_co.tolist(), body_tris.tolist())
     far = 4.0 * float(np.ptp(body_co, axis=0).max()) + axis.length
     body_radius = 0.0
-    for h in np.linspace(float(along.min()), float(along.max()), 9):
+    # Close enough together that no part of it, such as an instep under a hem, is missed between two.
+    levels = max(9, math.ceil(float(np.ptp(along)) / 0.015))
+    for h in np.linspace(float(along.min()) - 0.01, float(along.max()), levels):
         centre = start + up * float(h)
         for angle in np.linspace(0.0, 2.0 * math.pi, 32, endpoint=False):
             direction = ref * math.cos(angle) + left * math.sin(angle)

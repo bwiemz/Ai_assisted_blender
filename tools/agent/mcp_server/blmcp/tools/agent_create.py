@@ -52,7 +52,8 @@ def register(mcp: FastMCP) -> None:
         ``object_name``: change that thing instead, giving only the settings that differ (none: make
         it again, along its edited curve). It keeps its name, place, modifiers and your materials. One
         whose mesh was edited by hand is refused unless ``force``, which loses the edits: ask
-        first. A CHARACTER is changed by its shape keys (``agent.hero.sliders``), an ANIMAL by ``agent_animal``.
+        first. A CHARACTER keeps its settings; change it with ``agent.hero``: ``proportions`` (2 to 10 heads tall,
+        longer legs), ``sliders``, ``marks`` (points marked on drawings) and ``looks``. An ANIMAL by ``agent_animal``.
 
         Returns the object's name, its settings, what it is on and the seconds it took: under one for
         most, a few for a TOWN, CHARACTER or GARMENT.
