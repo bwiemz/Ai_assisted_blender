@@ -87,7 +87,7 @@ def pull_apart(bm: bmesh.types.BMesh, *, wound: bool = False) -> int:
 
     def at(face: _Face, vert: _Vert) -> _Vert:
         """The vertex a face has now where it had ``vert``."""
-        return corner[face, vert] if (face, vert) in corner else vert
+        return corner.get((face, vert), vert)
 
     # Surfaces that also meet around both ends of the edge share those: each gets a vertex of its own between them.
     middle: dict[tuple[_Face, _Edge], _Vert] = {}
