@@ -65,7 +65,7 @@ def put(name: str, mesh: bpy.types.Mesh, *at: float) -> bpy.types.Object:
 
 def files(folder: Path) -> dict[str, tuple[int, int]]:
     """Every file with when it was written and how long it is."""
-    return {str(path.relative_to(folder)): (path.stat().st_mtime_ns, path.stat().st_size)
+    return {path.relative_to(folder).as_posix(): (path.stat().st_mtime_ns, path.stat().st_size)
             for path in folder.rglob("*") if path.is_file()}
 
 
