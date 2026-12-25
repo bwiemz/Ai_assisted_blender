@@ -3,15 +3,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 """
-One GPU job at a time: an exclusive ``flock`` on ``gpu.lock`` in :func:`~agent_labels.labels_dir`.
+One GPU job at a time: a lock on ``gpu.lock`` in :func:`~agent_labels.labels_dir`.
 
-Unreal renders and critic scoring each hold it for their whole run. The kernel drops the lock
+Unreal renders and critic scoring each hold it for their whole run. The system drops the lock
 when its holder exits, however it exits, so a crash never leaves it stuck.
 """
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import sys
@@ -22,6 +21,8 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any, cast
 
+from .locks import lock as _take
+from .locks import unlock as _let_go
 from .store import labels_dir
 
 __all__ = ("holder", "lock")
@@ -83,24 +84,21 @@ def lock(owner: str, *, timeout: float = 3600.0) -> Generator[None]:
     fd = os.open(_path(), os.O_RDWR | os.O_CREAT, 0o600)
     try:
         deadline = time.monotonic() + timeout
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"the GPU is still held after {timeout} s by {_read(fd)}") from None
-                time.sleep(_POLL)
+        while not _take(fd):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"the GPU is still held after {timeout} s by {_read(fd)}")
+            time.sleep(_POLL)
         record = {"owner": owner, "pid": os.getpid(), "since": datetime.now(UTC).isoformat(timespec="seconds")}
         os.ftruncate(fd, 0)
-        os.pwrite(fd, json.dumps(record).encode("utf-8"), 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, json.dumps(record).encode("utf-8"))
         _held.depth = 1
         try:
             yield
         finally:
             _held.depth = 0
             os.ftruncate(fd, 0)
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            _let_go(fd)
     finally:
         os.close(fd)
 
@@ -113,11 +111,9 @@ def holder() -> dict[str, Any] | None:
     """
     fd = os.open(_path(), os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
+        if not _take(fd, shared=True):
             return _read(fd)
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        _let_go(fd)
         return None
     finally:
         os.close(fd)

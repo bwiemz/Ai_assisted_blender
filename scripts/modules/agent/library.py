@@ -24,7 +24,6 @@ import json
 import math
 import os
 import re
-import sys
 import tempfile
 import uuid
 from collections import Counter
@@ -36,6 +35,7 @@ from typing import Any, cast
 import bpy
 import numpy as np
 import numpy.typing as npt
+from agent_labels import locks
 
 from ._numbers import finite, number, real, shown, whole
 from ._result import returns
@@ -342,18 +342,13 @@ def _folders(folders: Sequence[Path]) -> list[Path]:
 @contextmanager
 def _locked(root: Path) -> Generator[None]:
     """The library's lock for the duration: another ``Library`` adding or removing, in this
-    process or another, waits for it (an advisory lock on ``root/.lock``; none on Windows)."""
-    if sys.platform == "win32":
-        yield
-        return
-    import fcntl  # Unix only: imported where the platform is known
-
+    process or another, waits for it (a lock on ``root/.lock``)."""
     with open(root / _LOCK, "ab") as stream:
-        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        _ = locks.lock(stream.fileno(), wait=True)
         try:
             yield
         finally:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            locks.unlock(stream.fileno())
 
 
 @contextmanager

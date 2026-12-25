@@ -928,6 +928,7 @@ tools/agent/build.sh        # configure on the first run, then Ninja
 tools/agent/install.sh      # install, portable config, MCP server copy, API reference
 tools/agent/run_tests.sh    # every tests/python/agent/test_*.py, several at once; or give one name
 tools/agent/typecheck.sh    # basedpyright over the package, tools and MCP server
+tools/agent/lint.sh         # ruff over the same
 ~/BlenderAgent/install/mcp_server/.venv/bin/python tools/agent/mcp_smoke.py   # end to end over MCP
 ```
 
@@ -936,7 +937,12 @@ change needs `build.sh`, then `install.sh`. `mcp_smoke.py` and the tests bind pr
 never 9876 or 9877.
 
 `run_tests.sh` runs one test file per four threads and per 6 GB of free memory at once;
-`BLENDER_AGENT_TEST_JOBS` sets another number.
+`BLENDER_AGENT_TEST_JOBS` sets another number. It is `run_tests.py`, which works on any system:
+`--only tools` runs the tools' own tests, `--shard 2/4` the second of four equal parts.
+
+`typecheck.sh` passes over the findings listed in `typing-baseline.json`, most of them gaps in the
+stubs that stand in for Blender, and fails on a new one. `typecheck.sh --writebaseline` lists
+today's.
 
 `build.sh` needs Blender's precompiled libraries for 5.4, in `~/BlenderAgent/lib/linux_x64` or
 `lib/linux_x64` (`make update` fetches them). 5.3's do not fit, and it stops when it finds them:
@@ -950,6 +956,43 @@ Without kernels, `agent.render` and the bakes use the CPU. EEVEE needs none.
 
 `tools/agent/validate_hero.py` runs every stage over a real character. See
 [validation.md](validation.md) for what it found on one.
+
+## Automatic builds and tests
+
+GitHub checks every pull request, and every change of `main`, on machines of its own
+(`.github/workflows/agent.yml`). A run has these parts:
+
+| Part | What it does |
+|---|---|
+| Quick checks | Style, types, and the tests of the tools. A few minutes. |
+| Build, on Linux, Windows and macOS | Compiles Blender with Blender's own libraries for that system. |
+| Tests, on each system | Runs `tests/python/agent` in parts, on several machines at once. |
+| Download, on each system | Packs that build, and uses the packed one's MCP server from end to end. |
+
+A change of Python files alone compiles nothing: the last build of the same source is taken and
+gets the new scripts. When something compiled did change, the compiler's own cache leaves only what
+differs to do. A build from nothing takes about two hours. GitHub drops what has not been used
+for a week.
+
+**Results** are on the pull request, one line for each part. A test that fails is named there with its last lines,
+and its whole log is under *Artifacts* on the run's page. The downloads are there too, for five
+days, so a change can be tried before it is merged.
+
+**Downloads for everyone** are on the releases page, under `agent-latest`. Each change of `main`
+that passes renews them. `tools/agent/download.md` is their description.
+
+The same steps work on your own computer, on any of the three systems:
+
+```sh
+python3 tools/agent/ci.py fetch build scripts   # libraries, compile, install
+python3 tools/agent/run_tests.py                # the tests, on that install
+python3 tools/agent/ci.py package smoke         # the download, and a try of it
+```
+
+They need [uv](https://docs.astral.sh/uv/), Git LFS, CMake, Ninja and a compiler: GCC 14 on Linux,
+Xcode on macOS, Visual Studio 2022 with its Clang on Windows. The build has no kernels for graphics
+cards but Apple's, because those need each maker's own toolkit; `build.sh` makes them for the card
+it finds.
 
 ## Switching to BlenderAgent
 

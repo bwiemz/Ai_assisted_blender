@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-__all__ = ("BLENDER", "INSTALL", "ROOT", "VERSION", "program", "resources")
+__all__ = ("BLENDER", "INSTALL", "ROOT", "VERSION", "bundled_python", "program", "resources")
 
 import os
 import re
@@ -44,6 +44,13 @@ def resources(install: Path) -> Path:
     if sys.platform == "darwin":
         return install / "Blender.app" / "Contents" / "Resources" / VERSION
     return install / VERSION
+
+
+def bundled_python(install: Path) -> Path:
+    """Blender's own Python, as a program of its own."""
+    if sys.platform == "win32":
+        return resources(install) / "python" / "bin" / "python.exe"
+    return next((resources(install) / "python" / "bin").glob("python3.*[0-9]"))
 
 
 #: The installed build (``BLENDER_AGENT_BIN`` or ``BLENDER_AGENT_INSTALL_DIR`` when set, as the scripts have it).

@@ -41,6 +41,7 @@ class _State:
     scene: str = ""  # the scene the generation was started from
     setup: "dict[str, Any] | None" = None  # the setup it follows
     missing: "str | None" = None  # what is not set up
+    possible: bool = True  # to set it up on this system
     views: bool = False  # whether several pictures can be used
     read: float = float("-inf")
 
@@ -52,6 +53,7 @@ def _look() -> None:
     from agent_generator import setup
 
     _State.missing = setup.check()
+    _State.possible = setup.unsupported() is None
     _State.views = _State.missing is None and setup.check(("views",)) is None
     running = setup.state()
     if running is not None and running["state"] not in _ENDED:
@@ -382,7 +384,8 @@ class AGENT_BRIDGE_PT_generate(bpy.types.Panel):  # type: ignore[misc]
             _lines(layout, str(setup["error"]), 'ERROR', width)
         if _State.missing is not None:
             _lines(layout, _State.missing[0].upper() + _State.missing[1:] + ".", 'INFO', width)
-            layout.operator(AGENT_BRIDGE_OT_generate_setup.bl_idname, text="Set Up…", icon='IMPORT')
+            if _State.possible:
+                layout.operator(AGENT_BRIDGE_OT_generate_setup.bl_idname, text="Set Up…", icon='IMPORT')
             return
         given = context.scene.agent_generate
         layout.template_ID(given, "front", open="image.open")

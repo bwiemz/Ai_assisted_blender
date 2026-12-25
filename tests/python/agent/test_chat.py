@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import time
 import unittest
@@ -25,7 +26,7 @@ from agent_bridge import chat, chat_panel
 from agent_bridge import mcp_to_blender_server as server
 
 #: Answers by the first word of the message, and writes down how it was started and what it was told.
-STAND_IN = r'''#!PYTHON
+STAND_IN = r'''
 import json, os, sys, time
 heard = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "heard.jsonl"), "a", buffering=1)
 heard.write(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd(), "nested": "CLAUDECODE" in os.environ}) + "\n")
@@ -104,12 +105,18 @@ class _WithStandIn(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
-        python = shutil.which("python3")
+        python = shutil.which("python3") or shutil.which("python")
         if python is None:
             self.skipTest("the stand-in needs a python3")
-        self.program = str(self.root / "claude")
-        _ = Path(self.program).write_text(STAND_IN.replace("PYTHON", python), encoding="utf-8")
-        os.chmod(self.program, 0o700)
+        script = self.root / "claude.py"
+        _ = script.write_text(STAND_IN, encoding="utf-8")
+        if os.name == "nt":  # a batch file, as npm installs it
+            program, text = self.root / "claude.cmd", f'@"{python}" "{script}" %*\n'
+        else:
+            program, text = self.root / "claude", f'#!/bin/sh\nexec "{python}" "{script}" "$@"\n'
+        _ = program.write_text(text, encoding="utf-8")
+        program.chmod(0o700)
+        self.program = str(program)
         self.talk = chat.Chat(self.root / "chat", self.root)
         self.addCleanup(self.close)
 
@@ -117,7 +124,8 @@ class _WithStandIn(unittest.TestCase):
         self.talk.close()
 
     def say(self, text: str, *, wait: bool = True, **more: Any) -> chat.Exchange:
-        exchange = self.talk.say(text, **{"program": self.program, "server": "/some/server", "tools": {"PORT": "1"}, **more})
+        given: dict[str, Any] = {"program": self.program, "server": ["/some/server"], "tools": {"PORT": "1"}, **more}
+        exchange = self.talk.say(text, **given)
         if wait:
             self.until(lambda: not self.talk.busy)
         return exchange
@@ -273,7 +281,8 @@ class Talking(_WithStandIn):
         self.assertNotIn("--resume", starts[0])
         self.talk.keep()
         kept = self.root / "chat" / "last.json"
-        self.assertEqual(stat.S_IMODE(kept.stat().st_mode), 0o600)
+        if os.name != "nt":  # there the folder is private
+            self.assertEqual(stat.S_IMODE(kept.stat().st_mode), 0o600)
         later = chat.Chat(self.root / "chat", self.root)
         self.assertTrue(later.kept())
         self.assertTrue(later.go_on())
@@ -293,22 +302,30 @@ class Finding(unittest.TestCase):
                 with self.assertRaisesRegex(chat.NotFound, "Claude Code is not") as raised:
                     _ = chat.find_program()
                 self.assertEqual(raised.exception.needs, "PROGRAM")
-            program = home / ".local" / "bin" / "claude"
+            program = home / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude")
             program.parent.mkdir(parents=True)
             _ = program.write_text("#!/bin/sh\n", encoding="utf-8")
             program.chmod(0o700)
             with mock.patch.dict(os.environ, {"PATH": ""}), mock.patch.object(Path, "home", lambda: home):
-                self.assertEqual(chat.find_program(), str(program))
+                self.assertEqual(Path(chat.find_program()), program)  # Windows writes .EXE
             with self.assertRaisesRegex(chat.NotFound, "is not a program"):
                 _ = chat.find_program(str(home / "nothing"))
-            tool = home / "install" / "mcp_server" / ".venv" / "bin" / "blender-agent-mcp"
+            inner = ("Scripts", "blender-agent-mcp.exe") if os.name == "nt" else ("bin", "blender-agent-mcp")
+            tool = home.joinpath("install", "mcp_server", ".venv", *inner)
             with mock.patch.dict(os.environ, {"BLENDER_AGENT_ROOT": folder}):
                 with self.assertRaisesRegex(chat.NotFound, "install.sh") as raised:
                     _ = chat.find_server("/nowhere/bin/blender")
                 self.assertEqual(raised.exception.needs, "SERVER")
                 tool.parent.mkdir(parents=True)
                 tool.touch()
-                self.assertEqual(chat.find_server("/nowhere/bin/blender"), str(tool))
+                self.assertEqual(chat.find_server("/nowhere/bin/blender"), [str(tool)])
+            # A download has its server in it, which its own Python runs.
+            blender = home / "BlenderAgent" / ("Contents/MacOS/Blender" if sys.platform == "darwin" else "blender")
+            shared = blender.parents[1] / "Resources" if sys.platform == "darwin" else blender.parent
+            start = shared.resolve() / "mcp_server" / "start.py"
+            start.parent.mkdir(parents=True)
+            start.touch()
+            self.assertEqual(chat.find_server(str(blender)), [sys.executable, "-I", str(start)])
 
     def test_titles(self) -> None:
         self.assertEqual(chat.title("mcp__blender__agent_scene_map"), "Scene map")

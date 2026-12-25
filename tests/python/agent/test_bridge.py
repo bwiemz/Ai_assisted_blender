@@ -285,6 +285,11 @@ class BridgeTokenTest(unittest.TestCase):
                 server.start(host, 0)
         self.assertFalse(server.is_running())
 
+    @unittest.skipUnless(os.name == "nt", "Windows keeps it elsewhere")
+    def test_token_path_is_the_users_own_on_windows(self) -> None:
+        self.assertEqual(server.token_path(1234).parent, Path(os.environ["LOCALAPPDATA"]) / "blender-agent")
+
+    @unittest.skipIf(os.name == "nt", "a runtime folder is a Unix thing")
     def test_token_path_prefers_a_private_runtime_folder(self) -> None:
         self.assertEqual(server.token_path(1234).parent, Path(self.runtime.name))
         os.chmod(self.runtime.name, 0o755)  # Others can enter it: not used.
@@ -299,7 +304,8 @@ class BridgeTokenTest(unittest.TestCase):
         self.assertNotIn(port, (9876, 9877))
         server.start("localhost", port)
         path = server.token_path(port)
-        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        if os.name != "nt":  # there the folder is private
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         token = path.read_text(encoding="ascii")
         self.assertGreaterEqual(len(token), 40)
         self.assertEqual(self.request(token=token)["result"], {"ran": True})

@@ -106,7 +106,15 @@ jobs:
       - name: Say what the compiler could reuse
         if: always() && steps.build.outcome != 'skipped' && steps.build.outcome != ''
         run: |
-          if [[ "$RUNNER_OS" == Windows ]]; then sccache --show-stats; sccache --stop-server; else ccache -s; fi || true
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            sccache --show-stats || true
+            sccache --stop-server || true
+          else
+            # A build that was stopped can leave compilers, which would change the cache as it is packed.
+            pkill -x ninja || true
+            for _ in $(seq 60); do pgrep -x ccache > /dev/null || break; sleep 1; done
+            ccache -s
+          fi
         env:
           CCACHE_DIR: ${{ env.BLENDER_AGENT_ROOT }}/compiled
       # Also when the build failed or was stopped: the next one goes on from there.
@@ -148,13 +156,7 @@ jobs:
           key: blender-${{ steps.setup.outputs.key }}
           fail-on-cache-miss: true
       - run: python tools/agent/ci.py scripts
-      # There is no graphics card: Mesa draws on the processor.
-      - name: Graphics for Linux
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends mesa-vulkan-drivers libegl1 libgl1 libgl1-mesa-dri xvfb \
-            libx11-6 libxxf86vm1 libxcursor1 libxi6 libxrandr2 libxinerama1 libxfixes3 libxkbcommon0 libsm6 libice6
+      - uses: ./.github/actions/agent-graphics
       - name: Tests
         run: python tools/agent/run_tests.py --only blender --shard ${{ matrix.shard }}/${{ strategy.job-total }} --jobs 3
         env:
@@ -166,3 +168,42 @@ jobs:
           name: logs-${{ inputs.name }}-${{ matrix.shard }}
           path: ${{ env.BLENDER_AGENT_ROOT }}/test-logs
           retention-days: 7
+
+  # What a person downloads: made for every pull request, so that a change that breaks it is seen, and
+  # published only from main (agent.yml).
+  package:
+    name: Download
+    needs: build
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    steps:
+      - name: Keep files as they are
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/agent-setup
+        id: setup
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.BLENDER_AGENT_ROOT }}/install
+          key: blender-${{ steps.setup.outputs.key }}
+          fail-on-cache-miss: true
+      - uses: ./.github/actions/agent-graphics
+      - name: Make it
+        run: python tools/agent/ci.py scripts package
+      - name: Offer it
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: BlenderAgent-${{ inputs.name }}
+          path: |
+            ${{ env.BLENDER_AGENT_ROOT }}/package/BlenderAgent*.tar.xz
+            ${{ env.BLENDER_AGENT_ROOT }}/package/BlenderAgent*.zip
+            ${{ env.BLENDER_AGENT_ROOT }}/package/BlenderAgent.md
+          compression-level: 0
+          retention-days: 5
+          if-no-files-found: error
+      - name: Use it
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} python tools/agent/ci.py smoke

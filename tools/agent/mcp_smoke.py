@@ -41,7 +41,9 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import CallToolResult, ImageContent, TextContent
 
-SERVER = ROOT / "install" / "mcp_server" / ".venv" / "bin" / "blender-agent-mcp"
+#: The installed server, or that of a download (``ci.py smoke``), which this Python runs.
+SERVER = [sys.executable, "-I", os.environ["BLENDER_AGENT_SERVER"]] if "BLENDER_AGENT_SERVER" in os.environ else [
+    str(ROOT / "install" / "mcp_server" / ".venv" / "bin" / "blender-agent-mcp")]
 CRITIC_WORKER = Path(__file__).resolve().parent / "critic" / "worker.py"
 RESERVED_PORTS = {9876, 9877}
 
@@ -702,7 +704,7 @@ def gone(pid: int, timeout: float) -> bool:
 
 
 def server_params(port: int, **env: str) -> StdioServerParameters:
-    return StdioServerParameters(command=str(SERVER), args=[], env={
+    return StdioServerParameters(command=SERVER[0], args=SERVER[1:], env={
         **os.environ, "BLENDER_MCP_PORT": str(port), "BLENDER_PATH": str(BLENDER), **env})
 
 
@@ -1276,7 +1278,7 @@ def main() -> int:
     if sys.argv[1:] == ["--units"]:
         print(f"{len(checks.failures)} failed" if checks.failures else "all passed")
         return 1 if checks.failures else 0
-    for path in (BLENDER, SERVER):
+    for path in (BLENDER, Path(SERVER[-1])):
         if not path.exists():
             print(f"missing {path}; run tools/agent/install.sh", file=sys.stderr)
             return 2

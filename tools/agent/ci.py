@@ -11,6 +11,8 @@ machines run (``.github/workflows``), and what you can run to see what they see:
     python3 tools/agent/ci.py build     configure, compile and install, without this source's scripts
     python3 tools/agent/ci.py scripts   put this source's scripts into that install
     python3 tools/agent/ci.py server    install the MCP server, with the API reference of that install
+    python3 tools/agent/ci.py package   make the download: that install, its settings and an MCP server
+    python3 tools/agent/ci.py smoke     use the download's MCP server from end to end
 
 ``key`` changes only with files that are compiled or shipped as they are. A change to Python, tests or
 documentation leaves it alone, so the install of an earlier build with the same key is taken, and
@@ -34,7 +36,15 @@ import tempfile
 from collections.abc import Collection, Sequence
 from pathlib import Path
 
-from agent_paths import BLENDER, INSTALL, ROOT, VERSION, resources
+from agent_paths import (
+    BLENDER,
+    INSTALL,
+    ROOT,
+    VERSION,
+    bundled_python,
+    program,
+    resources,
+)
 
 SOURCE = Path(__file__).resolve().parents[2]
 BUILD = Path(os.environ.get("BLENDER_AGENT_BUILD_DIR") or ROOT / f"build-{VERSION}")
@@ -215,15 +225,20 @@ def mirror(source: Path, target: Path, keep: Collection[str] = ()) -> None:
         shutil.copy2(source / name, target / name)
 
 
-def in_blender(script: str, *args: str | Path) -> None:
-    """Run a script of this source in the installed build, which reads no other Blender's settings."""
+def in_blender(script: str, *args: str | Path, install: Path | None = None, settings: bool = False) -> None:
+    """
+    Run a script of this source in the installed build, or in the one in ``install``, which reads
+    no settings, or with ``settings`` its own ones, but never another Blender's.
+    """
+    blender = program(install) if install else BLENDER
     env = {name: value for name, value in os.environ.items() if not name.startswith("BLENDER_USER_")}
-    done = subprocess.run([str(BLENDER), "--background", "--factory-startup", "-noaudio", "--python-exit-code", "1",
+    done = subprocess.run([str(blender), "--background", *([] if settings else ["--factory-startup"]),
+                           "--python-exit-code", "1",
                            "--python", str(SOURCE / script), "--", *(str(arg) for arg in args)],
                           env=env, check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if done.returncode:
         print(done.stdout.decode(errors="replace")[-4000:], file=sys.stderr)
-        raise SystemExit(f"{script} failed in {BLENDER}")
+        raise SystemExit(f"{script} failed in {blender}")
 
 
 def reference(target: Path) -> None:
@@ -252,9 +267,70 @@ def server() -> None:
     run("uv", "run", "--quiet", "--no-sync", "python", "-m", "blmcp.tools_helpers.rst_doc_search", cwd=target)
 
 
+def packaged() -> Path:
+    """The folder that is packed as this system's download."""
+    system = {"linux": "linux", "darwin": "macos", "win32": "windows"}[sys.platform]
+    machine = {"amd64": "x64", "x86_64": "x64"}.get(platform.machine().lower(), platform.machine().lower())
+    return ROOT / "package" / f"BlenderAgent-{VERSION}-{system}-{machine}"
+
+
+def package() -> None:
+    """
+    Make the download: the installed build with its settings beside it, so it leaves another
+    Blender's alone, and an MCP server that runs with Blender's own Python, so nothing else has to
+    be installed.
+    """
+    folder = packaged()
+    shutil.rmtree(folder.parent, ignore_errors=True)
+    shutil.copytree(INSTALL, folder, symlinks=True)
+    shared = resources(folder).parent  # in the app itself on macOS, where the app is all there is
+    (shared / "portable").mkdir(exist_ok=True)
+    in_blender("tools/agent/agent_userprefs.py", install=folder, settings=True)
+
+    target = shared / "mcp_server"
+    python = bundled_python(folder)
+    mirror(SOURCE / "tools" / "agent" / "mcp_server" / "blmcp", target / "blmcp")
+    shutil.copy2(SOURCE / "tools" / "agent" / "mcp_server" / "start.py", target)
+    reference(target / "blmcp" / "data" / "api")
+    listed = folder.parent / "requirements.txt"
+    run("uv", "export", "--quiet", "--frozen", "--no-dev", "--no-emit-project", "--output-file", listed,
+        cwd=SOURCE / "tools" / "agent" / "mcp_server")
+    run("uv", "pip", "install", "--quiet", "--python", python, "--target", target / "packages", "--link-mode", "copy",
+        "--require-hashes", "--only-binary", ":all:", "--requirement", listed)
+    run(python, "-I", target / "start.py", "--parse-reference")
+    for left in list(folder.rglob("__pycache__")):
+        shutil.rmtree(left)
+    about = (SOURCE / "tools" / "agent" / "download.md").read_text(encoding="utf-8").replace("VERSION", VERSION)
+    for place in (folder, folder.parent):  # with the program, and for the page it is downloaded from
+        (place / "BlenderAgent.md").write_text(about, encoding="utf-8")
+    pack(folder)
+
+
+def pack(folder: Path) -> None:
+    """Pack a folder beside it, the way its system unpacks without another program."""
+    if sys.platform == "linux":
+        run("tar", "--create", "--use-compress-program", "xz -T0 -6", "--owner=0", "--group=0",
+            "--file", f"{folder}.tar.xz", folder.name, cwd=folder.parent)
+    elif sys.platform == "darwin":  # zip alone would lose the links and what macOS knows of the files
+        run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", folder, f"{folder}.zip")
+    else:
+        shutil.make_archive(str(folder), "zip", folder.parent, folder.name)
+    for made in folder.parent.glob(f"{folder.name}.*"):
+        print(f"{made}: {made.stat().st_size / 1e6:.0f} MB")
+
+
+def smoke() -> None:
+    """Use the download's MCP server from end to end, with its own Python."""
+    folder = packaged()
+    server = resources(folder).parent / "mcp_server"
+    run(bundled_python(folder), SOURCE / "tools" / "agent" / "mcp_smoke.py", env={
+        **os.environ, "BLENDER_AGENT_BIN": str(program(folder)), "BLENDER_AGENT_SERVER": str(server / "start.py"),
+        "PYTHONPATH": os.pathsep.join((str(server), str(server / "packages"))), "PYTHONDONTWRITEBYTECODE": "1"})
+
+
 def main(args: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Build this source from nothing.")
-    steps = {"fetch": fetch, "scripts": scripts, "server": server}
+    steps = {"fetch": fetch, "scripts": scripts, "server": server, "package": package, "smoke": smoke}
     parser.add_argument("steps", nargs="+", choices=("key", "build", *steps))
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help="compilers to run at once")
     chosen = parser.parse_args(args)

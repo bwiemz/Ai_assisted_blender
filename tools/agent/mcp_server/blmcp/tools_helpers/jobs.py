@@ -39,7 +39,7 @@ from typing import IO, Any
 
 from . import bridge_process
 from .blender_cli import ERROR_PREFIX, RESULT_PREFIX, error_text, runner_script
-from .child_process import spawn
+from .child_process import running, spawn
 from .connection import send_code
 from .environment import blender_path, get_connection_params
 
@@ -317,15 +317,7 @@ def _owner_running(folder: Path) -> bool:
     except (OSError, ValueError):
         # No owner: its server died making it (one being made now is far younger than a day).
         return False
-    if boot.strip() != _boot_id():
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    return boot.strip() == _boot_id() and running(pid)
 
 
 def _last_change(folder: Path) -> float:
