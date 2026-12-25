@@ -19,6 +19,7 @@ import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
+from mathutils.kdtree import KDTree
 
 from .. import sculpt as _sculpt
 from .. import uv
@@ -376,17 +377,22 @@ def _mirrored(mesh: bpy.types.Mesh, chosen: Bools, axes: str) -> Bools:
     centres = np.empty(3 * len(mesh.polygons), dtype=np.float32)
     mesh.polygons.foreach_get("center", cast(Any, centres))
     places = centres.reshape(-1, 3).astype(np.float64)
-    size = max(float(np.ptp(places, axis=0).max()), 1e-9)
-    keys = {tuple(entry): k for k, entry in enumerate(np.round(places / size * 2e4).astype(np.int64).tolist())}
+    if not chosen.any():
+        return chosen.copy()
+    near = 2e-3 * max(float(np.ptp(places, axis=0).max()), 1e-9)
+    taken = np.flatnonzero(chosen)
+    low, high = places[taken].min(axis=0) - near, places[taken].max(axis=0) + near
     out = chosen.copy()
+    tree = KDTree(len(places))
+    for k, place in enumerate(places.tolist()):
+        tree.insert(place, k)
+    tree.balance()
     for sign in flips(axes)[1:]:
-        for entry in np.round(places[chosen] * sign / size * 2e4).astype(np.int64).tolist():
-            found = keys.get(tuple(entry))
-            if found is None:
-                away = np.linalg.norm(places - np.array(entry) * size / 2e4, axis=1)
-                found = int(away.argmin()) if away.min() < 2e-3 * size else None
-            if found is not None:
-                out[found] = True
+        # Asked of the faces over there, not of the chosen ones: two of those may have the same counterpart, and that leaves a hole.
+        across = places * sign
+        for k in np.flatnonzero(~out & ((across >= low) & (across <= high)).all(axis=1)).tolist():
+            _place, found, away = tree.find(across[k].tolist())
+            out[k] = found is not None and away is not None and away < near and bool(chosen[found])
     return out
 
 

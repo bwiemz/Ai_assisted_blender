@@ -49,7 +49,7 @@ _SIZE = 1024
 _WHITE = 0.8  # of the picture's width, the sheet's part; beside it are the colours of strands and foam
 
 
-def fall(work: Work, *, path: object, width: object = 40, on: str | None = None, colour: object = "#ffffff", deep: object = "#9adcec",
+def fall(work: Work, *, path: object, width: object = 40, on: str | None = None, colour: object = "#ffffff", deep: object = "#7cc8e6",
          strands: int = 26, foam: float = 1.0, mist: float = 1.0, name: str = "Fall", seed: int = 0) -> dict[str, Any]:
     """Let water fall over a cliff, from the first point of ``path`` to its last."""
     points = path_arg(path, "path", least=2)
@@ -108,7 +108,10 @@ def _sheet(work: Work, cliff: bpy.types.Object, line: Floats, half: Floats) -> t
     if across[0, 0] < 0.0:
         across = -across
     side = np.linspace(-1.0, 1.0, _ACROSS + 1)
-    pixels = line[:, None] + side[None, :, None] * half[:, None, None] * across[:, None]
+    # Its sides are ragged, each in its own way.
+    ragged = noise_at(np.column_stack([np.tile(np.arange(len(line)) / 6.0, 2), np.repeat((0.0, 40.0), len(line)), np.zeros(2 * len(line))]), 5).reshape(2, -1) - 0.5
+    sides = 1.0 + 0.55 * np.linspace(0.4, 1.0, len(line))[:, None] * np.where(side[None] < 0.0, ragged[0][:, None], ragged[1][:, None]) * np.abs(side)
+    pixels = line[:, None] + (side * half[:, None] * sides)[..., None] * across[:, None]
     # It comes over its lip where the rock is lowest first: in two or three tongues, not in a round whole.
     bent = 0.16 + 0.13 * np.sin(4.0 * side + 0.7) + 0.09 * np.sin(9.0 * side + 2.0) + 0.1 * side ** 2
     pixels += (half[:, None] * np.maximum(bent, 0.0) * np.linspace(1.0, 0.0, len(line))[:, None] ** 3)[..., None] * along[:, None]
@@ -316,8 +319,12 @@ def _picture(light: Floats, dark: Floats, struck: Floats, slender: float, seed: 
     fine = noise_at(spots, seed + 1).reshape(x.shape)
     # Streams with clear edges in three tones, white where it bends over, strikes and lands.
     white = np.clip(struck[:, None] + _eased(0.07, 0.0, down) + _eased(0.8, 1.0, down + 0.12 * (fine - 0.5)), 0.0, 1.0)
-    value = 0.58 * fine + 0.42 * broad + 0.3 * white - 0.03
-    tone = 0.5 * _eased(0.44, 0.47, value) + 0.5 * _eased(0.58, 0.61, value)
+    # It falls in sheets over each other: each white where it begins, in scallops, and blue where it thins out above the next.
+    begins = noise_at(np.column_stack([(across * 5.0).ravel(), (down * 0.4 * slender).ravel(), np.ones(x.size)]), seed + 2).reshape(x.shape)
+    sheet = np.mod(down * max(0.55 * slender, 1.6) + 1.5 * begins, 1.0)
+    thin = _eased(0.12, 0.0, np.minimum(across, 1.0 - across))
+    value = 0.58 * fine + 0.42 * broad + 0.34 * white + 0.24 * (0.45 - sheet) - 0.1 * thin
+    tone = 0.45 * _eased(0.45, 0.48, value) + 0.55 * _eased(0.59, 0.62, value)
     tone = np.where(x > _WHITE, np.where(x > _WHITE + 0.12, 1.0, 0.55), tone)
     shade = dark * (0.75 + 0.25 * (1.0 - down))[..., None]
     rgb = shade + tone[..., None] * (light - shade)

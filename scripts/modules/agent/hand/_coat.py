@@ -29,7 +29,7 @@ from mathutils.bvhtree import BVHTree
 from .._numbers import number, shown, whole
 from .._strokes import inside
 from ._eyes import things
-from ._paint import shows_at, with_vertices
+from ._paint import noise_at, shows_at, with_vertices
 from ._picture import Paints, colours_on, paints_of
 from ._picture import skin as paint_skin
 from ._place import apart_from, size_range
@@ -241,7 +241,7 @@ def filled(name: str, places: Floats, faces: npt.NDArray[np.int64], starts: npt.
 
 def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2), apart: float | None = None, tilt: float = 0.4,
          toward: object = None, turn: float | None = None, lift: float = 0.0, shade: float = 1.0, colours: str = "FORM",
-         vary: float = 0.3, tips: object = None, tipped: float = 0.5, area: object = None, path: object = None, width: float = 60, through: bool = False,
+         vary: float = 0.3, tips: object = None, tipped: float = 0.5, drifts: float = 0.0, area: object = None, path: object = None, width: float = 60, through: bool = False,
          where: str | None = None, name: str = "Coat", on: str | None = None, seed: int = 0) -> dict[str, Any]:
     """Lay copies of a small thing all over a form, as one mesh that is shaded and coloured as the form is."""
     sources = things(what, "what")
@@ -266,7 +266,7 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     if end is not None and colouring == "OWN":
         raise ValueError("tips: only copies with the form's colours turn to another at their tips; leave 'colours' out, or paint the thing itself")
     low, high = size_range(size, "size")
-    way = _way(work, toward)
+    way, uneven = _way(work, toward), number(drifts, "drifts", low=0.0, high=1.0)
     lean, out = number(tilt, "tilt", low=0.0, high=1.0), number(lift, "lift", low=-1e4, high=1e4)
     like, stray = number(shade, "shade", low=0.0, high=1.0), number(vary, "vary", low=0.0, high=10.0)
     swing = math.radians(number(turn, "turn", low=0.0, high=180.0) if turn is not None else 180.0 if toward is None else 12.0)
@@ -335,6 +335,9 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     outs = normals * np.cos(raised) - along * np.sin(raised)
     frames = np.stack([np.cross(tips, outs), tips, outs], axis=2)
     scales = rng.uniform(low, high, count_)
+    if uneven > 0.0:  # tall in one patch and short in the next, as grass grows
+        patch = noise_at(places / max(0.11 * math.sqrt(room), 4.0 * gap), 31) - 0.5
+        scales = scales * np.clip(1.0 + 2.6 * uneven * patch, 0.25, 2.0)
     pixel = work.view.pixel_size(float(np.median(work.view.project(places)[1]))) if out else 0.0
     roots = places + normals * (out * pixel)
 

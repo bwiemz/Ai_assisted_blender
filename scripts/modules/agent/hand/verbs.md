@@ -100,7 +100,8 @@ the blocks are (a cliff three to five of them high); `ledges` 0 tall columns to 
 
 ## water
 Fill a hollow of a ground with water. `at` a pixel of its shore, not of its bottom; `rise` metres higher or lower than the ground is there (-0.5 leaves a bank); `colour` where it is shallow,
-`deep`, `foam`; `clear` metres down to which the bed shows; `shore` metres of foam; `on` the ground; `texture`; `name`; `seed`. First everything that stands in it, then this: foam goes round it. LIT mirrors in it.
+`deep`, `foam`; `clear` metres down to which the bed shows; `shore` metres of foam; `on` the ground; `texture`; `name`; `seed`. LIT mirrors in it, breaks it in foam round whatever stands in it now,
+and wets stone and sand just above it, `shore` wide.
 
 ## fall
 Water that falls over a cliff. `path` from its lip down to where it lands; `width` 40 pixels, or several along it; `on` the cliff: it follows the rock, and springs off what stands out;
@@ -168,7 +169,8 @@ default as wide as those it had, or fit for its size.
 What a thing is made of: its toon look, set and painted as studios do it. Darker corners, light worn edges, the shadow's own tint, a line in a deep tone of the colour, and the shine of its kind. `on` one name or several; `kind` SKIN, CLOTH,
 SILK, LEATHER, METAL, GEM, HAIR (with a ring of light), ROCK, GLOW (shines of itself: runes, falling water), SHEER (thin over skin, `under` its colour); `corners`, `edges`, `shine` 0 to 1; `part` a colour: only what is
 painted so, for a dress with gold on it; `ring` -1 to 1, how high the light on hair lies; `line` a colour and `width` pixels of the outline; `shadow` a colour;
-`even` 0 to 1, how much of the small folds the border of the shade leaves out (cloth 0.7). After the flat colours, instead of `toon`. JOIN many small things of one kind first.
+`even` 0 to 1, how much of the small folds the border of the shade leaves out (cloth 0.7); `cast_on` 0 to 1, how much the shadows of other things show on it in LIT (cloth 0.3, hair 0.25, skin and
+stone 1): a costume is shaded by its own form, or it is all blots. After the flat colours, instead of `toon`. JOIN many small things of one kind first.
 
 ## pose
 Pose a figure that has a skeleton; what it wears is tied to the skin under it and comes along, so dress it first (the skin under tight clothes is then left out, so it cannot come through; a skirt hangs from the hips and goes with a leg only as far as that swings). `stance` STAND, POISE, READY, WALK, CAST, LEAP, SIT or KNEEL; then `at` a pixel on a hand, a foot, the head or the
@@ -190,8 +192,8 @@ Copies of things over the ground that shows. `what` names; `area` an outline or 
 Many copies of a small thing all over a form, as one mesh shaded as the form is: leaves on a crown, feathers, fur, scales, shingles, petals. `what` names (draw it
 large and flat with `poly` or `form`, its root down); `on` the form, all of it, or an `area` or `path` (with `width`) of it; `count` 300; `size` [0.8, 1.2]; `tilt` 0 flat on it
 to 1 standing; `toward` UP, DOWN or `[dx, dy]` in the picture, else every way; `turn` degrees at random; `where` UP, DOWN or SIDE; `apart` metres; `lift` pixels;
-`colours` FORM (each takes the form's paint where it grows: paint the form first) or OWN; `vary` 0.3, how far off it takes it from; `tips` a colour each turns to at its tip, `tipped` 0.5 how far (grass: without it, blades vanish in the ground they are coloured by); `shade` 1 lit as the form, 0 each as
-itself; `through`; `name`; `seed`.
+`colours` FORM (each takes the form's paint where it grows: paint the form first) or OWN; `vary` 0.3, how far off it takes it from; `tips` a colour each turns to at its tip, `tipped` 0.5 how far (grass: without it, blades vanish in the ground they are coloured by); `drifts` 0 to 1 how far tall and short patches
+alternate, as in a meadow (0.6); `shade` 1 lit as the form, 0 each as itself; `through`; `name`; `seed`.
 
 ## remove
 Take things out of the scene. `on` one name or several.

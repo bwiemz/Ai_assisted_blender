@@ -48,6 +48,8 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - A face that is there already is changed line by line: `move` with a path for `from` (the upper lid as it is) and one for `to` (as it should be), `width` about the height of the
   eye. Calm: the upper lid flatter, its outer end lower, the lower lid up a little. Then a few strokes and no more: a dark lash line of its own (`draw`, `onto`, thickest at two
   thirds, a short flick at the end), brows thin and a little inward, `paint` blush low on the cheeks with `hardness` 0 at 0.3 `opacity`, a short line for the nose, a warm darker one for the mouth.
+- The iris is large: the upper lid cuts it and the lower one touches it; a whole ring of white round it stares. Large irises look cross-eyed when both point straight ahead: turn each a little outward. Lower the lash's inner end, lift the outer one. Then the jaw in one `move`: from the
+  ear a soft line in to a small chin, no corner where cheek and jaw meet. Judge a face as small as it will be seen, with the whole figure in the picture, and not only close by.
 - Keep it smooth: large SMOOTH strokes, no lumps under the light from the side (`light`). Eyes, brows and mouth are painted or thin
   forms laid on, not carved.
 
@@ -58,7 +60,9 @@ painting, finishing, judging. Name things so that one name with a star means a g
   to the back: drawn from the side it lies down on the shoulder. Then look at all of it from the front, both sides and the "top".
 - Tips make the fringe: never level nor all alike. The middle one longest, down between the eyes; those beside it to the brows; the outer ones along the cheeks. `part` 0.55 to
   0.7 for a fringe, 0.7 to 0.8 for sides and back.
-- The temple, in front of the ear, is where skin or the cap's edge shows: lay a lock of its own over it, from the parting down past the jaw.
+- The temple, in front of the ear, is where skin or the cap's edge shows: let the fringe's outermost lock on each side fan out to the ear, and lay a lock of its own over that, from under the
+  fringe down past the jaw. A layer that starts lower than the crown looks like a lid: all of them start at the parting.
+- Long hair hangs behind the arms: from the "right", `move` what reaches the shoulders back by a hand's breadth, or it cuts through them when the figure is posed.
 - Large, middle and small locks about 60 : 30 : 10. A row of equal spikes is the commonest mistake, single threads the next.
 - The outline of the hair is what one sees. Look at it as SILHOUETTE.
 - Colour: one `gradient` over `"Hair*"`, a second hue toward the tips; then `finish` HAIR, which gives it its line and its ring of light.
@@ -88,6 +92,7 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - Then `finish` each by what it is made of: METAL trims, CLOTH or SILK, LEATHER boots and gloves, GEM stones. Three or four materials that answer light differently are half of the look of such games.
 - Cloth falls from where it is held (shoulder, elbow, belt): few folds, long and tapering, each a pair of a sharp ridge and a soft valley.
 - What hangs in front (a cravat, a bow, a brooch) keeps the depth of the cloth it is fixed to: look from `az60` too, for from the front a bow that floats a hand's breadth away looks right.
+- A shoe is a `block` from the "top" by its sole, with its side from the "right"; a sole and a heel are two more. A boot's shaft is a third `block`, from the front and the side, FUSEd with the shoe: stacked tubes never look like one boot. Emblems, stars and seams are painted on, in the trims' colour.
 - Boots and gloves are read by their parts: a sole and a heel of another tone, a toe cap, a cuff that fits the arm.
 - Repeat one motif in three sizes. Put one thing on one side only.
 
@@ -108,16 +113,20 @@ The order that works, each step looked at in LIT before the next:
    a bright and a dark side; `haze`; `vivid` 0.1 to 0.25) and `cloud`.
 3. Cliffs as frame: one tall at a side, cut by the picture's edge, another lower across from it, each a `form` with an uneven stepped outline; behind them two to four pale pillars or mountains, bluer the
    farther. Then `rock`, `size` a third to a fifth of the cliff's height, and `finish` ROCK (`edges` 0.4 for the far ones).
-4. `water`, `at` a pixel of the shore, after everything that stands in it. A `fall` from a ledge, where it catches the light, and a thin one far off.
+4. `water`, `at` a pixel of the shore; foam finds what you put into it afterwards. A `fall` from a ledge, where it catches the light, and a thin one far off.
 5. One landmark, off the middle, against the bright sky, a quarter to a third of the picture high, darker or lighter than what is behind it. Give it a view of its own to build it in (`stand` the same, a long lens):
-   hewn blocks with gaps, three sizes, one part broken, steps at its foot; `finish` ROCK for stone, METAL for inlays, GLOW for signs, and a core in facets of four tones.
+   hewn blocks with gaps, three sizes, one part broken, steps at its foot; `finish` ROCK for stone, METAL for inlays, GLOW for signs, and a core in facets of four tones with thin white lines along their edges.
+   Behind a ring of separate stones a plain dark slab, or the sky shows as slivers between them.
 6. Where one stands: `faces` SEPARATE the near ground as a thing of its own, `detail` SUBDIVIDE it twice, and paint it from the "top" with `through`: three greens laid over each other with `grain` 1 and a large
    `grain_size` (20 to 70 pixels), sand along the shore, a path that winds in an S to the water, wider and narrower, its edges and pebbles in `dabs`.
-7. `coat` it with a tuft of five or six blades, drawn as `poly` from close by: `tilt` 0.93, `toward` UP, `turn` 180, `vary` 0.35, 8,000 to 10,000 on each side of the path and as many again near by,
-   none on the path. Longer clumps at the foot of stones and knolls. Flowers in drifts of one colour each (`scatter` along a `path`), not evenly.
+7. `coat` it with a tuft of five or six blades, drawn as `poly` from close by: `tilt` 0.93, `toward` UP, `turn` 180, `vary` 0.35, `tips` a light yellow-green (or the blades vanish in the ground
+   they take their colour from), 8,000 to 10,000 on each side of the path and as many again near by, none on the path, `drifts` 0.6 so that
+   it is not mown. Ivy the same way: single leaves, `toward` DOWN along a few `path`s that branch, not all over a wall. Longer clumps at the foot of stones and knolls. Flowers in drifts of one colour each (`scatter` along a `path`), not evenly.
 8. Trees in groups of three to seven at different sizes: on ledges (`where` FLAT), behind the landmark, at the far shore, one large at the picture's edge. Boulders in the shallows and along the shore, `sink` a little.
    `paint` `where` UP with green on the rocks: grass on ledges ties them to the land.
-9. A figure on a knoll near by, for scale, about a sixth of the picture high.
+9. Lead the eye: a path that ends at the shore wants to go on, as slabs or a jetty through the water to the landmark's steps, in pairs of posts that get smaller, a few of them broken or gone.
+10. Shadows of clouds (`light` with `clouds`) part a wide green, but the near ground and the figure stand in sun: try three or four `cloud_seed`, and look.
+11. A figure on a knoll near by, for scale, about a sixth of the picture high.
 
 What makes it look poor: one green everywhere; even waves and rows; a straight path; a landmark as small as a tree; the same tree many times; blurred ground at one's feet.
 
@@ -144,6 +153,7 @@ What makes it look poor: one green everywhere; even waves and rows; a straight p
   plain step `toon`, gives things their bands of light and their outline.
 - Large things and many small ones take their time: JOIN the stones of a wall or the locks of hair first, and `finish` them once.
 - Fewer things: JOIN all locks to one, a garment with its trims to one, left and right to one. A character is five to ten things, not sixty.
+- `light` stands where it was put: a picture of the back is lit from the front unless you give `light` again in that view.
 - A fused or sculpted form has far more faces than a game wants. When its shape is right, `surface` QUADS for what bends (a head 3,000 to 6,000 faces, a body 6,000 to
   12,000, a tail 1,500) and REDUCE for what does not (a rock 200 to 800, a lantern 1,500 to 3,000); the paint stays. Look again: thin tips and creases suffer first.
 - Paint fine things after that, not before: a new mesh takes the old paint from a picture of the same size, and each time a little sharpness goes.

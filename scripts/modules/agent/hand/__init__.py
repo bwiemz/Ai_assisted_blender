@@ -93,7 +93,7 @@ from ._work import (
 _KEPT = 8  # calls of ``do`` that can be undone
 _ALSO = 4  # views beside the first in one picture
 _TOLD, _TOLD_AFTER = 40, 12  # things told of in ``shows``: after a look, and after steps
-_SMOOTH = 1400  # pixels: a LIT picture up to so large is drawn twice as large first
+_SMOOTH = 2048  # pixels: a LIT picture up to so large is drawn twice as large first
 _GROUPED = 4  # copies of a thing named together in ``shows``
 
 #: Each step ``do`` takes, by the name to give as "do".

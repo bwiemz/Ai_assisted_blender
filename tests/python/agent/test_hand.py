@@ -461,6 +461,29 @@ class Making(Case):
         self.assertAlmostEqual(float(horn[:, 0].max()), -float(horn[:, 0].min()), places=3)
         self.assertGreater(float(horn[:, 0].max()), 1.0)
 
+    def test_mirror_leaves_no_hole_where_the_sides_differ(self) -> None:
+        """Faces as small as the two sides differ: each is asked for itself, so none is forgotten between two others."""
+        # The same patch of small faces on both sides, in eleven columns on the left and in seven on the right.
+        sides = [np.concatenate([np.linspace(0.05, 0.49, 12), np.linspace(0.5, 0.521, many), np.linspace(0.54, 1.0, 10)]) for many in (12, 8)]
+        across = np.concatenate([-sides[0][::-1], sides[1]])
+        up = np.concatenate([np.linspace(-1.0, -0.02, 12), 0.003 * np.arange(8), np.linspace(0.04, 1.0, 12)])
+        wide = len(across)
+        mesh = bpy.data.meshes.new("Sheet")
+        mesh.from_pydata([(x, 0.0, z) for z in up for x in across], [],
+                         [(row * wide + k, row * wide + k + 1, (row + 1) * wide + k + 1, (row + 1) * wide + k) for row in range(len(up) - 1) for k in range(wide - 1)])
+        obj = bpy.data.objects.new("Sheet", mesh)
+        bpy.context.collection.objects.link(obj)
+        view = self.canvas()
+        for op, area in (("left", [[120, 170], [185, 170], [185, 230], [120, 230]]), ("right", [[215, 170], [280, 170], [280, 230], [215, 230]])):
+            with self.subTest(side=op):
+                _ = self.do({"do": "faces", "op": "COVER", "area": area, "through": True, "by": 2, "on": "Sheet", "name": op, "mirror": "X"}, view=view)
+                graph = bmesh.new()
+                graph.from_mesh(bpy.data.objects[op].data)
+                rim = [np.array(vert.co) for vert in graph.verts if vert.is_boundary]
+                graph.free()
+                inside = [place for place in rim if 0.2 < abs(place[0]) < 0.75 and abs(place[2]) < 0.25]
+                self.assertEqual(inside, [])
+
     def test_poly_and_weld(self) -> None:
         view = self.canvas()
         _ = self.do({"do": "poly", "points": [[100, 100], [200, 100], [200, 200], [100, 200]], "name": "Quad"}, view=view)
@@ -1129,6 +1152,20 @@ class Placing(Case):
         verts = np.array([loop.vertex_index for loop in mesh.loops])
         round_ = (places.reshape(-1, 3) - middle) / np.linalg.norm(places.reshape(-1, 3) - middle, axis=1, keepdims=True)
         self.assertGreater(float(np.einsum("nk,nk->n", corners, round_[verts]).min()), 0.97)
+
+    def test_coat_drifts(self) -> None:
+        """Tall in one patch and short in the next: near by they are alike, further off they are not."""
+        def sizes(**how: Any) -> tuple[Any, Any]:
+            obj = self.coated(count=1500, size=[1, 1], **how)[1]
+            here = np.array([vertex.co for vertex in obj.data.vertices]).reshape(-1, 4, 3)
+            return np.linalg.norm(here[:, 0] - here[:, 2], axis=1), here.mean(axis=1)
+        alike, _places = sizes()
+        self.assertLess(float(np.ptp(alike) / alike.mean()), 0.02)
+        size, middle = sizes(drifts=1.0)
+        self.assertGreater(float(np.ptp(size) / size.mean()), 0.5)
+        away = np.linalg.norm(middle[:, None] - middle[None], axis=2)
+        unlike = np.abs(size[:, None] - size[None])
+        self.assertLess(float(unlike[away < 0.08].mean()), 0.6 * float(unlike[away > 0.8].mean()))
 
     def test_coat_takes_the_paint_of_the_form(self) -> None:
         obj = self.coated()[1]

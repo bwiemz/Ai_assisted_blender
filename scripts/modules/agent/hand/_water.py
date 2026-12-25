@@ -9,12 +9,12 @@ The step of ``agent.hand.do`` that lets water into the hollows of a ground: a la
 
 It fills what lies lower than it from one place on, and is painted for the depth it stands over: clear at the shore, deep
 colour further out, foam where it meets the land and what stands in it, light that dances on the shallows.
-``look``'s mode LIT lets it mirror what is behind it (``mirrored``).
+``look``'s mode LIT lets it mirror what is behind it (``mirrored``), and break in foam round what stands in it (``washed``).
 """
 
 from __future__ import annotations
 
-__all__ = ("MIST", "WATER", "mirrored", "water")
+__all__ = ("MIST", "WATER", "mirrored", "washed", "water")
 
 import math
 from typing import Any, cast
@@ -41,6 +41,8 @@ Bools = npt.NDArray[np.bool_]
 WATER = "agent_hand_water"
 #: The object's property with the mist that stands about it: of each puff the place (its own space), the size in metres, and how thick it is.
 MIST = "agent_hand_mist"
+#: The property of water with how wide its shore is, in metres.
+_EDGE = "agent_hand_shore"
 _CELLS = 360  # along the longer side of what is searched for hollows
 _FACES = 72
 
@@ -83,6 +85,7 @@ def water(work: Work, *, at: object, rise: float = 0.0, colour: object = "#7fe0d
     edge = min(14.0 * pixel, 0.05 * float(span.max())) if shore is None else number(shore, "shore", low=0.0, high=1e4)
     size = 2048 if texture is None else whole(texture, "texture", low=64, high=8192)
     obj = _sheet(work, name, low, high, level, wet)
+    obj[_EDGE] = max(edge, 1e-6)
     texels = _painted(_others(obj, ground, low, high, level), low, high, level, wet, bed, size, chance, max(edge, 1e-6),
                       None if clear is None else number(clear, "clear", low=1e-3, high=1e4),
                       (linear(check_colour(colour, "colour")), linear(check_colour(deep, "deep")), linear(check_colour(foam, "foam"))))
@@ -185,15 +188,15 @@ def _sheet(work: Work, name: str, low: Floats, high: Floats, level: float, wet: 
     return obj
 
 
-def _others(own: bpy.types.Object, ground: bpy.types.Object, low: Floats, high: Floats, level: float) -> Surface | None:
-    """What else stands in the water, cut at its level: segments, as triangles without width."""
+def _others(own: bpy.types.Object, ground: bpy.types.Object | None, low: Floats, high: Floats, level: float) -> Surface | None:
+    """What else stands in the water, cut at its level: segments, as triangles without width. Without ``ground``, what the water lies in is none of it."""
     found: list[Floats] = []
     for obj in visible():
         if obj.type != 'MESH' or obj in (own, ground) or WATER in obj:
             continue
         corners = np.array(obj.bound_box, dtype=np.float64) @ world_matrix(obj)[:3, :3].T + world_matrix(obj)[:3, 3]
         a, b = corners.min(axis=0), corners.max(axis=0)
-        if a[2] > level or b[2] < level or (a[:2] > high).any() or (b[:2] < low).any() or len(cast(bpy.types.Mesh, obj.data).polygons) > 400_000:
+        if a[2] > level or b[2] < level or (a[:2] > high).any() or (b[:2] < low).any() or ((a[:2] <= low) & (b[:2] >= high)).all() or len(cast(bpy.types.Mesh, obj.data).polygons) > 400_000:
             continue
         surface = _in_world(obj)
         tris = surface.positions[surface.triangles] - (0.0, 0.0, level)
@@ -301,7 +304,41 @@ def _painted(others: Surface | None, low: Floats, high: Floats, level: float, we
     return np.clip(out + (0.94 * white)[..., None] * (foam - out), 0.0, 1.0)
 
 
-# -- What it mirrors, in a picture ----------------------------------------------------------------
+# -- In a picture ---------------------------------------------------------------------------------
+
+
+def washed(sight: Sight, part: Any, places: Floats, base: Floats) -> None:
+    """Let the colours at pixels (linear, changed in place) show where water meets things: it breaks in foam round what stands in it now,
+    and what lies just above it is wet, and so darker."""
+    for k, entry in enumerate(sight.parts):
+        own = entry.owner
+        if WATER not in own:
+            continue
+        edge = 0.4 * float(cast(Any, own).get(_EDGE, 0.0))
+        corners = np.array(own.bound_box, dtype=np.float64) @ world_matrix(own)[:3, :3].T + world_matrix(own)[:3, 3]
+        low, high = corners.min(axis=0), corners.max(axis=0)
+        if edge <= 0.0:
+            continue
+        up = (places[:, 2] - high[2]) / edge
+        near = np.flatnonzero((up > -0.5) & (up < 1.4) & (part != k) & ((places[:, :2] > low[:2]) & (places[:, :2] < high[:2])).all(axis=1))
+        if len(near):
+            uneven = noise_at(places[near] * (1.0, 1.0, 0.0) / (3.0 * edge), 17)
+            base[near] *= (1.0 - 0.42 * _eased(0.15, 0.0, up[near] - 0.3 - 0.9 * uneven))[:, None] * (1.0, 1.0, 1.03)
+        lines = _others(own, None, low[:2], high[:2], float(high[2]))
+        here = np.flatnonzero(part == k)
+        if lines is None or not len(here):
+            continue
+        met = lines.nearest(places[here], reach=2.6 * edge)
+        close = met.triangle >= 0
+        here, away = here[close], met.distance[close] / edge
+        flat = places[here] * (1.0, 1.0, 0.0)
+        wobble, torn = noise_at(flat / (1.3 * edge), 7), noise_at(flat / (0.45 * edge), 8)
+        full = _eased(0.14, 0.0, away - 0.15 - 0.6 * wobble - 0.35 * (torn - 0.5))
+        loose = _eased(0.2, 0.08, np.abs(away - 1.6 - 0.9 * (wobble - 0.5))) * _eased(0.42, 0.52, 0.5 * (torn + wobble))
+        white = np.maximum(full, 0.7 * loose)
+        base[here] += (0.9 * white)[:, None] * (0.95 - base[here])
+
+
 
 
 def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats, colours: Floats, toward: Floats) -> Floats:
@@ -329,13 +366,17 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     size = np.maximum(size, 3.0 * row)
     turn = np.array(((view.view_to_world[0, 0], view.view_to_world[1, 0]), (-view.view_to_world[1, 0], view.view_to_world[0, 0])))
     lying = there[:, :2] @ turn.T
+    # Wind in patches: where it ruffles the water one sees the water, and what is mirrored lies between them.
+    wind = _eased(0.46, 0.64, noise_at(np.column_stack([lying / (0.16 * float(np.median(far)) + 1.0) * (0.45, 1.0), np.full(len(lying), 2.0)]), 13))
     ripple, crest = np.zeros(len(there)), np.zeros(len(there))
     octave = np.log2(size)
     for step in (0, 1):  # between two sizes, so that there is no seam where one takes over from the other
         level = np.exp2(np.floor(octave) + step)
         share = np.abs(1.0 - step - (octave - np.floor(octave)))
         ripple += share * (noise_at(np.column_stack([lying[:, 0] / (5.0 * level), lying[:, 1] / level, np.zeros(len(lying))]), 11) - 0.5)
-        crest += share * noise_at(np.column_stack([lying[:, 0] / (3.4 * level), lying[:, 1] / (0.6 * level), np.ones(len(lying))]), 12)
+        # Crests are short arcs, not rules: their way is bent before it is cut.
+        arc = noise_at(np.column_stack([lying[:, 0] / (1.7 * level), lying[:, 1] / (3.0 * level), np.full(len(lying), 3.0)]), 14) - 0.5
+        crest += share * noise_at(np.column_stack([lying[:, 0] / (1.9 * level), lying[:, 1] / (0.8 * level) + 2.6 * arc, np.ones(len(lying))]), 12)
     bent = 2.0 * ripple * (0.35 + 0.65 * calm)
     at_r = np.clip(np.round(r + bent * high / 150.0).astype(np.int64), 0, tall - 1)
     at_c = np.clip(np.round(c + bent * high / 90.0).astype(np.int64), 0, wide - 1)
@@ -343,11 +384,11 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     at_r[off], at_c[off] = r[off], c[off]
     soft = picture[at_r, at_c] / np.maximum(held[at_r, at_c], 1e-6)[:, None]
     faced = np.clip(-way[:, 2], 0.0, 1.0)
-    share = np.clip(0.05 + 0.62 * (1.0 - faced) ** 4.5 + 0.1 * ripple, 0.0, 0.66)
+    share = np.clip(0.05 + 0.62 * (1.0 - faced) ** 4.5 + 0.1 * ripple, 0.0, 0.66) * (1.0 - 0.6 * wind)
     # The crests catch the sky, and some of them the sun.
     ahead = way - 2.0 * way[:, [2]] * (0.0, 0.0, 1.0)
     sunny = np.clip(ahead @ toward, 0.0, 1.0) ** 5
-    light = 0.16 * _eased(0.6, 0.74, crest) * calm + (0.25 + 0.75 * sunny) * _eased(0.795, 0.83, crest) * calm
+    light = calm * (0.12 * _eased(0.55, 0.75, crest) * (0.3 + 0.7 * wind) + (0.1 + 0.9 * sunny) * (0.35 + 0.65 * wind) * _eased(0.77, 0.83, crest))
     share, soft, light = share[own][:, None], soft[own], light[own][:, None]
     return colours + share * (soft * (0.86, 0.97, 1.0) - colours) + light * (np.array((0.9, 1.0, 1.0)) - 0.5 * colours)
 

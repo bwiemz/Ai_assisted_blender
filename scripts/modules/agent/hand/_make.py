@@ -334,6 +334,17 @@ def _hanging(work: Work, spots: Floats, depths: Floats, good: npt.NDArray[np.boo
     return out, lies
 
 
+def _edge_near(work: Work, spot: Floats, host: bpy.types.Object | None, reach: float) -> Floats | None:
+    """The pixel of a thing that is nearest to a spot beside it; None if it is farther than ``reach``."""
+    rows, columns = np.nonzero(work.parts_of(host))
+    if not len(rows):
+        return None
+    pixels = np.column_stack([columns, rows]) + 0.5
+    away = np.linalg.norm(pixels - spot, axis=1)
+    nearest = int(np.argmin(away))
+    return pixels[nearest] if away[nearest] <= reach else None
+
+
 def draw(work: Work, *, path: object, width: object = 40, thick: object = None, section: str = "ROUND", ends: object = "ROUND",
          name: str = "Form", onto: object = None, lift: float | None = None, depth: object = None, nearer: float = 0.0,
          lean: object = None, sides: int | None = None, steps: int | None = None, smooth: bool = True, curl: float = 0.0, strands: int = 0,
@@ -376,6 +387,10 @@ def draw(work: Work, *, path: object, width: object = 40, thick: object = None, 
         host = work.alone = None if onto is True else work.named(onto)
         places, normals = work.places(spots, host)
         good = np.isfinite(places).all(axis=1)
+        if kind == "LOCK" and not good.any() and (edge := _edge_near(work, spots[0], host, 0.3 * length)) is not None:
+            spots[0] = edge  # it falls right beside the head: from its edge, then
+            places, normals = work.places(spots, host)
+            good = np.isfinite(places).all(axis=1)
         if not good.any():
             raise ValueError("onto: the line is not on " + ("anything" if host is None else repr(host.name)))
         if kind == "LOCK":  # as many steps where it goes over the crown, away from the viewer, as where it is seen from the side

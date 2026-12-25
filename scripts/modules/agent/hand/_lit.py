@@ -41,8 +41,8 @@ from ._picture import (
     skin,
 )
 from ._sky import behind, sky_towards
-from ._water import MIST, WATER, mirrored
-from ._work import LOCK, linear
+from ._water import MIST, WATER, mirrored, washed
+from ._work import CAST_ON, LOCK, linear
 
 if TYPE_CHECKING:
     from ..toon import ToonSettings
@@ -56,6 +56,7 @@ KEY = "agent_hand_light"
 _MAP = 2048  # texels: how wide a picture of what the sun sees is
 _CASCADES = 4
 _LOOKS = 28  # places round each, to see how much of them the sun reaches
+_ON_WATER = 0.3  # of a shadow, how much shows on water
 _ROUNDED = 0.007  # of the picture's height: how wide the brush is that shadows are drawn with
 _CORNER = np.array((0.42, 0.34, 0.5))  # what is left of the light in a deep corner: a warm violet, never grey
 
@@ -376,6 +377,11 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
         sunlit = _shadowed(sight, _on_the_curve(sight, rows, columns, part, places, backs), normals, away, toward, only)
         if given.clouds > 0.0 and toward[2] > 0.0:
             sunlit = np.minimum(sunlit, _clouded(places, toward, given))
+        # Of a shadow on water little is seen: most of its light is the sky's, thrown back.
+        wet = np.array([WATER in entry.owner for entry in sight.parts])
+        if wet.any():
+            washed(sight, part, places, base)
+        sunlit = np.where(wet[part], 1.0 - _ON_WATER * (1.0 - sunlit), sunlit)
         sun = linear(np.array(given.sun)) * given.strength
         shade = linear(np.array(given.shade))
         corner = np.clip(1.6 * hollows(sight, covered)[rows, columns], 0.0, 1.0)[:, None]
@@ -389,6 +395,7 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
             own = toon.settings_of(sight.parts[k].owner)
             if own is None:
                 continue
+            sunlit[here] = 1.0 - float(cast(Any, sight.parts[k].owner).get(CAST_ON, 1.0)) * (1.0 - sunlit[here])
             found, is_lit, face = _toon_part(sight, k, own, (rows[here], columns[here], triangles[here]), base[here], normals[here], viewer[here],
                                              toward, sunlit[here])
             if min(own.shadow_tint[:3]) > 0.999:  # it shines of itself: neither sun nor corners change it
@@ -397,13 +404,13 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
                 continue
             colours[here] = found * (1.0 + (sun - 1.0) * is_lit[:, None])
             corner[here[face]] *= 0.2  # a face stays clean: its form is in its own shadow and lines
+        corner[wet[part]] = 0.0  # a shore is no fold of the water
         colours *= 1.0 + (_CORNER - 1.0) * corner * (0.75 - 0.4 * bright)
         looks = [toon.settings_of(entry.owner) for entry in sight.parts]
         _through_hair(sight, looks, rows, columns, part, places, colours)
         if view.perspective and given.haze is not None:
             colours = _air(view, places, colours, given, toward)
         top[rows, columns, :3] = colours
-        wet = np.array([WATER in entry.owner for entry in sight.parts])
         if wet.any() and (here := np.flatnonzero(wet[part])).size:
             colours[here] = mirrored(sight, top, rows[here], columns[here], places[here], colours[here], toward)
             top[rows[here], columns[here], :3] = colours[here]

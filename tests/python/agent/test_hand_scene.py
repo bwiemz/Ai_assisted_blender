@@ -11,6 +11,7 @@
 figures that are posed.
 """
 
+import importlib
 import math
 import unittest
 from typing import Any, ClassVar, override
@@ -109,6 +110,22 @@ class Lit(Case):
         row = self.seen(view)[200].mean(axis=-1)
         self.assertLess(row[270], row[370] - 0.15)
         self.assertAlmostEqual(row[30], row[370], delta=0.06)
+
+    def test_little_of_a_shadow_shows_on_cloth(self) -> None:
+        """A costume is shaded by its own form, not by what hangs before it; stone takes every shadow."""
+        _, _ = plane(size=10.0, cuts=8), ball(at=(0.0, 0.0, 1.5), radius=0.5)
+        view = self.canvas(view="top", across=8.0)
+        _ = self.do({"do": "light", "side": -90, "height": 45}, view=view)
+        depth = {}
+        for name, how in (("stone", {"kind": "ROCK"}), ("cloth", {"kind": "CLOTH"}), ("asked", {"kind": "CLOTH", "cast_on": 1})):
+            _ = self.do({"do": "finish", "on": "Ground", "corners": 0, "edges": 0, **how}, view=view)
+            row = self.seen(view)[200].mean(axis=-1)
+            depth[name] = 1.0 - float(row[270] / row[370])
+            _ = hand.undo()
+            self.assertNotIn("agent_hand_cast_on", bpy.data.objects["Ground"])
+        self.assertGreater(depth["stone"], 0.25)
+        self.assertLess(depth["cloth"], 0.5 * depth["asked"])
+        self.assertGreater(depth["asked"], 0.1)
 
     def test_clouds_cast_shadows_on_the_land(self) -> None:
         _ = plane(size=10.0)
@@ -369,6 +386,77 @@ class Ground(Case):
         with self.assertRaisesRegex(ValueError, "path"):
             _ = self.do({"do": "fall", "path": [[200, 108], [201, 109]], "on": "Cliff"}, view=view)
 
+    def test_a_fall_is_white_and_blue_with_ragged_sides(self) -> None:
+        _ = self.hewn()
+        view = self.canvas(across=40.0)
+        _ = self.do({"do": "fall", "path": [[200, 108], [200, 200], [200, 296]], "width": 40, "on": "Cliff", "strands": 0, "foam": 0, "mist": 0}, view=view)
+        seen = self.seen(view, mode="FLAT")
+        inside = seen[130:260, 190:210].reshape(-1, 3)
+        blue = (inside[:, 2] - inside[:, 0]) > 0.15
+        self.assertGreater(float(blue.mean()), 0.12)
+        self.assertGreater(float((inside.min(axis=1) > 0.9).mean()), 0.12)
+        fall = places(bpy.data.objects["Fall"]).reshape(-1, 11, 3) if len(bpy.data.objects["Fall"].data.vertices) % 11 == 0 else None
+        if fall is not None:
+            self.assertGreater(float(np.ptp(fall[:, 0, 0])), 0.1)
+
+    def test_a_shore_is_no_dark_fold(self) -> None:
+        """Water meets the land at a slant all along its shore; that is not a corner where light is lost."""
+        ground = plane(size=40.0)
+        for vertex in ground.data.vertices:
+            vertex.co.z = -2.0 if vertex.co.xy.length < 12.0 else 0.4
+        ground.data.update()
+        eye = {"stand": (0.0, -30.0, 6.0), "toward": (0.0, 0.0, 0.0), "lens": 35, "size": (480, 270)}
+        view = str(hand.look(**eye)["view"])
+        _ = self.do({"do": "water", "at": [240, 135]}, view=view)
+        lit: Any = importlib.import_module("agent.hand._lit")
+        folds = lit.hollows
+
+        def none(sight: Any, covered: Any) -> Any:
+            return np.zeros_like(folds(sight, covered))
+
+        try:
+            whole = self.seen(view)
+            lit.hollows = none
+            without = self.seen(view)
+        finally:
+            lit.hollows = folds
+        flat = self.seen(view, mode="FLAT")
+        water = (flat[..., 2] > flat[..., 0] + 0.2) & (np.arange(270)[:, None] > 100)
+        self.assertGreater(int(water.sum()), 2000)
+        self.assertLess(float(np.abs(whole - without)[water].mean()), 0.004)
+
+    def test_water_breaks_on_what_is_put_into_it_later(self) -> None:
+        ground = plane(size=40.0)
+        for vertex in ground.data.vertices:
+            vertex.co.z = -2.0 if vertex.co.xy.length < 12.0 else 0.4
+        ground.data.update()
+        view = str(hand.look(view="top", at=(0, 0, 0), across=16.0, size=SIZE)["view"])  # 25 pixels a metre, all of it water
+        _ = self.do({"do": "water", "at": [200, 5], "rise": 1.9, "shore": 1.0}, view=view)
+        still = self.seen(view)
+        bpy.ops.mesh.primitive_cylinder_add(vertices=48, radius=1.5, depth=4.0, location=(0.0, 0.0, 0.0))
+        post = bpy.context.object
+        assert post is not None
+        broken = self.seen(view) - still
+        self.assertGreater(float(broken[190:211, 238:242].mean()), 0.15)  # just beside it, white
+        self.assertLess(float(np.abs(broken[200, 300:380]).mean()), 0.02)  # and nothing further off
+        post.location.x += 4.0
+        bpy.context.view_layer.update()
+        moved = self.seen(view) - still
+        self.assertLess(float(np.abs(moved[200, 150:200]).mean()), 0.02)
+        self.assertGreater(float(moved[190:211, 338:342].mean()), 0.15)
+
+    def test_what_stands_just_above_water_is_wet(self) -> None:
+        ground = plane(size=40.0)
+        for vertex in ground.data.vertices:
+            vertex.co.z = -2.0 if vertex.co.xy.length < 12.0 else 0.4
+        ground.data.update()
+        top = str(hand.look(view="top", at=(0, 0, 0), across=16.0, size=SIZE)["view"])
+        told = self.do({"do": "water", "at": [200, 5], "rise": 1.9, "shore": 1.0}, view=top)["steps"][0]
+        bpy.ops.mesh.primitive_cube_add(size=4.0, location=(0.0, 0.0, told["level"]))
+        view = str(hand.look(view="front", at=(0, 0, told["level"]), across=6.0, size=SIZE)["view"])  # 67 pixels a metre
+        seen = self.seen(view).mean(axis=2)
+        self.assertLess(float(seen[190:198, 150:250].mean()), 0.85 * float(seen[90:130, 150:250].mean()))
+
     def test_mist_stands_over_the_foot_of_a_fall(self) -> None:
         _ = self.hewn()
         view = self.canvas(across=40.0)
@@ -530,6 +618,33 @@ class Finished(Case):
         _ = toon.setup(head, settings, face_group="face")
         self.assertGreater(dip(), 0.1)
 
+    def test_a_live_surface_lies_under_the_outline(self) -> None:
+        obj = ball("A")
+        view = self.canvas()
+        _ = self.do({"do": "finish", "on": "A", "kind": "CLOTH"}, {"do": "surface", "op": "SUBSURF", "on": "A", "levels": 1}, view=view)
+        kinds = [entry.type for entry in obj.modifiers]
+        self.assertLess(kinds.index('SUBSURF'), [entry.name for entry in obj.modifiers].index("AgentOutline"))
+
+    def test_no_line_is_drawn_round_what_lies_in_a_face(self) -> None:
+        """An eye has no outline of its own: else the lines of a small picture close round it, and it stares."""
+        head = ball("Head", radius=0.1)
+        head.vertex_groups.new(name="face").add(list(range(len(head.data.vertices))), 1.0, 'REPLACE')
+        _ = ball("Eye", at=(0.0, -0.09, 0.0), radius=0.014)
+        view = self.canvas(across=0.4)
+        _ = self.do({"do": "paint", "all": True, "on": "Head", "colour": "#f0d0c0"}, {"do": "paint", "all": True, "on": "Eye", "colour": "#f0d0c0"},
+                    {"do": "finish", "on": ["Head", "Eye"], "kind": "SKIN"}, view=view)
+
+        def darkest(rows: slice, columns: slice) -> float:
+            return float(self.seen(view).mean(axis=-1)[rows, columns].min())
+
+        inside, border = (slice(180, 220), slice(180, 220)), (slice(195, 205), slice(292, 308))
+        lined, outline = darkest(*inside), darkest(*border)
+        settings = toon.settings_of(head)
+        assert settings is not None
+        _ = toon.setup(head, settings, face_group="face")
+        self.assertGreater(darkest(*inside), lined + 0.1)
+        self.assertLess(darkest(*border), outline + 0.05)  # the head keeps its own
+
     def test_a_trim_runs_along_the_edge_of_a_cloth(self) -> None:
         view = self.canvas()
         _ = self.do({"do": "revolve", "profile": [[200, 100], [260, 100], [320, 300]], "close": False, "name": "Skirt"}, view=view)
@@ -652,6 +767,17 @@ class Hair(Case):
         return self.do({"do": "hair", "from": [[180, 104], [220, 104]], "tips": self.TIPS, "onto": "Head", "name": "Fringe", "colour": "#ff0000", **options},
                        view=self.view)["steps"][0]
 
+    def test_a_lock_right_beside_the_head_hangs_from_its_edge(self) -> None:
+        """No reason to refuse all of the hair."""
+        head = bpy.data.objects["Head"] if "Head" in bpy.data.objects else ball("Head")
+        width = SIZE / 4.0
+        x = 200 + width * 1.06
+        _ = self.do({"do": "draw", "section": "LOCK", "path": [[x, 150], [x + 4, 220], [x, 300]], "width": [10, 20, 2], "onto": head.name, "name": "Beside"}, view=self.canvas())
+        here = places(bpy.data.objects["Beside"])
+        self.assertLess(float(np.abs(here[:, 1]).max()), 0.6)  # as far off as the head's edge
+        with self.assertRaisesRegex(ValueError, "onto"):
+            _ = self.do({"do": "draw", "section": "LOCK", "path": [[380, 20], [385, 60], [380, 90]], "width": 10, "onto": head.name}, view=self.canvas())
+
     def test_a_lock_to_each_tip_in_one_piece(self) -> None:
         told = self.fringe(under=False)
         self.assertEqual((told["made"], told["locks"]), ("Fringe", 5))
@@ -755,6 +881,31 @@ class Posed(unittest.TestCase):
                     self.assertGreater(min(ys["foot_l"], ys["foot_r"]), max(ys["knee_l"], ys["knee_r"]))
                 _ = hand.undo()
                 np.testing.assert_allclose(self.bases(), before, atol=1e-6)
+
+    def test_a_coat_tail_does_not_bend_with_the_knee(self) -> None:
+        across, down = np.meshgrid(np.linspace(0.06, 0.13, 3), np.linspace(0.52, 0.08, 23))
+        spots = self.tall * np.stack([across, np.full(across.shape, 0.16), down], axis=-1).reshape(-1, 3)
+        index = np.arange(across.size).reshape(across.shape)
+        faces = np.stack([index[:-1, :-1], index[1:, :-1], index[1:, 1:], index[:-1, 1:]], axis=-1).reshape(-1, 4)
+        mesh = bpy.data.meshes.new("Tail")
+        mesh.from_pydata(spots.tolist(), [], faces.tolist())
+        tail = bpy.data.objects.new("Tail", mesh)
+        bpy.context.collection.objects.link(tail)
+        bpy.context.view_layer.update()
+        try:
+            _ = self.do({"do": "pose", "stance": "KNEEL", "on": self.figure.name})
+            bones = self.figure.pose.bones
+            bent = min(bones[f"thigh_{side}"].vector.normalized().dot(bones[f"calf_{side}"].vector.normalized()) for side in "lr")
+            self.assertLess(bent, 0.5)  # a knee does
+            shown_ = tail.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+            rows = np.array([tuple(tail.matrix_world @ vertex.co) for vertex in shown_.vertices]).reshape(23, 3, 3).mean(axis=1)
+            steps = np.diff(rows[4:], axis=0)
+            steps /= np.linalg.norm(steps, axis=1, keepdims=True)
+            self.assertGreater(float((steps[1:] * steps[:-1]).sum(axis=1).min()), 0.9)
+            self.assertGreater(float(steps[0] @ steps[-1]), 0.75)
+        finally:
+            _ = hand.undo(force=True)
+            bpy.data.objects.remove(tail)
 
     def test_a_hand_goes_to_the_pixel(self) -> None:
         told = self.do({"do": "pose", "stance": "STAND", "on": self.figure.name})["steps"][0]

@@ -22,6 +22,7 @@ __all__ = ("KINDS", "finish")
 
 import math
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, cast
 
 import _agent
@@ -40,7 +41,7 @@ from ._eyes import things, visible
 from ._paint import in_pieces, noise_at, used_elsewhere
 from ._picture import encoded, paints_of
 from ._pixels import PAINTED, read_part, write_part
-from ._work import HEWN, Work, box_of, check_colour, linear
+from ._work import CAST_ON, HEWN, Work, box_of, check_colour, linear
 
 Floats = npt.NDArray[np.float64]
 Floats32 = npt.NDArray[np.float32]
@@ -73,16 +74,18 @@ class _Kind:
     line: float = 1.0
     #: How much of its small folds the border of its shade leaves out.
     even: float = 0.0
+    #: How much the shadows of other things show on it: cloth and hair are shaded by their own form, or a costume is all blots.
+    cast_on: float = 1.0
 
 
 KINDS: dict[str, _Kind] = {
     "SKIN": _Kind((0.86, 0.6, 0.57), (0.88, 0.62, 0.58), edge=0.0, soft=0.05),
-    "CLOTH": _Kind((0.58, 0.54, 0.74), (0.62, 0.55, 0.74), edge=0.3, ridges=False, even=0.7),
-    "SILK": _Kind((0.55, 0.5, 0.74), (0.6, 0.5, 0.74), edge=0.35, ridges=False, shine=0.3, size=0.1, soft=0.08, rim=0.15, even=0.7),
-    "LEATHER": _Kind((0.5, 0.42, 0.52), (0.5, 0.4, 0.48), edge=0.45, shine=0.2, size=0.035, even=0.5),
-    "METAL": _Kind((0.62, 0.47, 0.5), (0.5, 0.36, 0.36), edge=0.8, white=0.75, shine=0.8, size=0.03, metal=1.0),
+    "CLOTH": _Kind((0.58, 0.54, 0.74), (0.62, 0.55, 0.74), edge=0.3, ridges=False, even=0.7, cast_on=0.3),
+    "SILK": _Kind((0.55, 0.5, 0.74), (0.6, 0.5, 0.74), edge=0.35, ridges=False, shine=0.3, size=0.1, soft=0.08, rim=0.15, even=0.7, cast_on=0.3),
+    "LEATHER": _Kind((0.5, 0.42, 0.52), (0.5, 0.4, 0.48), edge=0.45, shine=0.2, size=0.035, even=0.5, cast_on=0.6),
+    "METAL": _Kind((0.62, 0.47, 0.5), (0.5, 0.36, 0.36), edge=0.8, white=0.75, shine=0.8, size=0.03, metal=1.0, cast_on=0.5),
     "GEM": _Kind((0.7, 0.62, 0.8), (0.55, 0.45, 0.65), edge=0.5, white=0.7, shine=1.0, size=0.02),
-    "HAIR": _Kind((0.6, 0.5, 0.7), (0.6, 0.48, 0.68), edge=0.0, soft=0.04, line=0.6),
+    "HAIR": _Kind((0.6, 0.5, 0.7), (0.6, 0.48, 0.68), edge=0.0, soft=0.04, line=0.6, cast_on=0.25),
     "ROCK": _Kind((0.42, 0.45, 0.66), (0.5, 0.46, 0.6), edge=0.6, white=0.25, soft=0.05, line=0.0),
     # What shines of itself, and falling water, spray and mist: no shade on it.
     "GLOW": _Kind((1.0, 1.0, 1.0), (1.0, 1.0, 1.0), edge=0.0, line=0.0),
@@ -457,7 +460,7 @@ def _strands(places: Floats, middle: Floats, radius: float) -> Floats:
 
 def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None = None, edges: float | None = None, shine: float | None = None,
            part: object = None, under: object = None, ring: float | None = None, line: object = None, width: float | None = None,
-           shadow: object = None, even: float | None = None) -> dict[str, Any]:
+           shadow: object = None, even: float | None = None, cast_on: float | None = None) -> dict[str, Any]:
     """What things are made of, painted and set."""
     from .. import toon
 
@@ -474,6 +477,7 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
     gloss = look.shine if shine is None else number(shine, "shine", low=0.0, high=1.0)
     height = None if ring is None else number(ring, "ring", low=-1.0, high=1.0)
     calm = None if even is None else number(even, "even", low=0.0, high=1.0)
+    shaded = None if cast_on is None else number(cast_on, "cast_on", low=0.0, high=1.0)
     if height is None and name == "HAIR":
         height = 0.62
     for obj in found:
@@ -532,13 +536,23 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
             settings["outline_width"] = look.line * min(LINE, 0.004 * max(obj.dimensions[:]))
         settings["uv_map"] = uv_map if len(mesh.uv_layers) > 1 else None
         _ = toon.setup(obj, settings)
-        kept = obj.get(_DONE)
+        kept = {key: obj.get(key) for key in (_DONE, CAST_ON)}
         obj[_DONE] = name
+        if shaded is not None or not (again or only is not None):
+            obj[CAST_ON] = look.cast_on if shaded is None else shaded
         work.journal.ways.append(look_again(obj, before))
-        work.journal.ways.append(lambda obj=obj, kept=kept: obj.pop(_DONE, None) if kept is None else obj.__setitem__(_DONE, kept))
+        work.journal.ways.append(partial(_put_back, obj, kept))
         work.touch(obj, moved=False)
         done.append(obj.name)
     return {"on": done, "texels": texels}
+
+
+def _put_back(obj: bpy.types.Object, kept: dict[str, Any]) -> None:
+    for key, value in kept.items():
+        if value is None:
+            obj.pop(key, None)
+        else:
+            obj[key] = value
 
 
 def _evened(work: Work, obj: bpy.types.Object, much: float) -> None:
