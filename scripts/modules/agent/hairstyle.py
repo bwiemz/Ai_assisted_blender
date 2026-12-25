@@ -57,6 +57,8 @@ Indices = npt.NDArray[np.int64]
 STYLES = ("LOOSE", "SHORT", "PONYTAIL", "TWIN_TAILS", "BUN")
 #: The fringe: FULL hangs over the forehead, PARTED falls to both sides, SWEPT to one, NONE is combed back.
 BANGS = ("FULL", "PARTED", "SWEPT", "NONE")
+#: The point attribute holding how wide a lock is there, in metres.
+WIDTH = "hair_width"
 
 _ROWS, _COLUMNS = 34, 72  # the skull's measured directions, down from the crown and round it
 _DEEPEST = math.radians(150.0)  # how far down from the crown it is measured
@@ -533,11 +535,16 @@ class _Maker:
         near = [lock for lock in self.made if lock.part != "hair_bun" and len(lock.points) > 4 and lock.widths[-1] == 0.0]
         count = min(len(near), round(0.35 * self.wisps * self.count))
         scale = self.head.scale
-        chosen: Indices = self.chance.permutation(len(near))[:count]
-        for lock in [near[k] for k in chosen.tolist()]:
+        order: Indices = self.chance.permutation(len(near))
+        chosen: list[int] = []
+        for k in order.tolist():
+            if len(chosen) < count and k - 1 not in chosen and k + 1 not in chosen:  # two side by side would cross
+                chosen.append(k)
+        for lock in [near[k] for k in chosen]:
             along = _along(lock.points)
             long = float(along[-1])
-            where = np.linspace(self.chance.uniform(0.25, 0.5) * long, long + self.chance.uniform(0.0, 0.025) * scale, 18)
+            more = 0.0 if lock.part == "hair_bangs" else 0.025  # none past the fringe, into the eyes
+            where = np.linspace(self.chance.uniform(0.25, 0.5) * long, long + self.chance.uniform(0.0, more) * scale, 18)
             line = _at(lock.points, along, where)
             u = np.linspace(0.0, 1.0, 18)
             out = np.stack([np.interp(where, along, lock.outward[:, axis]) for axis in range(3)], axis=1)
@@ -827,6 +834,7 @@ def build(
 
     build_ = _Builder()
     kinds = ["hair_cap"] * _cap(build_, head, 0, short=0.06 if bangs != "NONE" and style in ("LOOSE", "SHORT") else 0.0)
+    wide = [np.full(build_.count, head.scale)]  # each point's lock's width there; the cap has no end to thin out to
     for k, lock in enumerate(maker.made, start=1):
         fitted = _sampled(lock, head.scale)
         if lock.part not in ("hair_bun", "hair_ahoge"):
@@ -835,14 +843,19 @@ def build(
         along = _along(fitted.points)
         share = along / along[-1]
         normals, across = _frames(tangents, fitted.outward, 0.0, share)
-        before = len(build_.starts)
+        before, points = len(build_.starts), build_.count
         _clump(build_, k, fitted.points, tangents, normals, across, fitted.widths, share, _SIDES, fitted.thickness,
                bend=fitted.bend)
         kinds += [fitted.part] * (len(build_.starts) - before)
+        rings = (build_.count - points) // _SIDES
+        wide += [np.repeat(fitted.widths[:rings], _SIDES), fitted.widths[-1:]]
     turn = np.array(cast(Any, where), dtype=np.float64)
     build_.co = [points @ turn[:3, :3].T + turn[:3, 3] for points in build_.co]
     build_.tangent = [_unit(ways @ turn[:3, :3].T) for ways in build_.tangent]
-    return _mesh(name, build_, np.array(build_.uv, dtype=np.float64), kinds)
+    made = _mesh(name, build_, np.array(build_.uv, dtype=np.float64), kinds)
+    widths = cast(bpy.types.Mesh, made.data).attributes.new(WIDTH, 'FLOAT', 'POINT')
+    cast(bpy.types.FloatAttribute, widths).data.foreach_set("value", np.concatenate(wide).astype(np.float32))
+    return made
 
 
 def _make(maker: _Maker, style: str, bangs: str) -> None:

@@ -192,7 +192,7 @@ def texture(size: int = _DEFAULT_SIZE, *, iris_color: Sequence[float] = (0.25, 0
 
 
 def layered_texture(size: int = _DEFAULT_SIZE, *, color: Sequence[float] = (0.10, 0.34, 0.80),
-                    dark: Sequence[float] = (0.012, 0.030, 0.13), glow: Sequence[float] = (0.42, 0.86, 0.98),
+                    dark: Sequence[float] | None = None, glow: Sequence[float] | None = None,
                     sclera: Sequence[float] = (0.93, 0.93, 0.95), shade: Sequence[float] = (0.52, 0.53, 0.68),
                     aspect: float = 0.78, pupil_shape: str = "ROUND", pupil_scale: float = 0.34, streaks: float = 0.5,
                     lid_shadow: float = 0.42, highlights: bool = True, filepath: str | None = None
@@ -205,6 +205,8 @@ def layered_texture(size: int = _DEFAULT_SIZE, *, color: Sequence[float] = (0.10
     linear RGB.
 
     :param size: Width and height in pixels (4 to 8192).
+    :param dark: The iris's colour at the top; None is ``color``'s own, very dark.
+    :param glow: Its colour at the bottom; None is ``color``'s own, very light.
     :param shade: The white's colour in the lid's shadow.
     :param aspect: The iris's width as a share of its height, 0.5 to 1.
     :param pupil_shape: ``ROUND``, ``SLIT``, ``STAR`` or ``HEART``.
@@ -218,7 +220,9 @@ def layered_texture(size: int = _DEFAULT_SIZE, *, color: Sequence[float] = (0.10
     :raises ValueError: For a value out of range or an unknown pupil shape, naming the argument.
     """
     size = whole(size, "size", low=4, high=8192)
-    body, deep, light = _colour(color, "color"), _colour(dark, "dark"), _colour(glow, "glow")
+    body = _colour(color, "color")
+    deep = 0.1 * body + 0.05 * body ** 2 if dark is None else _colour(dark, "dark")
+    light = np.maximum(body ** 0.38, 0.08) if glow is None else _colour(glow, "glow")
     white, shaded = _colour(sclera, "sclera"), _colour(shade, "shade")
     narrow = number(aspect, "aspect", low=0.5, high=1.0)
     if not isinstance(cast(object, pupil_shape), str) or pupil_shape.upper() not in PUPIL_SHAPES:

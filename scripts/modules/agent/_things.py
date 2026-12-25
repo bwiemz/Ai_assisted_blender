@@ -336,10 +336,17 @@ def _tube(values: Values, name: str, on: bpy.types.Object | None) -> bpy.types.O
 
 
 def _character(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Object:
-    from .hero import base_character, sliders
+    from .hero import base_character, looks, sliders
+    from .rig import add_anime_shapes, add_arkit_shapes
 
-    body = bpy.data.objects[base_character(name=name, height=values["height"])["mesh"]]
+    drawn = values["style"] == "ANIME"
+    body = bpy.data.objects[base_character(name=name, height=values["height"], style=values["style"],
+                                           eye_color=values["eyes"] if drawn else None)["mesh"]]
     _ = sliders.build(body)
+    if drawn and values["expressions"]:
+        _ = add_arkit_shapes(body)
+        _ = add_anime_shapes(body)
+    _ = looks.shade(body, skin=values["skin"])
     _hide_outline(body)
     return body
 
@@ -389,6 +396,15 @@ def _toon(obj: bpy.types.Object, values: Values, _on: bpy.types.Object | None) -
         _hide_outline(obj)
 
 
+def _sewn(obj: bpy.types.Object, values: Values, on: bpy.types.Object | None) -> None:
+    """Shade clothes as cloth."""
+    from . import toon
+    from .hero.looks import look
+
+    _toon(obj, values, on)
+    _ = toon.setup(obj, toon.settings_of(obj), **look("CLOTH", values["colour"]))
+
+
 def _hide_outline(obj: bpy.types.Object) -> None:
     """Keep the toon outline for renders: in a Solid view its shell hides the surface."""
     from .toon import outline_modifier
@@ -403,7 +419,7 @@ def _hair(values: Values, name: str, on: bpy.types.Object | None) -> bpy.types.O
 
     body = _path(on)
     rig = body.parent
-    made = build(body, name=name, **{key: value for key, value in values.items() if key != "colour"})
+    made = build(body, name=name, **{key: value for key, value in values.items() if key not in ("colour", "shine")})
     if rig is not None and rig.type == 'ARMATURE' and "head" in cast(bpy.types.Armature, rig.data).bones:
         group = made.vertex_groups.new(name="head")
         group.add(list(range(len(cast(bpy.types.Mesh, made.data).vertices))), 1.0, 'REPLACE')
@@ -411,14 +427,18 @@ def _hair(values: Values, name: str, on: bpy.types.Object | None) -> bpy.types.O
 
 
 def _wear(obj: bpy.types.Object, values: Values, on: bpy.types.Object | None) -> None:
-    """Fix the hair to the head's bone, and give it its colour."""
+    """Fix the hair to the head's bone, and give it its colour, its ring of light and its shadow on the face."""
+    from .hero import looks
     from .skin import attach
 
-    rig = _path(on).parent
+    body = _path(on)
+    rig = body.parent
     if rig is not None and rig.type == 'ARMATURE' and not any(
             isinstance(m, bpy.types.ArmatureModifier) for m in obj.modifiers):
         _ = attach(obj, rig)
     _toon(obj, values, on)
+    looks.hair(obj, body, color=values["colour"], shine=values["shine"])
+    _ = looks.fringe_shadow(body)
 
 
 #: Every kind of thing there is to make, by name.
@@ -529,7 +549,14 @@ THINGS: dict[str, Thing] = {
         Setting("sides", "Sides", 16, 3, 256, 48)), _tube, needs="PATH",
         path=((-1.5, 0.0, 0.5), (0.0, 0.4, 1.0), (1.5, 0.0, 0.5))),
     "CHARACTER": Thing("Character", "A person with a skeleton, and sliders for face and body", 'OUTLINER_OB_ARMATURE', (
-        Setting("height", "Height", 1.65, 0.3, 10.0, 2.5, metres=True),), _character, slow=True, fixed=True,
+        Setting("height", "Height", 1.65, 0.3, 10.0, 2.5, metres=True),
+        Setting("style", "Head", "ANIME", choices=("ANIME", "BASE"),
+                note="ANIME is drawn, with eyes, lashes and brows; BASE is a plain stylized one without eyes"),
+        Setting("skin", "Skin", (0.93, 0.68, 0.56)),
+        Setting("eyes", "Eyes", (0.10, 0.34, 0.80), only={"style": ("ANIME",)}),
+        Setting("expressions", "Expressions", False, only={"style": ("ANIME",)},
+                note="Shape keys for the face: 52 for face capture and speech, 16 drawn ones")),
+        _character, slow=True, fixed=True,
         undoes=True),
     "ANIMAL": Thing("Animal", "A dog, cat, horse, cow, deer or bear with a skeleton, that walks and runs", 'MONKEY', (
         Setting("kind", "Kind", "DOG", choices=_ANIMALS),
@@ -556,6 +583,7 @@ THINGS: dict[str, Thing] = {
         Setting("wisps", "Wisps", 0.4, 0.0, 1.0, note="Fine strands that stand off"),
         Setting("locks", "Locks", 90, 20, 600, 250),
         Setting("thickness", "Lock Width", 1.0, 0.3, 3.0),
+        Setting("shine", "Shine", 0.5, 0.0, 1.0, note="The ring of light round the hair"),
         Setting("colour", "Colour", (0.18, 0.08, 0.04)), _SEED), _hair, _wear, needs="CHARACTER"),
     "GARMENT": Thing("Clothes", "Sewn and draped on the selected character", 'MOD_CLOTH', (
         Setting("kind", "Kind", "SKIRT", choices=("SKIRT", "TOP", "PANTS")),
@@ -564,5 +592,5 @@ THINGS: dict[str, Thing] = {
         Setting("flare", "Flare", 0.4, 0.0, 3.0, 1.5, only={"kind": ("SKIRT",)}),
         Setting("ease", "Looseness", 0.06, 0.0, 0.6, 0.3, metres=True),
         Setting("fabric", "Fabric", "cotton", choices=_FABRICS),
-        Setting("colour", "Colour", (0.16, 0.24, 0.5))), _garment, _toon, needs="CHARACTER", slow=True, undoes=True),
+        Setting("colour", "Colour", (0.16, 0.24, 0.5))), _garment, _sewn, needs="CHARACTER", slow=True, undoes=True),
 }

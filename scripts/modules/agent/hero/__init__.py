@@ -28,6 +28,9 @@ every slider that moves the silhouette is fitted, more than the default budget s
 ``outfit.fit(obj, spec)`` makes hair, garments sized from those measurements, details and
 accessories with the existing generators, each stamped with parts and bound to the rig.
 
+``looks`` colours it: ``looks.shade(obj, skin=...)`` gives skin, hair, clothes and eyes each the shadow, outline and shine
+that suit their colour, the hair a ring of light, and the forehead the fringe's shadow.
+
 Typical use::
 
     body = agent.hero.base.load("BODY")
@@ -48,9 +51,9 @@ Typical use::
 
 from __future__ import annotations
 
-from . import base, character, fit, outfit, sliders
+from . import base, character, fit, looks, outfit, sliders
 from .character import base_character, face_loops, topology_hash
 from .fit import measure
 
-__all__ = ("base", "base_character", "character", "face_loops", "fit", "measure", "outfit", "sliders",
+__all__ = ("base", "base_character", "character", "face_loops", "fit", "looks", "measure", "outfit", "sliders",
            "topology_hash")

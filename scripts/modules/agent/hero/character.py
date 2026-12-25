@@ -34,7 +34,7 @@ __all__ = (
 )
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -120,6 +120,8 @@ _HEAD_CHAIN = ("head", "neck_01", "neck_02")  # the bones a vertex the head may 
 _HEAD_CHAIN_RAMP = (0.25, 0.75)  # chain weight where the head starts to take a vertex, and takes it whole
 _BIND_INFLUENCES = 4  # ``agent.skin.bind``'s bones per vertex, kept
 _NECK_RINGS = 2  # the loops between the body's neck and the head's
+#: Where the faces that are not of the face lie in its UV map: a corner no part of the face reaches.
+_FACE_MAP_CORNER = 0.002
 _FACE_SETTINGS = ("jaw", "cheeks", "nose", "eye_width", "eye_height", "eye_spacing")
 _EYE_SIZE, _ANIME_IRIS = 1024, 0.95  # an anime eye's picture, and how much of its opening the iris spans
 _UV_MAP = "UVMap"  # the body's and the head's own UVs (:func:`_unwrap`)
@@ -279,7 +281,8 @@ def _joined(name: str, style: str, face: Mapping[str, float]) -> tuple[bpy.types
 
 @returns("mesh", "armature", "landmarks", "topology", "eyes")
 def base_character(*, name: str = "Hero", height: float = 1.65, style: str = "BASE",
-                   face: Mapping[str, float] | None = None) -> dict[str, Any]:
+                   face: Mapping[str, float] | None = None, eye_color: Sequence[float] | None = None
+                   ) -> dict[str, Any]:
     """
     Build the hero base character: :func:`agent.hero.base.load`'s body and a head joined at the
     neck (:func:`agent.hero.base.join_neck`; both inputs removed), its feet at z = 0 and scaled
@@ -319,12 +322,13 @@ def base_character(*, name: str = "Hero", height: float = 1.65, style: str = "BA
         lips and no eyes; ``ANIME`` has an anime one (:func:`agent.hero.anime.head`).
     :param face: For ``ANIME``: the head's shape, any of ``agent.hero.anime.head``'s ``jaw``, ``cheeks``,
         ``nose``, ``eye_width``, ``eye_height`` and ``eye_spacing``.
+    :param eye_color: For ``ANIME``: the irises' colour, linear RGB (default a clear blue).
     :return: ``mesh`` and ``armature`` (object names), ``landmarks`` (name -> vertex index),
         ``topology`` (the hash) and ``eyes`` (object names, left first; none for ``BASE``).
     :raises TypeError: For a ``name`` that is not a non-empty string, a ``height`` that is not
-        a number, or a ``face`` that is not a mapping.
-    :raises ValueError: For a height that is not above 0, an unknown style, or a ``face`` that names
-        something else or comes with ``BASE``.
+        a number, a ``face`` that is not a mapping, or an ``eye_color`` that is not a colour.
+    :raises ValueError: For a height that is not above 0, an unknown style, a ``face`` that names
+        something else, or a ``face`` or ``eye_color`` with ``BASE``.
     :raises agent.checkpoint.RolledBack: When a step fails (its error is the cause), for one if
         ``landmarks.json`` was made for another base than the bundled data gives.
     """
@@ -334,6 +338,9 @@ def base_character(*, name: str = "Hero", height: float = 1.65, style: str = "BA
     if style not in STYLES:
         raise ValueError(f"style must be one of {', '.join(STYLES)}, not {shown(style)}")
     shape = _face_shape(face, style)
+    if eye_color is not None and style != "ANIME":
+        raise ValueError('eye_color colours an anime head\'s eyes: give style="ANIME" with it')
+    painted = None if style != "ANIME" else layered_texture(_EYE_SIZE, **({} if eye_color is None else {"color": eye_color}))
     with transaction():
         obj, marks = _joined(_free_name(name), style, shape)
         mesh = cast(bpy.types.Mesh, obj.data)
@@ -355,7 +362,7 @@ def base_character(*, name: str = "Hero", height: float = 1.65, style: str = "BA
         eyes: list[str] = []
         if style == "ANIME":
             obj["agent_template"] = TEMPLATE_ID  # its head takes face shapes as the template's does
-            eyes = [eye.name for eye in build_eyes(obj, texture=layered_texture(_EYE_SIZE), iris_share=_ANIME_IRIS)]
+            eyes = [eye.name for eye in build_eyes(obj, texture=painted, iris_share=_ANIME_IRIS)]
             _ = lines(obj)
         topology = topology_hash(obj)
         obj["agent_hero"] = {"topology": topology}
@@ -600,12 +607,18 @@ def _face_shading(obj: bpy.types.Object, faces: list[int]) -> None:
     for weight in np.unique(weights[inside & (weights > 0.0)]):
         blend.add(np.nonzero(inside & (weights == weight))[0].tolist(), float(weight), 'REPLACE')
     _ = from_proxy(obj, "ELLIPSOID", mask_group=blend.name)
-    # The SDF's own UV map: the face seen from the front, x = 0 at u = 0.5.
+    # The SDF's own UV map: the face, and the faces round it (its weights reach into them), seen from the front, x = 0 at
+    # u = 0.5. The rest of the body lies in the map's empty corner, so that a picture of the face (the fringe's shadow) is
+    # only on the face.
     co = _co(mesh)
-    face_co = co[inside]
+    touching = np.zeros(len(mesh.polygons), dtype=bool)
+    touching[face_of_corner[inside[corner_verts]]] = True
+    near = touching[face_of_corner]
+    face_co = co[corner_verts[near]]
     span = max(2.0 * float(np.abs(face_co[:, 0]).max()), float(np.ptp(face_co[:, 2])))
     middle = float(face_co[:, 2].min() + face_co[:, 2].max()) / 2.0
     uv = np.stack((0.5 + co[corner_verts, 0] / span * 0.98, 0.5 + (co[corner_verts, 2] - middle) / span * 0.98), axis=1)
+    uv[~near] = _FACE_MAP_CORNER
     layer = mesh.uv_layers.new(name="FaceSDF", do_init=False)
     assert layer is not None
     layer.uv.foreach_set("vector", uv.ravel())
