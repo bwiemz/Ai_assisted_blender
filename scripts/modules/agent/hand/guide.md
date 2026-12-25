@@ -141,8 +141,9 @@ The order that works, each step looked at in LIT before the next:
    those on the near bank as high as a person's hip or more, or the grass before them hides them all.
    `paint` `where` UP with green on the rocks: grass on ledges ties them to the land.
 9. Lead the eye: a path that ends at the shore wants to go on, as slabs or a jetty through the water to the landmark's steps, in pairs of posts that get smaller, a few of them broken or gone.
-10. Shadows of clouds (`light` with `clouds`) part a wide green, but the near ground and the figure stand in sun: `sunlit` keeps the landmark and the way to it bright, `shaded` lays the near ground's edge and the far
-    cliff in shadow: the eye goes to the brightest warm place. Then `cloud_seed` for the rest.
+10. Shadows of clouds (`light` with `clouds`) part a wide green, but the near ground and the figure stand in sun: `sunlit` keeps the landmark and the way to it bright, `shaded` lays the edges of the near
+    ground in shadow: the eye goes to the brightest warm place. A great mass near by never lies in shadow as a whole: a cliff that fills a third of the picture is a grey wall then, however well it
+    is hewn. Let the sun reach it at a slant (`side` 10 to 30 on the other side than the cliff stands). Then `cloud_seed` for the rest.
 11. A figure on a knoll near by, for scale, about a sixth of the picture high.
 
 What makes it look poor: one green everywhere; even waves and rows; a straight path; a landmark as small as a tree; the same tree many times; blurred ground at one's feet.
