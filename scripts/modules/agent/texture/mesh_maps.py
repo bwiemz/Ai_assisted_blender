@@ -37,6 +37,7 @@ MESH_MAPS: tuple[str, ...] = (
 )
 _GREY = frozenset(("AO", "THICKNESS", "CURVATURE", "HEIGHT", "MISSED"))
 _MAX_SIZE = 16384
+_SAMPLED_ROWS = 128  # how many rows of texels texel_samples works out at once
 _MAX_SAMPLES = 4096
 
 Array = npt.NDArray[np.float64]
@@ -380,12 +381,20 @@ def texel_samples(obj: bpy.types.Object, *, size: int, uv_map: str | None = None
         co = world_positions(mesh, matrix)
     # POSITION is the point within the world bounding box of the vertices, 0..1 per axis.
     low, high = co.min(axis=0), co.max(axis=0)
-    encoded = np.frombuffer(result["POSITION"], dtype=np.float32).reshape(texels, texels, 4)
+    encoded = np.frombuffer(result.pop("POSITION"), dtype=np.float32).reshape(texels, texels, 4)
     mask = encoded[..., 3] > 0.0
-    position = low + encoded[..., :3].astype(np.float64) * (high - low)
-    normal = np.frombuffer(result["WORLD_NORMAL"], dtype=np.float32).reshape(texels, texels, 4)[..., :3] * 2.0 - 1.0
-    normal = normal.astype(np.float64)
-    normal /= np.maximum(np.linalg.norm(normal, axis=2), 1e-12)[..., None]
-    position[~mask] = 0.0
-    normal[~mask] = 0.0
+    position = np.empty((texels, texels, 3))
+    parts = [np.s_[start:start + _SAMPLED_ROWS] for start in range(0, texels, _SAMPLED_ROWS)]  # some rows at a time, for memory
+    for rows in parts:
+        np.multiply(encoded[rows][..., :3], high - low, out=position[rows])
+        position[rows] += low
+        position[rows][~mask[rows]] = 0.0
+    del encoded  # its 16 bytes a texel are not needed while the normals are made
+    encoded = np.frombuffer(result.pop("WORLD_NORMAL"), dtype=np.float32).reshape(texels, texels, 4)
+    normal = np.empty((texels, texels, 3))
+    for rows in parts:
+        way = normal[rows]
+        way[...] = encoded[rows][..., :3] * np.float32(2.0) - np.float32(1.0)
+        way /= np.maximum(np.sqrt(np.einsum("ijk,ijk->ij", way, way)), 1e-12)[..., None]
+        way[~mask[rows]] = 0.0
     return {"position": position, "normal": normal, "mask": mask}

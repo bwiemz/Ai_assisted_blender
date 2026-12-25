@@ -460,9 +460,12 @@ def run_loop(part: str, objects: Sequence[bpy.types.Object], answers: Sequence[o
                 entry: dict[str, Any] = {"kind": kind, "answer": answer, "reason": result["reason"],
                                          "applied": [a["attempt"] for a in cast(list[dict[str, Any]], result["applied"] or [])],
                                          "gates": result["gates"], "regenerate": result["regenerate"],
+                                         "rivals": result["rivals"], "verdict": result["verdict"],
                                          "done": result["done"]}
                 log.append(entry)
                 done = bool(result["done"])
+                if result["packet"] is not None:  # the critic named no flaw where one measures: a closer look
+                    packet = cast(Mapping[str, Any], result["packet"])
                 if not done and result["regenerate"] is not None:
                     asked = cast(Mapping[str, Any], result["regenerate"])
                     target = str(asked["part"])

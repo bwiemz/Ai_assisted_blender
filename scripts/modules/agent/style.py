@@ -84,6 +84,8 @@ _EYES = (("eye_top_L", "eye_bottom_L"), ("eye_top_R", "eye_bottom_R"))
 _LANDMARKS_KEY = "agent_landmarks"
 #: Pixels measured at a time, so memory stays flat at any view size.
 _CHUNK = 1 << 16
+#: Rows of a picture worked on at once.
+_BAND = 256
 #: A concept figure must be at least this many pixels tall, and scaled to the model's height no
 #: more than this many times the model view's size wide.
 _FEWEST_ROWS, _WIDEST = 8, 4
@@ -337,32 +339,58 @@ def save(guide: Guide, path: str) -> None:
 # --- Palettes from images ----------------------------------------------------------------------
 
 
-def _picture(image: object, what: str, origin: str | None) -> npt.NDArray[np.float64]:
-    """An image (a file, or an array in 0-1, or 0-255 for uint8) as H x W x 4 RGBA, top row first."""
+@dataclass(frozen=True, eq=False)
+class _Picture:
+    """An image as it is stored, top row first: only the pixels asked for become 64-bit RGBA."""
+
+    stored: npt.NDArray[Any]  # H x W x 1, 3 or 4
+    #: What stands for 1.0 in it.
+    whole: float
+
+    @property
+    def height(self) -> int:
+        return len(self.stored)
+
+    def __getitem__(self, where: Any) -> npt.NDArray[np.float64]:
+        """Rows, or pixels (``numpy.ix_`` or two index arrays), as (..., 4) RGBA in 0-1."""
+        values = self.stored[where].astype(np.float64)
+        if self.whole != 1.0:
+            values /= self.whole
+        if values.shape[-1] == 4:
+            return values
+        out = np.ones((*values.shape[:-1], 4))
+        out[..., :3] = values
+        return out
+
+    def opaque(self) -> npt.NDArray[np.bool_]:
+        """Where its alpha is 0.5 or more."""
+        if self.stored.shape[2] < 4:
+            return np.ones(self.stored.shape[:2], dtype=np.bool_)
+        return self.stored[..., 3] >= 0.5 * self.whole
+
+
+def _picture(image: object, what: str, origin: str | None) -> _Picture:
+    """An image: a file, or an array in 0-1, or 0-255 for uint8."""
     if isinstance(image, (str, os.PathLike)):
-        return _image_read(str(image), origin="TOP").astype(np.float64)
+        return _Picture(_image_read(str(image), origin="TOP"), 1.0)
     if not isinstance(image, np.ndarray):
         raise TypeError(f"{what} must be an image file or a numpy array, not {type(image).__name__}")
     if origin not in ORIGINS:
         raise ValueError(f"origin must be 'TOP' or 'BOTTOM' for an array image ({what}), not {origin!r}")
-    array = cast(npt.NDArray[Any], image)
-    if array.dtype == np.uint8:
-        values = array.astype(np.float64) / 255.0
-    elif array.dtype == np.uint16:
-        values = array.astype(np.float64) / 65535.0
-    elif array.dtype.kind == "f":
-        values = array.astype(np.float64)
-    else:
-        raise TypeError(f"{what} must hold floats (0-1) or uint8/uint16, not {array.dtype}")
+    values = cast(npt.NDArray[Any], image)
+    if values.dtype != np.uint8 and values.dtype != np.uint16 and values.dtype.kind != "f":
+        raise TypeError(f"{what} must hold floats (0-1) or uint8/uint16, not {values.dtype}")
     if values.ndim == 2:
-        values = np.repeat(values[:, :, None], 3, axis=2)
-    if values.ndim != 3 or values.shape[2] not in (3, 4) or values.shape[0] < 1 or values.shape[1] < 1:
+        values = values[:, :, None]
+    elif values.ndim == 3 and values.shape[2] not in (3, 4):
         raise ValueError(f"{what} must be H x W, H x W x 3 or H x W x 4, not shape {values.shape}")
-    if not np.isfinite(values).all():
+    if values.ndim != 3 or values.shape[0] < 1 or values.shape[1] < 1:
+        raise ValueError(f"{what} must be H x W, H x W x 3 or H x W x 4, not shape {values.shape}")
+    # The least and the largest are NaN when any value is.
+    if values.dtype.kind == "f" and not (np.isfinite(values.min()) and np.isfinite(values.max())):
         raise ValueError(f"{what} holds NaN or infinite values; give colours in 0-1")
-    if values.shape[2] == 3:
-        values = np.concatenate((values, np.ones((*values.shape[:2], 1))), axis=2)
-    return values if origin == "TOP" else values[::-1]
+    return _Picture(values if origin == "TOP" else values[::-1],
+                    {np.dtype(np.uint8): 255.0, np.dtype(np.uint16): 65535.0}.get(values.dtype, 1.0))
 
 
 def _kmeans(points: npt.NDArray[np.float64], k: int, rng: np.random.Generator
@@ -412,11 +440,25 @@ def palette_from_images(images: Sequence[str | npt.NDArray[Any]], k: int = 8, *,
         raise ValueError("images is empty")
     count = whole(k, "k", low=1, high=_MOST_COLOURS)
     rng = np.random.default_rng(whole(seed, "seed", low=0))
-    rows = np.concatenate([_picture(image, f"images[{i}]", origin).reshape(-1, 4) for i, image in enumerate(images)])
-    opaque = rows[rows[:, 3] >= 0.5, :3]
-    if not len(opaque):
+    # Which pixels a sample takes depends on how many there are in all; none is converted before that is known.
+    pictures = [_picture(image, f"images[{i}]", origin) for i, image in enumerate(images)]
+    masks = [picture.opaque() for picture in pictures]
+    totals = [int(np.count_nonzero(mask)) for mask in masks]
+    total = sum(totals)
+    if not total:
         raise ValueError("images have no opaque pixel (alpha 0.5 or more)")
-    centres, _shares = _palette(opaque, count, rng)
+    chosen = np.sort(rng.choice(total, _MOST_SAMPLES, replace=False)) if total > _MOST_SAMPLES else np.arange(total)
+    colours: list[npt.NDArray[np.float64]] = []
+    first = 0
+    for picture, mask, many in zip(pictures, masks, totals, strict=True):
+        mine = chosen[np.searchsorted(chosen, first):np.searchsorted(chosen, first + many)] - first
+        for start in range(0, picture.height, _BAND):
+            rows, columns = np.nonzero(mask[start:start + _BAND])
+            here = mine[np.searchsorted(mine, 0):np.searchsorted(mine, len(rows))]
+            colours.append(picture[start + rows[here], columns[here]][:, :3])
+            mine = mine[len(here):] - len(rows)
+        first += many
+    centres, _shares = _palette(np.concatenate(colours), count, rng)
     return [(float(c[0]), float(c[1]), float(c[2])) for c in _srgb(centres)]
 
 
@@ -833,17 +875,19 @@ def _view(view: object) -> str:
     return view
 
 
-def _cut(picture: npt.NDArray[np.float64]) -> npt.NDArray[np.bool_]:
+def _cut(picture: _Picture) -> npt.NDArray[np.bool_]:
     """The figure: the opaque pixels on a mostly clear border, else the pixels that are not the
     corners' colour, with the background they enclose (white clothing on a white page)."""
-    alpha = picture[..., 3]
-    border = np.concatenate((alpha[0], alpha[-1], alpha[:, 0], alpha[:, -1]))
+    border = np.concatenate([picture[side][:, 3] for side in (0, -1, np.s_[:, 0], np.s_[:, -1])])
     if float(np.median(border)) < 0.5:
-        figure = alpha >= 0.5
+        figure = picture.opaque()
     else:
-        corners = picture[[0, 0, -1, -1], [0, -1, 0, -1], :3]
+        corners = picture[[0, 0, -1, -1], [0, -1, 0, -1]][:, :3]
         key = np.median(corners, axis=0)
-        figure = (np.abs(picture[..., :3] - key).max(axis=2) > _KEY_TOLERANCE) & (alpha >= 0.5)
+        figure = picture.opaque()
+        for start in range(0, picture.height, _BAND):
+            band = np.s_[start:start + _BAND]
+            figure[band] &= np.abs(picture[band][..., :3] - key).max(axis=2) > _KEY_TOLERANCE
         if figure.any():
             figure = _fill_holes(figure)
             if figure.mean() > _MOST_KEYED:
@@ -855,7 +899,7 @@ def _cut(picture: npt.NDArray[np.float64]) -> npt.NDArray[np.bool_]:
     return figure
 
 
-def _fit(picture: npt.NDArray[np.float64], figure: npt.NDArray[np.bool_], rows: int, widest: int, what: str
+def _fit(picture: _Picture | npt.NDArray[np.float64], figure: npt.NDArray[np.bool_], rows: int, widest: int, what: str
          ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.bool_]]:
     """The figure's bounding box of ``picture`` and ``figure``, scaled (nearest pixel, aspect kept)
     to ``rows`` rows: line work keeps its share of the figure as it is resampled. A figure under

@@ -27,6 +27,12 @@ in ``tried``, each ``{"op", "params", "part", "attempt"}``: ``agent.polish.apply
   ``tried`` holds one flaw's attempts: keep it per part and defect, as operators recur across
   defects. A name in it that is no attempt at the defect (a misspelling, another defect's) is
   refused, not ignored.
+- **Rivals:** some of a defect's operators do the same job in different ways (``RIVALS``: a lumpy
+  part's sides refitted, or its lumps smoothed), and which does it best depends on the part. One
+  ``route`` gives at most one of them, as together they would undo or compound each other's work;
+  ``rivals`` gives every one not yet tried, for a caller that can measure which helps most (the
+  loop does, ``agent.evidence``). An operator in ``VARIANTS`` is an attempt per variant,
+  ``"<op>:<variant>"``, each with parameters of its own.
 - **REGENERATE:** a defect no bounded edit fixes (``inconsistent_back``, ``melted_subpart``) routes
   to ``REGENERATE`` alone: the loop's answer is a new generation, not an operator.
 - **Authored normals:** ``keep_normals=True`` leaves out ``SETS_NORMALS``, the operators that
@@ -49,7 +55,8 @@ from .._numbers import number, real, shown
 from ..schema import suggest
 from ._core import OPERATORS, Param
 
-__all__ = ("DIRECTIONS", "REGENERATE", "SETS_NORMALS", "STEPS", "TABLE", "next_attempt", "route")
+__all__ = ("DIRECTIONS", "REGENERATE", "RIVALS", "SETS_NORMALS", "STEPS", "TABLE", "VARIANTS", "next_attempt",
+           "rivals", "route")
 
 #: The table's answer to a defect no bounded edit fixes: generate the part (or asset) again.
 REGENERATE = "REGENERATE"
@@ -57,14 +64,27 @@ REGENERATE = "REGENERATE"
 TABLE: dict[str, tuple[str, ...]] = {
     "proportion_drift": ("adjust_proportion_lattice", "part_scale", "part_translate"),
     "silhouette_drift": ("adjust_proportion_lattice", "part_rotate", "part_scale"),
-    "lumpy": ("smooth_lumps", "recalc_weighted_normals", "transfer_normal_cage"),
-    "melted_edges": ("sharpen_creases", "bevel_hard_edges", "recalc_weighted_normals"),
+    "lumpy": ("refit_sides", "smooth_lumps", "recalc_weighted_normals", "transfer_normal_cage"),
+    "melted_edges": ("recut_edges", "sharpen_creases", "bevel_hard_edges", "recalc_weighted_normals"),
     "face_artifact": ("transfer_normal_cage", "recalc_weighted_normals", "fix_normals"),
     "bad_topology": ("relax_topology", "clean_part_topology"),
     "plastic": ("roughness_breakup", "edge_wear", "shadow_tint_from_ao"),
     "flat_material": ("top_down_gradient", "shadow_tint_from_ao", "edge_wear"),
     "inconsistent_back": (REGENERATE,),
     "melted_subpart": (REGENERATE,),
+}
+#: The operators of a defect that do the same job, so at most one of them is worth applying.
+RIVALS: dict[str, tuple[str, ...]] = {
+    "proportion_drift": TABLE["proportion_drift"],
+    "silhouette_drift": TABLE["silhouette_drift"],
+    "lumpy": ("refit_sides", "smooth_lumps"),
+    "melted_edges": ("recut_edges", "sharpen_creases"),
+}
+#: The operators tried more than one way, each a variant's name and the parameters it sets: what
+#: suits a boxy part joins the shallow facets of another (a mansard roof, a pointed arch) into one side.
+VARIANTS: dict[str, tuple[tuple[str, dict[str, float | int]], ...]] = {
+    "refit_sides": (("broad", {}), ("fine", {"crease": 12.0})),
+    "recut_edges": (("broad", {}), ("local", {"evened": 1, "flat": 4.0, "crease": 18.0})),
 }
 #: The operators that replace the part's custom normals (``route``'s ``keep_normals`` leaves them out).
 SETS_NORMALS: tuple[str, ...] = ("transfer_normal_cage", "recalc_weighted_normals")
@@ -106,7 +126,7 @@ def _names(defect: str) -> list[str]:
     """Every name ``tried`` may hold for ``defect``: its operators' own and their attempts'."""
     names: list[str] = []
     for op in TABLE[defect]:
-        names += [op, f"{op}:+", f"{op}:-"] if _signed(op) else [op]
+        names += [op, *(f"{op}:{way}" for way in ("+-" if _signed(op) else [v for v, _set in VARIANTS.get(op, ())]))]
     return names
 
 
@@ -175,16 +195,53 @@ def _signed(op: str) -> bool:
     return op != REGENERATE and any(p.stronger == "both" for p in OPERATORS[op].params)
 
 
-def _attempts(defect: str, direction: str | None) -> list[tuple[str, str, int]]:
-    """Each attempt of ``defect``'s operators in order: (op, attempt name, sign)."""
-    found: list[tuple[str, str, int]] = []
+def _attempts(part: str, defect: str, severity: int, direction: str | None) -> list[dict[str, Any]]:
+    """Each attempt of ``defect``'s operators, in order, as ``route`` gives them."""
+    found: list[dict[str, Any]] = []
+
+    def add(op: str, attempt: str, params: Mapping[str, Any]) -> None:
+        found.append({"op": op, "params": dict(params), "part": part, "attempt": attempt})
+
+    share = severity / 3.0
     for op in TABLE[defect]:
-        if not _signed(op):
-            found.append((op, op, 1))
-            continue
-        signs = (1, -1) if direction is None else ((1,) if direction == "larger" else (-1,))
-        found += [(op, f"{op}:{'+' if sign > 0 else '-'}", sign) for sign in signs]
+        if op == REGENERATE:
+            add(op, op, {})
+        elif op in VARIANTS:
+            for variant, changed in VARIANTS[op]:
+                add(op, f"{op}:{variant}", {**_params(op, 1, share), **changed})
+        elif not _signed(op):
+            add(op, op, _params(op, 1, share))
+        else:
+            for sign in (1, -1) if direction is None else ((1,) if direction == "larger" else (-1,)):
+                add(op, f"{op}:{'+' if sign > 0 else '-'}", _params(op, sign, share))
     return found
+
+
+def _untried(critique: object, tried: object, direction: object, keep_normals: object) -> list[dict[str, Any]]:
+    """``route``'s arguments checked: every attempt at the critique's flaw not yet tried, in order."""
+    part, defect, severity = _flaw(critique)
+    done = _tried(tried, defect)
+    way = _direction(direction)
+    if not isinstance(keep_normals, bool):  # MCP callers send any JSON type
+        raise TypeError(f"keep_normals must be True or False, not {shown(keep_normals)}")
+    if keep_normals:
+        done |= set(SETS_NORMALS)
+    return [step for step in _attempts(part, defect, severity, way)
+            if step["attempt"] not in done and step["op"] not in done]
+
+
+def rivals(critique: Mapping[str, Any], *, tried: Sequence[str] = (), direction: str | None = None,
+           keep_normals: bool = False) -> list[dict[str, Any]]:
+    """
+    Every attempt not in ``tried`` that competes to fix a critique's flaw (module notes,
+    :data:`RIVALS`), as ``route`` gives attempts: apply each alone from the same state, measure, and
+    keep the best. Empty for a defect without rivals, or once all are tried.
+
+    :raises TypeError: As ``route``.
+    :raises ValueError: As ``route``.
+    """
+    steps = _untried(critique, tried, direction, keep_normals)
+    return [step for step in steps if step["op"] in RIVALS.get(str(critique["defect"]), ())]
 
 
 def route(critique: Mapping[str, Any], *, tried: Sequence[str] = (), direction: str | None = None,
@@ -192,8 +249,8 @@ def route(critique: Mapping[str, Any], *, tried: Sequence[str] = (), direction: 
     """
     The next attempts at a critique's flaw (module notes): up to ``STEPS`` of its defect's
     operators' attempts not in ``tried``, in ``TABLE`` order, each ``{"op", "params", "part",
-    "attempt"}``, no operator twice and at most one signed one; ``REGENERATE`` comes alone (``params`` empty). Empty once
-    every attempt is tried.
+    "attempt"}``, no operator twice, at most one signed one and at most one of the defect's
+    ``RIVALS``; ``REGENERATE`` comes alone (``params`` empty). Empty once every attempt is tried.
 
     :param critique: ``{"part", "defect", "severity"}``: the defect one of ``TABLE``'s, severity
         1 to 3.
@@ -205,25 +262,18 @@ def route(critique: Mapping[str, Any], *, tried: Sequence[str] = (), direction: 
     :raises ValueError: For an unknown defect or key, a missing key, a severity other than 1 to 3,
         an unknown direction, or a name in ``tried`` that is no attempt at the defect.
     """
-    part, defect, severity = _flaw(cast(object, critique))
-    done = _tried(cast(object, tried), defect)
-    way = _direction(cast(object, direction))
-    if not isinstance(cast(object, keep_normals), bool):  # MCP callers send any JSON type
-        raise TypeError(f"keep_normals must be True or False, not {shown(keep_normals)}")
-    if keep_normals:
-        done |= set(SETS_NORMALS)
-    share = severity / 3.0
     steps: list[dict[str, Any]] = []
-    for op, attempt, sign in _attempts(defect, way):
-        if attempt in done or op in done or any(step["op"] == op for step in steps):
+    untried = _untried(critique, tried, direction, keep_normals)
+    competing = RIVALS.get(str(critique["defect"]), ())
+    for step in untried:
+        op = str(step["op"])
+        if any(taken["op"] == op or (op in competing and taken["op"] in competing) for taken in steps):
             continue  # one way per call: "<op>:+" then "<op>:-" together would cancel
         if op == REGENERATE:  # alone: after other attempts it waits for them
-            if steps:
-                break
-            return [{"op": REGENERATE, "params": {}, "part": part, "attempt": REGENERATE}]
-        if _signed(op) and any(_signed(step["op"]) for step in steps):
+            return steps or [step]
+        if _signed(op) and any(_signed(taken["op"]) for taken in steps):
             break  # one shape change per call: two compound, and the pair could not tell them apart
-        steps.append({"op": op, "params": _params(op, sign, share), "part": part, "attempt": attempt})
+        steps.append(step)
         if len(steps) == STEPS:
             break
     return steps

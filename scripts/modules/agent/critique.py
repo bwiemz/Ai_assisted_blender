@@ -99,7 +99,8 @@ class Question:
     ``lookdev``: lookdev renders facing as those views do are shown too (:func:`_faces_as`; with
     no views: all of them, and the question needs them). ``concept``: the concept is shown, and the question needs it.
     ``close_up``: the views are drawn again framed on that part, when the asset has it (and the
-    question needs it).
+    question needs it). ``closer``: the passes are drawn again at each place a packet looks closer
+    at (``focus``).
     """
 
     id: str
@@ -111,14 +112,15 @@ class Question:
     lookdev: bool = False
     concept: bool = False
     close_up: str | None = None
+    closer: bool = False
 
 
 #: The questions a packet asks by default, in this order.
 RUBRIC: tuple[Question, ...] = (
     Question("melted_edges", "Are hard edges melted or rounded where the design needs them crisp?",
-             ("three_quarter",), ("CLAY",), "melted_edges", "no"),
+             ("three_quarter",), ("CLAY",), "melted_edges", "no", closer=True),
     Question("lumpy", "Is any surface lumpy or wavy where it should be smooth?", ("TURNTABLE_6",), ("MATCAP",),
-             "lumpy", "no"),
+             "lumpy", "no", closer=True),
     Question("back_matches_front", "Does the back's detail match the front's design?", ("front", "back"), ("TOON",),
              "inconsistent_back", "yes", lookdev=True),
     Question("proportions", "Are any parts' proportions off against the concept?", ("front", "right"),
@@ -319,6 +321,13 @@ def _out_dir(out_dir: object, kind: str) -> Path:
     return Path(out_dir).expanduser().resolve()
 
 
+def _place(value: Mapping[str, Any], index: int) -> dict[str, Any]:
+    """A place to look closer at as a sheet panel (the sheet checks its view and bounds)."""
+    if not isinstance(cast(object, value), Mapping) or any(k not in value for k in ("object", "view", "centre", "radius")):
+        raise TypeError(f"focus[{index}] must hold object, view, centre and radius, not {shown(value)}")
+    return {"objects": [value["object"]], "view": value["view"], "bounds": (value["centre"], value["radius"])}
+
+
 def _chosen(questions: object) -> list[Question]:
     if questions is None:
         return list(RUBRIC)
@@ -359,7 +368,8 @@ def _schema(ids: Sequence[str], part_names: Sequence[str]) -> dict[str, Any]:
 def packet(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], *,
            questions: Sequence[str] | None = None, part: str | None = None, concept: str | None = None,
            lookdev: str | Sequence[Mapping[str, str]] | None = None, out_dir: str | None = None,
-           size: int = 256, asset_id: str | None = None) -> dict[str, Any]:
+           size: int = 256, asset_id: str | None = None,
+           focus: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
     """
     A rubric packet for the critic: one labelled sheet of the asset (``objects`` and their
     descendants) and the questions to answer from it, each tied to its panels by their labels
@@ -378,6 +388,9 @@ def packet(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], *
     :param asset_id: The id :func:`submit` records the critique under; None: the asset's
         (``agent.gate.asset_of``; an untagged asset in an unsaved file gets a new one each time,
         so a caller that asks for several critiques of one asset gives its id).
+    :param focus: Places to look closer at (``agent.evidence.regions``: ``object``, ``view``,
+        ``centre`` and ``radius``), each drawn alone, close up, for the questions about surfaces and
+        edges; a label says ``closer <n>`` and no more, so the critic is not led.
     :return: ``sheet`` (``path``, ``width``, ``height``, ``panels``: the labels in reading order),
         ``questions`` (each ``id``, ``text``, ``defect`` and ``panels``), ``schema`` (the answer's
         JSON Schema), ``parts`` (what a critique may name: the asset's parts, else its meshes),
@@ -400,6 +413,7 @@ def packet(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], *
     cell = whole(size, "size", low=32, high=1024)
     if asset_id is not None and (not isinstance(cast(object, asset_id), str) or not asset_id):
         raise TypeError(f"asset_id must be a non-empty string or None, not {shown(asset_id)}")
+    places = [_place(each, index) for index, each in enumerate(focus)]
     target = _out_dir(out_dir, "critiques")
     panels: list[dict[str, Any]] = []
     keys: dict[tuple[str, ...], str] = {}
@@ -432,6 +446,10 @@ def packet(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], *
                         spec["part"] = close_up
                     tied.append(panel(("object", view, mode, close_up or ""), spec,
                                       f"{view} {mode}" + (f" {close_up}" if close_up else "")))
+        for index, place in enumerate(places if question.closer else ()):
+            for mode in question.passes:
+                tied.append(panel(("closer", str(index), mode), {**place, "mode": mode},
+                                  f"{place['view']} {mode} closer {index + 1}"))
         if question.concept and picture is not None:
             tied.append(panel(("concept",), {"image": picture}, "concept"))
         if question.lookdev:

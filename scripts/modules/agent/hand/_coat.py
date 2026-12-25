@@ -1,0 +1,421 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""
+The step of ``agent.hand.do`` that lays many copies of a small thing over a form: leaves on a crown, feathers, fur, scales, shingles.
+
+The copies are one mesh. They are shaded as the form under them is, so that a crown of flat leaves takes the light as one soft
+mass, and they have the colour the form is painted with where they grow.
+"""
+
+from __future__ import annotations
+
+__all__ = ("coat",)
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, cast
+
+import bpy
+import numpy as np
+import numpy.typing as npt
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+
+from .._numbers import number, shown, whole
+from .._strokes import inside
+from ._eyes import things
+from ._paint import shows_at
+from ._picture import paints_of
+from ._place import apart_from, size_range
+from ._work import LAID_OUT, Work, path_arg, resampled
+
+Floats = npt.NDArray[np.float64]
+Ints = npt.NDArray[np.int64]
+Bools = npt.NDArray[np.bool_]
+
+WHERE = ("UP", "DOWN", "SIDE")
+TOWARD = ("UP", "DOWN")
+
+_MOST = 20_000  # copies
+_MOST_CORNERS = 1_000_000
+_TRIED = 14  # places tried for each copy
+
+
+@dataclass(eq=False)
+class _Skin:
+    """The form that is covered, as it shows, in world space."""
+
+    world: Floats
+    tris: npt.NDArray[np.int32]
+    loops: npt.NDArray[np.int32]
+    normals: Floats  # each corner
+    slots: npt.NDArray[np.int32]  # each triangle's material
+    uvs: npt.NDArray[np.float32] | None
+    tints: npt.NDArray[np.float32] | None  # each corner's painted colour
+    tree: BVHTree
+
+    def normals_at(self, triangles: Ints, places: Floats) -> Floats:
+        """The normals at places on triangles."""
+        weights = _shares(self.world[self.tris[triangles]], places)
+        found = np.einsum("nk,nkj->nj", weights, self.normals[self.loops[triangles]])
+        return found / np.maximum(np.linalg.norm(found, axis=1, keepdims=True), 1e-12)
+
+    def nearest(self, places: Floats, otherwise: Floats) -> Floats:
+        """The normals where the form is nearest to places."""
+        found = [self.tree.find_nearest(Vector(place)) for place in places.tolist()]
+        triangles = np.array([-1 if entry[2] is None else entry[2] for entry in found], dtype=np.int64)
+        good = triangles >= 0
+        out = otherwise.copy()
+        spots = np.array([(0.0, 0.0, 0.0) if entry[0] is None else entry[0][:] for entry in found], dtype=np.float64).reshape(-1, 3)
+        out[good] = self.normals_at(triangles[good], spots[good])
+        return out
+
+    def is_outside(self, places: Floats, ways: Floats, step: float) -> Bools:
+        """Whether nothing of the form itself is over places of it: those inside another part of it are not outside."""
+        out = np.ones(len(places), dtype=np.bool_)
+        for k, (place, way) in enumerate(zip((places + ways * step).tolist(), ways.tolist(), strict=True)):
+            hit = self.tree.ray_cast(Vector(place), Vector(way))
+            out[k] = hit[1] is None or float(hit[1].dot(Vector(way))) <= 0.0
+        return out
+
+
+def _shares(corners: Floats, places: Floats) -> Floats:
+    """How much of each corner of a triangle is at a place on it."""
+    a, b, c = corners[:, 0], corners[:, 1], corners[:, 2]
+    across = np.cross(b - a, c - a)
+    size = np.maximum(np.einsum("nk,nk->n", across, across), 1e-30)
+    second = np.einsum("nk,nk->n", np.cross(places - a, c - a), across) / size
+    third = np.einsum("nk,nk->n", np.cross(b - a, places - a), across) / size
+    weights = np.clip(np.column_stack([1.0 - second - third, second, third]), 0.0, None)
+    return weights / np.maximum(weights.sum(axis=1, keepdims=True), 1e-12)
+
+
+def _read(items: Any, prop: str, kind: Any, width: int = 1) -> Any:
+    out = np.empty(len(items) * width, dtype=kind)
+    items.foreach_get(prop, out)
+    return out.reshape(-1, width) if width > 1 else out
+
+
+def _skin(obj: bpy.types.Object, uv_map: str | None, attribute: str | None) -> _Skin:
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = cast(bpy.types.Mesh, evaluated.data)
+    mesh.calc_loop_triangles()
+    matrix = np.array(cast(Any, evaluated.matrix_world), dtype=np.float64)
+    world = _read(mesh.vertices, "co", np.float32, 3).astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3]
+    normals = _read(mesh.corner_normals, "vector", np.float32, 3).astype(np.float64) @ np.linalg.pinv(matrix[:3, :3])
+    normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+    tris, loops = (_read(mesh.loop_triangles, prop, np.int32, 3) for prop in ("vertices", "loops"))
+    slots = _read(mesh.polygons, "material_index", np.int32)[_read(mesh.loop_triangles, "polygon_index", np.int32)]
+    uvs = tints = None
+    if uv_map is not None and mesh.uv_layers.get(uv_map) is not None:
+        uvs = _read(mesh.uv_layers[uv_map].uv, "vector", np.float32, 2)
+    found = None if not attribute else mesh.color_attributes.get(attribute)
+    if found is not None:
+        tints = _read(cast(Any, found).data, "color", np.float32, 4)
+        if found.domain == 'POINT':
+            tints = tints[_read(mesh.loops, "vertex_index", np.int32)]
+    return _Skin(world, tris, loops, normals, slots, uvs, tints, BVHTree.FromPolygons(world.tolist(), tris.tolist()))
+
+
+@dataclass(eq=False)
+class _Thing:
+    """What is copied: its corners seen from its root, with x across it, y toward its tip and z out of the form."""
+
+    places: Floats
+    faces: npt.NDArray[np.int32]  # each corner's vertex
+    starts: npt.NDArray[np.int32]
+    normals: Floats  # each corner
+    smooth: npt.NDArray[np.bool_]
+    slots: npt.NDArray[np.int32]
+    uvs: npt.NDArray[np.float32] | None
+    materials: list[bpy.types.Material | None]
+    mirrored: bool
+
+
+def _thing(work: Work, obj: bpy.types.Object) -> _Thing:
+    if not isinstance(obj.data, bpy.types.Mesh):
+        raise TypeError(f"what: {obj.name!r} is a {obj.type.lower()}, not a mesh")
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = cast(bpy.types.Mesh, evaluated.data)
+    if not len(mesh.polygons):
+        raise ValueError(f"what: {obj.name!r} has no faces")
+    matrix = np.array(cast(Any, evaluated.matrix_world), dtype=np.float64)[:3, :3]
+    places = _read(mesh.vertices, "co", np.float32, 3).astype(np.float64) @ matrix.T
+    normals = _read(mesh.corner_normals, "vector", np.float32, 3).astype(np.float64) @ np.linalg.pinv(matrix)
+    normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+    middle = places.mean(axis=0)
+    _values, ways = np.linalg.eigh(np.cov((places - middle).T))
+    out = ways[:, 0]  # its thinnest way
+    facing = _read(mesh.polygons, "area", np.float32) @ (_read(mesh.polygons, "normal", np.float32, 3) @ np.linalg.pinv(matrix))
+    if abs(float(facing @ out)) > 1e-6 * float(np.linalg.norm(facing)) + 1e-12:
+        out = out * math.copysign(1.0, float(facing @ out))
+    elif float(out @ work.view.direction) > 0.0:
+        out = -out
+    up = np.array((0.0, 0.0, 1.0)) if abs(out[2]) < 0.8 else np.array((0.0, 1.0, 0.0))
+    up = up - out * float(up @ out)
+    up /= np.linalg.norm(up)
+    frame = np.column_stack([np.cross(up, out), up, out])
+    seen = (places - middle) @ frame
+    seen -= np.array((0.5 * (seen[:, 0].min() + seen[:, 0].max()), seen[:, 1].min(), 0.0))
+    uvs = None if mesh.uv_layers.active is None else _read(mesh.uv_layers.active.uv, "vector", np.float32, 2)
+    return _Thing(seen, _read(mesh.loops, "vertex_index", np.int32), _read(mesh.polygons, "loop_start", np.int32), normals @ frame,
+                  _read(mesh.polygons, "use_smooth", np.bool_), _read(mesh.polygons, "material_index", np.int32), uvs,
+                  [slot.material for slot in obj.material_slots], bool(np.linalg.det(matrix) < 0.0))
+
+
+def _candidates(skin: _Skin, many: int, rng: np.random.Generator) -> tuple[Ints, Floats, float]:
+    """Places all over a form, as many on each part as it is large: their triangles and where they are; and its area."""
+    corners = skin.world[skin.tris]
+    size = 0.5 * np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
+    whole_ = float(size.sum())
+    if not whole_ > 0.0:
+        raise ValueError("the form to cover has no surface")
+    triangles = rng.choice(len(size), size=many, p=size / whole_)
+    first, second = np.sqrt(rng.random(many)), rng.random(many)
+    shares = np.column_stack([1.0 - first, first * (1.0 - second), first * second])
+    return triangles, np.einsum("nk,nkj->nj", shares, corners[triangles]), whole_
+
+
+def _tangent(ways: Floats, normals: Floats, rng: np.random.Generator) -> Floats:
+    """Directions laid down onto a surface; at random where they stand straight on it."""
+    def laid(entries: Floats) -> Floats:
+        return entries - normals * np.einsum("nk,nk->n", entries, normals)[:, None]
+
+    out = laid(ways)
+    for _try in range(4):
+        long = np.linalg.norm(out, axis=1)
+        poor = long < 0.05
+        if not poor.any():
+            break
+        out[poor] = laid(rng.normal(size=ways.shape))[poor]
+    return out / np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-12)
+
+
+def _way(work: Work, toward: object) -> Floats | None:
+    """The way the tips go, in the world; None for every way."""
+    if toward is None:
+        return None
+    if isinstance(toward, str):
+        if toward.upper() not in TOWARD:
+            raise ValueError(f"toward must be UP, DOWN or [dx, dy] in the picture, not {shown(toward)}")
+        return np.array((0.0, 0.0, 1.0 if toward.upper() == "UP" else -1.0))
+    drawn = path_arg([toward], "toward")
+    if not drawn.any():
+        raise ValueError("toward: [0, 0] is no direction")
+    way = work.step(drawn / float(np.linalg.norm(drawn)), 1.0)[0]
+    return way / float(np.linalg.norm(way))
+
+
+def _filled(name: str, places: Floats, faces: npt.NDArray[np.int64], starts: npt.NDArray[np.int64], smooth: Bools, slots: Ints) -> bpy.types.Mesh:
+    mesh = bpy.data.meshes.new(name)
+    mesh.vertices.add(len(places))
+    mesh.vertices.foreach_set("co", cast(Any, places.astype(np.float32).ravel()))
+    mesh.loops.add(len(faces))
+    mesh.loops.foreach_set("vertex_index", cast(Any, faces.astype(np.int32)))
+    mesh.polygons.add(len(starts))
+    mesh.polygons.foreach_set("loop_start", cast(Any, starts.astype(np.int32)))
+    mesh.polygons.foreach_set("use_smooth", cast(Any, smooth))
+    mesh.polygons.foreach_set("material_index", cast(Any, slots.astype(np.int32)))
+    mesh.update(calc_edges=True)
+    return mesh
+
+
+def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2), apart: float | None = None, tilt: float = 0.4,
+         toward: object = None, turn: float | None = None, lift: float = 0.0, shade: float = 1.0, colours: str = "FORM",
+         vary: float = 0.3, area: object = None, path: object = None, width: float = 60, through: bool = False,
+         where: str | None = None, name: str = "Coat", on: str | None = None, seed: int = 0) -> dict[str, Any]:
+    """Lay copies of a small thing all over a form, as one mesh that is shaded and coloured as the form is."""
+    sources = things(what, "what")
+    outline = None if area is None else path_arg(area, "area", least=3)
+    stroke = None if path is None else path_arg(path, "path")
+    if outline is not None and stroke is not None:
+        raise ValueError("give 'area' (an outline) or 'path' (a stroke), or neither for all of the form")
+    drawn = outline if outline is not None else stroke
+    if drawn is None and on is None and work.on is None:
+        raise ValueError("on: name the form to cover, or draw an 'area' or a 'path' on it")
+    form = work.target(np.zeros((1, 2)) if drawn is None else drawn, on, edit=False)
+    if form in sources:
+        raise ValueError(f"what: {form.name!r} is the form that is covered")
+    many = whole(count, "count", low=1, high=_MOST)
+    side = None if where is None else str(where).upper()
+    if side is not None and side not in WHERE:
+        raise ValueError(f"where must be one of {', '.join(WHERE)}, not {shown(where)}")
+    colouring = str(colours).upper()
+    if colouring not in {"FORM", "OWN"}:
+        raise ValueError(f"colours must be FORM (as the form is painted) or OWN (as the thing is), not {shown(colours)}")
+    low, high = size_range(size, "size")
+    way = _way(work, toward)
+    lean, out = number(tilt, "tilt", low=0.0, high=1.0), number(lift, "lift", low=-1e4, high=1e4)
+    like, stray = number(shade, "shade", low=0.0, high=1.0), number(vary, "vary", low=0.0, high=10.0)
+    swing = math.radians(number(turn, "turn", low=0.0, high=180.0) if turn is not None else 180.0 if toward is None else 12.0)
+    rng = np.random.default_rng(whole(seed, "seed", low=0, high=2**31))
+    copied = [_thing(work, source) for source in sources]
+    if many * max(len(thing.faces) for thing in copied) > _MOST_CORNERS:
+        raise ValueError(f"that is over {_MOST_CORNERS:,} face corners: give a smaller 'count', or draw 'what' with fewer faces")
+
+    paints = [paints_of(slot.material) for slot in form.material_slots]
+    from_form = colouring == "FORM"
+    base = cast(bpy.types.Mesh, form.data)
+    active = next((layer.name for layer in base.uv_layers if layer.active_render), None)
+    uv_map = next((entry.uv_map or active for entry in paints if entry.image is not None), None) if from_form else None
+    attribute = next((entry.attribute for entry in paints if entry.attribute is not None), None) if from_form else None
+    if attribute == "" and base.color_attributes.active_color is not None:
+        attribute = base.color_attributes.active_color.name
+    skin = _skin(form, uv_map, attribute)
+
+    # Where they grow.
+    triangles, places, surface = _candidates(skin, min(_TRIED * many + 200, 60_000 + many), rng)
+    normals = skin.normals_at(triangles, places)
+    good = np.ones(len(places), dtype=np.bool_)
+    if side is not None:
+        height = normals[:, 2]
+        good &= height > 0.35 if side == "UP" else height < -0.35 if side == "DOWN" else np.abs(height) < 0.65
+    if drawn is not None:
+        spots, depths = work.view.project(places)
+        if outline is not None:
+            good &= inside(np.where(np.isfinite(spots), spots, -1e6), cast(Any, outline))
+            work.marks.append(np.concatenate([outline, outline[:1]]))
+        else:
+            line, _along = resampled(drawn, 3.0)
+            reach = 0.5 * number(width, "width", low=1.0, high=4000.0)
+            on_it = np.zeros(len(spots), dtype=np.bool_)
+            for point in line:
+                on_it |= np.hypot(*(spots - point).T) <= reach
+            good &= on_it
+            work.marks.append(line)
+        if not through:
+            good &= shows_at(work, form, spots, depths, 0.01 * float(np.ptp(skin.world, axis=0).max()))
+    kept = np.flatnonzero(good)
+    kept = kept[skin.is_outside(places[kept], normals[kept], 1e-4 * float(np.ptp(skin.world, axis=0).max()))]
+    if not len(kept):
+        raise ValueError(f"there is nothing of {form.name!r} there to cover")
+    room = surface * len(kept) / len(places)
+    # As far from each other as so many can be, or bare patches stay between them.
+    gap = 0.85 * math.sqrt(room / many) if apart is None else number(apart, "apart", low=0.0, high=1e5)
+    taken = apart_from(places[kept], many, gap)
+    while apart is None and len(taken) < min(many, len(kept)):
+        gap *= min(math.sqrt(len(taken) / many), 0.99)
+        taken = apart_from(places[kept], many, gap)
+    taken = kept[taken]
+    if len(taken) < many:
+        work.note(f"there was room for {len(taken)} of {many}, {gap:.3g} m apart; give a smaller 'apart' for more")
+    triangles, places, normals = triangles[taken], places[taken], normals[taken]
+    count_ = len(taken)
+
+    # How each lies: its tip along the form, then raised off it.
+    ways = rng.normal(size=(count_, 3)) if way is None else np.tile(way, (count_, 1))
+    along = _tangent(ways, normals, rng)
+    angle = rng.uniform(-swing, swing, count_)[:, None]
+    along = along * np.cos(angle) + np.cross(normals, along) * np.sin(angle)
+    raised = (np.clip(lean * rng.uniform(0.6, 1.4, count_), 0.0, 1.0) * 0.5 * math.pi)[:, None]
+    tips = along * np.cos(raised) + normals * np.sin(raised)
+    outs = normals * np.cos(raised) - along * np.sin(raised)
+    frames = np.stack([np.cross(tips, outs), tips, outs], axis=2)
+    scales = rng.uniform(low, high, count_)
+    pixel = work.view.pixel_size(float(np.median(work.view.project(places)[1]))) if out else 0.0
+    roots = places + normals * (out * pixel)
+
+    if from_form and stray > 0.0 and count_ > 1:  # the colour of a place near by, so that neighbours differ
+        near = places + rng.normal(size=(count_, 3)) * stray * max(gap, math.sqrt(room / many))
+        hits = [skin.tree.find_nearest(Vector(place)) for place in near.tolist()]
+        colour_tris = np.array([was if hit[2] is None else hit[2] for hit, was in zip(hits, triangles.tolist(), strict=True)], dtype=np.int64)
+        colour_at = np.array([place if hit[0] is None else hit[0][:] for hit, place in zip(hits, places.tolist(), strict=True)])
+    else:
+        colour_tris, colour_at = triangles, places
+    shares = _shares(skin.world[skin.tris[colour_tris]], colour_at)
+
+    # One mesh of them all.
+    kinds = rng.integers(len(copied), size=count_)
+    verts: list[Floats] = []
+    corners: list[Ints] = []
+    starts: list[Ints] = []
+    smooth: list[Bools] = []
+    slots: list[Ints] = []
+    shading: list[Floats] = []
+    uvs: list[Any] = []
+    tints: list[Any] = []
+    materials: list[bpy.types.Material | None] = [slot.material for slot in form.material_slots] if from_form else []
+    first_vert = first_corner = 0
+    for kind, thing in enumerate(copied):
+        mine = np.flatnonzero(kinds == kind)
+        if not len(mine):
+            continue
+        spots = roots[mine][:, None] + np.einsum("nij,vj->nvi", frames[mine], thing.places) * scales[mine][:, None, None]
+        verts.append(spots.reshape(-1, 3))
+        table, begin, size_of = _wound(thing)
+        corners.append((np.arange(len(mine))[:, None] * len(thing.places) + table + first_vert).ravel())
+        starts.append((np.arange(len(mine))[:, None] * len(table) + begin + first_corner).ravel())
+        smooth.append(np.tile(thing.smooth, len(mine)))
+        order = size_of
+        own = np.einsum("nij,cj->nci", frames[mine], thing.normals[order])
+        shading.append(_shaded(skin, thing, roots[mine], normals[mine], frames[mine], scales[mine], own, table, like).reshape(-1, 3))
+        if from_form:
+            slots.append(np.repeat(skin.slots[colour_tris[mine]].astype(np.int64), len(begin)))
+        else:
+            at = len(materials)
+            materials.extend(thing.materials or [None])
+            slots.append(np.tile(thing.slots.astype(np.int64) + at, len(mine)))
+        if skin.uvs is not None:
+            spot = np.einsum("nk,nkj->nj", shares[mine], skin.uvs[skin.loops[colour_tris[mine]]])
+            uvs.append(np.repeat(spot, len(table), axis=0))
+        else:
+            uvs.append(np.tile(np.zeros((len(table), 2)) if thing.uvs is None else thing.uvs[order], (len(mine), 1)))
+        if skin.tints is not None:
+            tints.append(np.repeat(np.einsum("nk,nkj->nj", shares[mine], skin.tints[skin.loops[colour_tris[mine]]]), len(table), axis=0))
+        first_vert += len(mine) * len(thing.places)
+        first_corner += len(mine) * len(table)
+
+    points = np.concatenate(verts)
+    middle = 0.5 * (points.min(axis=0) + points.max(axis=0))
+    mesh = _filled(name, points - middle, np.concatenate(corners), np.concatenate(starts), np.concatenate(smooth), np.concatenate(slots))
+    cast(Any, mesh.uv_layers.new(name=uv_map or "UVMap")).uv.foreach_set("vector", np.concatenate(uvs).astype(np.float32).ravel())
+    if tints and attribute:
+        layer = cast(Any, mesh.color_attributes.new(attribute, 'FLOAT_COLOR', 'CORNER'))
+        layer.data.foreach_set("color", np.concatenate(tints).astype(np.float32).ravel())
+        mesh.color_attributes.active_color = layer
+    for material in materials:
+        mesh.materials.append(material)
+    mesh.normals_split_custom_set(cast(Any, np.concatenate(shading).astype(np.float32)))
+    if skin.uvs is None:
+        mesh[LAID_OUT] = 0  # its copies lie over each other in the UV map: painted, it is laid out anew
+    obj = bpy.data.objects.new(name, mesh)
+    obj.location = middle.tolist()
+    collection = bpy.context.collection
+    assert collection is not None
+    collection.objects.link(obj)
+    bpy.context.view_layer.update()
+    _ = work.made(obj)
+    return {"made": obj.name, "copies": count_, "faces": len(mesh.polygons), "metres_apart": round(gap, 4)}
+
+
+def _wound(thing: _Thing) -> tuple[Ints, Ints, Ints]:
+    """A thing's corners in the order that faces them out: their vertices, where each face starts, which corner each was."""
+    order = np.arange(len(thing.faces))
+    if thing.mirrored:
+        ends = np.append(thing.starts[1:], len(order))
+        order = np.concatenate([np.arange(begin, end)[::-1] for begin, end in zip(thing.starts.tolist(), ends.tolist(), strict=True)])
+    return thing.faces[order].astype(np.int64), thing.starts.astype(np.int64), order
+
+
+def _shaded(skin: _Skin, thing: _Thing, roots: Floats, normals: Floats, frames: Floats, scales: Floats, own: Floats, table: Ints,
+            like: float) -> Floats:
+    """The normals of the corners of copies: the form's, bent over each copy as the form bends there, or their own."""
+    if like <= 0.0:
+        return own
+    low, high = thing.places.min(axis=0), thing.places.max(axis=0)
+    long, wide = max(float(high[1] - low[1]), 1e-12), max(float(high[0] - low[0]), 1e-12)
+
+    def at(spot: Sequence[float]) -> Floats:
+        return skin.nearest(roots + np.einsum("nij,j->ni", frames, np.asarray(spot)) * scales[:, None], normals)
+
+    tip, left, right = at((0.0, long, 0.0)), at((-0.5 * wide, 0.5 * long, 0.0)), at((0.5 * wide, 0.5 * long, 0.0))
+    up, across = thing.places[table, 1] / long, thing.places[table, 0] / wide
+    form = normals[:, None] * (1.0 - up)[None, :, None] + tip[:, None] * up[None, :, None] + (right - left)[:, None] * across[None, :, None]
+    form /= np.maximum(np.linalg.norm(form, axis=2, keepdims=True), 1e-12)
+    mixed = like * form + (1.0 - like) * own
+    return mixed / np.maximum(np.linalg.norm(mixed, axis=2, keepdims=True), 1e-12)

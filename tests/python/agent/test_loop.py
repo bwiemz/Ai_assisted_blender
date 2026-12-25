@@ -25,7 +25,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 from agent import _mcp as agent_mcp
-from agent import checkpoint, defects, gate, loop, parts, snapshot
+from agent import checkpoint, critique, defects, gate, loop, parts, snapshot
 from agent.polish import _masks
 
 Floats = npt.NDArray[np.float64]
@@ -33,6 +33,8 @@ Floats = npt.NDArray[np.float64]
 #: Pairwise answers preferring the after (a is the before, b the after), and the before.
 AFTER = ({"winner": "right"}, {"winner": "left"})  # AB has the after on the right, BA on the left
 BEFORE = ({"winner": "left"}, {"winner": "right"})
+#: Each question's answer for a sound part (a packet does not tell its critic).
+PASSING = {question.id: question.passing for question in critique.RUBRIC}
 
 
 def link(name: str, bm: bmesh.types.BMesh) -> bpy.types.Object:
@@ -139,8 +141,8 @@ def hole(name: str) -> None:
 
 
 def answer(packet: Mapping[str, Any], *flaw: tuple[str, str, int]) -> dict[str, Any]:
-    """An answer to ``packet``: every question "yes", and the flaw given, if any."""
-    return {"answers": {q["id"]: "yes" for q in packet["questions"]},
+    """An answer to ``packet``: every question as for a sound part, and the flaw given, if any."""
+    return {"answers": {q["id"]: PASSING[q["id"]] for q in packet["questions"]},
             "critique": [{"part": part, "defect": defect, "severity": severity} for part, defect, severity in flaw]}
 
 
@@ -168,8 +170,9 @@ def nudge(obj: bpy.types.Object, op: str, part: str, **params: Any) -> dict[str,
 
 @contextmanager
 def operators(run: Callable[..., dict[str, Any]]) -> Generator[None, None, None]:
-    """Every polish operator the loop applies is ``run`` instead."""
-    with mock.patch.object(loop, "_apply", run):
+    """Every polish operator the loop applies is ``run`` instead, and none compete (a stand-in is no
+    repair to measure): the router's operators are applied as they come."""
+    with mock.patch.object(loop, "_apply", run), mock.patch.object(loop, "_compete", return_value=[]):
         yield
 
 
@@ -225,8 +228,9 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(titles[0], titles[1])
 
     def test_loop_keeps_win(self) -> None:
-        """A lumpy dome, a critique naming it lumpy and a pairwise win for "after": the step is
-        kept, the dome's curvature varies less, and the win is an implicit label."""
+        """A lumpy dome, a critique naming it lumpy and a pairwise win for "after": the best of the
+        operators for lumps is applied and kept, the dome's curvature varies less, and the win is an
+        implicit label."""
         ball = dome()
         _ = defects.inject(ball, "lumpy", part="dome", strength=1.0, seed=3)
         lumpy = dome_curvature("Ball")
@@ -237,7 +241,8 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(self.rows("SELECT part, max_tries, tries, paid, status FROM loops WHERE loop_id=?",
                                    began["loop"]), [("dome", 4, 0, 0, "open")])
         stepped = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
-        self.assertEqual([applied["op"] for applied in stepped["applied"]], ["smooth_lumps", "recalc_weighted_normals"])
+        self.assertEqual([applied["op"] for applied in stepped["applied"]], ["refit_sides"])
+        self.assertEqual(stepped["rivals"][0]["attempt"], stepped["applied"][0]["attempt"])
         self.assertIsNone(stepped["regenerate"])
         self.assertEqual(stepped["gates"]["regressed"], [])
         self.assertEqual([p["order"] for p in stepped["pair"]["packets"]], ["AB", "BA"])
@@ -251,7 +256,10 @@ class LoopTest(unittest.TestCase):
         steps = self.rows("SELECT try, ops, kept, reason, critique FROM loop_steps WHERE loop_id=?", began["loop"])
         self.assertEqual(len(steps), 1)
         self.assertEqual(steps[0][:1] + steps[0][2:4], (1, 1, "kept"))
-        self.assertEqual([op["op"] for op in json.loads(steps[0][1])], ["smooth_lumps", "recalc_weighted_normals"])
+        logged = json.loads(steps[0][1])
+        self.assertEqual([op["op"] for op in logged], ["refit_sides"])
+        self.assertEqual(logged[0]["measured"]["rivals"], stepped["rivals"])  # what it was picked over is on record
+        self.assertGreater(logged[0]["measured"]["score"], logged[0]["measured"]["base"])
         self.assertEqual(json.loads(steps[0][4]), {"part": "dome", "defect": "lumpy", "severity": 2})
         wins = self.rows("SELECT a, b, winner, source FROM pairs")
         self.assertEqual(len(wins), 1)
@@ -265,19 +273,22 @@ class LoopTest(unittest.TestCase):
     def test_authored_normals_are_kept(self) -> None:
         """A part whose vertices carry weight in vertex group ``face_normals`` (a hero face's
         normals, from its proxy) is never given an operator that replaces its custom normals: a
-        lumpy critique smooths it and no more, and once the rest is spent the loop says why."""
+        lumpy critique mends its shape and no more, and once the rest is spent the loop says why."""
         ball = dome()
         _ = defects.inject(ball, "lumpy", part="dome", strength=1.0, seed=3)
         mesh = mesh_of(ball)
         held = sorted({v for f in parts.faces_of(ball, "dome").tolist() for v in mesh.polygons[f].vertices})
         ball.vertex_groups.new(name="face_normals").add(held, 1.0, 'REPLACE')
         began = self.begin(ball, "dome")
-        stepped = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
-        self.assertEqual([applied["op"] for applied in stepped["applied"]], ["smooth_lumps"])
-        decided = loop.decide(began["loop"], *BEFORE)
-        ended = loop.step(began["loop"], answer(decided["packet"], ("dome", "lumpy", 2)))
-        self.assertTrue(ended["done"])
-        self.assertIn("face_normals", ended["reason"])
+        packet, stepped = began["packet"], began
+        for _try in range(4):
+            stepped = loop.step(began["loop"], answer(packet, ("dome", "lumpy", 2)))
+            if stepped["done"]:
+                break
+            self.assertLessEqual({applied["op"] for applied in stepped["applied"]}, {"refit_sides", "smooth_lumps"})
+            packet = loop.decide(began["loop"], *BEFORE)["packet"]
+        self.assertTrue(stepped["done"])
+        self.assertIn("face_normals", stepped["reason"])
 
     def test_loop_rolls_back_failed_op(self) -> None:
         """An operator that changes the mesh and then raises leaves it byte-identical to the
@@ -296,11 +307,12 @@ class LoopTest(unittest.TestCase):
             stepped = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
         self.assertEqual(stepped["applied"], [])
         self.assertIsNone(stepped["pair"])
-        self.assertIn("smooth_lumps on dome broke", stepped["reason"])
+        self.assertIn("refit_sides on dome broke", stepped["reason"])
         self.assertEqual(state("Ball"), held)
         self.assertEqual(self.rows("SELECT try, kept FROM loop_steps WHERE loop_id=?", began["loop"]), [(1, 0)])
         self.assertEqual(self.rows("SELECT tries FROM loops WHERE loop_id=?", began["loop"]), [(1,)])
-        # No decision waits: the next step goes on, from the operator that never ran.
+        # No decision waits: the next step goes on, from the operator that never ran (a sound dome has
+        # nothing for the rest that compete to better).
         again = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
         self.assertEqual([applied["op"] for applied in again["applied"]],
                          ["recalc_weighted_normals", "transfer_normal_cage"])
@@ -321,8 +333,106 @@ class LoopTest(unittest.TestCase):
             self.assertIn("recalc_weighted_normals on dome broke", stepped["reason"])
             again = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
         ops = [applied["op"] for applied in again["applied"]]
-        self.assertEqual(ops[0], "smooth_lumps")
+        self.assertEqual(ops[0], "refit_sides")
         self.assertNotIn("recalc_weighted_normals", ops)
+
+    def test_best_rival_is_tried(self) -> None:
+        """The operators for one flaw are each applied alone to the base and measured. The best goes
+        to the pair; one that fails, breaks Gate 1 or measures no better is dropped and spent, with
+        why; a runner-up waits for the next try. The scene is the base until one is applied."""
+        ball = dome()
+        _ = defects.inject(ball, "lumpy", part="dome", strength=1.0, seed=3)
+        began = self.begin(ball, "dome")
+        held = state("Ball")
+        seen: list[bytes] = []
+        real = loop._apply  # pyright: ignore[reportPrivateUsage, reportPrivateLocalImportUsage]
+
+        def run(obj: bpy.types.Object, op: str, part: str, **params: Any) -> dict[str, Any]:
+            seen.append(state("Ball"))
+            if op == "smooth_lumps":
+                raise RuntimeError("no lumps here")
+            if params.get("crease") == 12.0:  # the variant that tears the part open
+                hole("Ball")
+                return {"op": op, "part": part, "params": params, "changed_faces": 1}
+            return real(obj, op, part, **params)
+
+        with mock.patch.object(loop, "_apply", run):
+            stepped = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+        self.assertEqual(seen, [held] * 4)  # three rivals, then the best again
+        self.assertEqual([each["attempt"] for each in stepped["applied"]], ["refit_sides:broad"])
+        reasons = {each["attempt"]: each["reason"] for each in stepped["rivals"]}
+        self.assertIsNone(reasons["refit_sides:broad"])
+        self.assertIn("Gate 1 regressed", reasons["refit_sides:fine"])
+        self.assertIn("no lumps here", reasons["smooth_lumps"])
+        _ = loop.decide(began["loop"], *BEFORE)
+        self.assertEqual(state("Ball"), held)
+        spent = loop._LOOPS[began["loop"]].tried["lumpy"]  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(set(spent), {"refit_sides:broad", "refit_sides:fine", "smooth_lumps"})
+        _ = loop.abandon(began["loop"])
+
+    def test_runner_up_gets_the_next_try(self) -> None:
+        """When the best rival loses its pair, the runner-up is tried next, then the one after."""
+        ball = dome()
+        _ = defects.inject(ball, "lumpy", part="dome", strength=1.0, seed=3)
+        began = self.begin(ball, "dome")
+        order: list[str] = []
+        tried: list[str] = []
+        for _try in range(3):
+            stepped = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+            order = order or [each["attempt"] for each in stepped["rivals"] if each["reason"] is None]
+            tried += [each["attempt"] for each in stepped["applied"]]
+            _ = loop.decide(began["loop"], *BEFORE)
+        self.assertEqual(sorted(order), ["refit_sides:broad", "refit_sides:fine", "smooth_lumps"])
+        self.assertEqual(tried, order)
+        _ = loop.abandon(began["loop"])
+
+    def test_missed_flaw_is_looked_at_again(self) -> None:
+        """A critic who finds a lumpy part sound is shown it again, twice the size and close up where
+        it measures worst, at no try's cost. Naming the flaw then goes on as usual; finding it sound
+        again ends the loop ``inconclusive``, in triage as ``borderline``: never ``clean``."""
+        ball = dome()
+        _ = defects.inject(ball, "lumpy", part="dome", strength=1.0, seed=3)
+        began = self.begin(ball, "dome")
+        again = loop.step(began["loop"], answer(began["packet"]))
+        self.assertFalse(again["done"])
+        self.assertTrue(again["reason"].startswith("look again: surface:"), again["reason"])
+        self.assertEqual((again["applied"], again["pair"], again["regenerate"]), (None, None, None))
+        self.assertEqual(again["verdict"]["surface"]["verdict"], "inconclusive")
+        closer = again["packet"]
+        self.assertNotEqual(closer["packet"], began["packet"]["packet"])
+        close = {label for label in closer["sheet"]["panels"] if "closer" in label}
+        self.assertTrue(close)
+        self.assertFalse(any("closer" in label for label in began["packet"]["sheet"]["panels"]))
+        surface = next(q for q in closer["questions"] if q["defect"] == "lumpy")
+        self.assertTrue(close & set(surface["panels"]))
+        self.assertGreater(closer["sheet"]["width"], began["packet"]["sheet"]["width"])
+        self.assertEqual(self.rows("SELECT tries, status FROM loops"), [(0, "open")])
+        named = loop.step(began["loop"], answer(closer, ("dome", "lumpy", 2)))
+        self.assertTrue(named["applied"])
+        _ = loop.abandon(began["loop"])
+        began = self.begin("Ball", "dome")
+        closer = loop.step(began["loop"], answer(began["packet"]))["packet"]
+        ended = loop.step(began["loop"], answer(closer))
+        self.assertTrue(ended["done"])
+        self.assertTrue(ended["reason"].startswith("inconclusive: surface:"), ended["reason"])
+        self.assertIsNone(ended["packet"])
+        self.assertEqual(self.rows("SELECT status FROM loops WHERE loop_id=?", began["loop"]), [("inconclusive",)])
+        self.assertEqual(self.rows("SELECT asset_id, reason FROM queue"),
+                         [(gate.asset_of(bpy.data.objects["Ball"]), "borderline")])
+
+    def test_answers_of_a_flawed_part_are_not_clean(self) -> None:
+        """An answer that describes a flaw while none is named is no clean critique either."""
+        ball = dome()
+        began = self.begin(ball, "dome")
+        given = answer(began["packet"])
+        asked = next(q for q in began["packet"]["questions"] if q["defect"] == "silhouette_drift")
+        given["answers"][asked["id"]] = "no" if PASSING[asked["id"]] == "yes" else "yes"
+        again = loop.step(began["loop"], given)
+        self.assertTrue(again["reason"].startswith("look again: silhouette:"), again["reason"])
+        ended = loop.step(began["loop"], answer(again["packet"]))
+        self.assertEqual((ended["reason"], ended["done"]), ("clean", True))
+        self.assertEqual({domain: each["verdict"] for domain, each in ended["verdict"].items()},
+                         {"surface": "verified", "silhouette": "critic_only", "material": "unchecked"})
 
     def test_inconsistent_pairwise_is_no_win(self) -> None:
         """Two orders that disagree are no win: the step is rolled back."""
@@ -499,7 +609,8 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(self.loop_checkpoints(done["loop"]), [])
         held = state("Ball")
         left = self.begin("Ball", "dome")
-        _ = loop.step(left["loop"], answer(left["packet"], ("dome", "lumpy", 3)))
+        with operators(nudge):
+            _ = loop.step(left["loop"], answer(left["packet"], ("dome", "lumpy", 3)))
         self.assertNotEqual(state("Ball"), held)
         abandoned = loop.abandon(left["loop"])
         self.assertEqual(abandoned["status"], "abandoned")
@@ -731,6 +842,16 @@ class LoopTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"lookdev\[0\]\.path must be an absolute path"):
             _ = agent_mcp.loop_begin(["Ball"], "dome", lookdev=[{"path": "front.png", "view": "front"}])
 
+    def test_mcp_look_again(self) -> None:
+        """The MCP layer gives a second look's sheet as PNG, as begin does its packet's."""
+        _ = defects.inject(dome(), "lumpy", part="dome", strength=1.0, seed=3)
+        began = agent_mcp.loop_begin(["Ball"], "dome", size=64)
+        again = agent_mcp.loop_step(began["loop"], answer(began["packet"]))
+        self.assertTrue(again["reason"].startswith("look again"), again["reason"])
+        self.assertTrue(base64.b64decode(again["png_base64"]).startswith(b"\x89PNG"))
+        self.assertNotEqual(again["png_base64"], began["png_base64"])
+        _ = agent_mcp.loop_abandon(began["loop"])
+
     def test_mcp_take_regeneration(self) -> None:
         """The MCP wrapper of take_regeneration gives its pair's two images, as loop_step does."""
         _ = dome()
@@ -745,7 +866,8 @@ class LoopTest(unittest.TestCase):
 
     def test_concept_gives_direction(self) -> None:
         """With a concept, proportion drift is fixed one way only: a part narrower than the
-        concept's is made larger, a wider one smaller."""
+        concept's is made larger, a wider one smaller. When all that do so measure worse, nothing is
+        applied, and the loop says what was dropped."""
         for width, way in ((1.6, "+"), (0.6, "-")):
             with self.subTest(width=width):
                 _ = bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -754,9 +876,31 @@ class LoopTest(unittest.TestCase):
                 bpy.data.objects.remove(shape)
                 lidded = box()
                 began = self.begin(lidded, "lid", concept=concept, origin="TOP")
-                stepped = loop.step(began["loop"], answer(began["packet"], ("lid", "proportion_drift", 1)))
+                with mock.patch.object(loop, "_compete", return_value=[]):  # none measured: the direction alone
+                    stepped = loop.step(began["loop"], answer(began["packet"], ("lid", "proportion_drift", 1)))
                 attempts = [applied["attempt"] for applied in stepped["applied"]]
                 self.assertTrue(attempts and all(a.endswith(f":{way}") for a in attempts), attempts)
+                _ = loop.abandon(began["loop"])
+        began = self.begin("Box", "lid", concept=concept, origin="TOP")  # the whole box is too wide, not its lid
+        stepped = loop.step(began["loop"], answer(began["packet"], ("lid", "proportion_drift", 1)))
+        self.assertEqual((stepped["done"], stepped["applied"]), (True, None))
+        self.assertIn("part_scale:- measures no better", stepped["reason"])
+
+    def test_other_way_when_the_concept_misleads(self) -> None:
+        """The direction the concept gives is a guess from areas: when no operator that way measures
+        better, those that resize the part the other way compete too, and one of them can win."""
+        shape = box("Concept")
+        concept = gate.concept_masks(shape)
+        bpy.data.objects.remove(shape)
+        grown = box()
+        _ = defects.inject(grown, "proportion_drift", part="lid", strength=1.0, seed=0)
+        for said in ("smaller", "larger"):  # right, then wrong: the lid has grown
+            with self.subTest(said=said), mock.patch.object(loop, "_direction", return_value=said):
+                began = self.begin("Box", "lid", concept=concept, origin="TOP")
+                stepped = loop.step(began["loop"], answer(began["packet"], ("lid", "proportion_drift", 2)))
+                self.assertIn(stepped["applied"][0]["attempt"], ("adjust_proportion_lattice:-", "part_scale:-"))
+                ways = {each["attempt"][-1] for each in stepped["rivals"]}
+                self.assertEqual(ways, {"-"} if said == "smaller" else {"-", "+"})
                 _ = loop.abandon(began["loop"])
 
     def test_judging_failure_is_a_try(self) -> None:
@@ -782,7 +926,7 @@ class LoopTest(unittest.TestCase):
             again = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
             self.assertIn("no close-ups", again["reason"])
         ops = [[each["op"] for each in json.loads(row[0])] for row in self.rows("SELECT ops FROM loop_steps ORDER BY id")]
-        self.assertEqual(ops, [["smooth_lumps", "recalc_weighted_normals"], ["transfer_normal_cage"]])
+        self.assertEqual(ops, [["refit_sides", "recalc_weighted_normals"], ["refit_sides", "transfer_normal_cage"]])
         self.assertEqual(self.rows("SELECT tries FROM loops"), [(2,)])
         _ = loop.abandon(began["loop"])
 
@@ -901,7 +1045,8 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(self.rows("SELECT tries FROM loops"), [(0,)])
         with operators(nudge):
             stepped = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
-        self.assertEqual([each["attempt"] for each in stepped["applied"]], ["smooth_lumps", "recalc_weighted_normals"])
+        self.assertEqual([each["attempt"] for each in stepped["applied"]],
+                         ["refit_sides:broad", "recalc_weighted_normals"])
         _ = loop.abandon(began["loop"])
 
     def test_abandon_logs_a_waiting_step(self) -> None:
