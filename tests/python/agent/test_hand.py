@@ -21,7 +21,7 @@ import _agent
 import bmesh
 import bpy
 import numpy as np
-from agent import hand, image, uv
+from agent import hand, image, toon, uv
 from agent.hand import _eyes, _layout
 from agent.hand._work import history
 from mathutils import Vector
@@ -608,6 +608,29 @@ class Faces(Case):
         self.assertLess(float(np.abs(places(middle)[:, 2]).max()), 0.5)
         _ = hand.undo()
         np.testing.assert_array_equal(places(obj), before)
+
+    def test_faces_go_from_a_thing_with_shape_keys(self) -> None:
+        """What is left of a figure when its feet are taken out of its boots still has every expression."""
+        obj = ball("Head", radius=1.0)
+        _ = obj.shape_key_add(name="Basis")
+        key = obj.shape_key_add(name="Smile")
+        for index, vert in enumerate(obj.data.vertices):
+            key.data[index].co = vert.co * 1.5
+        view = self.canvas()
+        before = len(obj.data.vertices)
+        _ = self.do({"do": "faces", "op": "DELETE", "on": "Head", "area": [[50, 210], [350, 210], [350, 350], [50, 350]], "through": True}, view=view)
+        obj = bpy.data.objects["Head"]
+        self.assertLess(len(obj.data.vertices), 0.7 * before)
+        keys = obj.data.shape_keys.key_blocks
+        self.assertEqual([entry.name for entry in keys], ["Basis", "Smile"])
+        base, smile = (np.array([entry.co[:] for entry in keys[name].data]) for name in ("Basis", "Smile"))
+        self.assertEqual(len(base), len(obj.data.vertices))
+        self.assertLess(np.abs(smile - 1.5 * base).max(), 1e-5)
+        with self.assertRaisesRegex(ValueError, "has shape keys"):
+            _ = self.do({"do": "faces", "op": "EXTRUDE", "on": "Head", "at": [[200, 150]]}, view=view)
+        _ = hand.undo()
+        self.assertEqual(len(bpy.data.objects["Head"].data.vertices), before)
+        self.assertEqual(len(bpy.data.objects["Head"].data.shape_keys.key_blocks["Smile"].data), before)
 
     def test_cover_ends_where_it_is_drawn(self) -> None:
         """A sheet over coarse faces has the drawn outline, here a circle, on both sides, and a texture of its own to itself."""
@@ -1392,6 +1415,97 @@ class Dressing(Case):
                     view=self.canvas())
         away = np.linalg.norm(places(bpy.data.objects["Lock"]) - (0.0, -0.1, 0.2), axis=1)
         self.assertGreater(away.min(), 0.55)
+
+    def test_finish_sees_a_posed_thing_as_it_was_painted(self) -> None:
+        """A sheet's thickness lies over it, and a pose carries it off: neither may shade what is painted."""
+        data = bpy.data.armatures.new("Rig")
+        rig = bpy.data.objects.new("Rig", data)
+        bpy.context.collection.objects.link(rig)
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode='EDIT')
+        bone = data.edit_bones.new("Bone")
+        bone.head, bone.tail = (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        rig.pose.bones["Bone"].rotation_mode = 'XYZ'
+        rig.pose.bones["Bone"].rotation_euler = (0.6, 0.0, 0.0)
+        view = self.canvas()
+        painted = []
+        for name in ("Free", "Held"):
+            _ = self.do({"do": "revolve", "profile": [[240, 100], [250, 200], [280, 300]], "axis": [[200, 100], [200, 300]], "close": False, "name": name, "colour": "#d0c8b0"},
+                        {"do": "surface", "op": "SHELL", "on": name, "thick": 6}, view=view)
+            obj = bpy.data.objects[name]
+            if name == "Held":
+                obj.vertex_groups.new(name="Bone").add(range(len(obj.data.vertices)), 1.0, 'REPLACE')
+                obj.modifiers.new("Bones", 'ARMATURE').object = rig
+                obj.modifiers.move(len(obj.modifiers) - 1, 0)
+                bpy.context.view_layer.update()
+            _ = self.do({"do": "finish", "on": name, "kind": "CLOTH"}, view=view)
+            settings = toon.settings_of(obj).to_dict()
+            painted.append(image.read(bpy.data.images[settings["base_color"]], origin="TOP")[..., :3])
+            obj.hide_set(True)
+        self.assertLess(float(np.abs(painted[0] - painted[1]).max()), 0.02)
+        self.assertEqual(rig.data.pose_position, 'POSE')
+        self.assertTrue(all(entry.show_viewport for entry in bpy.data.objects["Held"].modifiers))
+
+    def test_a_great_lock_parts_into_tips(self) -> None:
+        _ = ball("Cap", at=(0.0, 0.0, 1.0), radius=0.6)
+        view = self.canvas()
+        lock = {"do": "draw", "section": "LOCK", "path": [[200, 60], [200, 120], [200, 200], [200, 280], [200, 340]], "width": [30, 80, 80, 80, 60], "onto": "Cap",
+                "depth": "Cap", "name": "Lock"}
+        _ = self.do({**lock, "tips": [0.8, 1.0, 0.7], "part": [0.5, 0.45]}, view=view)
+        mesh = bpy.data.objects["Lock"].data
+        graph = bmesh.new()
+        try:
+            graph.from_mesh(mesh)
+            self.assertTrue(all(edge.is_manifold for edge in graph.edges))  # a closed sheet
+            self.assertGreater(graph.calc_volume(signed=True), 0.0)
+        finally:
+            graph.free()
+        here = places(bpy.data.objects["Lock"])
+        wide = [here[(here[:, 0] > low) & (here[:, 0] < high)] for low, high in ((-0.4, -0.16), (-0.1, 0.1), (0.16, 0.4))]
+        ends = [float(part[:, 2].min()) for part in wide]
+        self.assertAlmostEqual(ends[1], -1.4, delta=0.03)  # the end of the path, for the longest
+        self.assertLess(ends[1] + 0.35, ends[0])
+        self.assertLess(ends[0] + 0.15, ends[2])
+        # What is above the first notch is one piece, and the last gap is empty far below it.
+        self.assertTrue(((np.abs(here[:, 0]) < 0.05) & (here[:, 2] > 0.2)).any())
+        low = here[np.abs(here[:, 2] + 0.55) < 0.06][:, 0]
+        self.assertGreater(np.diff(np.sort(low)).max(), 0.08, np.sort(low))
+        # It knows how its strands run: along it, the metres from its root; and where a tip has its borders.
+        runs = np.empty(3 * len(mesh.vertices), dtype=np.float32)
+        mesh.attributes["agent_hand_flow"].data.foreach_get("vector", runs)
+        runs = runs.reshape(-1, 3)
+        self.assertGreater(np.corrcoef(runs[:, 1], -here[:, 2])[0, 1], 0.99)
+        self.assertGreater(runs[here[:, 2] < -0.6, 2].max(), 0.9)
+        self.assertLess(runs[(here[:, 2] > 1.2) & (np.abs(here[:, 0]) < 0.1), 2].max(), 0.4)
+        _ = self.do({"do": "finish", "on": "Lock", "kind": "HAIR"}, {**lock, "tips": 4, "name": "Four"}, view=view)
+        for wrong, said in (({"tips": 3, "section": "ROUND"}, "only a LOCK"), ({"part": 0.5}, "give 2 or more"), ({"tips": [0.6, 1.0], "part": 0.55}, "would part after one of them"),
+                            ({"tips": [1.0] * 13}, "2 to 12"), ({"tips": [0.05, 1.0]}, "tips")):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex((ValueError, TypeError), said):
+                _ = self.do({**lock, **wrong}, view=view)
+
+    def test_a_lock_with_a_depth_goes_where_it_is_drawn(self) -> None:
+        _ = ball("Cap", at=(0.0, 0.0, 1.0), radius=0.6)
+        view = self.canvas()
+        lock = {"do": "draw", "section": "LOCK", "path": [[200, 60, 0], [220, 160, 80], [180, 260, 20]], "width": [20, 20, 20], "onto": "Cap", "depth": "Cap", "ends": "FLAT"}
+        told = self.do({**lock, "name": "Bare"}, {**lock, "name": "Off", "lift": [0, 0, 30]}, view=view)
+        self.assertFalse(told.get("notes"))
+        bare, off = places(bpy.data.objects["Bare"]), places(bpy.data.objects["Off"])
+        first, middle, last = (bare[np.abs(bare[:, 2] - high) < 0.12] for high in (1.35, 0.4, -0.55))
+        self.assertAlmostEqual(float(first[:, 1].mean() - middle[:, 1].mean()), 0.75, delta=0.12)  # 80 pixels of a centimetre nearer, whatever is under it
+        self.assertAlmostEqual(float(first[:, 1].mean() - last[:, 1].mean()), 0.25, delta=0.12)
+        self.assertAlmostEqual(float(middle[:, 0].mean()), 0.2, delta=0.05)
+        moved = np.linalg.norm(off - bare, axis=1)
+        self.assertLess(moved[bare[:, 2] > 1.3].max(), 0.05)
+        self.assertAlmostEqual(float(moved[bare[:, 2] < -0.55].max()), 0.3, delta=0.05)
+
+    def test_a_path_that_turns_back_is_told_of(self) -> None:
+        view = self.canvas()
+        line = {"do": "draw", "section": "LOCK", "width": 40, "ends": "POINT"}
+        told = self.do({**line, "path": [[100, 60], [105, 160], [90, 230], [60, 225], [40, 280]], "name": "Folded"}, view=view)
+        self.assertTrue(any("'Folded' folds over itself" in note for note in told["notes"]), told)
+        told = self.do({**line, "path": [[300, 60], [310, 160], [290, 260], [300, 340]], "name": "Soft"}, view=view)
+        self.assertFalse(any("folds over" in note for note in told.get("notes", ())), told)
 
     def test_lines_between_joined_pieces(self) -> None:
         _, _ = ball("A", at=(-0.4, 0.0, 0.0), radius=0.6), ball("B", at=(0.4, 0.0, 0.0), radius=0.6)

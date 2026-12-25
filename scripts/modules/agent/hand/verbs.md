@@ -40,8 +40,9 @@ the side from which it is out soonest, all of it one way. Look afterwards from t
 A form swept along a line: limbs, locks of hair, horns, ribbons, branches, cables. `path` pixels `[x, y]` or `[x, y, nearer]`;
 `width` one number or several spread along it; `thick` towards the viewer, likewise (default from `section`); `section` ROUND, FLAT (a strap), LOCK
 (a lock of hair, full in front and hollow behind), BLADE, RIBBON (one sheet; `curl` bends it across); `ends` ROUND, POINT, FLAT or OPEN, or two
-of them; `onto` true or a name lays it on what shows there, `lift` off it: a LOCK follows the form as far as it goes and hangs down freely from
-its edge, in front of what is there; `lean` turns it about its line, in degrees, one or several;
+of them; `onto` true or a name lays it on what shows there, `lift` pixels off it, one number or several: a LOCK follows the form as far as it goes and hangs down freely from
+its edge, in front of what is there; with a `depth` too it goes just where it is drawn, and is only shaded as part of what `onto` names; `lean` turns it about its line, in degrees, one or several;
+`tips` with LOCK: one great lock that parts into so many (2 to 12), or how far along it each ends, from the left as it hangs ([0.8, 1, 0.9]); `part` 0.55 where they part, one number or one for each gap;
 `strands` with LOCK: so many thin ones beside it; `depth` a name or a pixel to be as far off as, `nearer` pixels from there; `steps`, `sides`; `smooth` false keeps corners; `name`; `colour`; `mirror`.
 
 ## hair
@@ -116,7 +117,7 @@ Water that falls over a cliff. `path` from its lip down to where it lands (drawn
 ## faces
 Work on faces. Choose them with `at` pixels, `area` an outline, `path` a stroke of `width` 20, or `all` true; then `grow` rings more
 (or fewer, below 0), or `like` FLAT (all that lie flat with them) or ISLAND (all joined to them); `through` takes the hidden ones too.
-`op` EXTRUDE (`by` pixels out, or `to` a pixel; `times`, `scale` of the new end; `each` face by itself), INSET (`by`), SCALE (`scale`), DELETE,
+`op` EXTRUDE (`by` pixels out, or `to` a pixel; `times`, `scale` of the new end; `each` face by itself), INSET (`by`), SCALE (`scale`), DELETE (with shape keys too, which the others would break),
 COVER (a new sheet over them that ends just where `area` is drawn, `by` 4 pixels off, `name`, `colour`: a sleeve, a stocking, a bodice; `taut` 0 to 1 draws it smooth over what is under it, as cloth and not as skin; then `surface` SHELL for its thickness), SEPARATE
 (the chosen faces become a thing called `name`),
 DISSOLVE, SUBDIVIDE (`times`), SMOOTH, FLAT, FLIP, COLOUR (`colour`); `on`; `mirror`. Each step finds its faces anew: after an EXTRUDE towards you

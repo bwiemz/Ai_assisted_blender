@@ -14,7 +14,7 @@ changes, so keeping a mesh costs only what a step then alters. Of a picture the 
 
 from __future__ import annotations
 
-__all__ = ("CAST_ON", "HEWN", "LAID_OUT", "LOCK", "Journal", "Missed", "Work", "box_of", "check_colour", "flips", "history", "linear", "off_line", "path_arg", "point_arg", "replaced", "resampled",
+__all__ = ("CAST_ON", "FLOW", "HEWN", "LAID_OUT", "LOCK", "Journal", "Missed", "Work", "box_of", "check_colour", "flips", "history", "linear", "off_line", "path_arg", "point_arg", "replaced", "resampled",
            "smoothed", "symmetry", "through")
 
 import math
@@ -39,6 +39,8 @@ Bools = npt.NDArray[np.bool_]
 _KEPT = ".hand_kept"
 #: The object's property that says it is a lock of hair.
 LOCK = "agent_hand_lock"
+#: How hair runs, at each vertex of a lock: across it and along it, in metres, and how near a border of its tip that is, 0 to 1.
+FLOW = "agent_hand_flow"
 #: The property of a thing with how much the shadows of others show on it in LIT pictures, 0 to 1.
 CAST_ON = "agent_hand_cast_on"
 #: The property of a mesh made here: how many faces its own UVs were laid out for; 0 for none yet, -1 for not all of them.

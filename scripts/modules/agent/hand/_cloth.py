@@ -21,10 +21,10 @@ import numpy.typing as npt
 
 from .._numbers import number, shown, whole
 from .._strokes import inside
+from ._build import Build
 from ._eyes import own_faces, place_at
 from ._faces import surface
 from ._make import (
-    Build,
     depth_of,
     faced_out,
     new_object,

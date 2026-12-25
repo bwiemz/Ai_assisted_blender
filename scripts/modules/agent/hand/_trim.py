@@ -19,10 +19,11 @@ import numpy as np
 import numpy.typing as npt
 
 from .._numbers import number, shown, whole
+from ._build import Build
 from ._cloth import evenly, softened, swept, walked
 from ._coat import Thing, filled, thing_of, wound
 from ._eyes import things
-from ._make import Build, faced_out, new_object, section_of, soften, spans, told_of
+from ._make import faced_out, new_object, section_of, soften, spans, told_of
 from ._work import LAID_OUT, Work, flips, path_arg, resampled, smoothed, symmetry
 
 Floats = npt.NDArray[np.float64]

@@ -21,6 +21,8 @@ from __future__ import annotations
 __all__ = ("KINDS", "finish")
 
 import math
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, cast, final
@@ -40,7 +42,7 @@ from ._eyes import own_faces, things, visible
 from ._paint import bleed, in_pieces, noise_at, used_elsewhere
 from ._picture import encoded, paints_of
 from ._pixels import PAINTED, read_part, write_part
-from ._work import CAST_ON, HEWN, Work, box_of, check_colour, linear
+from ._work import CAST_ON, FLOW, HEWN, Work, box_of, check_colour, linear
 
 Floats = npt.NDArray[np.float64]
 Floats32 = npt.NDArray[np.float32]
@@ -466,7 +468,7 @@ def _sheer(colours: Floats, normals: Floats, under: Floats) -> Floats:
     return colours + 0.42 * faced * (under - colours)
 
 
-def _ring(places: Floats, normals: Floats, middle: Floats, radius: float, at: float) -> Floats:
+def _ring(places: Floats, normals: Floats, middle: Floats, radius: float, at: float, strands: Floats, flow: Floats | None = None) -> Floats:
     """The sheen of hair: a band round the head, on each lock a wedge that is pointed below. It lies at one height, or it would
     break where a lock lies on another."""
     out_from = places - middle
@@ -477,7 +479,9 @@ def _ring(places: Floats, normals: Floats, middle: Floats, radius: float, at: fl
     level = np.column_stack([np.cos(round_), np.sin(round_), np.zeros(len(round_))])
     aside = np.abs(np.einsum("nk,nk->n", normals, level))
     ridge = np.clip(1.0 - aside / 0.62, 0.0, 1.0)
-    wave = 0.03 * np.sin(5.0 * round_ + 0.7) + 0.02 * np.sin(11.0 * round_) + 0.1 * (_strands(places, middle, radius) - 0.5)  # in teeth, along the strands
+    if flow is not None:  # a lock that knows its own borders
+        ridge = np.where(flow[:, 0] > 0.5, np.clip(1.05 - flow[:, 2] ** 0.8, 0.0, 1.0), ridge)
+    wave = 0.03 * np.sin(5.0 * round_ + 0.7) + 0.02 * np.sin(11.0 * round_) + 0.1 * (strands - 0.5)  # in teeth, along the strands
     top, foot = at + 0.07 + wave - 0.05 * (1.0 - ridge), at - 0.02 + wave - 0.17 * ridge ** 1.5
     inside = _eased(np.clip((top - up) / 0.02, 0.0, 1.0)) * _eased(np.clip((up - foot) / 0.03, 0.0, 1.0))
     return np.where((ridge > 0.12) & (away > 0.6 * radius), inside, 0.0)
@@ -493,8 +497,28 @@ def _side(places: Floats, normals: Floats, middle: Floats) -> Floats:
     return _eased(np.clip((np.where(away > 0.0, away, 0.6 * -away) - 0.36) / 0.07, 0.0, 1.0))
 
 
-def _strands(places: Floats, middle: Floats, radius: float) -> Floats:
-    """The strands of hair that falls from the top of a head: streaks, 0 to 1, that run down and break off here and there."""
+def _flow(laid: _Laid) -> Floats | None:
+    """How hair runs at each texel, as ``FLOW`` says; None where nothing says it."""
+    mesh = cast(bpy.types.Mesh, laid.obj.data)
+    kept = cast(Any, mesh.attributes.get(FLOW))
+    if kept is None or kept.domain != 'POINT' or kept.data_type != 'FLOAT_VECTOR':
+        return None
+    runs, verts = np.empty(3 * len(mesh.vertices), dtype=np.float32), np.empty(len(mesh.loops), dtype=np.int32)
+    kept.data.foreach_get("vector", runs)
+    mesh.loops.foreach_get("vertex_index", cast(Any, verts))
+    raw, _covers = _agent.uv_rasterize(mesh, laid.uv_map, runs.reshape(-1, 3)[verts], 3, laid.size, laid.size, padding=1)
+    return np.frombuffer(raw, dtype=np.float32).reshape(-1, 3)[laid.texels].astype(np.float64)
+
+
+def _strands(places: Floats, middle: Floats, radius: float, flow: Floats | None = None) -> Floats:
+    """The strands of hair: streaks, 0 to 1, that run along each lock and break off here and there. What does not say how it runs
+    (``flow``) falls from the top of the head."""
+    if flow is not None:
+        along = flow[:, 1]
+        own = 0.6 * noise_at(np.column_stack([flow[:, 0] * 190.0, 5.0 * along, 0.0 * along]), 93) \
+            + 0.4 * noise_at(np.column_stack([flow[:, 0] * 520.0, 8.0 * along, 0.0 * along]), 94)
+        known = flow[:, 0] > 0.5
+        return own if known.all() else np.where(known, own, _strands(places, middle, radius))
     out_from = (places - middle) / max(radius, 1e-9)
     round_ = np.arctan2(out_from[:, 0], -out_from[:, 1])
     down = np.where(out_from[:, 2] > 0.0, np.arctan2(np.hypot(out_from[:, 0], out_from[:, 1]), out_from[:, 2]) - 0.5 * math.pi, -out_from[:, 2])
@@ -502,6 +526,40 @@ def _strands(places: Floats, middle: Floats, radius: float) -> Floats:
     return 0.62 * noise_at(fine * 9.0 + (0.0, 0.0, 1.0) * (0.7 * down)[:, None], 91) + 0.38 * noise_at(fine * 24.0 + (0.0, 0.0, 1.0) * (1.3 * down)[:, None], 92)
 
 
+@contextmanager
+def _at_rest() -> Generator[None]:
+    """Everything as its own mesh has it, which is what is painted: unposed, and without the thickness that lies over a sheet."""
+    from .. import toon
+
+    here = visible()
+    rigs = [obj.data for obj in here if obj.type == 'ARMATURE']  # and those that are hidden, but move what shows
+    rigs += [entry.object.data for obj in here for entry in obj.modifiers if isinstance(entry, bpy.types.ArmatureModifier) and entry.object is not None]
+    stood = [rig for rig in dict.fromkeys(rigs) if isinstance(rig, bpy.types.Armature) and rig.is_editable and rig.pose_position != 'REST']
+    thick: list[bpy.types.Modifier] = []
+    for obj in here:
+        outline = toon.outline_modifier(obj)
+        shows = [entry for entry in obj.modifiers if entry != outline and entry.show_viewport]
+        if any(entry.type != 'SOLIDIFY' for entry in shows):  # alone, it is left out without this
+            thick += [entry for entry in shows if entry.type == 'SOLIDIFY']
+    if not stood and not thick:
+        yield
+        return
+    try:
+        for rig in stood:
+            rig.pose_position = 'REST'
+        for entry in thick:
+            entry.show_viewport = False
+        bpy.context.view_layer.update()
+        yield
+    finally:
+        for rig in stood:
+            rig.pose_position = 'POSE'
+        for entry in thick:
+            entry.show_viewport = True
+        bpy.context.view_layer.update()
+
+
+@_at_rest()
 def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None = None, edges: float | None = None, shine: float | None = None,
            part: object = None, under: object = None, ring: float | None = None, line: object = None, width: float | None = None,
            shadow: object = None, even: float | None = None, cast_on: float | None = None) -> dict[str, Any]:
@@ -770,6 +828,7 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
     # A lock has its own light on its ridge, whichever way it is shaded.
     rise, flatness = _by_piece(laid) if look.metal > 0.0 else (np.zeros(0), np.zeros(0))
     folds = _folds(work, laid) if look.even > 0.0 and much > 0.0 else None
+    flow = None if head[2] is None else _flow(laid)
     plain = laid.normals if head[2] is None else _laid(laid.obj, laid.uv_map, size, plain=True).normals
 
     def colour(piece: slice) -> None:
@@ -808,12 +867,16 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
             pale = out + look.white * (1.0 - out)
             out = out + near * (np.minimum(1.35 * pale, 1.0) - out)
         if head[2] is not None:
-            streak = _strands(places, head[0], head[1])
+            runs = None if flow is None else flow[piece]
+            streak = _strands(places, head[0], head[1], runs)
             dark, pale = _eased(np.clip((0.43 - streak) / 0.05, 0.0, 1.0)), _eased(np.clip((streak - 0.6) / 0.05, 0.0, 1.0))
             out = out * (1.0 + much * (dark[:, None] * (np.array(look.shadow) ** 0.45 - 1.0) + 0.1 * pale[:, None]))
-            side = _side(places, plain[piece], head[0])[:, None]
-            out = out * (1.0 + 0.8 * much * side * (np.array(look.shadow) ** 0.6 - 1.0))
-            sheen = _ring(places, plain[piece], head[0], head[1], head[2])[:, None]
+            side = _side(places, plain[piece], head[0])
+            if runs is not None:  # each tip is deeper toward its borders, and a fine line parts it from the next
+                border = np.clip(runs[:, 2] + 0.25 * (streak - 0.5), 0.0, 1.0)
+                side = np.where(runs[:, 0] > 0.5, np.maximum(0.5 * side, 0.8 * _eased(np.clip((border - 0.5) / 0.12, 0.0, 1.0)) + 0.9 * _eased(np.clip((runs[:, 2] - 0.86) / 0.08, 0.0, 1.0))), side)
+            out = out * (1.0 + 0.8 * much * side[:, None] * (np.array(look.shadow) ** 0.6 - 1.0))
+            sheen = _ring(places, plain[piece], head[0], head[1], head[2], streak, runs)[:, None]
             light = np.clip(out * 1.35 + 0.16 * (1.0 - out), 0.0, 1.0)  # of its own colour: a white one is a hole
             out = out + 0.85 * sheen * (light - out)
         out = was + here[piece, None] * (out - was)

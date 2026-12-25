@@ -38,7 +38,14 @@ painting, finishing, judging. Name things so that one name with a star means a g
   low before the hip, `palm` up; an arm that holds a staff is nearly straight, for a sharp elbow at the mouth of a glove looks broken. Any other
   is posed before it is dressed: weight on one leg, the hips tipped down to the free side and the shoulders the other way, the free knee `bend` a little and that foot set out
   and forward, elbows never straight, wrists and fingers curved. Straight parallel legs and level shoulders look like a doll.
+- Hands carry the pose. Say where they look, not how they turn: `at` the wrist, `to` where it goes, `toward` for the elbow, `fingers` and `palm`, then `hands`. A hand on the hip has its `fingers`
+  forward past the belly and its `palm` on the body, the wrist a palm's depth `nearer` than the hip, and is looked at from the side too, or its fingers sink in. Locks in front frame what is worn on the chest and leave it free.
+- A bent elbow or knee is round as rubber until its bone shows: seen from the side it bends to, `move` its outer corner out by a third of the limb's width, `width` twice the limb, `through`.
 - Shoulders are not balls stuck on: start the arm well inside the chest, FUSE it with the torso, or cover the joint with a sleeve or a pauldron.
+- An arm is no pipe: it swells below the shoulder and again below the elbow, is narrow just above the elbow and at the wrist, and its two sides swell at different heights. A leg likewise: the calf's outer side is fullest higher
+  than its inner one. Small `move`s of 2 to 4 millimetres from the front are enough.
+- A boot is a foot first: a `block` from the side and the top with the heel raised, an arch and a toe that ends in a soft point; a waisted sole under it, a heel of its own; the shaft a second `block`, FUSED with it. Look at it
+  from the side: one must see daylight under the arch. Then `faces` DELETE the bare foot in it, once the body is bound, or it shines through.
 - Body under clothes: model it only where it shows. Leave a gap of 5 to 10 mm between skin and cloth, or it shines through.
 
 ## face
@@ -57,30 +64,28 @@ painting, finishing, judging. Name things so that one name with a star means a g
   forms laid on, not carved.
 
 ## hair
-- A cap first: `faces` COVER over the skull with `through`, 4 pixels off it and in the hair's colour. Then three to five layers with `hair`, each `onto` the cap and with a
-  name of its own: the back (eight to twelve tips), each side (two or three), the fringe (five to nine), at last a loose one or two with `draw` LOCK.
-- Look at each layer from where whorl and tips both show: the back from `az180el35`, the fringe from `az0el35`, a side from `az75el20`. What lies behind the shoulders belongs
-  to the back: drawn from the side it lies down on the shoulder. Then look at all of it from the front, both sides and the "top".
-- Tips make the fringe: never level nor all alike. The middle one longest, down between the eyes; those beside it to the brows; the outer ones along the cheeks. `part` 0.55 to
-  0.7 for a fringe, 0.7 to 0.8 for the middle of the back.
-- Where a layer ends at the sides its tips lie closer together, each a little higher than the last, `part` 0.5: two far apart there make one broad leaf that hangs beside the figure, the
-  worst thing in hair seen from behind.
-- The temple, in front of the ear, is where skin or the cap's edge shows: let the fringe's outermost lock on each side fan out to the ear, and lay a lock of its own over that, from under the
-  fringe down past the jaw. A layer that starts lower than the crown looks like a lid: all of them start at the parting.
+- A cap first: `faces` COVER over the skull with `through`, 4 pixels off it and in the hair's colour. Everything else lies over it, `onto` it, and starts at the whorl or the parting:
+  a layer that starts lower than the crown looks like a lid.
+- Good hair is about a dozen great locks, not fifty ropes. Each is one sheet a quarter to a third of the head wide that parts only near its end: `draw` LOCK with `tips` 2 or 3 and
+  `part` 0.55 to 0.7. All of it is shaded as one round form, with fine strands painted along each lock by `finish`; ropes side by side, each with a light and a dark side of its own, look like noodles.
+- In this order: an under-layer over the nape a tone darker than the rest, five to seven `tips`, so that one looks into depth and not at the neck; the back in three such locks, the middle one
+  longest and over the other two; each side one, over the ear; each temple one, from the parting past the cheek to the chest; the fringe three or four; then six or eight thin ones of one tip over the seams between them.
+- Draw each where it is seen from outside: the back from `az180el8`, a side from `az78el8`, a temple from `az40`, the fringe from the front. A lock with a `depth` goes just where its path does, each point as much `nearer`
+  as its third number says: so it leaves the head in a curve of its own, out over the ear, in at the neck, out again at its end, and not as a cloth that clings.
+- Widths as [0.3, 0.85, 1, 1, 0.95, 0.95, 1, 0.95, 0.8, 0.6, 0.4] of the widest for a sheet with tips (it stays wide; the tips do the narrowing), [0.1, 0.7, 1, 1, 0.9, 0.6, 0] for one of a single tip; `thick` about a third.
+  A path is an S, at the end a C; never straight, and never so that a point lies above the one before it.
+- Tips make the fringe: never level nor all alike. The middle one longest, down between the eyes; those beside it to the brows; the outer ones along the cheeks. No eye is covered, no ear bare from the side.
+- The temple, in front of the ear, is where skin or the cap's edge shows. A lock down past the jaw covers it and frames the face.
+- The outline of the hair is what one sees. Look at it as SILHOUETTE: sides that fall like a wall look like a helmet, so on each let one or two thin locks leave it and turn out, and one small one stand up at the crown.
+- Large, middle and small about 60 : 30 : 10. A row of equal spikes is the commonest mistake, single threads the next.
+- Then JOIN the locks of each layer, one `gradient` over `"Hair*"` with a second hue toward the tips, and `finish` HAIR, which gives it its strands, its line and its ring of light.
+- Quicker, for short hair or someone far off: `hair` makes a whole layer from its tips. The back eight to twelve, each side two or three, the fringe five to nine, with a name of its own each; look at the back from `az180el35`, the fringe from
+  `az0el35`, a side from `az75el20`, where whorl and tips both show. `part` 0.55 to 0.7 for a fringe, 0.7 to 0.8 for the middle of the back. At the sides its tips lie closer together, each a little higher than the last,
+  `part` 0.5: two far apart there make one broad leaf that hangs beside the figure.
 - After the pose: hair hangs. Where the head leans, `bend` each large lock back by the same angle, so that it falls straight down. Back hair and
   sides go behind the shoulders again with `move`, from the "right"; then `clear` the locks in front `of` the sleeves and the jacket (not the back hair: what is in a shoulder would come out in front of it), and a
   skirt or coat of the thighs. A lock that cuts through a sleeve looks like a torn sleeve.
-- Hands carry the pose. Say where they look, not how they turn: `at` the wrist, `to` where it goes, `toward` for the elbow, `fingers` and `palm`, then `hands`. A hand on the hip has its `fingers`
-  forward past the belly and its `palm` on the body, the wrist a palm's depth `nearer` than the hip, and is looked at from the side too, or its fingers sink in. Locks in front frame what is worn on the chest and leave it free.
-- A bent elbow or knee is round as rubber until its bone shows: seen from the side it bends to, `move` its outer corner out by a third of the limb's width, `width` twice the limb, `through`.
 - Long hair hangs behind the arms: from the "right", `move` what reaches the shoulders back by a hand's breadth, or it cuts through them when the figure is posed.
-- Large, middle and small locks about 60 : 30 : 10. A row of equal spikes is the commonest mistake, single threads the next.
-- What makes it look designed is few great locks over those layers, each with `draw` LOCK and a quarter to a third of the head wide: two sweeps of the fringe from the parting past the outer corner of each eye, a smaller one
-  between the eyes; one over each ear; and in front on each side one long lock in a slow wave, full to the chest, with a short one along the cheek beside it. No eye is covered, no ear bare from the side.
-- The outline of the hair is what one sees. Look at it as SILHOUETTE.
-- Colour: one `gradient` over `"Hair*"`, a second hue toward the tips; then `finish` HAIR, which gives it its line and its ring of light.
-- One lock by hand is `draw` with section LOCK, wide in its upper third and pointed (`width` [30, 44, 26, 3]), its path an S or C and never straight. A long one gets slender over its whole last
-  third ([1, 70, 104, 110, 84, 50, 30, 14, 1]) and flicks aside there; `strands` 2 or 3 let a few thin ones leave it. Where one lies before another, give its last points a third number, 10 to 25 `nearer`.
 
 ## creature
 - Decide the pose first and draw its one long curve: from the nose over the back to the tail's tip. Then proportions: for a cute one the head is as large as the

@@ -24,12 +24,12 @@ import numpy.typing as npt
 from .._numbers import number, shown, whole
 from ._faces import merge
 from ._make import draw, per_point
-from ._work import LOCK, Work, box_of, path_arg, resampled, smoothed
+from ._sheet import rounded
+from ._work import LOCK, Work, path_arg, resampled, smoothed
 
 Floats = npt.NDArray[np.float64]
 
 _ROWS = 13  # points along a lock
-_ROUND = 0.55  # how much of the head's roundness is in the shading of its hair
 
 
 def hair(work: Work, *, start: object, tips: object, part: object = 0.6, bend: object = None, lift: float = 6.0, thick: float = 1.0, under: bool = True,
@@ -117,8 +117,8 @@ def hair(work: Work, *, start: object, tips: object, part: object = 0.6, bend: o
         obj = bpy.data.objects[made[0]]
     obj.name = name
     obj[LOCK] = True
-    if onto is not None and onto is not False:
-        _rounded(work, obj, work.target(across[:1], None if onto is True else str(onto), edit=False))
+    if onto is True:  # on a thing with a name, `draw` has done it
+        rounded(work, obj, work.target(across[:1], None, edit=False))
     work.marks.append(across)
     mesh = cast(bpy.types.Mesh, obj.data)
     return {"made": obj.name, "locks": len(made), "faces": len(mesh.polygons), "apart": round(float(np.median(step)), 1)}
@@ -153,27 +153,3 @@ def _cut(lines: Floats, reach: Floats) -> Floats:
         for axis in range(2):
             out[k, :, axis] = np.interp(at[k], each, line[:, axis])
     return out
-
-
-def _rounded(work: Work, obj: bpy.types.Object, head: bpy.types.Object) -> None:
-    """Shade the locks partly as the head they lie on, so that light and shade fall over all of the hair in large shapes and
-    not on each lock by itself."""
-    mesh = cast(bpy.types.Mesh, obj.data)
-    low, high = box_of(head)
-    middle = 0.5 * (low + high)
-    places = work.world(obj, mesh) - middle
-    places[:, 2] = np.maximum(places[:, 2], 0.0)  # below the head it faces away from the neck
-    round_: Floats = places / np.maximum(np.linalg.norm(places, axis=1, keepdims=True), 1e-9)
-    turn = np.array(cast(Any, obj.matrix_world.to_3x3()), dtype=np.float64)
-    round_ = round_ @ turn
-    round_ /= np.maximum(np.linalg.norm(round_, axis=1, keepdims=True), 1e-12)
-    mesh.shade_smooth()
-    count = len(mesh.loops)
-    verts, own = np.empty(count, dtype=np.int32), np.empty(3 * count, dtype=np.float32)
-    cast(Any, mesh.loops).foreach_get("vertex_index", verts)
-    cast(Any, mesh.corner_normals).foreach_get("vector", own)
-    own_ = own.reshape(-1, 3).astype(np.float64)
-    outer = np.clip(np.einsum("nk,nk->n", own_, round_[verts]) + 0.4, 0.0, 1.0)[:, None]  # what faces the head stays as it is
-    mixed = own_ + (_ROUND * outer / (1.0 - _ROUND)) * round_[verts]
-    mixed /= np.maximum(np.linalg.norm(mixed, axis=1, keepdims=True), 1e-9)
-    mesh.normals_split_custom_set(mixed.tolist())

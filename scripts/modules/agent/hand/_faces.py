@@ -367,7 +367,7 @@ def faces(work: Work, *, op: str, at: object = None, area: object = None, path: 
                 if size is not None:
                     _scaled(found, size ** (1.0 / turns))
 
-    _graph(work, obj, change)
+    _graph(work, obj, change, topology=kind != "DELETE")  # what is left keeps its place in every shape key
     result["faces"] = len(cast(bpy.types.Mesh, obj.data).polygons)
     return result
 
