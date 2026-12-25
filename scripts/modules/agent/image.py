@@ -193,6 +193,8 @@ def write(path: str | Path, pixels: npt.ArrayLike, *, origin: str, bit_depth: in
 
 #: How far a pixel's colour may stray from the corners' and still be background (no alpha).
 _BACKGROUND_TOLERANCE = 0.08
+#: A row or column with no more than this share of it in the subject holds only specks.
+_SPECKS = 0.002
 #: Share of the border that may differ from the corners before a background counts as busy.
 _BUSY_BORDER = 0.25
 
@@ -206,7 +208,7 @@ def framing(path: str | Path, *, origin: str = "TOP", min_size: int = 512, margi
     spend gate refuses a paid generation whose input fails this.
 
     The subject is where alpha is over 0.5 when the image has transparency, else what differs
-    from the corners' colour by more than 0.08 in any channel.
+    from the corners' colours, blended between them, by more than 0.08 in any channel.
 
     :param path: The image file.
     :param origin: ``"TOP"``: ``bbox`` rows count from the top; ``"BOTTOM"``: from the bottom.
@@ -232,28 +234,37 @@ def framing(path: str | Path, *, origin: str = "TOP", min_size: int = 512, margi
     problems: list[str] = []
     if min(width, height) < least:
         problems.append("too_small")
-    alpha = bool((pixels[..., 3] < 0.999).any())
+    alpha, busy = bool((pixels[..., 3] < 0.999).any()), False
     if alpha:
         mask = pixels[..., 3] > 0.5
     else:
         rgb = pixels[..., :3]
         k = max(1, min(width, height) // 50)
-        corners = np.concatenate([rgb[:k, :k].reshape(-1, 3), rgb[:k, -k:].reshape(-1, 3),
-                                  rgb[-k:, :k].reshape(-1, 3), rgb[-k:, -k:].reshape(-1, 3)])
-        background = np.median(corners, axis=0)
+        # From corner to corner a plain background may grow lighter or darker.
+        top_left, top_right, low_left, low_right = (np.median(corner.reshape(-1, 3), axis=0).astype(np.float32) for corner in (
+            rgb[:k, :k], rgb[:k, -k:], rgb[-k:, :k], rgb[-k:, -k:]))
+        across = np.linspace(0.0, 1.0, width, dtype=np.float32)[:, None]
+        down = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None, None]
+        background = (1.0 - down) * (top_left + across * (top_right - top_left)) + down * (
+            low_left + across * (low_right - low_left))
         mask = np.abs(rgb - background).max(axis=2) > _BACKGROUND_TOLERANCE
         border = np.concatenate([mask[:k].ravel(), mask[-k:].ravel(), mask[:, :k].ravel(), mask[:, -k:].ravel()])
-        if float(border.mean()) > _BUSY_BORDER:
+        busy = float(border.mean()) > _BUSY_BORDER
+        if busy:
             problems.append("no_alpha_and_busy_background")
     if not mask.any():
         problems.append("no_subject")
         return {"ok": False, "problems": problems, "alpha": alpha, "bbox": None, "subject_share": 0.0,
                 "size": [width, height]}
-    rows = np.flatnonzero(mask.any(axis=1))
-    cols = np.flatnonzero(mask.any(axis=0))
+    # Lone pixels are noise, unless there is nothing else.
+    rows = np.flatnonzero(mask.sum(axis=1) > _SPECKS * width)
+    cols = np.flatnonzero(mask.sum(axis=0) > _SPECKS * height)
+    if not len(rows) or not len(cols):
+        rows, cols = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
     x0, x1 = int(cols[0]), int(cols[-1]) + 1
     y0, y1 = int(rows[0]), int(rows[-1]) + 1
-    if x0 < gap * width or y0 < gap * height or x1 > width - gap * width or y1 > height - gap * height:
+    # (On a busy background the subject is not told from what is behind it: nothing to say of its edges.)
+    if not busy and (x0 < gap * width or y0 < gap * height or x1 > width - gap * width or y1 > height - gap * height):
         problems.append("touches_edge")
     share = max((x1 - x0) / width, (y1 - y0) / height)
     if share < low_share:

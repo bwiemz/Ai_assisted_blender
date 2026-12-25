@@ -50,7 +50,7 @@ import numpy.typing as npt
 from .._numbers import number, shown
 from .._result import returns
 from ._fingerprint import Print, digest
-from ._gathered import EXPORTED, Figure, Land, Model, gather, snapshot
+from ._gathered import EXPORTED, Figure, Land, Model, gather, laid_first, snapshot
 from ._lands import COLOURS, HEIGHTS, write_land
 from ._looks import look, stamp
 from ._project import ENGINES as PROJECTS
@@ -298,9 +298,13 @@ def _plan_materials(plan: _Plan, materials: Sequence[bpy.types.Material]) -> Non
     before, state = plan.before, plan.state
     seen_behind = {material.name_full for model in plan.models.values() for index, material in enumerate(model.materials)
                    if material is not None and index in model.open}
+    seen_behind.update(*(figure.open for figure in plan.figures.values()))
     looks = [look(material) for material in materials]
     images = {picture.image.name_full: picture for each in looks for picture in each.pictures.values()}
     normals = {each.pictures["normal"].image.name_full for each in looks if "normal" in each.pictures}
+    # The channel that cuts something out, to be kept as full of holes, and no fuller, in the small copies for far off.
+    cuts = {each.pictures["opacity"].image.name_full: each.pictures["opacity"].channel or 0
+            for each in looks if each.blend == "MASKED"}
     held: dict[str, tuple[bytes, str]] = {}
     with tempfile.TemporaryDirectory(prefix="agent_sync_") as spare:
         for name, picture in sorted(images.items()):
@@ -308,14 +312,14 @@ def _plan_materials(plan: _Plan, materials: Sequence[bpy.types.Material]) -> Non
                 held[name] = picture.contents(Path(spare))
             except (OSError, RuntimeError, ValueError) as ex:
                 plan.failed[f"image {name}"] = str(ex)
-    shows = {name: as_print(stamp(contents), images[name].srgb, name in normals)
+    shows = {name: as_print(stamp(contents), images[name].srgb, name in normals, *([cuts[name]] if name in cuts else []))
              for name, (contents, _suffix) in held.items()}
     files = Names(before["pictures"], "T_")([([f"image:{name}"], made) for name, made in shows.items()])
     by_image = dict(zip(shows, files, strict=True))
     pictures: dict[str, dict[str, Any]] = {
         file: {"sources": [f"image:{name}"], "print": shows[name].as_dict(), "hash": shows[name].exact,
                "file": f"pictures/{file}{held[name][1]}", "srgb": images[name].srgb and name not in normals,
-               "normal": name in normals}
+               "normal": name in normals, "cut": cuts.get(name)}
         for name, file in by_image.items()}
     state["pictures"] = pictures
     state["_contents"] = {file: held[name][0] for name, file in by_image.items()}
@@ -378,7 +382,8 @@ def _write_assets(plan: _Plan) -> None:
             bpy.data.batch_remove(list(meshes.values()))
     for name in plan.todo["figures"]:
         figure = plan.figures[name]
-        with at_origin(figure):
+        # The toon materials read each UV map themselves.
+        with at_origin(figure), contextlib.nullcontext() if plan.state["figures"][name]["toon"] else laid_first(figure):
             _export(plan, "figures", name, [figure.armature, *figure.meshes], folder)
 
 

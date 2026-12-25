@@ -27,9 +27,12 @@ from .ingest.pipeline import STEPS
 _DONE = ("import", "clean", "normalize")
 
 
-def _raw(obj: bpy.types.Object, height: float | None) -> None:
-    """Stand it on the ground, its front to -Y: the generator's pictures are taken as its front."""
+def _raw(obj: bpy.types.Object, height: float | None, kind: str) -> list[str]:
+    """Stand it on the ground, its front to -Y: the generator's pictures are taken as its front. What to tell of it."""
+    # A model of a picture taken from above leans by as much as the camera looked down. (A figure has no walls to tell.)
+    turned = 0.0 if kind == "CHARACTER" else float(ingest.upright(obj)["turned"])
     _ = ingest.normalize(obj, kind="PROP", up="+Z", forward="-Y", height=height)
+    return [f"set upright: it leaned {turned:.0f} degrees to its front, as the picture was taken from above"] if turned else []
 
 
 def _facts(objects: list[bpy.types.Object], main: bpy.types.Object) -> dict[str, Any]:
@@ -45,19 +48,19 @@ def _finish(folder: Path, options: dict[str, Any]) -> dict[str, Any]:
     source = ingest.import_mesh(folder / "model.glb", name=name)
     if options["finish"] == "RAW":
         job.progress(0.4, "Placing it")
-        _raw(source, height)
-        found, warnings = [source], cast("list[str]", [])
+        warnings = _raw(source, height, options["kind"])
+        found, failed = [source], None
         main = source
     else:
         job.progress(0.1, "Cleaning the mesh")
         _ = ingest.clean(source)
-        _raw(source, height)
+        warnings = _raw(source, height, options["kind"])
         steps = [step for step in STEPS if step not in _DONE]
         job.progress(0.2, "Rebuilding it for games: this takes minutes")
         done = ingest.ingest(source, out_dir=str(folder / "textures"), kind=options["kind"],
                              target_faces=options["target_faces"], steps=steps, name=name)
         failed = done["failed_step"]
-        warnings = [str(warning) for warning in done["warnings"]]
+        warnings += [str(warning) for warning in done["warnings"]]
         main = done["object"]
         if failed is not None:
             warnings.append(f"stopped at {failed}: {done['steps'][failed]['error']}; it is as it was before that step")
@@ -73,7 +76,7 @@ def _finish(folder: Path, options: dict[str, Any]) -> dict[str, Any]:
         if image.source == 'FILE' and image.packed_file is None and image.has_data:
             image.pack()
     _ = job.save(found, str(folder / "model.blend"))
-    return {**_facts(found, main), "blend": str(folder / "model.blend"), "warnings": warnings}
+    return {**_facts(found, main), "blend": str(folder / "model.blend"), "warnings": warnings, "failed_step": failed}
 
 
 def main(argument: str) -> None:

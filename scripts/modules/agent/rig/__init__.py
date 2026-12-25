@@ -22,6 +22,7 @@ from . import (
     secondary,
     springbone,
 )
+from ._guess import guess_markers
 from .builder import (
     HUMANOID_UE,
     BoneSpec,
@@ -102,6 +103,7 @@ __all__ = (
     "export_springbones",
     "face_shapes",
     "fit_capsules",
+    "guess_markers",
     "joint_limits",
     "joints",
     "make_corrective",

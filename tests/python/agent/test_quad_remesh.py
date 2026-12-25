@@ -169,15 +169,55 @@ class QuadRemeshTest(unittest.TestCase):
         result = agent.retopo.quad_remesh(source, 1000, guides=[equator()], preserve_boundary=False)
         self.assertGreaterEqual(float(np.mean(face_sizes(mesh_of(result)) == 4)), 0.95)
 
-    def test_non_manifold_source_is_refused(self) -> None:
+    def test_fin_gets_edges_of_its_own(self) -> None:
+        # Three square sheets on one edge: QuadriFlow itself takes no such mesh. (Not triangles: quads leave out some of
+        # a sharp corner, how much differs from one computer to another.)
         mesh = bpy.data.meshes.new("Fin")
-        mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1)], [],
-                         [(0, 1, 2), (1, 0, 3), (0, 1, 4)])
+        mesh.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, -1, 0), (1, -1, 0), (1, 0, 1), (0, 0, 1)], [],
+                         [(0, 1, 2, 3), (1, 0, 4, 5), (0, 1, 6, 7)])
         obj = bpy.data.objects.new("Fin", mesh)
         bpy.context.scene.collection.objects.link(obj)
-        with self.assertRaises(ValueError) as caught:
-            _ = agent.retopo.quad_remesh(obj, 500)
-        self.assertIn("non-manifold", str(caught.exception))
+        with self.assertRaisesRegex(ValueError, "non-manifold"):
+            _ = _agent.quad_remesh(mesh, 500)
+        for seed in range(3):
+            with self.subTest(seed=seed):
+                made = mesh_of(agent.retopo.quad_remesh(obj, 500, seed=seed))
+                self.assertAlmostEqual(sum(face.area for face in made.polygons), 3.0, delta=0.06)
+                np.testing.assert_allclose((positions(made).min(axis=0), positions(made).max(axis=0)),
+                                           ((0.0, -1.0, 0.0), (1.0, 1.0, 1.0)), atol=0.02)
+
+    def test_edges_with_more_than_two_faces(self) -> None:
+        """Generated meshes have edges that several surfaces share: each surface gets an edge of its own."""
+        bm = bmesh.new()
+        for x in (0.0, 1.0):  # two blocks that touch along an edge
+            _ = bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation((x, x, 0.0)))
+        _ = bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=5, use_grid_fill=True)
+        _ = bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=1e-5)
+        self.assertGreater(sum(len(edge.link_faces) > 2 for edge in bm.edges), 0)
+        mesh = bpy.data.meshes.new("Blocks")
+        bm.to_mesh(mesh)
+        bm.free()
+        obj = bpy.data.objects.new("Blocks", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        faces, edges = len(mesh.polygons), len(mesh.edges)
+        for made in (agent.retopo.quad_remesh(obj, 600), agent.retopo.simplify(obj, 100)):
+            bm = bmesh.new()
+            bm.from_mesh(mesh_of(made))
+            self.assertEqual({len(edge.link_faces) for edge in bm.edges}, {2}, made.name)
+            self.assertAlmostEqual(bm.calc_volume(signed=True), 2.0, delta=0.15)
+            bm.free()
+        self.assertEqual((len(mesh.polygons), len(mesh.edges)), (faces, edges), "the source stays as it is")
+
+    def test_simplify(self) -> None:
+        source = add_icosphere()
+        result = agent.retopo.simplify(source, 200)
+        self.assertEqual(result.name, f"{source.name}_retopo")
+        sizes = face_sizes(mesh_of(result))
+        self.assertEqual(set(sizes.tolist()), {3})
+        self.assertLessEqual(abs(len(sizes) - 400), 8)
+        self.assertAlmostEqual(float(np.linalg.norm(positions(mesh_of(result)), axis=1).mean()), 1.0, delta=0.02)
+        with self.assertRaisesRegex(ValueError, "target_faces"):
+            _ = agent.retopo.simplify(source, 0)
 
     def test_vertices_one_merge_pass_leaves_close(self) -> None:
         # A row of vertices this many native limits (5e-5 of the diagonal) from the first: one

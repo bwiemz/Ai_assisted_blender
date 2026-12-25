@@ -26,8 +26,10 @@ from unittest import mock
 import addon_utils
 import bpy
 import numpy as np
-from agent import _mcp, export, landscape, terrain
+import numpy.typing as npt
+from agent import _mcp, export, landscape, terrain, toon
 from agent.export import _fingerprint, _gathered, sync
+from agent.export._looks import look
 from agent.texture import _png
 from mathutils import Euler, Matrix
 
@@ -103,6 +105,74 @@ def rig(at: tuple[float, float, float] = (5.0, 4.0, 0.0)) -> tuple[bpy.types.Obj
     bones.rotation_euler = Euler((0.0, 0.0, math.radians(90.0)))
     bpy.context.view_layer.update()
     return bones, body
+
+
+def picture(name: str, *, alpha: bool = False) -> bpy.types.Image:
+    """An image of four colours, clear on its left half with ``alpha``."""
+    image = bpy.data.images.new(name, 4, 4, alpha=True)
+    values = np.ones((4, 4, 4), dtype=np.float32)
+    values[:2, :, 0], values[:, :2, 1] = 0.2, 0.4
+    values[:, :2, 3] = 0.0 if alpha else 1.0
+    image.pixels.foreach_set(values.ravel())
+    image.pack()
+    return image
+
+
+def shaded(name: str, **nodes: tuple[str, dict[str, Any], dict[str, Any]]) -> bpy.types.Material:
+    """
+    A material of ``nodes``, by their names: type, properties and inputs. An input is a number, a colour, or
+    ``(node, output)``; the node ``out`` is what the material shows.
+    """
+    material = bpy.data.materials.new(name)
+    tree: Any = material.node_tree
+    tree.nodes.clear()
+    made = {key: tree.nodes.new(kind) for key, (kind, _set, _in) in nodes.items()}
+    for key, (_kind, settings, inputs) in nodes.items():
+        for setting, value in settings.items():
+            setattr(made[key], setting, value)
+        for where, value in inputs.items():
+            socket = next(each for each in made[key].inputs if where in (each.identifier, each.name))
+            if isinstance(value, tuple) and value[0] in made:
+                tree.links.new(made[value[0]].outputs[value[1]], socket)
+            else:
+                socket.default_value = value
+    return material
+
+
+def with_shader(name: str, shader: tuple[str, str], **nodes: Any) -> bpy.types.Material:
+    return shaded(name, **nodes, out=("ShaderNodeOutputMaterial", {}, {"Surface": shader}))
+
+
+def leaves(name: str = "Leaves") -> bpy.types.Material:
+    """Leaves as ``agent.landscape`` makes them: light through them, and the alpha of their picture cuts out both."""
+    return with_shader(
+        name, ("cut", "Shader"),
+        painted=("ShaderNodeTexImage", {"image": picture(f"{name} Atlas", alpha=True)}, {}),
+        shade=("ShaderNodeHueSaturation", {}, {"Color": ("painted", "Color"), "Value": 0.9}),
+        chance=("ShaderNodeObjectInfo", {}, {}),
+        turned=("ShaderNodeMix", {"data_type": 'RGBA'}, {"Factor_Float": ("chance", "Random"), "A_Color": ("shade", "Color"),
+                                                        "B_Color": (0.8, 0.3, 0.0, 1.0)}),
+        leaf=("ShaderNodeBsdfPrincipled", {}, {"Base Color": ("turned", "Result"), "Roughness": 0.7}),
+        through=("ShaderNodeBsdfTranslucent", {}, {"Color": ("turned", "Result")}),
+        both=("ShaderNodeMixShader", {}, {"Fac": 0.35, "Shader": ("leaf", "BSDF"), "Shader_001": ("through", "BSDF")}),
+        clear=("ShaderNodeBsdfTransparent", {}, {}),
+        cut=("ShaderNodeMixShader", {}, {"Fac": ("painted", "Alpha"), "Shader": ("clear", "BSDF"),
+                                         "Shader_001": ("both", "Shader")}))
+
+
+def drawn_lines(name: str, uv_map: str) -> bpy.types.Material:
+    """Lines drawn over a face, as ``agent.expressions.overlay`` makes them: flat, and laid by a UV map of their own."""
+    material = with_shader(
+        name, ("cut", "Shader"),
+        uv=("ShaderNodeUVMap", {"uv_map": uv_map}, {}),
+        painted=("ShaderNodeTexImage", {"image": picture(f"{name} Picture", alpha=True)}, {"Vector": ("uv", "UV")}),
+        limit=("ShaderNodeMath", {"operation": 'GREATER_THAN'}, {"Value": ("painted", "Alpha"), "Value_001": 0.5}),
+        flat=("ShaderNodeEmission", {}, {"Color": ("painted", "Color")}),
+        clear=("ShaderNodeBsdfTransparent", {}, {}),
+        cut=("ShaderNodeMixShader", {}, {"Fac": ("limit", "Value"), "Shader": ("clear", "BSDF"),
+                                         "Shader_001": ("flat", "Emission")}))
+    material["agent_overlay"] = "{}"
+    return material
 
 
 class Case(unittest.TestCase):
@@ -344,6 +414,60 @@ class SendTest(Case):
         mesh = next(obj for obj in bpy.data.objects if obj.type == 'MESH')
         corners = np.array([mesh.matrix_world @ v.co for v in mesh.data.vertices])
         np.testing.assert_allclose(corners.mean(axis=0)[:2], 0.0, atol=1e-3)
+
+    def test_what_a_bone_carries(self) -> None:
+        """An eye that hangs on a bone goes with the figure, not as a thing of its own; posing it sends nothing."""
+        bones, _body = rig()
+        eye = put("Guard Eye", box("Guard Eye", 0.2, "Iris"), 0.0, 0.0, 0.0)
+        eye.parent, eye.parent_type, eye.parent_bone = bones, 'BONE', "tip"
+        loose = put("Lamp", box("Lamp", 0.2, "Iris"), 0.0, 0.0, 0.0)  # its bones deform nothing
+        stick = link(bpy.data.objects.new("Stick", bones.data.copy()))
+        loose.parent, loose.parent_type, loose.parent_bone = stick, 'BONE', "tip"
+        bpy.context.view_layer.update()
+        sent = self.sent()
+        self.assertEqual((sent["figures"], sent["models"]), (["Guard"], ["Lamp"]))
+        self.assertEqual(set(self.state()["figures"]["Guard"]["slots"]), {"Cloth", "Iris"})
+        bones.pose.bones["tip"].rotation_mode = 'XYZ'
+        bones.pose.bones["tip"].rotation_euler = (0.4, 0.2, 0.0)
+        self.assertEqual(self.sent(), {})
+        eye.location.x = 0.1
+        self.assertEqual(self.sent(), {"figures": ["Guard"]})
+        bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+        bpy.ops.import_scene.fbx(filepath=str(self.out / "figures" / "Guard" / "SK_Guard.fbx"))
+        self.assertEqual({obj.name for obj in bpy.data.objects if obj.type == 'MESH'}, {"Guard Body", "Guard Eye"})
+
+    def test_pictures_on_another_uv_map(self) -> None:
+        """Engines read a mesh's first UV map: what a picture is laid by is written there, in the files only."""
+        _bones, body = rig()
+        hut = box("Hut", 1.0, "Wood")
+        for mesh in (body.data, hut):
+            mesh.materials.append(drawn_lines(f"Lines {mesh.name}", "Over"))
+            mesh.polygons[2].material_index = 1
+            over = mesh.uv_layers.new(name="Over")
+            over.uv.foreach_set("vector", np.linspace(0.1, 0.9, 2 * len(mesh.loops), dtype=np.float32))
+        put("Hut", hut, 20.0, 0.0, 0.0)
+
+        def maps(mesh: Any) -> list[npt.NDArray[np.float32]]:
+            out = [np.empty(2 * len(mesh.loops), dtype=np.float32) for _ in mesh.uv_layers]
+            for held, layer in zip(out, mesh.uv_layers, strict=True):
+                layer.uv.foreach_get("vector", held)
+            return [held.reshape(-1, 2) for held in out]
+
+        want: dict[str, tuple[list[npt.NDArray[np.float32]], list[int]]] = {
+            mesh.name: (maps(mesh), list(mesh.polygons[2].loop_indices)) for mesh in (body.data, hut)}
+        _ = self.sent()
+        for mesh in (body.data, hut):
+            for now, was in zip(maps(mesh), want[mesh.name][0], strict=True):
+                np.testing.assert_array_equal(now, was)
+        for file in ("figures/Guard/SK_Guard.fbx", "models/Hut/SM_Hut.fbx"):
+            bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+            bpy.ops.import_scene.fbx(filepath=str(self.out / file))
+            mesh = next(obj.data for obj in bpy.data.objects if obj.type == 'MESH')
+            (first, over), lined = want["Guard Body" if "Guard" in file else "Hut"]
+            wanted = first.copy()
+            wanted[lined] = over[lined]
+            found = {tuple(np.round(uv, 4).tolist()) for uv in maps(mesh)[0]}
+            self.assertEqual(found, {tuple(np.round(uv, 4).tolist()) for uv in wanted}, file)
 
     def test_one_failure_does_not_stop_the_rest(self) -> None:
         self.village()
@@ -733,6 +857,26 @@ class UnrealTest(Case):
             _ = editor.run(self.out / "sync_Harbour.py")
             self.assertEqual(surface.compiled, compiled)
 
+    def test_slots_and_leaves(self) -> None:
+        """A tree has a slot for its bark and one for its leaves, and the leaves are cut out, near and far."""
+        tree = box("Oak", 1.0, "Bark")
+        tree.materials.append(leaves())
+        tree.polygons[5].material_index = 1
+        _ = put("Oak", tree, 0.0, 0.0, 0.0)
+        self.assertEqual(self.send()["failed"], {})
+        self.assertEqual(self.took()["problems"], [])
+        slots = self.editor.assets["/Game/Harbour/Oak/SM_Oak"].values["static_materials"]
+        self.assertEqual({each.values["material_slot_name"]: each.values["material_interface"].path for each in slots},
+                         {"Bark": "/Game/Harbour/Materials/MI_Bark", "Leaves": "/Game/Harbour/Materials/MI_Leaves"})
+        worn = self.editor.assets["/Game/Harbour/Materials/MI_Leaves"]
+        overrides = worn.values["base_property_overrides"].values
+        self.assertEqual((overrides["blend_mode"], overrides["opacity_mask_clip_value"]), ("BLEND_MASKED", 0.5))
+        self.assertEqual(worn.parameters["OpacityMap"], worn.parameters["ColorMap"])
+        self.assertEqual(worn.parameters["OpacityChannel"], (0.0, 0.0, 0.0, 1.0))
+        atlas = self.editor.assets["/Game/Harbour/Textures/T_Leaves_Atlas"].values
+        self.assertTrue(atlas["do_scale_mips_for_alpha_coverage"])
+        self.assertEqual(atlas["alpha_coverage_thresholds"].w, 0.5)
+
     def test_level_without_partition(self) -> None:
         things = self.village()
         _ = self.send()
@@ -877,6 +1021,64 @@ class UseTest(Case):
             _ = bpy.ops.object.mode_set(mode='EDIT')
         _ = bpy.ops.wm.save_mainfile()  # the file is saved all the same
         self.assertIn("Edit", sync_panel._last[scene.name])
+
+
+class LookTest(Case):
+    """Materials as an engine's plain surface."""
+
+    def test_leaves(self) -> None:
+        seen = look(leaves())
+        self.assertEqual((seen.blend, seen.color, round(seen.roughness, 3)), ("MASKED", (1.0, 1.0, 1.0), 0.7))
+        self.assertEqual({what: (each.image.name, each.channel) for what, each in seen.pictures.items()},
+                         {"color": ("Leaves Atlas", None), "opacity": ("Leaves Atlas", 3)})
+        self.assertEqual(seen.approximate, ["Base Color"])  # its shade is another on each tree
+        # Mixed over by a pattern, the colour under it is the material's; an image over a plain colour is not.
+        rusty = with_shader("Rusty", ("iron", "BSDF"), rust=("ShaderNodeTexImage", {"image": picture("Rust")}, {}),
+                            where=("ShaderNodeTexNoise", {}, {}),
+                            mixed=("ShaderNodeMix", {"data_type": 'RGBA'},
+                                   {"Factor_Float": ("where", 0), "A_Color": (0.1, 0.2, 0.3, 1.0), "B_Color": ("rust", "Color")}),
+                            iron=("ShaderNodeBsdfPrincipled", {}, {"Base Color": ("mixed", "Result")}))
+        rusty.diffuse_color = (0.3, 0.2, 0.1, 1.0)
+        self.assertEqual((look(rusty).pictures, tuple(round(each, 3) for each in look(rusty).color)), ({}, (0.3, 0.2, 0.1)))
+
+    def test_toon(self) -> None:
+        """The toon shader's colour or picture, its outline's colour, and what is drawn over a face."""
+        obj = put("Head", box("Head", 1.0, "Skin"), 0.0, 0.0, 0.0)
+        _ = toon.setup(obj, base_color=(0.9, 0.6, 0.5, 1.0), outline_color=(0.2, 0.1, 0.1, 1.0))
+        plain = look(bpy.data.materials["AgentToon_Head"])
+        self.assertEqual((tuple(round(each, 3) for each in plain.color), plain.blend, plain.roughness, plain.approximate),
+                         ((0.9, 0.6, 0.5), "OPAQUE", 1.0, ["Surface"]))
+        outline = look(bpy.data.materials["AgentOutline_Head"])
+        self.assertEqual((tuple(round(each, 3) for each in outline.color), outline.emission, outline.culled, outline.blend),
+                         ((0.2, 0.1, 0.1), (0.0, 0.0, 0.0), True, "OPAQUE"))
+        _ = toon.setup(obj, base_color=picture("Iris", alpha=True).name, alpha_from_base_color=True)
+        painted = look(bpy.data.materials["AgentToon_Head"])
+        self.assertEqual({what: (each.image.name, each.channel) for what, each in painted.pictures.items()},
+                         {"color": ("Iris", None), "opacity": ("Iris", 3)})
+        self.assertEqual(painted.blend, "MASKED")
+        lines = look(drawn_lines("Lines", "Over"))
+        self.assertEqual((lines.blend, lines.emission, lines.approximate, {each.uv_map for each in lines.pictures.values()}),
+                         ("MASKED", (0.0, 0.0, 0.0), [], {"Over"}))
+
+    def test_other_shaders(self) -> None:
+        lamp = with_shader("Lamp", ("glow", "Emission"),
+                           glow=("ShaderNodeEmission", {}, {"Color": (1.0, 0.5, 0.25, 1.0), "Strength": 4.0}))
+        self.assertEqual((look(lamp).color, look(lamp).emission, look(lamp).approximate),
+                         ((0.0, 0.0, 0.0), (4.0, 2.0, 1.0), []))
+        veil = with_shader("Veil", ("half", "Shader"), cloth=("ShaderNodeBsdfPrincipled", {}, {}),
+                           clear=("ShaderNodeBsdfTransparent", {}, {}),
+                           half=("ShaderNodeMixShader", {}, {"Fac": 0.25, "Shader": ("cloth", "BSDF"),
+                                                             "Shader_001": ("clear", "BSDF")}))
+        self.assertEqual((look(veil).opacity, look(veil).blend), (0.75, "TRANSLUCENT"))
+        torn = with_shader("Torn", ("half", "Shader"), cloth=("ShaderNodeBsdfPrincipled", {}, {}),
+                           clear=("ShaderNodeBsdfTransparent", {}, {}), holes=("ShaderNodeTexNoise", {}, {}),
+                           half=("ShaderNodeMixShader", {}, {"Fac": ("holes", 0), "Shader": ("cloth", "BSDF"),
+                                                             "Shader_001": ("clear", "BSDF")}))
+        self.assertEqual((look(torn).blend, look(torn).approximate), ("OPAQUE", ["Alpha"]))
+        both = with_shader("Both", ("sum", "Shader"), red=("ShaderNodeBsdfPrincipled", {}, {"Base Color": (0.5, 0.0, 0.0, 1.0)}),
+                           glow=("ShaderNodeEmission", {}, {}),
+                           sum=("ShaderNodeAddShader", {}, {"Shader": ("glow", "Emission"), "Shader_001": ("red", "BSDF")}))
+        self.assertEqual(look(both).color, (0.5, 0.0, 0.0))
 
 
 class GatherTest(Case):

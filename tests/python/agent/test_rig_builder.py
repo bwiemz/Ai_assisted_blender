@@ -200,6 +200,60 @@ class MarkersTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "hair"):
             _ = rig.markers_from_mesh(obj)
 
+    def test_dressed_figures(self) -> None:
+        """A long coat hides the crotch and the armpits; what it leaves free still tells where the arms and legs are."""
+        body = humanoid()
+        self.assertEqual(rig.guess_markers(body), {"markers": rig.markers_from_mesh(body), "guessed": {}})
+        for arm in (30.0, 45.0, 75.0):
+            limbs = {name: place for name, place in truth(arm).items() if name not in ("neck", "head_top")}
+            obj = self.coated(arm)
+            for seed in range(3):
+                with self.subTest("The body is there inside the coat", arm=arm, seed=seed):
+                    self.assert_near(rig.markers_from_mesh(obj, seed=seed), limbs, 0.08)
+            # As a model made from a picture is: an outer skin, with nothing inside the coat.
+            skin = obj.modifiers.new("Skin", 'REMESH')
+            assert isinstance(skin, bpy.types.RemeshModifier)
+            skin.mode, skin.voxel_size = 'VOXEL', 0.012
+            for seed in range(3):
+                with self.subTest("Nothing is inside the coat", arm=arm, seed=seed):
+                    with self.assertRaises(ValueError):
+                        _ = rig.markers_from_mesh(obj, seed=seed)
+                    found = rig.guess_markers(obj, seed=seed)
+                    self.assertIn("hips", found["guessed"])
+                    self.assertEqual(set(found["markers"]), set(rig.MARKERS))
+                    self.assert_near(found["markers"], limbs, 0.08)
+            armature = rig.build_rig(rig.guess_markers(obj)["markers"], name="CoatedRig")
+            assert isinstance(armature.data, bpy.types.Armature)
+            self.assertLessEqual(set(UE_DEFORM), {bone.name for bone in armature.data.bones})
+        # Arms that hang in the coat cannot be told from it.
+        with self.assertRaisesRegex(ValueError, "no arm is seen"):
+            _ = rig.guess_markers(self.pillar())
+
+    @staticmethod
+    def coated(arm: float) -> bpy.types.Object:
+        """A figure in a coat from the armpits to below the knees, with a scarf, and a pauldron on one shoulder."""
+        obj = humanoid("Coated", arm)
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        bmesh.ops.create_cone(bm, cap_ends=True, segments=32, radius1=0.27, radius2=0.18, depth=0.93,
+                              matrix=Matrix.Translation((0.0, 0.0, 0.865)))
+        bmesh.ops.create_cone(bm, cap_ends=True, segments=24, radius1=0.13, radius2=0.11, depth=0.09,
+                              matrix=Matrix.Translation((0.0, 0.0, 1.45)))
+        bmesh.ops.create_uvsphere(bm, u_segments=16, v_segments=8, radius=0.1,
+                                  matrix=Matrix.Translation((0.2, 0.0, 1.4)))
+        bm.to_mesh(mesh)
+        bm.free()
+        return obj
+
+    @staticmethod
+    def pillar() -> bpy.types.Object:
+        _ = bpy.ops.mesh.primitive_cylinder_add(radius=0.25, depth=1.7, location=(0.0, 0.0, 0.85))
+        made = bpy.context.active_object
+        assert made is not None
+        return made
+
     def test_turned_scaled_object(self) -> None:
         obj = humanoid()
         m = Matrix.Translation((3.0, 1.0, 0.5)) @ Matrix.Rotation(math.pi / 2.0, 4, 'Z') @ Matrix.Scale(2.0, 4)

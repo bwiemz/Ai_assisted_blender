@@ -23,6 +23,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Vector, kdtree
 
+from .._apart import pull_apart
 from .._nearest import Surface
 from ..sculpt import curve_points
 from ._common import edge_pairs, mesh_object, positions, result_object, xyz
@@ -30,6 +31,7 @@ from ._common import edge_pairs, mesh_object, positions, result_object, xyz
 __all__ = (
     "project_to_surface",
     "quad_remesh",
+    "simplify",
 )
 
 Guide = bpy.types.Object | Sequence[Vector] | Sequence[Sequence[float]]
@@ -67,7 +69,10 @@ def _decimated(mesh: bpy.types.Mesh, faces: int) -> bpy.types.Mesh:
 
 
 def _clean(bm: bmesh.types.BMesh, symmetry_x: bool) -> None:
-    """Make ``bm`` acceptable to QuadriFlow: the +X half when mirroring, no tiny or loose edges."""
+    """
+    Make ``bm`` acceptable to QuadriFlow: the +X half when mirroring, no tiny or loose edges, and none with more than
+    two faces or with two wound against each other.
+    """
     if not bm.verts:
         return
     co = np.array([v.co for v in bm.verts])
@@ -81,11 +86,15 @@ def _clean(bm: bmesh.types.BMesh, symmetry_x: bool) -> None:
             if isinstance(element, bmesh.types.BMVert):
                 element.co.x = 0.0
     # A pass welds each cluster into its most central vertex, which can leave a vertex just
-    # outside the cluster within the distance of it: repeat until a pass merges nothing.
+    # outside the cluster within the distance of it: repeat until a pass merges nothing. An edge
+    # with more than two faces may be halved below, and its halves have to be long enough.
     while True:
         count = len(bm.verts)
         bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=diagonal * _MERGE_FRACTION)
-        if len(bm.verts) == count:
+        short = [e for e in bm.edges if len(e.link_faces) > 2 and e.calc_length() <= 2.0 * diagonal * _MERGE_FRACTION]
+        if short:
+            bmesh.ops.collapse(bm, edges=short)
+        elif len(bm.verts) == count:
             break
     loose_edges: list[bmesh.types.BMVert | bmesh.types.BMEdge | bmesh.types.BMFace] = [
         e for e in bm.edges if not e.link_faces]
@@ -96,6 +105,9 @@ def _clean(bm: bmesh.types.BMesh, symmetry_x: bool) -> None:
     if loose_verts:
         bmesh.ops.delete(bm, geom=loose_verts, context='VERTS')
     bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+    if pull_apart(bm):
+        bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+    _ = pull_apart(bm, wound=True)
 
 
 def _density(bm: bmesh.types.BMesh, group_index: int, ratio: float) -> npt.NDArray[np.float32]:
@@ -372,6 +384,46 @@ def quad_remesh(
             warnings.warn(f"{requested - applied} of {requested} guide edges were not used",
                           stacklevel=2)
     return result
+
+
+def simplify(obj: bpy.types.Object, target_faces: int) -> bpy.types.Object:
+    """
+    A mesh object with fewer faces, as a new object ``<name>_retopo``: triangles, by collapsing edges (Blender's
+    Decimate), where ``quad_remesh`` cannot make quads. It bends less well than quads, and has no edge loops.
+
+    The source is not changed. The new mesh has its materials, but not its UV maps: ``agent.uv.unwrap`` it.
+
+    :param target_faces: As for ``quad_remesh``, the number of quads wanted: it gets twice as many triangles.
+    :raises TypeError: If ``obj`` is not a mesh object.
+    :raises ValueError: For a bad ``target_faces``, or a mesh without faces.
+    """
+    mesh_object(obj, "the source")
+    if target_faces <= 0:
+        raise ValueError(f"target_faces must be positive, not {target_faces}")
+    work = _evaluated_copy(obj)
+    try:
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(work)
+            _clean(bm, symmetry_x=False)
+            if not bm.faces:
+                raise ValueError(f"{obj.name!r} has no faces to simplify")
+            bmesh.ops.triangulate(bm, faces=list(bm.faces))
+            bm.to_mesh(work)
+        finally:
+            bm.free()
+        mesh = _decimated(work, 2 * target_faces)
+    finally:
+        bpy.data.meshes.remove(work)
+    mesh.name = f"{obj.name}_retopo"
+    for layer in list(mesh.uv_layers):
+        mesh.uv_layers.remove(layer)
+    try:
+        return result_object(obj, mesh, "_retopo")
+    except BaseException:
+        if mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+        raise
 
 
 def _transfer_materials(mesh: bpy.types.Mesh, source: bpy.types.Object) -> None:

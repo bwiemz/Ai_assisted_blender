@@ -403,7 +403,12 @@ namespace UnityEditor
         public Dictionary<SourceAssetIdentifier, Object> GetExternalObjectMap() => external.ToDictionary(each => each.Key, each => each.Value);
     }
     public enum TextureImporterType { Default, NormalMap }
-    public class TextureImporter : AssetImporter { public TextureImporterType textureType; public bool sRGBTexture = true; }
+    public class TextureImporter : AssetImporter
+    {
+        public TextureImporterType textureType;
+        public bool sRGBTexture = true, mipMapsPreserveCoverage;
+        public float alphaTestReferenceValue = 0.5f;
+    }
     public enum ModelImporterAnimationType { None, Legacy, Generic, Human }
     public class ModelImporter : AssetImporter
     {

@@ -26,6 +26,7 @@ import _agent
 import bpy
 import numpy as np
 import numpy.typing as npt
+from mathutils import Matrix
 
 from .. import _file_summary as summary
 
@@ -155,7 +156,13 @@ def _scale(obj: bpy.types.Object) -> list[float]:
 
 
 def _beside(obj: bpy.types.Object, armature: bpy.types.Object) -> list[float]:
-    """Where ``obj`` is on its skeleton."""
+    """Where ``obj`` is on its skeleton; one that a bone carries, with the skeleton at rest."""
+    bones = cast(bpy.types.Armature, armature.data).bones
+    bone = bones.get(obj.parent_bone) if obj.parent is armature and obj.parent_type == 'BONE' else None
+    if bone is not None:
+        tail = Matrix.Translation((0.0, bone.length, 0.0))
+        at = bone.matrix_local @ tail @ obj.matrix_parent_inverse @ obj.matrix_basis
+        return (np.round(np.array(at), 4) + 0.0).ravel().tolist()
     # Plus 0: a nought may come out as -0.0, which prints otherwise.
     return (np.round(np.array(armature.matrix_world.inverted_safe() @ obj.matrix_world), 4) + 0.0).ravel().tolist()
 

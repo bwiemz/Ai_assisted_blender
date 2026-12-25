@@ -15,7 +15,9 @@ was, gaits whose feet neither slide nor sink; and the Create entry, the panel an
 
 import math
 import unittest
+from dataclasses import replace
 from typing import Any, override
+from unittest import mock
 
 import bpy
 import numpy as np
@@ -115,6 +117,26 @@ class FindTest(Clean):
             found = animal.find(cat, "CAT", forward=forward)
             ahead = found["fore_ball_l"] - found["hind_ball_l"]
             self.assertEqual(ahead.y > 0.0, forward == (0, 1, 0))
+
+    def test_a_tail_that_hangs_to_one_side(self) -> None:
+        """A model made from a picture seldom has its tail straight behind it."""
+        dog = animal.KINDS["DOG"]
+        tail = ((-1.08, 0.87, 0.045), (-1.14, 0.79, 0.036), *((-1.16, z, 0.03) for z in (0.7, 0.6, 0.5, 0.4, 0.3)))
+        with mock.patch.dict(animal.KINDS, {"DOG": replace(dog, tail=tail)}):
+            obj = animal.body("DOG", detail=60)
+        co = positions(obj) / dog.height
+        hangs = (co[:, 1] > 1.03) & (np.abs(co[:, 0]) < 0.07)
+        for side in (0.0, 0.1, 0.18, 0.25, -0.1, -0.25):
+            with self.subTest(side=side):
+                swung = co.copy()
+                swung[hangs, 0] += side * np.clip((0.87 - co[hangs, 2]) / 0.57, 0.0, 1.2) ** 1.3
+                obj.data.vertices.foreach_set("co", (swung * dog.height).ravel())
+                obj.data.update()
+                found = animal.find(obj, "DOG")
+                self.assertIn("tail_4", found)
+                tip = Vector((1.1 * side, 1.09, 0.27)) * dog.height
+                self.assertLess((found["tail_4"] - tip).length, 0.12 * dog.height)
+        self.assertTrue(animal.rig(obj, "DOG", bind=False)["tail"])
 
     def test_what_does_not_stand_on_four_feet_is_refused(self) -> None:
         _ = bpy.ops.mesh.primitive_uv_sphere_add()
