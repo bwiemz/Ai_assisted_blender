@@ -108,6 +108,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
                   and VAT clips
 - ``rocks``       faceted rocks: a hull chiselled by planar cuts, soft normals, box-mapped UVs
 - ``water``       rivers on a heightfield: a course traced down its flow, a water surface, flow and shore maps
+- ``geology``     rock formations: arches, hoodoos, buttes, basalt columns, sea stacks, put where a landscape has them
 - ``gameplay``    gameplay metadata: ledges, climbable walls, grapple points, vaults, tags, engine export
 - ``vehicle``     wheeled vehicles: wheels found on a model, a rig with wheel and door bones, engine setup numbers
 - ``library``     a local asset library: assets added with their facts, searched, compared, loaded; Blender catalogs
@@ -160,6 +161,7 @@ if TYPE_CHECKING:
     from . import garment as garment
     from . import gate as gate
     from . import generate as generate
+    from . import geology as geology
     from . import hair as hair
     from . import hairstyle as hairstyle
     from . import hand as hand
@@ -293,6 +295,7 @@ SUBMODULES: tuple[str, ...] = (
     "rocks",
     "water",
     "gameplay",
+    "geology",
     "vehicle",
     "library",
     "parts",

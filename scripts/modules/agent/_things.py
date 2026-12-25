@@ -15,10 +15,11 @@ loads the builders, and numpy, only when something is made.
 
 from __future__ import annotations
 
-__all__ = ("GARMENT", "ON", "PIECE", "RECORD", "THINGS", "Setting", "Thing", "Value", "read", "thing_of")
+__all__ = ("AGAIN", "GARMENT", "ON", "PIECE", "RECORD", "THINGS", "Setting", "Thing", "Value", "read", "thing_of")
 
 import json
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -90,6 +91,8 @@ RECORD = "agent_create"
 ON = "agent_create_on"
 #: On an object that is part of a thing of many, such as a town's house: the thing's own object.
 PIECE = "agent_create_piece"
+#: The thing that is being made again, while its kind's ``build`` runs.
+AGAIN: ContextVar[bpy.types.Object | None] = ContextVar("again", default=None)
 #: Marks a garment this package made, for the next to go over.
 GARMENT = "agent_create_garment"
 
@@ -133,6 +136,8 @@ _ROOM_SETTINGS = (
     Setting("see_in", "See In", True, note="Walls and ceiling that cannot be seen from outside"))
 # The builders' own lists, written out so as not to load them (``test_create`` holds them equal).
 _STYLES = ("VICTORIAN", "MODERN", "EAST_ASIAN", "GOTHIC", "INDUSTRIAL", "COTTAGE")
+_FORMATIONS = ("ARCH", "HOODOOS", "BUTTE", "MESA", "PINNACLES", "COLUMNS", "STACK", "TOR", "HOGBACK", "MUSHROOM_ROCK")
+_STONES = ("SANDSTONE", "YELLOW_SANDSTONE", "LIMESTONE", "CHALK", "BASALT", "GRANITE", "SLATE")  # geology.STONES
 _LAYOUTS = ("GRID", "CROOKED", "RADIAL", "ORGANIC")
 _ROOFS = ("FLAT", "GABLE", "HIP", "MANSARD")
 _TREES = ("OAK", "BIRCH", "PINE", "SAKURA", "ACACIA", "PALM", "JUNGLE_TREE", "AUTUMN_OAK", "AUTUMN_BIRCH", "SNOWY_PINE",
@@ -284,6 +289,14 @@ def _plant(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types
     mesh.vertices.foreach_set("co", co * (kind.tall * values["size"] / float(co[2::3].max())))
     mesh.update()
     return obj
+
+
+def _formation(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Collection:
+    from .geology._ground import ground_of
+    from .geology.build import gather
+
+    return gather(values["kind"], name, size=values["size"], stone=values["stone"], weathered=values["weathered"],
+                  grown=values["grown"], detail=values["detail"], seed=values["seed"], under=ground_of(AGAIN.get()))
 
 
 def _rock(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Object:
@@ -525,6 +538,15 @@ THINGS: dict[str, Thing] = {
         Setting("height", "Height", 1.0, 0.02, 1000.0, 10.0, metres=True),
         Setting("facets", "Faces", 24, 4, 256, 80),
         Setting("chisel", "Roughness", 0.35, 0.0, 1.0, note="How deep the cuts go"), _SEED), _rock),
+    "FORMATION": Thing("Rock Formation", "A natural arch, hoodoos, a butte, basalt columns, a sea stack and more", 'RNDCURVE', (
+        Setting("kind", "Formation", "ARCH", choices=_FORMATIONS),
+        Setting("size", "Size", 1.0, 0.1, 10.0, 3.0, note="Times its own size"),
+        Setting("stone", "Stone", "AUTO", choices=("AUTO", *_STONES, "LAND"),
+                note="Automatic is what the kind is usually of; Land is the landscape's own rock"),
+        Setting("weathered", "Weathered", 0.5, 0.0, 1.0, note="Soft beds worn back, joints open, edges round"),
+        Setting("grown", "Overgrown", 0.0, 0.0, 1.0, note="Grass, ferns and bushes on its tops and ledges"),
+        Setting("detail", "Detail", 1.0, 0.1, 4.0, 2.0, note="At 2 it has near twice the faces"), _SEED),
+        _formation, slow=True, named="kind", loose=True),
     "RAILING": Thing("Railing", "Along a curve you draw", 'SNAP_GRID', (
         Setting("height", "Height", 1.0, 0.1, 20.0, 3.0, metres=True),
         Setting("spacing", "Post Spacing", 1.2, 0.1, 50.0, 5.0, metres=True),

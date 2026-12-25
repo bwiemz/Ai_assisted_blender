@@ -56,6 +56,7 @@ __all__ = (
     "encoder_panels",
     "film_strip",
     "find_space",
+    "formation",
     "furnish",
     "generate_cancel",
     "generate_load",
@@ -1088,6 +1089,26 @@ def recipe_make(name: str | None = None, object_name: str | None = None, setting
         return dict(_recipes.change(resolve_object(object_name), settings, force=force))
     assert name is not None
     return dict(_recipes.make(name, settings, at=at, turned=turned))
+
+
+def formation(kind: str | None = None, at: Sequence[float] | None = None, turn: float | None = None, size: float = 1.0,
+              stone: str | None = None, weathered: float = 0.5, grown: float | None = None, seed: int = 0, count: int = 6,
+              kinds: Sequence[str] | None = None, only_sites: int | None = None, settle: str | None = None,
+              landscape: str | None = None, name: str | None = None) -> dict[str, Any]:
+    """``agent.geology.place`` with a kind, ``fill`` without one, ``sites`` with ``only_sites``, ``settle`` with an object's
+    name in ``settle``."""
+    from . import geology
+
+    if settle is not None:
+        return dict(geology.settle(resolve_object(settle)))
+    if kind is None:
+        if at is not None or only_sites is not None or name is not None:
+            raise ValueError("at, only_sites and name are for one kind: give kind")
+        return dict(geology.fill(landscape, count, kinds=kinds, size=size, weathered=weathered, grown=grown, seed=seed))
+    if only_sites is not None:
+        return dict(geology.sites(kind, only_sites, size=size, landscape=landscape))
+    return dict(geology.place(kind, landscape, at=at, turn=turn, size=size, stone=stone, weathered=weathered, grown=grown,
+                              seed=seed, name=name))
 
 
 def landscape_cave(under: str | None, options: Mapping[str, Any]) -> dict[str, Any]:

@@ -20,7 +20,7 @@ from typing import Any, override
 import addon_utils
 import bpy
 import numpy as np
-from agent import _mcp, building, city, create, garment, interior
+from agent import _mcp, building, city, create, garment, geology, interior
 from agent._things import THINGS
 from agent.landscape import plants
 
@@ -33,6 +33,7 @@ QUICK: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
     "ARCH": ({}, {"kind": "POINTED"}),
     "TREE": ({"kind": "CACTUS"}, {"kind": "CRYSTAL"}),
     "ROCK": ({}, {"seed": 3}),
+    "FORMATION": ({"kind": "MUSHROOM_ROCK", "detail": 0.3}, {"kind": "COLUMNS", "size": 0.5}),
     "RAILING": ({}, {"height": 1.4}),
     "BRIDGE": ({}, {"width": 5.0}),
     "TRACK": ({}, {"gauge": 1.0}),
@@ -72,6 +73,8 @@ class TableTest(unittest.TestCase):
         self.assertEqual(choices["BUILDING"]["style"], set(building.STYLES))
         self.assertEqual(choices["TOWN"]["style"], {"MIXED", *building.STYLES})
         self.assertEqual(choices["TOWN"]["layout"], set(city.TOWN_LAYOUTS))
+        self.assertEqual(choices["FORMATION"]["kind"], set(geology.KINDS))
+        self.assertEqual(choices["FORMATION"]["stone"], {"AUTO", *geology.STONES, "LAND"})
         self.assertEqual(choices["TOWN"]["tree"], {"NONE", *plants.TREES})
         self.assertEqual(choices["BUILDING"]["roof"], set(building.ROOF_KINDS))
         self.assertEqual(choices["ROOF"]["kind"], {"PAGODA", *building.ROOF_KINDS} - {"FLAT"})

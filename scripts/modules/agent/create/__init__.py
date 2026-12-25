@@ -45,8 +45,19 @@ from mathutils import Matrix, Vector
 from .._numbers import number, shown
 from .._result import returns
 from .._settings import checked
+from .._things import (
+    AGAIN,
+    ON,
+    PIECE,
+    RECORD,
+    THINGS,
+    Setting,
+    Thing,
+    Value,
+    read,
+    thing_of,
+)
 from .._things import GARMENT as GARMENT_MARK
-from .._things import ON, PIECE, RECORD, THINGS, Setting, Thing, Value, read, thing_of
 from ..landscape._make import all_or_nothing
 from ..schema import suggest
 
@@ -439,6 +450,7 @@ def change(obj: bpy.types.Object, settings: Mapping[str, Any] | None = None, *, 
     name = root.name
     if cast(object, root.get(GARMENT_MARK)) == 1:
         del root[GARMENT_MARK]  # it does not go over itself
+    again = AGAIN.set(root)
     try:
         with nullcontext() if thing.undoes else all_or_nothing():
             built = thing.build(values, name, base)
@@ -446,6 +458,8 @@ def change(obj: bpy.types.Object, settings: Mapping[str, Any] | None = None, *, 
         if kind == "GARMENT" and name in bpy.data.objects:  # ``root`` is gone if the file was restored
             bpy.data.objects[name][GARMENT_MARK] = 1
         raise
+    finally:
+        AGAIN.reset(again)
     pieces = 0
     if isinstance(built, bpy.types.Collection):
         pieces = _take_pieces(root, built, record, loose=thing.loose)
