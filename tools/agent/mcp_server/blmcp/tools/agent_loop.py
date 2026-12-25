@@ -74,13 +74,19 @@ def register(mcp: FastMCP) -> None:
         """
         One try of the loop: ``critique`` is the answer to its current packet ({"answers": {...},
         "critique": [{"part", "defect", "severity"}]}). The flaw's operators (one or two) are
-        applied to the part, Gate 1 runs again, and the before and after close-ups come back as
+        applied to the part, or where several compete to fix it and the result can be measured, the
+        best of them (``rivals`` lists each one's score, and why it was dropped); Gate 1 runs again, and the before and after close-ups come back as
         a pair in both orders: the AB image (before on the left), the BA image, then JSON. Judge
         each image ({"winner": "left" | "right" | "tie"}: which shows the part better), then
         call agent_loop_decide.
 
         No pair comes back when nothing waits for a decision (``reason`` says why): ``clean``
-        (no flaw named: the loop ends), an operator's failure or the after's failing to be
+        (no flaw named and nothing measured says otherwise: the loop ends), ``look again: ...`` (no
+        flaw named, but a measurement or the answers themselves say there may be one: a second
+        packet's sheet comes back, larger and closer up; answer ``packet`` afresh with
+        agent_loop_step, looking hard at the closer panels, and still name no flaw if there is
+        none), ``inconclusive: ...`` (none named again: the loop ends and a person decides), an
+        operator's failure or the after's failing to be
         judged (rolled back, counted as a try),
         every attempt at the flaw tried (the loop ends, the asset goes to triage), ``regenerate``
         (``regenerate`` gives {"part", "defect"}: the loop's one paid part regeneration; reserve
@@ -88,12 +94,15 @@ def register(mcp: FastMCP) -> None:
         then agent_loop_take_regeneration), ``paid_cap`` (a second regeneration, skipped) or
         ``not_regenerable: ...`` (a part integrate refuses: none offered). ``gates``: Gate 1
         passed before and after, and the checks that regressed (a regression is rolled back
-        whatever the judgement). Refused, recording nothing, while one of the asset's meshes is
+        whatever the judgement). ``verdict``, once no flaw is named: for the surface, the
+        silhouette and the material, ``verified`` (critic and measurement agree it is sound),
+        ``measured``, ``critic_only``, ``inconclusive`` or ``unchecked``, and why; report anything
+        but ``verified`` as not verified. Refused, recording nothing, while one of the asset's meshes is
         in Edit mode. A picture that cannot be sent is named in its packet's ``png_error``.
         """
         result = _as_dict(call_agent("loop_step", {"loop": loop, "critique": critique}))
         pair = result.get("pair")
-        images: list[Image] = []
+        images = _image(result, "png_base64")
         if isinstance(pair, dict):
             for each in cast("list[dict[str, Any]]", cast("dict[str, Any]", pair)["packets"]):
                 images += _image(each, "png_base64")

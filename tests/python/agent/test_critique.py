@@ -281,6 +281,33 @@ class CritiqueTest(unittest.TestCase):
         self.assertEqual(len(shown), len(set(shown)), shown)
         self.assertEqual(len(shown), len(found["sheet"]["panels"]))
 
+    def test_focus_draws_places_closer(self) -> None:
+        """Each place of ``focus`` is drawn close up for the questions about surfaces and edges, its label
+        no hint of why; without it the packet is as before. A wrong place is named."""
+        obj = asset()
+        place = {"object": "Hero", "view": "front", "centre": (0.0, -1.0, 0.5), "radius": 0.3}
+        ids = ["lumpy", "melted_edges", "proportions"]
+        plain = critique.packet([obj], questions=ids, concept=self.picture("concept.png"),
+                                out_dir=str(self.folder / "plain"), size=64)
+        found = critique.packet([obj], questions=ids, concept=self.picture("concept.png"),
+                                out_dir=str(self.folder / "focus"), size=64, focus=[place, {**place, "view": "az30el20"}])
+
+        def named(labels: list[str]) -> list[str]:  # without the panel's number, which more panels move on
+            return [label.split(" ", 1)[1] for label in labels]
+
+        extra = [label for label in named(found["sheet"]["panels"]) if label not in named(plain["sheet"]["panels"])]
+        self.assertEqual(extra, ["front MATCAP closer 1", "az30el20 MATCAP closer 2", "front CLAY closer 1",
+                                 "az30el20 CLAY closer 2"], found["sheet"]["panels"])
+        for before, after in zip(plain["questions"], found["questions"], strict=True):
+            own = [label for label in after["panels"] if "closer" in label]
+            self.assertEqual([label for label in named(after["panels"]) if "closer" not in label],
+                             named(before["panels"]))
+            self.assertEqual(bool(own), before["id"] != "proportions", before["id"])
+        with self.assertRaisesRegex(TypeError, r"focus\[0\] must hold"):
+            _ = critique.packet([obj], out_dir=str(self.folder / "bad"), size=64, focus=[{"object": "Hero"}])
+        with self.assertRaisesRegex(ValueError, "radius above 0"):
+            _ = critique.packet([obj], out_dir=str(self.folder / "bad"), size=64, focus=[{**place, "radius": 0.0}])
+
     def test_failed_packet_or_pair_leaves_no_folder(self) -> None:
         """A packet or pair that fails while drawing or writing leaves no folder behind (D21)."""
         obj = asset()

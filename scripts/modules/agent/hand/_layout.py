@@ -1,0 +1,168 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+"""
+UV maps for what is made by hand, fast enough to wait for.
+
+``agent.uv.unwrap`` looks for the best seams, which takes seconds on a few thousand faces and minutes
+on the tens of thousands of a sculpted or fused form. Those are cut here as an artist cuts them: a
+few large pieces, front, back and sides, parted where the form turns away.
+"""
+
+from __future__ import annotations
+
+__all__ = ("laid_flat", "lay_out", "overlapping")
+
+from typing import Any, cast
+
+import _agent
+import bpy
+import numpy as np
+import numpy.typing as npt
+
+from .. import uv
+from .._links import components
+
+Floats = npt.NDArray[np.float64]
+Ints = npt.NDArray[np.int64]
+Bools = npt.NDArray[np.bool_]
+
+#: Faces up to which the best seams are looked for: about 3 seconds.
+_FEW = 3000
+#: The least share of the surface a piece of the UV map may have before it joins one beside it.
+_LEAST = 0.004
+_CHECKED = 1024  # texels: how finely it is looked whether a layout lies over itself
+
+
+def _uv_mesh(places: npt.NDArray[np.float32]) -> bpy.types.Mesh:
+    """A mesh of triangles lying flat where they are in the texture, to be drawn."""
+    count = len(places)
+    mesh = bpy.data.meshes.new(".hand_uv")
+    mesh.vertices.add(3 * count)
+    mesh.loops.add(3 * count)
+    mesh.polygons.add(count)
+    flat = np.zeros((3 * count, 3), dtype=np.float32)
+    flat[:, :2] = places.reshape(-1, 2)
+    for items, prop, values in ((mesh.vertices, "co", flat.ravel()), (mesh.loops, "vertex_index", np.arange(3 * count, dtype=np.int32)),
+                                (mesh.polygons, "loop_start", np.arange(0, 3 * count, 3, dtype=np.int32))):
+        cast(Any, items).foreach_set(prop, values)
+    return mesh
+
+
+def laid_flat(places: npt.NDArray[np.float32], wide: int, tall: int) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]:
+    """Which triangle of a UV map (T x 3 x 2, in texels) is on each texel, -1 for none, and its weights there."""
+    flat = _uv_mesh(places)
+    triangle, weights = np.full(wide * tall, -1, dtype=np.int32), np.zeros(2 * wide * tall, dtype=np.float32)
+    depth = np.full(wide * tall, np.inf, dtype=np.float32)
+    try:
+        clip = np.diag((2.0 / wide, 2.0 / tall, 1.0, 1.0))
+        clip[0, 3] = clip[1, 3] = -1.0
+        _ = _agent.raster_view(flat, clip.ravel().tolist(), wide, tall, "BUFFERS", depth_buffer=depth, tri_buffer=triangle,
+                               bary_buffer=weights)
+    finally:
+        bpy.data.meshes.remove(flat)
+    return triangle, weights
+
+
+def _read(items: Any, prop: str, kind: Any, width: int = 1) -> Any:
+    out = np.empty(len(items) * width, dtype=kind)
+    items.foreach_get(prop, out)
+    return out.reshape(-1, width) if width > 1 else out
+
+
+def overlapping(mesh: bpy.types.Mesh, uv_map: str, charts: Ints) -> Ints:
+    """Which of the ``charts`` (each face's label) lie over themselves, or over others, in a UV map."""
+    mesh.calc_loop_triangles()
+    faces = _read(mesh.loop_triangles, "polygon_index", np.int32)
+    places: npt.NDArray[np.float32] = _read(mesh.uv_layers[uv_map].uv, "vector", np.float32, 2)[_read(mesh.loop_triangles, "loops", np.int32, 3)] * np.float32(_CHECKED)
+    a, b = places[:, 1] - places[:, 0], places[:, 2] - places[:, 0]
+    most = int(charts.max()) + 1
+    room: Floats = np.bincount(charts[faces], 0.5 * np.abs(a[:, 0].astype(np.float64) * b[:, 1] - a[:, 1].astype(np.float64) * b[:, 0]), minlength=most)
+    shown = laid_flat(places, _CHECKED, _CHECKED)[0]
+    covered = np.bincount(charts[faces[shown[shown >= 0]]], minlength=most)
+    return np.flatnonzero(room > 1.02 * covered + 3.0 * np.sqrt(room) + 8.0)
+
+
+def lay_out(obj: bpy.types.Object, size: int) -> int:
+    """Give an object's mesh a new UV map for a texture ``size`` pixels wide; how many pieces it has."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    if len(mesh.polygons) <= _FEW:
+        return int(uv.unwrap(obj, seams="AUTO", texture_size=size)["islands"])
+    edges, faces, normals, areas, lengths = _around(obj, mesh)
+    charts = _charts(faces, normals, areas, lengths, rounds=round(0.12 * len(normals) ** 0.5), least=_LEAST)
+    pieces = 0
+    for attempt in range(3):
+        cut = np.zeros(len(mesh.edges), dtype=np.bool_)
+        cut[edges] = charts[faces[:, 0]] != charts[faces[:, 1]]
+        cast(Any, mesh.edges).foreach_set("use_seam", cut)
+        pieces = int(uv.unwrap(obj, seams="KEEP", texture_size=size)["islands"])
+        name = next((layer.name for layer in mesh.uv_layers if layer.active), mesh.uv_layers[0].name)
+        folded = np.isin(charts, overlapping(mesh, name, charts))
+        if attempt == 2 or not folded.any():
+            break
+        # What folds over itself is cut again, along the form as it is.
+        finer = _charts(faces, normals, areas, lengths, rounds=2 if attempt == 0 else 0, least=0.0)
+        charts = np.where(folded, len(charts) + finer, charts)
+        charts = components(len(charts), faces[charts[faces[:, 0]] == charts[faces[:, 1]]])
+    return pieces
+
+
+def _around(obj: bpy.types.Object, mesh: bpy.types.Mesh) -> tuple[Ints, Ints, Floats, Floats, Floats]:
+    """The edges between two faces, those faces, and each face's normal and area and each such edge's length, in space."""
+    turn = np.array(cast(Any, obj.matrix_world), dtype=np.float64)[:3, :3]
+    places: Floats = _read(mesh.vertices, "co", np.float32, 3).astype(np.float64) @ turn.T
+    normals: Floats = _read(mesh.polygons, "normal", np.float32, 3).astype(np.float64) @ np.linalg.pinv(turn)
+    grown: Floats = np.linalg.norm(normals, axis=1)
+    normals /= np.maximum(grown, 1e-12)[:, None]
+    areas: Floats = _read(mesh.polygons, "area", np.float32).astype(np.float64) * grown * abs(float(np.linalg.det(turn)))
+    of_corner = np.repeat(np.arange(len(mesh.polygons)), _read(mesh.polygons, "loop_total", np.int32))
+    edge = _read(mesh.loops, "edge_index", np.int32)
+    order = np.argsort(edge, kind="stable")
+    edge, of_corner = edge[order], of_corner[order]
+    first = np.flatnonzero((np.bincount(edge, minlength=len(mesh.edges))[edge] == 2) & np.r_[True, edge[1:] != edge[:-1]])
+    ends = _read(mesh.edges, "vertices", np.int32, 2)[edge[first]]
+    return (edge[first].astype(np.int64), np.column_stack([of_corner[first], of_corner[first + 1]]), normals, areas,
+            np.linalg.norm(places[ends[:, 0]] - places[ends[:, 1]], axis=1))
+
+
+def _charts(faces: Ints, normals: Floats, areas: Floats, lengths: Floats, *, rounds: int, least: float) -> Ints:
+    """Each face's piece: which of six ways it looks, over the whole form rather than its small lumps, small pieces joined to
+    the one they share most with."""
+    count = len(normals)
+    looks = normals * areas[:, None]
+    for _ in range(rounds):
+        beside = looks.copy()
+        for k in range(3):
+            beside[:, k] += np.bincount(faces[:, 0], looks[faces[:, 1], k], minlength=count) + np.bincount(faces[:, 1], looks[faces[:, 0], k], minlength=count)
+        looks = beside / 4.0
+    ways = np.argmax(np.column_stack([looks, -looks]), axis=1)
+    charts = components(count, faces[ways[faces[:, 0]] == ways[faces[:, 1]]])
+    for _ in range(12):
+        room = np.bincount(charts, areas, minlength=count)
+        small = room[charts] < least * float(areas.sum())
+        ours = charts[faces]
+        beside = np.concatenate([ours, ours[:, ::-1]])
+        cross = (beside[:, 0] != beside[:, 1]) & small[np.concatenate([faces[:, 0], faces[:, 1]])]
+        if not cross.any():
+            break
+        # Each small piece goes to the larger one it shares most edge with.
+        beside, shared = beside[cross], np.concatenate([lengths, lengths])[cross]
+        keys, which = np.unique(beside[:, 0] * count + beside[:, 1], return_inverse=True)
+        shared = np.bincount(which, shared)
+        mine, other = keys // count, keys % count
+        kept = (room[mine] < room[other]) | ((room[mine] == room[other]) & (mine < other))
+        if not kept.any():
+            break
+        mine, other, shared = mine[kept], other[kept], shared[kept]
+        order = np.lexsort((shared, mine))
+        last = order[np.r_[mine[order][1:] != mine[order][:-1], True]]
+        new = np.arange(count)
+        new[mine[last]] = other[last]
+        for _step in range(20):  # a piece may go to one that goes on itself
+            following = new[new]
+            if np.array_equal(following, new):
+                break
+            new = following
+        charts = new[charts]
+    return charts
