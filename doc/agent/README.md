@@ -151,7 +151,9 @@ The MCP server adds these tools to the stock set:
 - `agent_generate_3d`, `agent_generate_status`, `agent_generate_load` and `agent_generate_cancel`: pictures to
   3D models on this computer (see below)
 - `agent_landscape` (a whole landscape, of a kind or after a map), `agent_landscape_change` (its settings,
-  season and hour) and `agent_cave` (see below)
+  season and hour), `agent_landscape_regenerate` (one part of it anew), `agent_landscape_lock` (what stays),
+  `agent_landscape_layer` (the ground in layers), `agent_landscape_extend` (another beside it, without a seam)
+  and `agent_cave` (see below)
 - `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
 - `agent_furnish`: furnishes the rooms of a floor plan (a whole room or home, or one piece of furniture, is made with
   `agent_create`; see below)
@@ -501,8 +503,33 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
   roads between them and out to the edges, with beds cut into the slopes and bridges over the rivers;
   `house_style` is any of `building.STYLES`.
 - **Changing it.** `landscape.change(villages=2)` (`agent_landscape_change`) builds it again with the
-  rest as it was; what you added to its collection stays, and ground you sculpted is not undone unless
-  you say so. In the panel, *Take Settings of ...* brings a landscape's settings back to change.
+  rest as it was; what you added to its collection stays, and ground you sculpted or layered, areas you
+  locked and parts made anew are not undone unless you say so. In the panel, *Take Settings of ...* brings a
+  landscape's settings back to change.
+- **One part of it.** `landscape.regenerate("LAND", {"at": (-120, 150), "radius": 95})`
+  (`agent_landscape_regenerate`) makes that mountain anew and leaves the rest bit for bit as it is, hand work
+  too. `LAND`, `PLANTS` and `VILLAGES` make again what is there; `MOUNTAINS`, `HILLS`, `PLAINS`, `PLATEAU`, a
+  biome or `VILLAGE` turn the area into that. The area is a shape as a map has them, or an object drawn round
+  it. What you approve, `landscape.lock(area, name="Old wood")` (`agent_landscape_lock`) keeps: without an area
+  `regenerate` then makes all but the locked areas anew. The waters, the caves and the roads leading out of the
+  area stay with the ground they lie on, so a river can hold much of a narrow valley as it is; no new river or
+  lake is made. In the panel: *One Part of It*, round the 3D cursor or an object.
+- **The ground in layers.** `landscape.layer("Crater", "LOWER", {"at": (60, 80), "radius": 45}, height=12)`
+  (`agent_landscape_layer`) lays a hollow over the ground there is; `MOUNTAINS`, `HILLS`, `PLAINS`, `PLATEAU`,
+  `RAISE`, `SMOOTH` and `TERRACES` lay other things. `change_layer("Crater", on=False)` turns it off, `strength=0.5`
+  lays half of it, `remove_layer` takes it away, or with `keep=True` makes it part of the ground. With all of
+  them off, the ground and its colours are what they were, to the last bit. `landscape.layer("Mine")` lays an
+  empty one: what you sculpt then goes into it. Plants follow the ground; waters, caves, roads, houses and locked
+  areas keep theirs, so a layer stops short of them, but what you sculpt under a house does not lift the house.
+  Only heights are in layers. In the panel: *Ground Layers*.
+- **More land beside it.** `landscape.extend("EAST", "HILLS")` (`agent_landscape_extend`) builds another landscape at
+  that side, which runs on from the first: the same heights, colours and warmth all along the edge, the rivers and roads
+  that leave there going on, one sea out to the horizon. The first stays exactly as it is, sculpted or not. Go on that way
+  as far as you like, a tile at a time, a tile between four others too; each is a landscape of its own, so it can be
+  exported, changed, made anew in part or removed alone, and its edges stay as those beside it have them.
+  `landscape.tiles()` says where each lies. They must be of one size and detail. A lake at the edge ends there with a
+  bank on the other side; and what you sculpt across an edge by hand moves one side only. In the panel: *More Land
+  Beside It*.
 - **Replacing and removing** take one landscape and what it made, which its collection's record refers to,
   whatever anything is called: `build(replace=True)` that of the very name (not `Landscape.001` for
   `Landscape`), `replace="Landscape.001"` that one. Your own objects and collections in it, copies of its

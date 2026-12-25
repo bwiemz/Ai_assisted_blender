@@ -65,6 +65,10 @@ __all__ = (
     "landscape_build",
     "landscape_cave",
     "landscape_change",
+    "landscape_extend",
+    "landscape_layer",
+    "landscape_lock",
+    "landscape_regenerate",
     "library_search",
     "light",
     "look",
@@ -770,6 +774,67 @@ def landscape_change(name: str | None, settings: Mapping[str, Any], discard_edit
     if not settings:
         return dict(landscape.settings_of(name))
     return dict(landscape.change(name, discard_edits=discard_edits, frame=frame, **settings))
+
+
+def landscape_extend(side: str, kind: str | None, name: str | None, settings: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.landscape.extend``: another landscape at a side of one there is, edge to edge with it."""
+    from . import landscape
+
+    return dict(landscape.extend(side, kind, landscape=name, **settings))
+
+
+def landscape_regenerate(what: str | Sequence[str], area: Any, name: str | None, options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.landscape.regenerate``: one part of a landscape made anew, the rest left as it is."""
+    from . import landscape
+
+    return dict(landscape.regenerate(what, area, landscape=name, **options))
+
+
+def landscape_lock(area: Any, area_name: str | None, unlock: str | bool, name: str | None) -> dict[str, Any]:
+    """
+    ``agent.landscape.lock``, ``unlock`` and ``locks``: the locked areas of a landscape there are after it.
+
+    :param unlock: The name of an area to unlock, or True for all of them.
+    """
+    from . import landscape
+
+    if unlock:
+        _ = landscape.unlock(None if unlock is True else unlock, landscape=name)
+    if area is not None:
+        _ = landscape.lock(area, name=area_name, landscape=name)
+    return {"locked": landscape.locks(name)}
+
+
+def landscape_layer(layer: str | None, what: str | None, area: Any, shape: Mapping[str, Any], changes: Mapping[str, Any],
+                    remove: str | None, name: str | None) -> dict[str, Any]:
+    """
+    ``agent.landscape.layer``, ``change_layer``, ``remove_layer`` and ``layers``: lay a layer over a landscape's ground,
+    change one or take it away. With none of those: the ``layers`` there are.
+
+    :param shape: ``height``, ``edge`` and ``seed`` of a layer to lay; ``strength`` is in ``changes``.
+    :param changes: ``strength``, ``on``, ``active`` and ``rename``.
+    :param remove: ``AWAY``, or ``KEEP`` for its ground to stay.
+    """
+    from . import landscape
+
+    if remove is not None:
+        _check_choice("remove", remove, ("AWAY", "KEEP"))
+        if layer is None:
+            raise ValueError("remove needs the layer's name")
+        return dict(landscape.remove_layer(layer, keep=remove == "KEEP", landscape=name))
+    there = landscape.layers(name)
+    if what is not None or (layer is not None and not changes and layer not in [each["name"] for each in there]):
+        laid = {key: value for key, value in changes.items() if key == "strength"}
+        made = landscape.layer(layer, what, area, landscape=name, **shape, **laid)
+        rest = {key: value for key, value in changes.items() if key not in laid}
+        return dict(landscape.change_layer(made["layer"], landscape=name, **rest) if rest else made)
+    if area is not None or shape:
+        raise ValueError("area, height, edge and seed shape a layer: give what it is as well")
+    if layer is None:
+        if changes:
+            raise ValueError("give the name of the layer to change")
+        return {"layers": there}
+    return dict(landscape.change_layer(layer, landscape=name, **changes))
 
 
 def animal(kind: str | None, options: Mapping[str, Any], moving: Mapping[str, Any]) -> dict[str, Any]:
