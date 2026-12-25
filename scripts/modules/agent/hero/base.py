@@ -26,6 +26,7 @@ Each object holds ``agent_provenance``: ``{"source", "version", "licence", "url"
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,7 +44,7 @@ from .._result import returns
 from ..parts import assign as _assign_parts
 from ..parts import join as _join_objects
 
-__all__ = ("DATA", "KINDS", "OBJECTS", "join_neck", "load")
+__all__ = ("DATA", "KINDS", "OBJECTS", "join_neck", "load", "topology_hash")
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -55,6 +56,7 @@ OBJECTS: dict[str, str] = {"BODY": "HeroBase.Body", "HEAD": "HeroBase.Head"}
 #: The kinds :func:`load` takes.
 KINDS: tuple[str, ...] = tuple(OBJECTS)
 _LFS_POINTER = b"version https://git-lfs"
+_TOPOLOGY_TAG = b"agent-hero-topology/1:"
 
 
 def load(which: str) -> bpy.types.Object:
@@ -177,6 +179,27 @@ def _landmarks_of(  # pyright: ignore[reportUnusedFunction]  (the other hero mod
         raise ValueError(f"{arg}: {obj.name!r} lacks agent_landmarks {', '.join(missing)} (vertex indices), as "
                          "agent.hero.base_character gives the hero")
     return found
+
+
+def topology_hash(obj: bpy.types.Object) -> str:
+    """
+    The sha256 (hex) of mesh object ``obj``'s faces as vertex indices, in order: what shape keys,
+    sliders, skinning and moved vertices leave alone, and any added, removed or renumbered vertex
+    or face changes.
+
+    :raises TypeError: For an ``obj`` that is not a mesh object.
+    :raises ValueError: For an object in Edit mode.
+    """
+    mesh = cast(bpy.types.Mesh, _mesh_object(obj, "obj").data)
+    sizes = np.zeros(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", sizes)
+    corners = np.zeros(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", corners)
+    digest = hashlib.sha256(_TOPOLOGY_TAG)
+    digest.update(np.array([len(mesh.vertices)], dtype="<i8").tobytes())
+    digest.update(sizes.astype("<i4").tobytes())
+    digest.update(corners.astype("<i4").tobytes())
+    return digest.hexdigest()
 
 
 def _alive(block: bpy.types.ID) -> bool:

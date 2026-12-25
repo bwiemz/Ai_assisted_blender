@@ -1587,7 +1587,7 @@ def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _
                   view_dir: npt.NDArray[np.float64]
                   ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.bool_]]:
     """
-    Linear colours and world normals (toward the viewer) of object ``index``'s pixels, and which
+    Linear colours and world normals (toward the viewer; NaN on an overlay) of object ``index``'s pixels, and which
     of them draw over hair (the object's ``draw_over``, or a ``DRAW_OVER_KEY`` slot's, where an
     overlay is drawn).
     """
@@ -1683,6 +1683,7 @@ def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _
                 continue
             opaque = drawn[:, 3] >= 0.5
             shaded[here[opaque]] = drawn[opaque, :3]  # overlays are drawn flat, unlit
+            normals[here[opaque]] = np.nan  # and no edge of the surface: nothing to outline
             over[here[opaque]] |= flagged
     return np.clip(shaded, 0.0, 1.0), normals, over
 

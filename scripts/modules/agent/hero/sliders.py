@@ -84,11 +84,14 @@ from mathutils.kdtree import KDTree
 from .._numbers import number, shown
 from .._result import returns
 from ..checkpoint import transaction
+from ..eyes import follow as _eye_follows
+from ..eyes import of as _eyes_of
 from ..parts import mask as _part_mask
 from .base import (
     _landmarks_of,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one landmark reader)
     _mesh_object,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one mesh-object check)
 )
+from .drawn import follow as _lines_follow
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -486,7 +489,7 @@ def build(obj: bpy.types.Object) -> dict[str, Any]:
     Make the library's keys on base character ``obj`` (:func:`agent.hero.base_character`), relative
     to its Basis, each with its range as its slider's; or remake the keys an earlier ``build``
     made, keeping their values. The base's stored keys (``build_*``) get their ranges. The topology
-    is unchanged.
+    is unchanged. The lines of an anime face and its eyes (``agent.eyes``) move with the keys.
 
     :param obj: The hero's mesh object, with its landmarks (``agent_landmarks``), parts and stored
         keys, mirror-symmetric across x = 0.
@@ -530,6 +533,9 @@ def build(obj: bpy.types.Object) -> dict[str, Any]:
             for name in entry.keys:
                 _limit(keys.key_blocks[name], entry.low, entry.high)
         mesh[_RECORD] = list(shapes)
+        _ = _lines_follow(obj)
+        for eye in _eyes_of(obj):
+            _ = _eye_follows(eye, obj, [name for entry in entries for name in entry.keys])
         keys.update_tag()
         mesh.update_tag()
     groups: dict[str, list[str]] = {}

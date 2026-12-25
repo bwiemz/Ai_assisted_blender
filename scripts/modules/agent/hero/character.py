@@ -27,14 +27,14 @@ __all__ = (
     "CORRECTIVES",
     "FACE_NORMALS_GROUP",
     "LANDMARKS_FILE",
+    "STYLES",
     "base_character",
     "face_loops",
     "topology_hash",
 )
 
-import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -48,11 +48,14 @@ from .. import _weights
 from .._numbers import number, shown
 from .._result import returns
 from ..checkpoint import transaction
+from ..eyes import build as build_eyes
+from ..eyes import layered_texture
 from ..face_sdf import bake as _bake_sdf
 from ..normals import from_proxy
 from ..parts import auto as _auto_parts
 from ..parts import faces_of
 from ..parts import stamp as _stamp
+from ..retopo.templates import LANDMARKS
 from ..rig.builder import build_rig
 from ..rig.markers import markers_from_mesh
 from ..rig.rbf import add_pose_driver, make_corrective
@@ -63,15 +66,20 @@ from ..skin import (
 )
 from ..toon import setup as _toon_setup
 from ..uv import pack as _pack_uvs
+from . import anime
 from .base import (
     _landmarks_of,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one landmark reader)
     _mesh_object,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one mesh-object check)
     join_neck,
     load,
+    topology_hash,
 )
+from .drawn import lines
 
 Floats = npt.NDArray[np.float64]
 
+#: The heads a hero can have (``base_character``'s ``style``).
+STYLES: tuple[str, ...] = ("BASE", "ANIME")
 #: The vertex group weighting the face's normals from its ellipsoid (``agent.normals.from_proxy``):
 #: the polish loop leaves the normals of a part with weight in it alone (``agent.loop``).
 FACE_NORMALS_GROUP = "face_normals"
@@ -101,7 +109,6 @@ _HINGES = {"elbow": "upperarm", "knee": "thigh"}  # each hinge joint's upper bon
 _RELAX_STEPS, _RELAX_RATE = 60, 0.5  # the correctives' sliding (measured on the base, Task 150)
 #: The materials ``agent.toon.setup`` names after the object (``<prefix>_<object name>``).
 _TOON_MATERIALS = ("AgentToon", "AgentOutline")
-_TOPOLOGY_TAG = b"agent-hero-topology/1:"
 _SDF_SIZE = 512
 _FACE_BLEND_RINGS = 3  # the face's normals blend into the head's over this many edge rings
 #: The rigid head (:func:`_rigid_head`): the ``head`` bone takes a vertex whole down to this far
@@ -112,6 +119,9 @@ _HEAD_UNDER_JAW, _HEAD_BLEND = 0.0, 3.0
 _HEAD_CHAIN = ("head", "neck_01", "neck_02")  # the bones a vertex the head may take is weighted to
 _HEAD_CHAIN_RAMP = (0.25, 0.75)  # chain weight where the head starts to take a vertex, and takes it whole
 _BIND_INFLUENCES = 4  # ``agent.skin.bind``'s bones per vertex, kept
+_NECK_RINGS = 2  # the loops between the body's neck and the head's
+_FACE_SETTINGS = ("jaw", "cheeks", "nose", "eye_width", "eye_height", "eye_spacing")
+_EYE_SIZE, _ANIME_IRIS = 1024, 0.95  # an anime eye's picture, and how much of its opening the iris spans
 _UV_MAP = "UVMap"  # the body's and the head's own UVs (:func:`_unwrap`)
 
 
@@ -119,27 +129,6 @@ def _co(mesh: bpy.types.Mesh) -> Floats:
     co = np.zeros(len(mesh.vertices) * 3)
     mesh.vertices.foreach_get("co", co)
     return co.reshape(-1, 3)
-
-
-def topology_hash(obj: bpy.types.Object) -> str:
-    """
-    The sha256 (hex) of mesh object ``obj``'s faces as vertex indices, in order: what shape keys,
-    sliders, skinning and moved vertices leave alone, and any added, removed or renumbered vertex
-    or face changes.
-
-    :raises TypeError: For an ``obj`` that is not a mesh object.
-    :raises ValueError: For an object in Edit mode.
-    """
-    mesh = cast(bpy.types.Mesh, _mesh_object(obj, "obj").data)
-    sizes = np.zeros(len(mesh.polygons), dtype=np.int32)
-    mesh.polygons.foreach_get("loop_total", sizes)
-    corners = np.zeros(len(mesh.loops), dtype=np.int32)
-    mesh.loops.foreach_get("vertex_index", corners)
-    digest = hashlib.sha256(_TOPOLOGY_TAG)
-    digest.update(np.array([len(mesh.vertices)], dtype="<i8").tobytes())
-    digest.update(sizes.astype("<i4").tobytes())
-    digest.update(corners.astype("<i4").tobytes())
-    return digest.hexdigest()
 
 
 def _closed_loops(bm: bmesh.types.BMesh) -> list[list[int]]:
@@ -258,10 +247,41 @@ def _read_landmarks() -> tuple[str, dict[str, int]]:
     return str(data["topology"]), {str(k): int(v) for k, v in dict(data["landmarks"]).items()}
 
 
-@returns("mesh", "armature", "landmarks", "topology")
-def base_character(*, name: str = "Hero", height: float = 1.65) -> dict[str, Any]:
+def _joined(name: str, style: str, face: Mapping[str, float]) -> tuple[bpy.types.Object, dict[str, int]]:
+    """The body with ``style``'s head on it, both shaded smooth, as one object, and its landmarks."""
+    recorded, marks = _read_landmarks()
+    body = load("BODY")
+    head = load("HEAD") if style == "BASE" else anime.head(name="HeroAnimeHead", **face)
+    # The bundled head is shaded flat, the body smooth: shaded smooth before the join, as the
+    # seam's custom normals the join sets are read in the faces' smooth fans (smoothing after it
+    # would read them again in other fans, and crease the neck).
+    for part in (body, head):
+        data = cast(bpy.types.Mesh, part.data)
+        data.polygons.foreach_set("use_smooth", np.ones(len(data.polygons), dtype=bool))
+    own = _landmarks_of(head, LANDMARKS) if style != "BASE" else {}
+    size = len(cast(bpy.types.Mesh, head.data).vertices)
+    result = join_neck(body, head, name=name, rings=_NECK_RINGS)
+    obj = bpy.data.objects[cast(str, result["object"])]
+    for part in (body, head):
+        data = part.data
+        bpy.data.objects.remove(part)
+        if isinstance(data, bpy.types.Mesh) and data.users == 0:
+            bpy.data.meshes.remove(data)
+    if style == "BASE":
+        if topology_hash(obj) != recorded:
+            raise ValueError(f"{LANDMARKS_FILE.name} indexes another hero base than the bundled data gives: rerun "
+                             "tools/agent/hero/landmarks.py")
+        return obj, marks
+    # The body's vertices come first, then the head's, then the rings between them.
+    first = len(cast(bpy.types.Mesh, obj.data).vertices) - _NECK_RINGS * int(cast(int, result["loop_count"])) - size
+    return obj, {k: marks[k] for k in BODY_LANDMARKS} | {k: first + v for k, v in own.items()}
+
+
+@returns("mesh", "armature", "landmarks", "topology", "eyes")
+def base_character(*, name: str = "Hero", height: float = 1.65, style: str = "BASE",
+                   face: Mapping[str, float] | None = None) -> dict[str, Any]:
     """
-    Build the hero base character: :func:`agent.hero.base.load`'s body and head joined at the
+    Build the hero base character: :func:`agent.hero.base.load`'s body and a head joined at the
     neck (:func:`agent.hero.base.join_neck`; both inputs removed), its feet at z = 0 and scaled
     to ``height``, shaded smooth (the bundled head is flat), with:
 
@@ -281,6 +301,8 @@ def base_character(*, name: str = "Hero", height: float = 1.65) -> dict[str, Any
       blending into the head's over a few rings (vertex group :data:`FACE_NORMALS_GROUP`), then the toon look
       (``agent.toon.setup``) with a face SDF baked into UV map ``FaceSDF`` (the face projected
       from the front, mirror-symmetric about u = 0.5), its image packed;
+    - with ``style="ANIME"``, the eyes (``agent.eyes``, on bone ``head``) and the drawn lines of the
+      face (:func:`agent.hero.drawn.lines`);
     - ``obj["agent_hero"] = {"topology": topology_hash(obj)}``, which ``gate.check`` holds T1
       characters to.
 
@@ -292,36 +314,27 @@ def base_character(*, name: str = "Hero", height: float = 1.65) -> dict[str, Any
         materials ``AgentToon_<name>`` and ``AgentOutline_<name>``; nothing another character owns
         is taken over.
     :param height: The character's height in metres.
+    :param style: One of :data:`STYLES`: ``BASE`` has the bundled stylised head, with closed
+        lips and no eyes; ``ANIME`` has an anime one (:func:`agent.hero.anime.head`).
+    :param face: For ``ANIME``: the head's shape, any of ``agent.hero.anime.head``'s ``jaw``, ``cheeks``,
+        ``nose``, ``eye_width``, ``eye_height`` and ``eye_spacing``.
     :return: ``mesh`` and ``armature`` (object names), ``landmarks`` (name -> vertex index),
-        ``topology`` (the hash).
-    :raises TypeError: For a ``name`` that is not a non-empty string, or a ``height`` that is not
-        a number.
-    :raises ValueError: For a height that is not above 0.
+        ``topology`` (the hash) and ``eyes`` (object names, left first; none for ``BASE``).
+    :raises TypeError: For a ``name`` that is not a non-empty string, a ``height`` that is not
+        a number, or a ``face`` that is not a mapping.
+    :raises ValueError: For a height that is not above 0, an unknown style, or a ``face`` that names
+        something else or comes with ``BASE``.
     :raises agent.checkpoint.RolledBack: When a step fails (its error is the cause), for one if
         ``landmarks.json`` was made for another base than the bundled data gives.
     """
     if not isinstance(cast(object, name), str) or not name:  # MCP callers send any JSON type
         raise TypeError(f"name must be a non-empty string, not {shown(name)}")
     tall = number(height, "height", low=0.0, above=True)
-    recorded, marks = _read_landmarks()
+    if style not in STYLES:
+        raise ValueError(f"style must be one of {', '.join(STYLES)}, not {shown(style)}")
+    shape = _face_shape(face, style)
     with transaction():
-        body, head = load("BODY"), load("HEAD")
-        # The bundled head is shaded flat, the body smooth: shaded smooth before the join, as the
-        # seam's custom normals the join sets are read in the faces' smooth fans (smoothing after it
-        # would read them again in other fans, and crease the neck).
-        for part in (body, head):
-            data = cast(bpy.types.Mesh, part.data)
-            data.polygons.foreach_set("use_smooth", np.ones(len(data.polygons), dtype=bool))
-        obj = bpy.data.objects[cast(str, join_neck(body, head, name=_free_name(name))["object"])]
-        for part in (body, head):
-            data = part.data
-            bpy.data.objects.remove(part)
-            if isinstance(data, bpy.types.Mesh) and data.users == 0:
-                bpy.data.meshes.remove(data)
-        topology = topology_hash(obj)
-        if topology != recorded:
-            raise ValueError(f"{LANDMARKS_FILE.name} indexes another hero base than the bundled data gives: rerun "
-                             "tools/agent/hero/landmarks.py")
+        obj, marks = _joined(_free_name(name), style, shape)
         mesh = cast(bpy.types.Mesh, obj.data)
         co = _co(mesh)
         low, high = float(co[:, 2].min()), float(co[:, 2].max())
@@ -338,8 +351,28 @@ def base_character(*, name: str = "Hero", height: float = 1.65) -> dict[str, Any
         faces = _face_faces(obj, marks)
         _ = _stamp(obj, "face", faces)
         _face_shading(obj, faces)
+        eyes: list[str] = []
+        if style == "ANIME":
+            eyes = [eye.name for eye in build_eyes(obj, texture=layered_texture(_EYE_SIZE), iris_share=_ANIME_IRIS)]
+            _ = lines(obj)
+        topology = topology_hash(obj)
         obj["agent_hero"] = {"topology": topology}
-    return {"mesh": obj.name, "armature": armature.name, "landmarks": dict(marks), "topology": topology}
+    return {"mesh": obj.name, "armature": armature.name, "landmarks": dict(marks), "topology": topology, "eyes": eyes}
+
+
+def _face_shape(face: object, style: str) -> dict[str, float]:
+    """The settings of an anime head, checked by name (``agent.hero.anime.head`` checks the numbers)."""
+    if face is None:
+        return {}
+    if not isinstance(face, Mapping):
+        raise TypeError(f"face must be a mapping of names to numbers, not {shown(face)}")
+    if style != "ANIME":
+        raise ValueError('face shapes an anime head: give style="ANIME" with it')
+    given = cast(Mapping[object, object], face)
+    unknown = [shown(key) for key in given if key not in _FACE_SETTINGS]
+    if unknown:
+        raise ValueError(f"face: no settings {', '.join(unknown)}; there are {', '.join(_FACE_SETTINGS)}")
+    return {str(key): number(value, f"face[{key!r}]") for key, value in given.items()}
 
 
 def _taken(stem: str) -> bool:
