@@ -54,6 +54,7 @@ _AO_FLOOR = 0.05
 #: Darker texels (luminance) carry no lighting to measure.
 _DARK = 1e-4
 _PADDING = 2
+_TEXELS_AT_ONCE = 1 << 18
 
 
 def _uv_name(obj: bpy.types.Object, mesh: bpy.types.Mesh, uv_map: object) -> str:
@@ -262,6 +263,12 @@ def transfer(
 # De-lighting
 
 
+def _linear_of_bytes(values: F32) -> Floats:
+    """``to_linear`` of an 8-bit image's values, of which there are only 256."""
+    table = to_linear(np.arange(256, dtype=np.float32) * np.float32(1.0 / 255.0))
+    return table[np.rint(values * 255.0).astype(np.uint8)]
+
+
 def _sh8(n: Floats) -> Floats:
     """Real spherical harmonics of bands 1 and 2 (the constant left out), up to scale."""
     x, y, z = n[:, 0], n[:, 1], n[:, 2]
@@ -306,18 +313,25 @@ def _png_path(out: object) -> Path:
     return Path(bpy.path.abspath(str(out)))
 
 
-def _texel_segments(mesh: bpy.types.Mesh, uv_name: str, width: int, height: int) -> Floats:
-    """Each texel's segment (the ``segment`` face attribute), 0 everywhere without one."""
+def _texel_segments(mesh: bpy.types.Mesh, uv_name: str, width: int, height: int) -> F32 | None:
+    """Each texel's segment (the ``segment`` face attribute), row after row; None without one."""
     found = attribute(mesh, "segment")
     if not isinstance(found, bpy.types.IntAttribute) or found.domain != 'FACE':
-        return np.zeros((height, width))
+        return None
     values = np.zeros(len(mesh.polygons), dtype=np.int32)
     found.data.foreach_get("value", values)
     counts = np.zeros(len(mesh.polygons), dtype=np.int32)
     mesh.polygons.foreach_get("loop_total", counts)
     corners = np.repeat(values, counts).astype(np.float32)
     drawn, _coverage = _agent.uv_rasterize(mesh, uv_name, corners, 1, width, height, padding=_PADDING)
-    return np.frombuffer(drawn, dtype=np.float32).reshape(height, width).astype(np.float64)
+    return np.frombuffer(drawn, dtype=np.float32)
+
+
+def _unit(encoded: F32) -> Floats:
+    """The unit normals of a normal map's texels (N x 4)."""
+    normals = encoded[:, :3].astype(np.float64) * 2.0 - 1.0
+    normals /= np.maximum(np.linalg.norm(normals, axis=1), 1e-12)[:, None]
+    return normals
 
 
 @returns("image", "filepath", "lighting_fit", "ao_exponent", nested={"lighting_fit": ("r2", "sh")})
@@ -364,7 +378,6 @@ def delight(
     uv_name = _uv_name(obj, mesh, uv_map if uv_map is not None or material_uv is None else material_uv)
     pixels = display_pixels(source)
     height, width = pixels.shape[:2]
-    linear = to_linear(pixels[..., :3])
 
     with ExitStack() as cleanup:
         obj.update_tag(refresh={'DATA'})
@@ -376,31 +389,40 @@ def delight(
                                       samples=_AO_SAMPLES, padding=_PADDING, uncovered=math.nan)
         segments = _texel_segments(low, uv_name, width, height)
 
-    normal_map = np.frombuffer(baked["WORLD_NORMAL"], dtype=np.float32).reshape(height, width, 4)
-    ao = np.frombuffer(baked["AO"], dtype=np.float32).reshape(height, width, 4)[..., 0].astype(np.float64)
-    covered = normal_map[..., 3] > 0.0
-    reach = np.isfinite(normal_map[..., 0])  # covered, and the padding around the islands
-    normals = normal_map[..., :3].astype(np.float64) * 2.0 - 1.0
-    normals /= np.maximum(np.linalg.norm(np.nan_to_num(normals), axis=2), 1e-12)[..., None]
-    y = luminance(linear)
-    usable = covered & (y > _DARK)
-    if usable.sum() < 64:
+    # Texel by texel in 64 bits, but never the whole picture at once: a 4096 x 4096 one would take gigabytes.
+    flat = pixels.reshape(-1, 4)
+    linear_of = to_linear if source.is_float else _linear_of_bytes
+    ao = np.frombuffer(baked.pop("AO"), dtype=np.float32)[::4].copy()
+    normal_map = np.frombuffer(baked.pop("WORLD_NORMAL"), dtype=np.float32).reshape(-1, 4)
+    covered = normal_map[:, 3] > 0.0
+    parts = [np.s_[start:start + _TEXELS_AT_ONCE] for start in range(0, len(flat), _TEXELS_AT_ONCE)]
+    usable = np.zeros(len(flat), dtype=np.bool_)
+    total = 0.0
+    for part in parts:
+        here = covered[part]
+        y = luminance(linear_of(flat[part][here, :3]))
+        usable[part][here] = y > _DARK
+        total += float(y.sum())
+    texels = np.flatnonzero(usable)
+    del usable
+    if len(texels) < 64:
         raise ValueError(f"{obj.name!r}'s UV map {uv_name!r} covers too little of {source.name!r} to fit its lighting")
+    before = total / np.count_nonzero(covered)
 
     rng = np.random.default_rng(0)
-    texels = np.flatnonzero(usable)
     if len(texels) > _FIT_TEXELS:
         texels = np.sort(rng.choice(texels, _FIT_TEXELS, replace=False))
-    flat_normals = normals.reshape(-1, 3)
-    log_ao = np.log(ao.reshape(-1) + _AO_FLOOR)
-    ao_mean = float(log_ao[texels].mean())
-    use_ao = float(log_ao[texels].std()) > 1e-6
-    groups, group_of = np.unique(np.rint(segments.reshape(-1)[texels]).astype(np.int64), return_inverse=True)
-    columns = [np.eye(len(groups))[group_of.ravel()], _sh8(flat_normals[texels])]
+    log_ao = np.log(ao[texels].astype(np.float64) + _AO_FLOOR)
+    ao_mean = float(log_ao.mean())
+    use_ao = float(log_ao.std()) > 1e-6
+    of_segment = np.zeros(len(texels), dtype=np.int64) if segments is None else np.rint(segments[texels]).astype(np.int64)
+    del segments
+    groups, group_of = np.unique(of_segment, return_inverse=True)
+    columns = [np.eye(len(groups))[group_of.ravel()], _sh8(_unit(normal_map[texels]))]
     if use_ao:
-        columns.append((log_ao[texels] - ao_mean)[:, None])
+        columns.append((log_ao - ao_mean)[:, None])
     design = np.hstack(columns)
-    values = np.log(y.reshape(-1)[texels])
+    values = np.log(luminance(linear_of(flat[texels, :3])))
     beta = _huber_fit(design, values)
     residual = values - design @ beta
     spread = float(((values - values.mean()) ** 2).sum())
@@ -408,22 +430,29 @@ def delight(
     sh = beta[len(groups):len(groups) + 8]
     k = float(beta[-1]) if use_ao else 0.0
 
-    where = np.flatnonzero(reach.reshape(-1))
-    log_shading = _sh8(flat_normals[where]) @ sh + k * (log_ao[where] - ao_mean)
-    result = linear.reshape(-1, 3).copy()
-    result[where] /= np.exp(power * log_shading)[:, None]
-    before = float(y[covered].mean())
-    after = float(luminance(result.reshape(height, width, 3)[covered]).mean())
-    if after > 0.0:
-        result[where] *= before / after
-    rgba = pixels.copy().reshape(-1, 4)
-    rgba[where, :3] = to_display(np.clip(result[where], 0.0, 1.0))
+    # The shading of each texel that is covered or in the padding around the islands, then the colours without it.
+    shading = np.full(len(flat), np.nan)
+    after = 0.0
+    for part in parts:
+        reach = np.isfinite(normal_map[part][:, 0])
+        shade = np.exp(power * (_sh8(_unit(normal_map[part][reach])) @ sh
+                                + k * (np.log(ao[part][reach].astype(np.float64) + _AO_FLOOR) - ao_mean)))
+        shading[part][reach] = shade
+        inside = covered[part]
+        after += float((luminance(linear_of(flat[part][inside, :3])) / shading[part][inside]).sum())
+    after /= np.count_nonzero(covered)
+    del normal_map, ao
+    scale = before / after if after > 0.0 else 1.0
+    for part in parts:
+        reach = np.isfinite(shading[part])
+        colours = linear_of(flat[part][reach, :3]) / shading[part][reach, None] * scale
+        flat[part][reach, :3] = to_display(np.clip(colours, 0.0, 1.0))
 
     delit = color_image(f"{source.name}_delit", width, height)
-    delit.pixels.foreach_set(rgba.ravel())  # pyright: ignore[reportArgumentType] (takes any buffer)
+    delit.pixels.foreach_set(flat.ravel())  # pyright: ignore[reportArgumentType] (takes any buffer)
     delit.update()
     if path is not None:
-        _ = write_png(path, rgba.reshape(height, width, 4), bit_depth=8)
+        _ = write_png(path, pixels, bit_depth=8)
         delit.source = 'FILE'
         delit.filepath = str(path)  # frees the buffer: it loads from the file
     return {
