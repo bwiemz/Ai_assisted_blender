@@ -93,6 +93,8 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `interior` | Furnished rooms and homes: eleven kinds of room, 64 pieces of furniture in four styles that stand as people place them, and the rooms of a floor plan furnished (below, "Furnished rooms") |
 | `lighting` | Twelve moods, from golden hour to horror and product shot, fitted to the subject, the room and the camera, and taken away again without a trace (below, "Light and camera") |
 | `shots` | Camera angles found for whatever the scene is about, as thumbnails to choose from (below, "Light and camera") |
+| `checkup` | Everything that is wrong with the models in plain words, from holes and faces inside out to floating objects and a wrong scale, each with its fix (below, "Check and fix") |
+| `materials` | Finished materials with settings to change: worn paint, rusty iron, mossy stone, wet wood, bricks, cloth and more, weathered as you like, or one made of a photo (below, "Materials") |
 | `recipes` | Sequences of steps that worked, kept under a name to be made again with other settings (below, "Recipes") |
 | `scenemap` | Where everything is, which places on floors, tables and shelves are free, and where a thing fits (below, "What is where, and what fits") |
 | `filmstrip` | An animation in one picture, many frames over a floor that stays still, and measured: sliding feet, joints that jump or shake, a broken loop (below, "Checking an animation") |
@@ -150,12 +152,16 @@ The MCP server adds these tools to the stock set:
 - `agent_generate_3d`, `agent_generate_status`, `agent_generate_load` and `agent_generate_cancel`: pictures to
   3D models on this computer (see below)
 - `agent_landscape` (a whole landscape, of a kind or after a map), `agent_landscape_change` (its settings,
-  season and hour) and `agent_cave` (see below)
+  season and hour), `agent_landscape_regenerate` (one part of it anew), `agent_landscape_lock` (what stays),
+  `agent_landscape_layer` (the ground in layers), `agent_landscape_extend` (another beside it, without a seam)
+  and `agent_cave` (see below)
 - `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
 - `agent_furnish`: furnishes the rooms of a floor plan (a whole room or home, or one piece of furniture, is made with
   `agent_create`; see below)
 - `agent_light`: lights the scene in a mood; `agent_shots`: camera angles for it on one sheet, and `agent_take_shot`
   takes one (see below)
+- `agent_checkup`: lists what is wrong with the models and mends it; `agent_material`: puts a finished material on
+  things, makes one of a photo, or changes one (see below)
 - `agent_animal`: gives a four-legged model a skeleton, or makes a new animal, and has it walk or run (see below)
 - `agent_recipes`, `agent_recipe_save`, `agent_recipe_make`: what worked, kept and made again with other settings (see below)
 - `agent_scene_map`: the scene's things and its free places, listed and as a numbered plan (see below)
@@ -498,8 +504,33 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
   roads between them and out to the edges, with beds cut into the slopes and bridges over the rivers;
   `house_style` is any of `building.STYLES`.
 - **Changing it.** `landscape.change(villages=2)` (`agent_landscape_change`) builds it again with the
-  rest as it was; what you added to its collection stays, and ground you sculpted is not undone unless
-  you say so. In the panel, *Take Settings of ...* brings a landscape's settings back to change.
+  rest as it was; what you added to its collection stays, and ground you sculpted or layered, areas you
+  locked and parts made anew are not undone unless you say so. In the panel, *Take Settings of ...* brings a
+  landscape's settings back to change.
+- **One part of it.** `landscape.regenerate("LAND", {"at": (-120, 150), "radius": 95})`
+  (`agent_landscape_regenerate`) makes that mountain anew and leaves the rest bit for bit as it is, hand work
+  too. `LAND`, `PLANTS` and `VILLAGES` make again what is there; `MOUNTAINS`, `HILLS`, `PLAINS`, `PLATEAU`, a
+  biome or `VILLAGE` turn the area into that. The area is a shape as a map has them, or an object drawn round
+  it. What you approve, `landscape.lock(area, name="Old wood")` (`agent_landscape_lock`) keeps: without an area
+  `regenerate` then makes all but the locked areas anew. The waters, the caves and the roads leading out of the
+  area stay with the ground they lie on, so a river can hold much of a narrow valley as it is; no new river or
+  lake is made. In the panel: *One Part of It*, round the 3D cursor or an object.
+- **The ground in layers.** `landscape.layer("Crater", "LOWER", {"at": (60, 80), "radius": 45}, height=12)`
+  (`agent_landscape_layer`) lays a hollow over the ground there is; `MOUNTAINS`, `HILLS`, `PLAINS`, `PLATEAU`,
+  `RAISE`, `SMOOTH` and `TERRACES` lay other things. `change_layer("Crater", on=False)` turns it off, `strength=0.5`
+  lays half of it, `remove_layer` takes it away, or with `keep=True` makes it part of the ground. With all of
+  them off, the ground and its colours are what they were, to the last bit. `landscape.layer("Mine")` lays an
+  empty one: what you sculpt then goes into it. Plants follow the ground; waters, caves, roads, houses and locked
+  areas keep theirs, so a layer stops short of them, but what you sculpt under a house does not lift the house.
+  Only heights are in layers. In the panel: *Ground Layers*.
+- **More land beside it.** `landscape.extend("EAST", "HILLS")` (`agent_landscape_extend`) builds another landscape at
+  that side, which runs on from the first: the same heights, colours and warmth all along the edge, the rivers and roads
+  that leave there going on, one sea out to the horizon. The first stays exactly as it is, sculpted or not. Go on that way
+  as far as you like, a tile at a time, a tile between four others too; each is a landscape of its own, so it can be
+  exported, changed, made anew in part or removed alone, and its edges stay as those beside it have them.
+  `landscape.tiles()` says where each lies. They must be of one size and detail. A lake at the edge ends there with a
+  bank on the other side; and what you sculpt across an edge by hand moves one side only. In the panel: *More Land
+  Beside It*.
 - **Replacing and removing** take one landscape and what it made, which its collection's record refers to,
   whatever anything is called: `build(replace=True)` that of the very name (not `Landscape.001` for
   `Landscape`), `replace="Landscape.001"` that one. Your own objects and collections in it, copies of its
@@ -610,6 +641,63 @@ lighting.clear()
 
 The exposure indoors is measured with a very small Cycles render, up to two seconds the first time. EEVEE shows less of
 the light that walls throw back, so a room lit by its window alone is darker in it.
+
+### Check and fix
+
+*Check & Fix*, in the same sidebar, looks over the whole scene or what is selected and lists what is wrong with it,
+worst first, in plain words. The button under each mends it (*Fill Them*, *Turn Them Round* ...), the arrow beside it
+takes you there with the faces selected, and the cross says that it is meant to be so. *Fix All* mends everything whose fix cannot take away something you meant; what may be meant (a
+floating object, a stray part, an open edge) has its own button and waits for you.
+
+- **It finds** holes, faces inside out or there twice, hidden walls, unjoined edges, loose points, stray bits, smeared
+  or faceted shading, missing pictures and UV maps, scales that are uneven, mirrored or not applied, models a hundred
+  times too large or small, copies in the same place, flickering and floating objects, origins far away, too many
+  triangles, and scenes without a camera or a light.
+- **Say what it is for**: *Pictures*, *A Game* (what the engine's importer would trip over, with your limit of
+  triangles) or *3D Printing* (one closed solid, with walls thick enough for your printer).
+- **It judges what you see**, modifiers included, and says when a fault comes from a modifier and cannot be mended in
+  the mesh. Nothing is changed until you press a button, and Undo takes a fix back.
+
+```python
+from agent import checkup
+
+report = checkup.look()                     # or look(["Chair"], use="GAME", budget=20_000)
+for found in report["findings"]:
+    print(found["object"], found["title"], found["fix"])
+checkup.fix("SAFE")                         # or "HOLES", or one finding's id: "HOLES:Chair"
+```
+
+### Materials
+
+*Materials*, in the same sidebar, shows 39 finished materials as pictures. Pick one and press *Put on Selected*; in Edit
+Mode it goes on the selected faces. Then change it with sliders: its colours, how worn, tarnished, cracked or
+polished it is, and under *Weather* the dirt, dust, moss, water and snow on it.
+
+![Twelve materials: six ready ones, and one brick wall in six kinds of weather](img/materials.png)
+
+- **No UV map and no pictures are needed.** The patterns are worked out in space, in metres, so a brick is as large on
+  a chimney as on a town hall. Metal and stone fit themselves to the size of what they go on, wood runs along
+  its longest side, snow and dust lie on top, dirt gathers in the corners and paint chips at the edges.
+- **From a photo**: *From a Photo...* makes a material of any picture of a surface. The light on it is evened
+  out, its edges are cut so that it repeats without a seam, and light and dark become relief. Say how wide the piece
+  is in life. It works best with a photo taken straight on, in the shade; a wall taken from the side can be
+  straightened by its four corners (`corners`, through Python or an agent).
+- **One material, many objects**: a change shows on all of them. *On 5* beside its name gives what is selected its own.
+- **For a game**, *Pictures for a Game...* bakes what it looks like to colour, roughness, metal and normal pictures,
+  as engines cannot read Blender's patterns. The glow of lava and what is seen through glass are not in them.
+- What costs render time (worn edges, moss, dirt) costs nothing while its slider is at 0. The first look in EEVEE waits
+  for Blender to compile the material, once for each.
+
+```python
+from agent import materials
+
+made = materials.make("MOSSY_STONE", {"moss": 0.4, "wet": 0.3}, on="Statue")
+materials.change(made["material"], {"snow": 0.5})
+materials.make("WORN_PAINT", on=door, faces=[4, 5])
+materials.from_photo("wall.jpg", width=2.5, on="House", corners=[(0.1, 0.2), (0.9, 0.1), (0.9, 0.95), (0.1, 0.8)])
+materials.to_pictures("Statue", out_dir="textures", size=2048)
+materials.describe("STONE")                 # its settings; without a name, all there are
+```
 
 ### Animals
 
@@ -1034,8 +1122,11 @@ Add-ons and extensions installed into the stock config do not come across with i
   part without such sides (a tree, a face) has only the older operators.
 - **The hero's fit is a start, not a match.** On Lyra's concept the fitted base reached a front
   silhouette IoU of 0.41, and 0.51 once dressed.
-- **The toon master costs 710 pixel instructions,** over every tier's budget (T1 400, T2 300,
-  T3 200). `perf.py` reports it on every toon asset.
+- **The toon master cost 710 pixel instructions when last measured in Unreal,** over every tier's
+  budget (T1 400, T2 300, T3 200). Each optional part of its shading now compiles only for the
+  assets that use it, which should take off up to about 100 of them; the rest is mostly the Substrate
+  Toon BSDF's own cost. `tools/agent/unreal/toon_variants.py` measures every kind of asset, and the
+  same shading on an unlit BSDF, on a machine with Unreal; it has not been run yet.
 - **Screen-space AO darkens the toon master's creases in a lit view without Lumen.** Unreal's
   indirect-lighting composite multiplies the scene colour, emissive included, by the AO, and the
   toon master's colour is its emissive. The gym's round-trip light (`toon_default`) turns the AO

@@ -36,6 +36,7 @@ __all__ = (
     "drop_unused",
     "models",
     "place",
+    "replant",
     "scatter_group",
     "stone",
     "undress",
@@ -737,6 +738,26 @@ def scatter_group() -> bpy.types.GeometryNodeTree | None:
                  and g.library is None), None)
 
 
+def _standing(kind: str, points: Floats, heights: Floats, normals: Floats, seed: int, warmth: Floats | None
+              ) -> tuple[Floats, dict[str, npt.NDArray[Any]]]:
+    """Where each plant's foot is, and what else the node group wants to know of it, by attribute."""
+    entry = KINDS[kind]
+    rng = np.random.default_rng((seed, len(points), 9))
+    count = len(points)
+    up = np.array((0.0, 0.0, 1.0)) * (1.0 - entry.follow) + normals * entry.follow
+    tilt = np.radians(entry.lean)
+    up = up + rng.normal(0.0, tilt * 0.5, (count, 3))
+    up /= np.linalg.norm(up, axis=1, keepdims=True)
+    turn = rng.uniform(0.0, 2.0 * math.pi, count)
+    lean = np.arccos(np.clip(up[:, 2], -1.0, 1.0))
+    toward = np.arctan2(up[:, 1], up[:, 0])
+    values: dict[str, npt.NDArray[Any]] = {
+        "rotation": _euler(turn, lean, toward), "scale": heights / entry.tall,
+        WARMTH: np.full(count, 10.0) if warmth is None else warmth, CHANCE: rng.random(count),
+        "variant": rng.integers(0, entry.variants, count).astype(np.int32)}
+    return points - up * (entry.sink * heights)[:, None], values
+
+
 def place(name: str, kind: str, points: Floats, heights: Floats, normals: Floats, collection: bpy.types.Collection,
           seed: int = 0, warmth: Floats | None = None) -> bpy.types.Object:
     """
@@ -748,27 +769,15 @@ def place(name: str, kind: str, points: Floats, heights: Floats, normals: Floats
     :return: The object holding the points; the instances are its Geometry Nodes modifier's.
     """
     entry = KINDS[kind]
-    rng = np.random.default_rng((seed, len(points), 9))
     count = len(points)
-    up = np.array((0.0, 0.0, 1.0)) * (1.0 - entry.follow) + normals * entry.follow
-    tilt = np.radians(entry.lean)
-    up = up + rng.normal(0.0, tilt * 0.5, (count, 3))
-    up /= np.linalg.norm(up, axis=1, keepdims=True)
-    turn = rng.uniform(0.0, 2.0 * math.pi, count)
-    lean = np.arccos(np.clip(up[:, 2], -1.0, 1.0))
-    toward = np.arctan2(up[:, 1], up[:, 0])
-    rotation = _euler(turn, lean, toward)
-    scale = heights / entry.tall
-    sunk = points - up * (entry.sink * heights)[:, None]
+    feet, values = _standing(kind, points, heights, normals, seed, warmth)
     mesh = bpy.data.meshes.new(name)
     mesh.vertices.add(count)
-    mesh.vertices.foreach_set("co", sunk.astype(np.float32).ravel())
-    set_attribute(mesh, "rotation", rotation)
-    set_attribute(mesh, "scale", scale)
-    set_attribute(mesh, WARMTH, np.full(count, 10.0) if warmth is None else warmth)
-    set_attribute(mesh, CHANCE, rng.random(count))
+    mesh.vertices.foreach_set("co", feet.astype(np.float32).ravel())
+    for key in ("rotation", "scale", WARMTH, CHANCE):
+        set_attribute(mesh, key, values[key])
     variant: Any = mesh.attributes.new("variant", 'INT', 'POINT')
-    variant.data.foreach_set("value", rng.integers(0, entry.variants, count).astype(np.int32))
+    variant.data.foreach_set("value", values["variant"])
     mesh.update()
     obj = bpy.data.objects.new(name, mesh)
     collection.objects.link(obj)
@@ -781,6 +790,53 @@ def place(name: str, kind: str, points: Floats, heights: Floats, normals: Floats
     getattr(given, sockets["Variants"].identifier).value = entry.variants if entry.sheds else 0
     obj[RECORD] = {"kind": kind, "count": count}
     return obj
+
+
+def replant(obj: bpy.types.Object, gone: npt.NDArray[np.bool_], more: tuple[Floats, Floats, Floats, Floats] | None = None, *,
+            rise: Floats | None = None, seed: int = 0) -> bpy.types.Mesh:
+    """
+    A mesh for an object of ``place`` in place of its own, without the points that are ``gone`` and with ``more``;
+    whatever the others have, they keep.
+
+    :param gone: One for each point of the object's.
+    :param more: The new ones' points, heights, normals and warmth, as ``place`` takes them.
+    :param rise: How much higher each point of the object's is to stand, metres.
+    """
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    made = mesh.copy()
+    assert made is not None
+    try:
+        if rise is not None and rise.any():
+            co = np.empty(3 * len(made.vertices), dtype=np.float32)
+            made.vertices.foreach_get("co", co)
+            co[2::3] += rise.astype(np.float32)
+            made.vertices.foreach_set("co", co)
+        if gone.any():
+            bm = bmesh.new()
+            try:
+                bm.from_mesh(made)
+                bm.verts.ensure_lookup_table()
+                bmesh.ops.delete(bm, geom=[bm.verts[i] for i in np.flatnonzero(gone).tolist()], context='VERTS')
+                bm.to_mesh(made)
+            finally:
+                bm.free()
+        if more is not None and len(more[0]):
+            feet, values = _standing(str(obj[RECORD]["kind"]), *more[:3], seed, more[3])
+            first = len(made.vertices)
+            made.vertices.add(len(feet))
+            for key, new in {"position": feet, **values}.items():
+                attribute: Any = made.attributes[key]
+                field = "vector" if new.ndim == 2 else "value"
+                every = np.empty((len(made.vertices), *new.shape[1:]), dtype=np.int32 if key == "variant" else np.float32)
+                attribute.data.foreach_get(field, every.ravel())
+                every[first:] = new
+                attribute.data.foreach_set(field, every.ravel())
+        made.update()
+    except BaseException:
+        bpy.data.meshes.remove(made)
+        raise
+    return made
 
 
 def _euler(turn: Floats, lean: Floats, toward: Floats) -> Floats:
