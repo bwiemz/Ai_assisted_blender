@@ -22,10 +22,10 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parent
 
 
-def shell(script: str, *args: Path | str, home: Path) -> subprocess.CompletedProcess[str]:
-    """``script`` run after ``common.sh`` is sourced, with ``home`` as HOME."""
+def shell(script: str, *args: Path | str, home: Path, first: str = "") -> subprocess.CompletedProcess[str]:
+    """``script`` run after ``common.sh`` is sourced (after ``first``), with ``home`` as HOME."""
     env = {key: value for key, value in os.environ.items() if not key.startswith("BLENDER_AGENT_")}
-    return subprocess.run(["bash", "-euo", "pipefail", "-c", f'source "{TOOLS / "common.sh"}"\n{script}', "test",
+    return subprocess.run(["bash", "-euo", "pipefail", "-c", f'{first}\nsource "{TOOLS / "common.sh"}"\n{script}', "test",
                            *map(str, args)], capture_output=True, text=True, env={**env, "HOME": str(home)}, check=False,
                           timeout=30)
 
@@ -49,6 +49,42 @@ class PathsTest(unittest.TestCase):
             python = subprocess.run([sys.executable, "-c", "import agent_paths; print(agent_paths.BLENDER)"], cwd=TOOLS,
                                     capture_output=True, text=True, env={**env, "HOME": folder}, check=True)
             self.assertEqual(python.stdout.strip(), f"{folder}/BlenderAgent/install/blender-{version}-agent/blender")
+
+
+class LibrariesTest(unittest.TestCase):
+    def test_this_version_s_libraries_are_found(self) -> None:
+        """Beside another version's, or where the last build had them: by the commit this source pins."""
+        def libraries(folder: Path) -> str:
+            """A checkout of some libraries; its commit."""
+            folder.mkdir(parents=True)
+            git = ["git", "-C", str(folder), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+            for words in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", folder.parent.name]):
+                _ = subprocess.run([*git, *words], check=True, capture_output=True)
+            return subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            root = home / "BlenderAgent"
+
+            def found(wanted: str) -> str:
+                """The folder chosen, were this source to pin the commit ``wanted``."""
+                told = shell('echo "${lib_dir}"', home=home, first=(
+                    f'git() {{ if [ "$3" = ls-tree ]; then echo "160000 commit {wanted}"; else command git "$@"; fi; }}'))
+                self.assertEqual(told.returncode, 0, told.stderr)
+                return told.stdout.strip()
+
+            self.assertEqual(found("0" * 40), str(root / "lib/linux_x64"))  # none there: where to get them
+            old = libraries(root / "lib/linux_x64")
+            version = shell('echo "${version}"', home=home).stdout.strip()
+            new = libraries(root / f"lib-{version}/linux_x64")
+            self.assertEqual(found(new), str(root / f"lib-{version}/linux_x64"))
+            self.assertEqual(found(old), str(root / "lib/linux_x64"))
+            elsewhere = libraries(home / "kept/linux_x64")
+            (root / f"build-{version}").mkdir()
+            (root / f"build-{version}/CMakeCache.txt").write_text(f"X:BOOL=ON\nLIBDIR:UNINITIALIZED={home}/kept/linux_x64\n",
+                                                                  encoding="utf-8")
+            self.assertEqual(found(elsewhere), str(home / "kept/linux_x64"))
+            self.assertEqual(found(new), str(root / f"lib-{version}/linux_x64"))
 
 
 class CyclesSourceTest(unittest.TestCase):
