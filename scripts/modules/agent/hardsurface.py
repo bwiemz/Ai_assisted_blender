@@ -101,8 +101,8 @@ def _upto(obj: bpy.types.Object, top: int) -> Generator[None]:
                 modifier.show_viewport = False
         yield
     finally:
-        for modifier, shown in zip(obj.modifiers, saved, strict=True):
-            modifier.show_viewport = shown
+        for modifier, visible in zip(obj.modifiers, saved, strict=True):
+            modifier.show_viewport = visible
 
 
 def _evaluated(obj: bpy.types.Object) -> bpy.types.Mesh:

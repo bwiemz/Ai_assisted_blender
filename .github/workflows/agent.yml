@@ -1,0 +1,64 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# Every pull request, and every change of main: check the code, build Blender on Linux, Windows and
+# macOS, and run the agent's tests there. See "Automatic builds and tests" in doc/agent/README.md.
+name: Agent
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to a pull request stops the run of the older one; on main each is finished.
+concurrency:
+  group: agent-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Quick checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/agent-setup
+      - name: Style
+        run: tools/agent/lint.sh
+      - name: Types
+        run: tools/agent/typecheck.sh
+      - name: Tests of the tools
+        run: python tools/agent/run_tests.py --only tools
+        env:
+          AGENT_TEST_TITLE: Tools
+
+  linux:
+    name: Linux
+    uses: ./.github/workflows/agent_platform.yml
+    with:
+      name: Linux
+      runner: ubuntu-24.04
+      shards: "[1, 2, 3, 4]"
+
+  windows:
+    name: Windows
+    uses: ./.github/workflows/agent_platform.yml
+    with:
+      name: Windows
+      runner: windows-2022
+      shards: "[1, 2, 3, 4]"
+
+  macos:
+    name: macOS
+    uses: ./.github/workflows/agent_platform.yml
+    with:
+      name: macOS
+      runner: macos-26
+      shards: "[1, 2, 3]"

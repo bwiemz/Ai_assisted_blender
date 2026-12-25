@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     import numpy.typing as npt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agent_paths import BLENDER  # noqa: E402 # pyright: ignore[reportImplicitRelativeImport]
+from agent_paths import BLENDER  # pyright: ignore[reportImplicitRelativeImport]
 
 MPFB_VERSION = "2.0.18"
 MPFB_URL = "https://github.com/makehumancommunity/mpfb2/tree/v2.0.18/src/mpfb/data"

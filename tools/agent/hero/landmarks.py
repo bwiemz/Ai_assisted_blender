@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     Ints = npt.NDArray[np.int64]
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agent_paths import BLENDER  # noqa: E402 # pyright: ignore[reportImplicitRelativeImport]
+from agent_paths import BLENDER  # pyright: ignore[reportImplicitRelativeImport]
 
 WORKTREE = Path(__file__).resolve().parents[3]
 OUT = WORKTREE / "scripts/modules/agent/hero/landmarks.json"

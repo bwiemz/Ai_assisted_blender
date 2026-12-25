@@ -6,6 +6,9 @@
 # Type-check the agent toolkit (paths and rules in pyrightconfig.json at the repository root)
 # against fake-bpy-module stubs installed in a typing-only venv, created on first use.
 #
+# Those stubs miss much of what Blender has, so typing-baseline.json lists what is found and
+# known: only something new fails. To take the findings of today as known: --writebaseline.
+#
 # Usage: tools/agent/typecheck.sh [basedpyright args...]
 
 set -euo pipefail
@@ -16,8 +19,13 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 if [[ ! -x "${venv}/bin/python" ]]; then
     uv venv "${venv}" --python 3.13 -q
-    uv pip install --python "${venv}/bin/python" -q fake-bpy-module numpy
 fi
+# Takes no time when they are there. Other versions find other things.
+uv pip sync --python "${venv}/bin/python" -q "${repo}/tools/agent/typing-requirements.txt"
+PATH="${venv}/bin:${PATH}"
+# Each thread reads the stubs for itself, some 1.5 GB: more than four help little.
+threads="$(getconf _NPROCESSORS_ONLN)"
+threads="$((threads < 4 ? threads : 4))"
 
 cd "${repo}"
 
@@ -45,7 +53,7 @@ any_paths=$(( ${#toolkit_paths[@]} + ${#server_paths[@]} + ${#critic_paths[@]} +
 
 status=0
 if [[ ${any_paths} -eq 0 || ${#toolkit_paths[@]} -gt 0 ]]; then
-    basedpyright --pythonpath "${venv}/bin/python" "${options[@]}" "${toolkit_paths[@]}" || status=$?
+    basedpyright --threads "${threads}" --pythonpath "${venv}/bin/python" "${options[@]}" "${toolkit_paths[@]}" || status=$?
 fi
 
 # BlenderAgent's own MCP server files, against the installed server's venv (it has `mcp`).
