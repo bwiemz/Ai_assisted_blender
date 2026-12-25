@@ -54,6 +54,8 @@ _BACK = 0.03  # how deep under the skin a look outward for the cloth starts
 _ROUNDS = 2  # how often `tuck` plays the poses and draws in what still comes through
 _THROUGH = 0.0005  # what sticks out less than this does not show
 _LOOKS = 40  # in how many ways to look out from a point to tell whether it is in sight
+_FOLDED = 0.0  # cloth is folded over where the normals of two neighbouring faces have less than this in common
+_UNROLLS, _STRETCHES = 60, 40  # the most rounds of laying it flat, and of giving its edges their lengths back
 _FADE = 0.025  # over how much cloth, from its edge inward, tucking grows to its full depth
 
 
@@ -144,6 +146,70 @@ def _on_rim(hits: Nearest, corners: Ints, weights: Floats, rim: Bools, open_pair
     return found
 
 
+def _unrolled(points: Floats, edges: Ints, triangles: Ints) -> Floats:
+    """
+    A cloth with the places where it is folded over on itself, such as a waistband that rolled down, laid flat again: they
+    are smoothed until no two neighbouring faces look opposite ways, and then get their edges' lengths back.
+    """
+    # The two triangles on each edge.
+    sides = np.sort(np.concatenate([triangles[:, pair] for pair in ((0, 1), (1, 2), (2, 0))]), axis=1)
+    face = np.tile(np.arange(len(triangles)), 3)
+    order = np.lexsort((sides[:, 1], sides[:, 0]))
+    same = (sides[order][1:] == sides[order][:-1]).all(axis=1)
+    pairs = np.stack((face[order][:-1][same], face[order][1:][same]), axis=1)
+    lengths = np.linalg.norm(points[edges[:, 0]] - points[edges[:, 1]], axis=1)
+
+    def folded(at: Floats) -> Bools:
+        a, b, c = (at[triangles[:, k]] for k in range(3))
+        ways = _unit(np.cross(b - a, c - a))
+        over = np.einsum("ij,ij->i", ways[pairs[:, 0]], ways[pairs[:, 1]]) < _FOLDED
+        found = np.zeros(len(at), dtype=np.bool_)
+        found[triangles[pairs[over]].ravel()] = True
+        return found
+
+    at = points.copy()
+    region = np.zeros(len(at), dtype=np.bool_)
+    for _ in range(_UNROLLS):
+        now = folded(at)
+        if not now.any():
+            break
+        region |= now
+        region[edges[region[edges].any(axis=1)].ravel()] = True  # further each time, to the end of the flap
+        for _ in range(8):
+            at[region] += 0.5 * (_averaged(at, edges) - at)[region]
+    if not region.any():
+        return at
+    # Every point where its edges, as they run now and as long as they were, would have it: all at once, or it buckles.
+    free = np.flatnonzero(region)
+    number_of = np.full(len(at), -1, dtype=np.int64)
+    number_of[free] = np.arange(len(free))
+    near = region[edges].any(axis=1)
+    ends, lengths = edges[near], lengths[near]
+    matrix = np.eye(len(free)) * 1e-6
+    for one, other in ((0, 1), (1, 0)):
+        inner = region[ends[:, one]]
+        np.add.at(matrix, (number_of[ends[inner, one]],) * 2, 1.0)
+        both = inner & region[ends[:, other]]
+        np.add.at(matrix, (number_of[ends[both, one]], number_of[ends[both, other]]), -1.0)
+    solve = np.linalg.inv(matrix)
+    fixed = np.where(region[:, None], 0.0, at)
+    for _ in range(_STRETCHES):
+        along = at[ends[:, 1]] - at[ends[:, 0]]
+        length = np.maximum(np.linalg.norm(along, axis=1), 1e-9)
+        if float((np.abs(length - lengths) / lengths).max()) < 0.05:
+            break
+        by = along * (lengths / length)[:, None]
+        to = 1e-6 * at
+        np.add.at(to, ends[:, 1], by + fixed[ends[:, 0]])
+        np.add.at(to, ends[:, 0], fixed[ends[:, 1]] - by)
+        after = at.copy()
+        after[free] = solve @ to[free]
+        if folded(after).any():
+            break
+        at = after
+    return at
+
+
 @returns("moved", "farthest", "through")
 def clear(cloth: bpy.types.Object, under: Sequence[bpy.types.Object], *, gap: float = 0.003, iron: int = 2,
           steps: int = 60) -> dict[str, Any]:
@@ -155,6 +221,7 @@ def clear(cloth: bpy.types.Object, under: Sequence[bpy.types.Object], *, gap: fl
     :param cloth: The garment: a mesh without shape keys.
     :param under: What it lies on: the body, and the garments under it.
     :param iron: How many times to smooth the cloth first, which takes out the small creases a drape leaves (0 for none).
+        Edges that rolled over are laid flat as well.
     :param steps: The most rounds of pressing.
     :return: ``moved`` (how many points), ``farthest`` (the longest way one went, in metres) and ``through`` (how many
         points of what is under it still come through).
@@ -173,7 +240,7 @@ def clear(cloth: bpy.types.Object, under: Sequence[bpy.types.Object], *, gap: fl
     open_pairs = {(min(a, b), max(a, b)) for a, b in open_edges.tolist()}
     matrix = _matrix(cloth)
     start = _stored(mesh) @ matrix[:3, :3].T + matrix[:3, 3]
-    at = start.copy()
+    at = _unrolled(start, edges, triangles) if iron else start.copy()
     for _ in range(max(0, int(number(iron, "iron", low=0, high=50)))):
         inner, along = _averaged(at, edges), _averaged(at, open_edges)
         at += 0.5 * (np.where(rim[:, None], along, inner) - at)

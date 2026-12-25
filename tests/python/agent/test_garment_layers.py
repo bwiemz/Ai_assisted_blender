@@ -96,6 +96,35 @@ class ClearTest(unittest.TestCase):
             _ = garment.tuck(body, [cloth])
 
 
+    def test_a_rolled_edge_is_laid_flat(self) -> None:
+        """A tube whose upper edge is folded down outside gets it back up, as long as it was."""
+        around, rows, step = 40, 12, 0.02
+        _ = bpy.ops.mesh.primitive_cylinder_add(vertices=64, radius=0.1, depth=1.0)
+        body = bpy.context.object
+        assert body is not None
+        points: list[tuple[float, float, float]] = []
+        for row in range(rows):
+            up = row if row < rows - 3 else 2 * (rows - 4) - row  # the last three rows go down again
+            radius = 0.115 if row < rows - 3 else 0.121
+            points += [(radius * math.cos(math.tau * k / around), radius * math.sin(math.tau * k / around),
+                        -0.09 + step * up) for k in range(around)]
+        faces = [(r * around + k, r * around + (k + 1) % around, (r + 1) * around + (k + 1) % around, (r + 1) * around + k)
+                 for r in range(rows - 1) for k in range(around)]
+        mesh = bpy.data.meshes.new("Tube")
+        mesh.from_pydata(points, [], faces)
+        cloth = bpy.data.objects.new("Tube", mesh)
+        bpy.context.collection.objects.link(cloth)
+        told = garment.clear(cloth, [body])
+        self.assertEqual(told["through"], 0)
+        co = stored(cloth)
+        heights = co[:, 2].reshape(rows, around).mean(axis=1)
+        self.assertTrue((np.diff(heights) > 0.0).all(), heights)
+        self.assertAlmostEqual(heights[-1].item() - heights[0].item(), step * (rows - 1), delta=0.04)
+        for face in mesh.polygons:
+            middle = np.array(face.center)
+            self.assertGreater(float(np.array(face.normal)[:2] @ middle[:2]), 0.0)
+
+
 class LayersTest(unittest.TestCase):
     path: ClassVar[str] = ""
     bare: ClassVar[Floats]

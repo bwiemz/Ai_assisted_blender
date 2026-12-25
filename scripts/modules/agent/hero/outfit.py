@@ -96,8 +96,12 @@ _PANELS: dict[str, tuple[tuple[str, float, float, str], ...]] = {
 #: An edge longer by this many of the cloth's usual edges was pulled through something (3 and more), and not only drawn
 #: tight (up to 1.8, at the crotch of very short trousers).
 _TANGLED = 2.0
+#: A drape with a larger share of its points inside what it lies on was caught there; `clear` presses out a few.
+_INSIDE = 0.01
 _APART = 0.004  # how far each trouser leg starts from the plane between the legs, in metres
 _GAP, _TUCKED = 0.003, 0.002  # the room left under a garment, at rest and when the hero moves, in metres
+#: A usual figure's measurements, for which the templates' own neck, armholes, crotch and hem are drawn.
+_NECK, _SHOULDERS, _TORSO, _HIPS = 0.092, 0.28, 0.38, 0.85
 _NEEDED = ("waist_L", "waist_R", "hip_L", "hip_R", "knee_L", "knee_R", "ankle_L", "ankle_R", "crotch", "neck_front",
            "neck_back", "shoulder_L", "shoulder_R", "elbow_L", "elbow_R", "wrist_L", "wrist_R")
 
@@ -269,25 +273,39 @@ def _garment_name(call: Mapping[str, object], template: str) -> str:
 
 
 def _sizes(template: str, hero: _Hero, measured: Mapping[str, float]) -> dict[str, float]:
-    """The template's measurements from the hero's: girths from ``measure``, lengths from the landmarks."""
+    """The template's measurements from the hero's: girths from ``measure``, lengths from the landmarks, and what neither
+    tells (how deep an armhole is) as the template has it, in proportion."""
     waist = hero.height("waist_L", "waist_R")
     hip = hero.height("hip_L", "hip_R")
     if template == "skirt":
         return {"waist": measured["waist"], "hip": measured["hip"], "length": waist - hero.height("knee_L", "knee_R"),
                 "hip_depth": waist - hip}
     if template == "top":
-        return {"chest": measured["chest"], "waist": measured["waist"],
-                "length": hero.height("neck_front", "neck_back") - waist}
+        length = hero.height("neck_front", "neck_back") - waist
+        share = length / _TORSO
+        neck = (hero.at("neck_front") - hero.at("neck_back")).length
+        return {"chest": measured["chest"], "waist": measured["waist"], "length": length,
+                "shoulder": 0.36 * measured["shoulder_width"] / _SHOULDERS,
+                "neck": 0.16 / _NECK * min(neck, _NECK) + max(neck - _NECK, 0.0),
+                "front_neck_depth": 0.08 * share, "back_neck_depth": 0.02 * share, "armhole_depth": 0.19 * share,
+                "shoulder_slope": 0.04 * share}
     ankle = hero.height("ankle_L", "ankle_R")
-    return {"waist": measured["waist"], "hip": measured["hip"], "outseam": waist - ankle,
+    share = measured["hip"] / _HIPS
+    return {"hem": 0.42 * share, "crotch_front": 0.04 * share, "crotch_back": 0.07 * share,
+            "waist": measured["waist"], "hip": measured["hip"], "outseam": waist - ankle,
             "inseam": hero.height("crotch") - ankle, "hip_depth": waist - hip}
 
 
-def _scaled(sizes: dict[str, float], share: float) -> dict[str, float]:
+def _scaled(sizes: dict[str, float], share: float, hero: _Hero, measured: Mapping[str, float]) -> dict[str, float]:
     """The sizes with the garment's length ``share`` of its own, measured from its top."""
     if "outseam" in sizes:  # pants: the crotch stays where it is, the legs end higher or lower
         cut = (1.0 - share) * sizes["outseam"]
         return {**sizes, "outseam": sizes["outseam"] - cut, "inseam": sizes["inseam"] - cut}
+    if "chest" in sizes and share > 1.0:  # a top past the waist, as wide at its hem as the body is there
+        drop = (share - 1.0) * sizes["length"]
+        depth = hero.height("waist_L", "waist_R") - hero.height("hip_L", "hip_R")
+        hem = sizes["waist"] + min(drop / depth, 1.0) * max(0.0, measured["hip"] - sizes["waist"])
+        return {**sizes, "length": sizes["length"] * share, "hem": hem, "hem_drop": drop}
     return {**sizes, "length": sizes["length"] * share}
 
 
@@ -348,7 +366,8 @@ def _longer(garment: bpy.types.Object) -> float:
 def _draped(obj: bpy.types.Object, torso: bpy.types.Object, under: Sequence[bpy.types.Object],
             settle: Mapping[str, Any]) -> None:
     """Drape the arranged garment. Seams that close fast can pull a panel through a limb, which leaves it stretched there
-    for good: then start again from the arrangement in finer steps, and keep the least stretched."""
+    for good, or under the hem of what is worn already: then start again from the arrangement in finer steps, and keep the
+    best."""
     mesh = cast(bpy.types.Mesh, obj.data)
     start = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
     mesh.vertices.foreach_get("co", start)
@@ -358,12 +377,12 @@ def _draped(obj: bpy.types.Object, torso: bpy.types.Object, under: Sequence[bpy.
         mesh.vertices.foreach_set("co", start)
         mesh.update()
         finest: dict[str, Any] = {**settle, "substeps": substeps * finer, "sew_steps": sew * slower}
-        _ = drape(obj, torso, colliders=under, layer=len(under), **finest)
-        if (longer := _longer(obj)) < least:
-            least = longer
+        told = drape(obj, torso, colliders=under, layer=len(under), **finest)
+        if (wrong := max(_longer(obj) / _TANGLED, told["penetrations"] / (_INSIDE * len(mesh.vertices)))) < least:
+            least = wrong
             best = np.empty_like(start)
             mesh.vertices.foreach_get("co", best)
-        if least <= _TANGLED:
+        if least <= 1.0:
             break
     mesh.vertices.foreach_set("co", best)
     mesh.update()
@@ -483,7 +502,8 @@ def _dress(hero: _Hero, torso: bpy.types.Object, calls: Mapping[str, Any],
         template = cast(str, call["template"])
         options = {key: value for key, value in call.items()
                    if key not in ("template", "name", "clearance", "edge_length", "drape", "length_scale", "over")}
-        for key, value in _scaled(_sizes(template, hero, measured), cast(float, call.get("length_scale", 1.0))).items():
+        share = cast(float, call.get("length_scale", 1.0))
+        for key, value in _scaled(_sizes(template, hero, measured), share, hero, measured).items():
             options.setdefault(key, value)
         name = _garment_name(call, template)
         panels, seams = _MAKERS[template](**options)
@@ -577,8 +597,8 @@ def fit(body: bpy.types.Object, spec: Mapping[str, Any]) -> dict[str, Any]:
       from the waist to the ankle); ``name`` (the template's), ``clearance`` (0.03, for
       ``agent.garment.arrange``), ``edge_length`` (0.02, for ``build_pattern``), ``length_scale``
       (its length as a share of the template's: 0.5 makes pants shorts), ``over`` (names of garments
-      worn already, to go over) and ``drape`` (``agent.garment.drape`` arguments). Each is placed round the landmarks (sliders move them;
-      the rig stays where it was built), draped, welded and skinned with ``bind_to_avatar``, on the
+      worn already, to go over) and ``drape`` (``agent.garment.drape`` arguments). Each is placed round the
+      landmarks (sliders move them; the rig stays where it was built), draped, welded and skinned with ``bind_to_avatar``, on the
       body without its arms and hands where they reach beyond the torso (the shoulder caps kept),
       so seams do not close through them. Where a body or a garment under it comes through, the cloth is pressed outward
       (``agent.garment.clear``); and what clothes cover, the skin and the garments under them, is drawn in as far as it
