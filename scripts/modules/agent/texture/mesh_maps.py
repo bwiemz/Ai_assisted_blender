@@ -383,15 +383,18 @@ def texel_samples(obj: bpy.types.Object, *, size: int, uv_map: str | None = None
     low, high = co.min(axis=0), co.max(axis=0)
     encoded = np.frombuffer(result.pop("POSITION"), dtype=np.float32).reshape(texels, texels, 4)
     mask = encoded[..., 3] > 0.0
-    position = np.zeros((texels, texels, 3))
-    for start in range(0, texels, _SAMPLED_ROWS):  # some rows at a time, only the covered texels, for memory
-        rows = np.s_[start:start + _SAMPLED_ROWS]
-        position[rows][mask[rows]] = low + encoded[rows][mask[rows]][:, :3].astype(np.float64) * (high - low)
+    position = np.empty((texels, texels, 3))
+    parts = [np.s_[start:start + _SAMPLED_ROWS] for start in range(0, texels, _SAMPLED_ROWS)]  # some rows at a time, for memory
+    for rows in parts:
+        np.multiply(encoded[rows][..., :3], high - low, out=position[rows])
+        position[rows] += low
+        position[rows][~mask[rows]] = 0.0
     del encoded  # its 16 bytes a texel are not needed while the normals are made
     encoded = np.frombuffer(result.pop("WORLD_NORMAL"), dtype=np.float32).reshape(texels, texels, 4)
-    normal = np.zeros((texels, texels, 3))
-    for start in range(0, texels, _SAMPLED_ROWS):
-        rows = np.s_[start:start + _SAMPLED_ROWS]
-        way = (encoded[rows][mask[rows]][:, :3] * 2.0 - 1.0).astype(np.float64)
-        normal[rows][mask[rows]] = way / np.maximum(np.linalg.norm(way, axis=1), 1e-12)[:, None]
+    normal = np.empty((texels, texels, 3))
+    for rows in parts:
+        way = normal[rows]
+        way[...] = encoded[rows][..., :3] * np.float32(2.0) - np.float32(1.0)
+        way /= np.maximum(np.sqrt(np.einsum("ijk,ijk->ij", way, way)), 1e-12)[..., None]
+        way[~mask[rows]] = 0.0
     return {"position": position, "normal": normal, "mask": mask}

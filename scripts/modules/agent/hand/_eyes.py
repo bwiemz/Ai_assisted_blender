@@ -15,7 +15,6 @@ __all__ = ("Held", "beside", "direct", "forget", "framed", "free", "held", "hold
            "scene_bounds", "through")
 
 import itertools
-import math
 from collections import OrderedDict
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
@@ -26,7 +25,7 @@ import numpy as np
 import numpy.typing as npt
 
 from .._eye import View, _camera_view, find_view  # pyright: ignore[reportPrivateUsage]
-from .._numbers import shown
+from .._numbers import finite, shown
 from ..schema import suggest
 
 Floats = npt.NDArray[np.float64]
@@ -227,4 +226,4 @@ def framed(objects: Collection[bpy.types.Object], centre: Floats | None, across:
     if everything is not None:
         corners = np.array(list(itertools.product(*zip(*everything, strict=True))))
         reach = max(reach, float(np.linalg.norm(corners - middle, axis=1).max()))
-    return middle, radius, min(reach, 1e4 * radius) if math.isfinite(reach) else 2.0 * radius
+    return middle, radius, min(reach, 1e4 * radius) if finite(reach) else 2.0 * radius
