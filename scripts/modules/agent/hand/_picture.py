@@ -352,8 +352,8 @@ def hollows(sight: Sight, covered: Bools) -> Floats:
                 a = (here - depth[edge + y:edge + y + tall, edge + x:edge + x + wide]) * scale
                 b = (here - depth[edge - y:edge - y + tall, edge - x:edge - x + wide]) * scale
                 behind = (a + b) * np.float32(0.5 / reach)
-                near = (np.abs(a) < 7.0 * reach) & (np.abs(b) < 7.0 * reach)
-                dark += np.where(near, np.clip(1.06 * behind - 0.06, 0.0, 1.0), 0.0)  # not the facets of a bend
+                near = 1.0 - np.maximum(np.abs(a), np.abs(b)) / np.float32(7.0 * reach)  # less and less: a limit would be seen
+                dark += np.where(near > 0.0, np.clip(1.06 * behind - 0.06, 0.0, 1.0) * np.minimum(1.6 * near, 1.0), 0.0)  # not the facets of a bend
     soft = blurred(dark, 1)
     return np.where(covered, np.clip(0.2 * soft, 0.0, 1.0), 0.0)
 
@@ -392,7 +392,7 @@ def _edges(sight: Sight, covered: Bools, places: Floats, normals: Floats, step: 
     pixel = depth * view.pixel_size(1.0) if view.perspective else np.full(depth.shape, view.pixel_size(1.0))
     index = np.full(ids.shape, -1, dtype=np.int64)
     index[covered] = np.arange(len(places))
-    found = np.zeros(ids.shape, dtype=np.bool_)
+    found, apart = np.zeros(ids.shape, dtype=np.bool_), np.zeros(ids.shape, dtype=np.bool_)
     met: list[tuple[int, Any, Any, Any]] = []
     kept: list[Any] = []
     flush: list[tuple[Any, Any, Any, Any]] = []
@@ -426,11 +426,39 @@ def _edges(sight: Sight, covered: Bools, places: Floats, normals: Floats, step: 
         out = np.moveaxis(found, axis, 0)
         out[1:] |= jump & nearer
         out[:-1] |= jump & ~nearer
+        things = np.moveaxis(sight.part, axis, 0)
+        two = jump & (things[1:] != things[:-1])
+        out = np.moveaxis(apart, axis, 0)
+        out[1:] |= two
+        out[:-1] |= two
         if step is not None:
             far, gap = np.moveaxis(step, axis, 0), np.where(jump, np.minimum(np.abs(b[1:] - b[:-1]), 1e6), 0.0).astype(np.float32)
             np.maximum(far[1:], np.where(nearer, gap, 0.0), out=far[1:])
             np.maximum(far[:-1], np.where(nearer, 0.0, gap), out=far[:-1])
-    return found & covered
+    found &= covered
+    return found & ~_crumbs(found, apart)
+
+
+def _crumbs(lined: Bools, apart: Bools) -> Bools:
+    """The bits of line that are too short to say anything, where a fold just covers itself or one lock another: nobody would draw
+    them. What parts two things, such as a small one from what it lies on, is no crumb."""
+    rows, columns = np.nonzero(lined)
+    out = np.zeros_like(lined)
+    if not len(rows):
+        return out
+    index = np.full((lined.shape[0] + 1, lined.shape[1] + 2), -1, dtype=np.int64)
+    index[rows, columns + 1] = np.arange(len(rows))
+    pairs: list[npt.NDArray[np.int64]] = []
+    for down, right in ((0, 1), (1, -1), (1, 0), (1, 1)):
+        beside = index[rows + down, columns + 1 + right]
+        there = beside >= 0
+        pairs.append(np.column_stack([np.flatnonzero(there), beside[there]]))
+    label = components(len(rows), np.concatenate(pairs))
+    many = np.bincount(label, minlength=len(rows))
+    kept = np.bincount(label, apart[rows, columns], len(rows)) > 0
+    short = ((many < max(lined.shape) // 50) & ~kept)[label]
+    out[rows[short], columns[short]] = True
+    return out
 
 
 def _wires(sight: Sight, faces: npt.NDArray[np.int32]) -> Bools:

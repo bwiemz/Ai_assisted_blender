@@ -472,10 +472,26 @@ class Ground(Case):
         owner[0:6, 0:6, 8:11] = head
         owner[0:6, 0:6, 11:13] = hat
         owner[8:12, 2:10, 5:9] = beam
-        kept = np.array([False, True, True, True, True, True])
-        np.testing.assert_array_equal(_held(owner, kept, 1), [False, True, True, False, False, True])
+        kept, inside = np.array([False, True, True, True, True, True]), np.zeros(6, dtype=bool)
+        np.testing.assert_array_equal(_held(owner, kept, 1, inside), [False, True, True, False, False, True])
+        # Where the form itself has nothing under them, as under an arch, they were drawn so.
+        np.testing.assert_array_equal(_held(owner, kept, 1, ~kept), kept)
         owner[0:6, 0:6, 5:8] = post
-        np.testing.assert_array_equal(_held(owner, kept, 1), kept)
+        np.testing.assert_array_equal(_held(owner, kept, 1, inside), kept)
+
+    def test_no_block_hangs_in_the_air(self) -> None:
+        """Whatever is under it was drawn so or not: what touches nothing that stands, or that by a corner alone, is taken away."""
+        from agent.hand._rock import _held
+        air, base, loose, corner = range(4)
+        owner = np.full((12, 12, 14), air)
+        owner[:, :, :5] = base
+        owner[1:4, 1:4, 8:11] = loose
+        owner[6:12, 6:12, 5:8] = corner
+        owner[:6, 6:, :] = owner[6:, :6, :] = air
+        owner[6:, 6:, :5] = air
+        owner[6, 6, 4] = base
+        kept = np.array([False, True, True, True])
+        np.testing.assert_array_equal(_held(owner, kept, 1, ~kept), [False, True, False, False])
 
     def test_rock_is_not_hewn_from_a_sheet(self) -> None:
         _ = plane()
@@ -750,6 +766,37 @@ class Finished(Case):
         self.assertGreater(float(lined.any(axis=1).mean()), 0.9)
         self.assertEqual(len(np.unique(sight.part[130:270, 180:220][lined])), 1)
 
+    def test_no_crumbs_of_ink(self) -> None:
+        """A dot where a fold just covers itself is no line; as short a one that parts two things is."""
+        from agent.hand._picture import _crumbs
+        lined = np.zeros((400, 400), dtype=bool)
+        lined[50, 50:54] = lined[100, 50:54] = lined[150, 50:90] = True
+        lined[200:204, 200:204] = np.eye(4, dtype=bool)
+        lined[210 + np.arange(20), 300 - np.arange(20)] = True  # aslant it is one line all the same
+        apart = np.zeros_like(lined)
+        apart[100, 52] = True
+        gone = lined & _crumbs(lined, apart)
+        self.assertEqual(sorted(set(np.nonzero(gone)[0].tolist())), [50, 200, 201, 202, 203])
+        np.testing.assert_array_equal(_crumbs(np.zeros_like(lined), apart), False)
+
+    def test_the_shade_in_a_corner_fades(self) -> None:
+        """The farther a thing stands before a wall, the less it darkens it: at no distance does the shade end at once, which would be a blotch."""
+        from agent._eye import see
+        from agent.hand._picture import hollows
+        _ = plane("Wall", size=6.0, cuts=4)
+        bpy.context.object.rotation_euler.x = math.radians(90.0)
+        post = plane("Post", size=1.0, cuts=4)
+        post.rotation_euler.x = math.radians(90.0)
+        dark = []
+        for gap in np.linspace(0.02, 1.0, 50):
+            post.location.y = -gap
+            bpy.context.view_layer.update()
+            sight = see(hand._eyes.held(self.canvas()).view)
+            dark.append(float(hollows(sight, sight.part >= 0)[180:220, 130:149].max()))
+        self.assertGreater(max(dark), 0.08)
+        self.assertLess(dark[-1], 0.01)
+        self.assertLess(float(-np.diff(dark).min()), 0.4 * max(dark))
+
     def test_bands_on_metal_are_not_torn_by_uneven_faces(self) -> None:
         """What turns a little more or less than its neighbours is evened out, and nothing is across a sharp edge."""
         from agent.hand._finish import _corners_of
@@ -1007,6 +1054,30 @@ class Shaped(Case):
             deep.append(float(np.linalg.norm(cloth[middle], axis=1).mean()))
         self.assertGreater(deep[1], deep[0] + 0.03, deep)
 
+    def test_a_width_runs_softly_through_its_numbers(self) -> None:
+        """Through all of them, with no corner there, and over none of them."""
+        from agent.hand._work import through
+        known, values = np.array([0.0, 1.0, 3.0, 4.0, 6.0]), np.array([[1.0, 5.0], [4.0, 5.0], [9.0, 5.0], [9.0, 2.0], [0.0, 1.0]])
+        np.testing.assert_allclose(through(known, known, values), values, atol=1e-12)
+        at = np.linspace(0.0, 6.0, 601)
+        found = through(at, known, values)
+        np.testing.assert_allclose(found[at <= 3.0, 1], 5.0, atol=1e-12)
+        self.assertGreaterEqual(float(np.diff(found[at <= 3.0, 0]).min()), 0.0)
+        self.assertLessEqual(float(np.diff(found[at >= 4.0], axis=0).max()), 0.0)
+        self.assertLessEqual(float(found[:, 0].max()), 9.0 + 1e-12)
+        bend = np.abs(np.diff(found[:, 0], 2)).max()
+        self.assertLess(float(bend), 0.1 * float(np.abs(np.diff(np.interp(at, known, values[:, 0]), 2)).max()))
+        np.testing.assert_allclose(through(np.array([0.5]), known[:2], values[:2]), [[2.5, 5.0]])
+
+    def test_a_blunt_lock_is_told_of(self) -> None:
+        """One that is wide to its last pixels ends like a knife; one that grows slender as a brush leaves it is as it should be."""
+        view = self.canvas()
+        path = [[200, 60], [204, 120], [196, 200], [200, 260], [206, 320]]
+        for width, blunt in (([20, 60, 64, 60, 1], True), ([20, 60, 38, 15, 1], False)):
+            with self.subTest(width=width):
+                told = self.do({"do": "draw", "section": "LOCK", "ends": ["ROUND", "POINT"], "path": path, "width": width}, view=view)
+                self.assertEqual("knife" in str(told), blunt, told)
+
     def test_thin_locks_beside_one(self) -> None:
         _ = ball("Cap")
         view = self.canvas()
@@ -1041,6 +1112,16 @@ class Hair(Case):
         self.assertLess(float(np.abs(here[:, 1]).max()), 0.6)  # as far off as the head's edge
         with self.assertRaisesRegex(ValueError, "onto"):
             _ = self.do({"do": "draw", "section": "LOCK", "path": [[380, 20], [385, 60], [380, 90]], "width": 10, "onto": head.name}, view=self.canvas())
+
+    def test_broad_leaves_are_told_of(self) -> None:
+        """Tips far apart at the end of a layer make one wide, short petal there; closer together they do not."""
+        _ = ball("Head")
+        view = self.canvas()
+        for tips, leaves in (([[90, 200], [165, 330], [200, 320], [235, 330]], True), ([[125, 280], [150, 310], [175, 330], [200, 320], [225, 330]], False)):
+            with self.subTest(tips=tips):
+                told = self.do({"do": "hair", "from": [[180, 104], [220, 104]], "tips": tips, "part": 0.75 if leaves else 0.6, "onto": "Head"}, view=view)
+                self.assertEqual("leaves" in str(told["notes"]), leaves, told["notes"])
+                self.assertNotIn("knife", str(told["notes"]))
 
     def test_a_lock_to_each_tip_in_one_piece(self) -> None:
         told = self.fringe(under=False)
@@ -1379,6 +1460,20 @@ class Posed(unittest.TestCase):
         _ = self.do({"do": "pose", "turn": {"calf_l": ["flex", 60]}, "on": self.figure.name})
         parted = np.abs(off() - before)
         self.assertLess(float(np.percentile(parted, 95)), 0.003 * self.tall)  # tied by the skin alone, 0.0064
+
+    def test_under_a_jaw_it_is_dark(self) -> None:
+        """The map of a face's shadow is made for light from the side; with the light above, what lies under the jaw is in the shade."""
+        from agent._eye import see
+        _ = self.do({"do": "light", "side": 0, "height": 55})
+        head = 0.9 * self.tall
+        near: dict[str, Any] = {"stand": (0.0, -2.0, head - 1.3), "toward": (0.0, 0.0, head - 0.02), "lens": 160, "size": 600, "grid": False}
+        lit, plain = (shown(hand.look(mode=mode, **near))[..., :3].mean(axis=-1) for mode in ("LIT", "FLAT"))
+        sight = see(hand._eyes.held(str(hand.look(**near)["view"])).view)
+        rows, columns = np.nonzero(sight.part >= 0)
+        under = sight.at(rows, columns)[3][:, 2] < -0.68
+        self.assertGreater(int(under.sum()), 500)
+        shade = (lit / np.maximum(plain, 1e-3))[rows[under], columns[under]]
+        self.assertLess(float((shade > 0.93).mean()), 0.02)
 
     def test_skin_under_clothes_is_left_out(self) -> None:
         """What a stocking covers cannot come through it; round its top, and under a skirt, the skin is there."""

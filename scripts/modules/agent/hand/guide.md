@@ -33,7 +33,9 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - To start a hero, do not build a body from balls: `agent_create` (or `agent.hero`) gives a well made one with a skeleton and a face to work on; then everything that makes it
   someone is by hand, in this order: clothes close to the skin, what hangs, trims, the face, hair, small things, `finish`, `light`, `pose`.
 - A figure with a skeleton is dressed as it stands and posed last with `pose`: a `stance`, then one or two pulls with `at` and `to`, then `hands`. What takes the
-  stiffness out of POISE: the hips a hand's breadth further over the standing foot, both feet put back where they were (`at` and `to` the same), the free knee `toward` the other and the viewer, the chest and the head each `tilt` 4 to 6 to that side. Any other
+  stiffness out of STAND or POISE: the hips a hand's breadth further over the standing foot, both feet put back where they were (`at` and `to` the same), the free knee `toward` the other and the viewer, the chest and the head each `tilt` 4 to 6 to that side.
+  Livelier: the free foot a foot's length back and out, its heel up (`to` 26 pixels aside and 12 up in a picture 1.8 m across, `nearer` -50), the knee `toward` the viewer. A hand that offers something reads best open and
+  low before the hip, `palm` up; an arm that holds a staff is nearly straight, for a sharp elbow at the mouth of a glove looks broken. Any other
   is posed before it is dressed: weight on one leg, the hips tipped down to the free side and the shoulders the other way, the free knee `bend` a little and that foot set out
   and forward, elbows never straight, wrists and fingers curved. Straight parallel legs and level shoulders look like a doll.
 - Shoulders are not balls stuck on: start the arm well inside the chest, FUSE it with the torso, or cover the joint with a sleeve or a pauldron.
@@ -60,7 +62,9 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - Look at each layer from where whorl and tips both show: the back from `az180el35`, the fringe from `az0el35`, a side from `az75el20`. What lies behind the shoulders belongs
   to the back: drawn from the side it lies down on the shoulder. Then look at all of it from the front, both sides and the "top".
 - Tips make the fringe: never level nor all alike. The middle one longest, down between the eyes; those beside it to the brows; the outer ones along the cheeks. `part` 0.55 to
-  0.7 for a fringe, 0.7 to 0.8 for sides and back.
+  0.7 for a fringe, 0.7 to 0.8 for the middle of the back.
+- Where a layer ends at the sides its tips lie closer together, each a little higher than the last, `part` 0.5: two far apart there make one broad leaf that hangs beside the figure, the
+  worst thing in hair seen from behind.
 - The temple, in front of the ear, is where skin or the cap's edge shows: let the fringe's outermost lock on each side fan out to the ear, and lay a lock of its own over that, from under the
   fringe down past the jaw. A layer that starts lower than the crown looks like a lid: all of them start at the parting.
 - After the pose: hair hangs. Where the head leans, `bend` each large lock back by the same angle, so that it falls straight down. Back hair and
@@ -75,7 +79,8 @@ painting, finishing, judging. Name things so that one name with a star means a g
   between the eyes; one over each ear; and in front on each side one long lock in a slow wave, full to the chest, with a short one along the cheek beside it. No eye is covered, no ear bare from the side.
 - The outline of the hair is what one sees. Look at it as SILHOUETTE.
 - Colour: one `gradient` over `"Hair*"`, a second hue toward the tips; then `finish` HAIR, which gives it its line and its ring of light.
-- One lock by hand is `draw` with section LOCK, wide in its upper third and pointed (`width` [30, 44, 26, 3]), its path an S or C and never straight.
+- One lock by hand is `draw` with section LOCK, wide in its upper third and pointed (`width` [30, 44, 26, 3]), its path an S or C and never straight. A long one gets slender over its whole last
+  third ([1, 70, 104, 110, 84, 50, 30, 14, 1]) and flicks aside there; `strands` 2 or 3 let a few thin ones leave it. Where one lies before another, give its last points a third number, 10 to 25 `nearer`.
 
 ## creature
 - Decide the pose first and draw its one long curve: from the nose over the back to the tail's tip. Then proportions: for a cute one the head is as large as the
@@ -121,7 +126,7 @@ The order that works, each step looked at in LIT before the next:
 2. `land`: a lake's bed 4 to 6 metres down with coves and a tongue of land, never an oval; low hills behind; knolls near by. Then `sky`, `light` (from the side, 35 to 45 up, so that every rock has
    a bright and a dark side; `haze`; `vivid` 0.1 to 0.25) and `cloud`.
 3. Cliffs as frame: one tall at a side, cut by the picture's edge, another lower across from it, each a `form` with an uneven stepped outline; behind them two to four pale pillars or mountains, bluer the
-   farther. Then `rock`, `size` a quarter to a sixth of the cliff's height, `ledges` 0.3, `strata` 0.5 (more of it, fewer chipped faces): try four or five `seed`s in CLAY and keep the one with the best outline, and `finish` ROCK (`edges` 0.4 for the far ones).
+   farther. Then `rock`, `size` a quarter to a sixth of the cliff's height, `ledges` 0.3, `strata` 0.8 (its layers run on through all of it, and few blocks stick out): try four or five `seed`s in CLAY and keep the one with the best outline, and `finish` ROCK (`edges` 0.4 for the far ones).
 4. `water`, `at` a pixel of the shore; foam finds what you put into it afterwards. A `fall` needs a source: hew the cliff as two or three forms
    of other heights that stand side by side (`rock` each, its own `size` and `seed`), JOIN them, and start its path back in the notch between them, higher than its lip. A thin one far off.
 5. One landmark, off the middle, against the bright sky, a quarter to a third of the picture high, darker or lighter than what is behind it. Give it a view of its own to build it in (`stand` the same, a long lens):
@@ -131,7 +136,7 @@ The order that works, each step looked at in LIT before the next:
    `grain_size` (20 to 70 pixels), sand along the shore, a path that winds in an S to the water, wider and narrower, its edges and pebbles in `dabs`.
 7. `coat` it with a tuft of five or six blades, drawn as `poly` from close by: `tilt` 0.93, `toward` UP, `turn` 180, `vary` 0.35, `tips` a light yellow-green (or the blades vanish in the ground
    they take their colour from), 8,000 to 10,000 on each side of the path and as many again near by, none on the path, `drifts` 0.6 so that
-   it is not mown. Ivy the same way: single leaves, `toward` DOWN along a few `path`s that branch, not all over a wall. Longer clumps at the foot of stones and knolls. Flowers in drifts of one colour each (`scatter` along a `path`), not evenly.
+   it is not mown. Ivy the same way: single leaves, `toward` DOWN along a few `path`s that branch, not all over a wall, and one `do` for each, as a stroke that misses the rock takes back all of its call. Longer clumps at the foot of stones and knolls. Flowers in drifts of one colour each (`scatter` along a `path`), not evenly.
 8. Trees in groups of three to seven at different sizes: on ledges (`where` FLAT), behind the landmark, at the far shore, one large at the picture's edge. Boulders (`form`, then `rock` with `size` as wide as they are: one mass, not a heap) in the shallows and along the shore, `sink` a little;
    those on the near bank as high as a person's hip or more, or the grass before them hides them all.
    `paint` `where` UP with green on the rocks: grass on ledges ties them to the land.

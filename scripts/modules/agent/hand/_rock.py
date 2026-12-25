@@ -49,6 +49,7 @@ Ints = npt.NDArray[np.int64]
 
 _GREAT, _SMALL = np.array((3.2, 3.0, 3.3)), np.array((0.5, 0.5, 0.45))  # how large the greatest and the least blocks are, in blocks
 _HOLD = 0.45  # of what is under a block has to carry it
+_BESIDE = 0.25  # as much as that, what is beside it holds
 _MOST = 260_000  # faces, before it is given fewer
 _AT_ONCE = 15_000  # places, on each processor
 _ROUND = np.array([(x, y, z) for x in (-2, -1, 0, 1) for y in (-2, -1, 0, 1) for z in (-1, 0, 1)])  # the cells whose blocks may reach a place
@@ -521,13 +522,14 @@ def _piled(form: Surface, low: Floats, high: Floats, size: Floats, slab: float, 
     spots[:, 2] = np.maximum(spots[:, 2], foot + 0.02 * float(high[2] - low[2]))  # it goes on down for a little under its foot
     away = spots[:, :2] - 0.5 * (low + high)[:2]  # what is worn away lies outside: places are looked for farther out
     away /= np.maximum(np.linalg.norm(away, axis=1), 1e-9)[:, None]
-    spots[:, :2] += away * carved(spots)[:, None]
     many = blocks.kept.size
 
     def share_in(at: Floats) -> Floats:
         near = ((at > low) & (at < high)).all(axis=1)
         return np.bincount(owner[near], _is_in(form, at[near]), many) / np.maximum(np.bincount(owner, minlength=many), 1)
 
+    air = share_in(spots) < 0.3  # of the form itself: what is worn away there does not hold what is over it
+    spots[:, :2] += away * carved(spots)[:, None]
     share = share_in(spots)
     spots[:, :2] += 0.8 * slab * away
     deep = share_in(spots) > 0.9
@@ -535,13 +537,14 @@ def _piled(form: Surface, low: Floats, high: Floats, size: Floats, slab: float, 
     high_up = blocks.middles()[:, 2]
     wild = np.where(high_up > high[2] - 0.6 * size[2], np.minimum(wild, 0.0), wild)
     kept = share + np.where(high_up < foot + max(0.8 * float(size[2]), 1.3 * slab), 0.2, wild) > least  # none is missing at its foot: it has to stand
-    return blocks, _held(owner.reshape([len(entry) for entry in grid]), kept, int((grid[2] < foot).sum()) + 1), deep
+    return blocks, _held(owner.reshape([len(entry) for entry in grid]), kept, int((grid[2] < foot).sum()) + 1, air), deep
 
 
-def _held(owner: Ints, kept: npt.NDArray[np.bool_], ground: int) -> npt.NDArray[np.bool_]:
-    """The blocks that stay where they are: what lies under a block, and half as much what is beside it, holds it, and one that too
+def _held(owner: Ints, kept: npt.NDArray[np.bool_], ground: int, air: npt.NDArray[np.bool_]) -> npt.NDArray[np.bool_]:
+    """The blocks that stay where they are: what lies under a block, and less than half as much what is beside it, holds it, and one that too
     little of holds is taken away whole, and then what it held. ``owner``: the block at each place of a grid, ``ground`` layers of
-    which are under the foot; what reaches down there stands."""
+    which are under the foot; what reaches down there stands. ``air``: blocks that lie outside the form: what is over those was
+    drawn so, as an arch or an overhang, and stands as well."""
     many = len(kept)
     under = (owner[:, :, 1:] != owner[:, :, :-1]).nonzero()
     above, below = owner[:, :, 1:][under], owner[:, :, :-1][under]
@@ -551,12 +554,21 @@ def _held(owner: Ints, kept: npt.NDArray[np.bool_], ground: int) -> npt.NDArray[
     foot, sides = np.maximum(np.bincount(above, minlength=many), 1), np.maximum(np.bincount(one, minlength=many), 1)
     kept = kept.copy()
     for _ in range(owner.shape[2]):
-        hold = np.bincount(above, kept[below], many) / foot + 0.5 * np.bincount(one, kept[two], many) / sides
+        hold = np.bincount(above, kept[below] | air[below], many) / foot + _BESIDE * np.bincount(one, kept[two], many) / sides
         falls = kept & ~stands & (hold < _HOLD)
         if not falls.any():
             break
         kept &= ~falls
-    return kept
+    # And what touches nothing that stands, or no more than by a corner, hangs in the air.
+    ends = np.concatenate([np.column_stack([above, below]), np.column_stack([one, two])]).astype(np.int64)
+    ends = ends[kept[ends].all(axis=1)]
+    touching, much = np.unique(ends[:, 0] * many + ends[:, 1], return_counts=True)
+    links = np.column_stack([touching // many, touching % many])
+    broad = np.bincount(owner.ravel(), minlength=many) ** (2.0 / 3.0)
+    piece = np.asarray(components(many, links[much > 0.15 * np.minimum(broad[links[:, 0]], broad[links[:, 1]])]), dtype=np.int64)
+    whole_ = np.zeros(int(piece.max(initial=0)) + 1, dtype=np.bool_)
+    whole_[piece[kept & stands]] = True
+    return kept & whole_[piece]
 
 
 def _hewn(form: Surface, slab: float, step: float, much: float, steps: float, common: float, noise: np.random.Generator) -> tuple[Floats, Ints]:

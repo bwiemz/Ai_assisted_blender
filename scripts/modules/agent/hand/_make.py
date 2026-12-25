@@ -46,6 +46,7 @@ from ._work import (
     resampled,
     smoothed,
     symmetry,
+    through,
 )
 
 Floats = npt.NDArray[np.float64]
@@ -375,11 +376,11 @@ def draw(work: Work, *, path: object, width: object = 40, thick: object = None, 
     every = np.column_stack([points, ahead, half, deep, turn])
     if smooth and count > 2:
         soft = smoothed(every[:, :3])
-        at = np.concatenate([np.linspace(k, k + 1, 8, endpoint=False) for k in range(count - 1)] + [np.array([count - 1.0])])
-        every = np.column_stack([soft, *(np.interp(at, np.arange(count), every[:, k]) for k in range(3, 6))])
+        run = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(soft, axis=0), axis=1))))
+        every = np.column_stack([soft, through(run, run[::len(run) // (count - 1)], every[:, 3:])])
     length = float(np.linalg.norm(np.diff(every[:, :3], axis=0), axis=1).sum())
     broad = max(float(every[:, 3].max()), 1e-3)
-    fine = 0.3 if kind == "LOCK" else 0.6  # a lock bends all along
+    fine = 0.3 if kind in ("LOCK", "RIBBON") else 0.6  # these bend all along
     pieces = min(max(4, round(length / max(fine * broad, 3.0))), 160) if steps is None else whole(steps, "steps", low=1, high=1000)
     along = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(every[:, :3], axis=0), axis=1))))
     at = np.linspace(0.0, along[-1], pieces + 1)
@@ -476,10 +477,21 @@ def draw(work: Work, *, path: object, width: object = 40, thick: object = None, 
     obj = new_object(work, build, name, colour=colour, axes=axes, smooth=kind not in {"FLAT", "BLADE"})
     if kind == "LOCK":
         obj[LOCK] = True
+        if last == "POINT" and (short := _knife(half / size, along[-1] - at)) is not None:
+            work.note(f"the tip narrows within {shown(short[0])} pixels from a width of {shown(short[1])}, like a knife's; as a brush leaves it, it does so over "
+                      + f"{3 * short[1]} or more: give the path a few more points there, and `width` falling numbers")
     if kind in {"FLAT", "BLADE"} or "FLAT" in {first, last}:
         soften(obj, 40.0)
     work.marks.append(spots)
     return told_of(work, obj)
+
+
+def _knife(half: Floats, left: Floats) -> tuple[int, int] | None:
+    """How short the tip of a lock is for its width, both in pixels; None for one that is slender."""
+    wide = 0.6 * float(half.max())
+    full = np.flatnonzero(half >= wide)
+    short = float(left[min(int(full[-1]) + 1, len(half) - 1)])
+    return (round(short), round(2.0 * wide)) if wide > 6.0 and short < 2.4 * wide else None
 
 
 _Frame = tuple[Floats, Floats, Floats, Floats]  # places along a line, and the way on, across and out at each

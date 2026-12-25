@@ -87,6 +87,7 @@ def hair(work: Work, *, start: object, tips: object, part: object = 0.6, bend: o
         reach = np.clip(short + (1.0 - short) * (0.45 + 0.3 * loose * (noise.random(count - 1) - 0.5)), 0.0, 1.0)
         layers.insert(0, (_cut(borders[1:-1], reach), middles, np.clip(short / np.maximum(reach, 1e-3) * 0.95, 0.05, 0.9), 0.35 * off, 0.8))
     at = np.linspace(0.0, 1.0, _ROWS)
+    told_ = len(work.notes)
     for level, (runs, edges, where, height, flat) in enumerate(layers):
         for k, run in enumerate(runs):
             wide: Floats = np.linalg.norm(edges[k + 1] - edges[k], axis=1)
@@ -105,6 +106,11 @@ def hair(work: Work, *, start: object, tips: object, part: object = 0.6, bend: o
             told = draw(work, path=np.column_stack([run, flush]).tolist(), width=half.tolist(), thick=deep.tolist(), section="LOCK", ends=("ROUND", "POINT"), onto=onto,
                         lift=raised, strands=more if level == len(layers) - 1 else 0, name=f"{name} {len(made)}", colour=colour, mirror=mirror)
             made.append(str(told["made"]))
+    del work.notes[told_:]  # what `draw` says of a path and a width is of no use to one who gave tips
+    free = (1.0 - apart) * np.linalg.norm(np.diff(middles, axis=1), axis=2).sum(axis=1)
+    if count > 1 and len(leaves := np.flatnonzero(free < 1.2 * step)):
+        work.note(f"tips: {', '.join(str(k) for k in leaves.tolist())} (from 0) will look like broad leaves: what hangs free of each is no longer than it is wide; "
+                  + "put more tips there, closer together, or make `part` smaller")
     obj = bpy.data.objects[made[0]]
     if len(made) > 1:
         _ = merge(work, op="JOIN", on=made[0], with_=made[1:])

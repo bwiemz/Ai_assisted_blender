@@ -15,7 +15,7 @@ changes, so keeping a mesh costs only what a step then alters. Of a picture the 
 from __future__ import annotations
 
 __all__ = ("CAST_ON", "HEWN", "LAID_OUT", "LOCK", "Journal", "Missed", "Work", "box_of", "check_colour", "flips", "history", "linear", "off_line", "path_arg", "point_arg", "replaced", "resampled",
-           "smoothed", "symmetry")
+           "smoothed", "symmetry", "through")
 
 import math
 from collections.abc import Sequence
@@ -115,6 +115,26 @@ def off_line(spots: Floats, line: Floats) -> tuple[Floats, Floats]:
         closer = away < best
         best[closer], at[closer] = away[closer], k + t[closer]
     return best, at
+
+
+def through(at: Floats, known: Floats, values: Floats) -> Floats:
+    """Numbers known at a few places, a row each, along the soft curve through them that goes over none of them (Fritsch and
+    Carlson's): a width that grows and falls has no corners then, and what lies between two equal ones stays as it is."""
+    if len(known) < 3:
+        return np.column_stack([np.interp(at, known, column) for column in values.T])
+    gaps = np.maximum(np.diff(known), 1e-9)[:, None]
+    slopes = np.diff(values, axis=0) / gaps
+    before, after = slopes[:-1], slopes[1:]
+    first, second = 2.0 * gaps[1:] + gaps[:-1], gaps[1:] + 2.0 * gaps[:-1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        middle = np.where(before * after > 0.0, (first + second) / (first / before + second / after), 0.0)
+    ends = [slopes[:1], slopes[-1:]]  # at its ends it goes on as straight as it came
+    tangents = np.concatenate([ends[0], middle, ends[1]])
+    k = np.clip(np.searchsorted(known, at, side="right") - 1, 0, len(known) - 2)
+    share = np.clip((at - known[k])[:, None] / gaps[k], 0.0, 1.0)
+    left = 1.0 - share
+    return ((1.0 + 2.0 * share) * left**2 * values[k] + share * left**2 * gaps[k] * tangents[k]
+            + share**2 * (3.0 - 2.0 * share) * values[k + 1] - share**2 * left * gaps[k] * tangents[k + 1])
 
 
 def smoothed(points: Floats, *, closed: bool = False, each: int = 8) -> Floats:

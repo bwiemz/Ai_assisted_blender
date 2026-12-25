@@ -249,14 +249,19 @@ def _toon_part(sight: Sight, k: int, own: ToonSettings, spots: Any, base: Floats
             face = weights[table.verts[triangle]].min(axis=1) > 0.5  # wholly: by halves its border would be a saw
             forward = matrix @ np.array(own.forward)
             forward /= np.linalg.norm(forward)
-            left = np.cross(matrix @ np.array(own.up), forward)
+            up = matrix @ np.array(own.up)
+            up /= np.linalg.norm(up)
+            left = np.cross(up, forward)
             left /= np.linalg.norm(left)
             along, across = float(toward @ forward), float(toward @ left)
             theta = math.atan2(abs(across), along) / math.pi
             axis = 0.5 if own.sdf_mirror_u is None else own.sdf_mirror_u
             values = seen_values(sight, k, own.sdf, own.uv_map, rows, columns, triangle, mirrored=None if across > 0.0 else axis)
             if values is not None:
-                bright = np.where(face, _step(theta - soft, theta + soft, values[:, 0]), bright)
+                on_face = _step(theta - soft, theta + soft, values[:, 0])
+                if float(toward @ up) > 0.0:  # the map knows of light from the side alone, and what a jaw has under it no light from above reaches
+                    on_face = np.minimum(on_face, _step(-0.62, -0.52, normals @ up))
+                bright = np.where(face, on_face, bright)
                 # Hair and a hat cast on a face, but a face does not on itself.
                 cast_on = np.where(face & (turned < 0.35), 1.0, cast_on)
     shade = seen_values(sight, k, own.hair_shadow, own.uv_map, rows, columns, triangle)
