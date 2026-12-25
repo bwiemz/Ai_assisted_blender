@@ -23,6 +23,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -47,6 +48,10 @@ def nosy_glb(path: Path) -> None:
     obj = ingest_fixtures.humanoid(resolution=0.06, name="Nosy")
     ingest_fixtures.export_glb([obj], path)
     bpy.data.objects.remove(obj)
+
+
+#: What it runs, ComfyUI with PyTorch for Nvidia cards, is set up on Linux only (agent_generator/setup.py).
+_on_linux = unittest.skipUnless(sys.platform == "linux", "the generator runs on Linux only")
 
 
 class Rooted(unittest.TestCase):
@@ -146,6 +151,7 @@ class Site(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data[start:])
 
 
+@_on_linux
 class SetupTest(Rooted):
     @override
     def setUp(self) -> None:
@@ -307,6 +313,7 @@ class Ready(Rooted):
         self.fail(f"still {state}: {(Path(state['folder']) / 'log.txt').read_text()[-2000:]}")
 
 
+@_on_linux
 class GenerateTest(Ready):
     def test_a_picture_becomes_a_model(self) -> None:
         self.assertTrue(generate.ready()["ready"])
@@ -430,6 +437,20 @@ class GenerateTest(Ready):
             _ = generate.start(self.picture())
 
 
+class ElsewhereTest(Rooted):
+    def test_other_systems_are_told(self) -> None:
+        for system, machine in (("win32", "AMD64"), ("darwin", "arm64"), ("linux", "aarch64")):
+            with self.subTest(system=system), mock.patch("sys.platform", system), \
+                    mock.patch("platform.machine", return_value=machine):
+                self.assertEqual(generate.ready()["reason"], "the picture-to-3D generator runs on 64-bit Linux only")
+                with self.assertRaisesRegex(RuntimeError, "64-bit Linux only"):
+                    _ = generate.start(self.picture())
+                with self.assertRaisesRegex(RuntimeError, "64-bit Linux only"):
+                    _ = setup.start(accept_licences=True)
+        self.assertFalse(places.home().exists())
+
+
+@_on_linux
 class MemoryTest(unittest.TestCase):
     def test_cap(self) -> None:
         with mock.patch.dict(os.environ):
@@ -441,6 +462,7 @@ class MemoryTest(unittest.TestCase):
             self.assertEqual(comfy.memory_cap("MemAvailable: 1 kB"), 3 << 30)
 
 
+@_on_linux
 class PanelTest(Ready):
     @override
     def setUp(self) -> None:

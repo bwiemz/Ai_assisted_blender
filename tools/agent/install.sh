@@ -77,47 +77,16 @@ mkdir -p "${install_dir}/portable"
   exit 1
 }
 
-# MCP server: a stable copy outside the worktree, so the MCP entry survives worktree removal.
-if [[ -d "${src_dir}/tools/agent/mcp_server" ]]; then
-  mkdir -p "${mcp_dst}"
-  # Excluded paths are also protected from --delete: the venv and the docs made below.
-  rsync -a --delete --exclude ".venv" --exclude "__pycache__" --exclude "*.egg-info" \
-    --exclude "/blmcp/data/api" --exclude "/blmcp/data/manual" \
-    "${src_dir}/tools/agent/mcp_server/" "${mcp_dst}/"
-
-  # Python API reference generated from this build, in the layout the doc-search tools read.
-  api_dst="${mcp_dst}/blmcp/data/api"
-  api_tmp="$(mktemp -d)"
-  "${agent_blender[@]}" --background --factory-startup -noaudio --python-exit-code 1 \
-    --python "${src_dir}/doc/python_api/sphinx_doc_gen.py" -- --output "${api_tmp}" >/dev/null 2>&1 || {
-    rm -rf "${api_tmp}"
-    echo "generating the API reference failed" >&2
-    exit 1
-  }
-  rm -rf "${api_dst}"
-  mkdir -p "${api_dst}/examples"
-  cp "${api_tmp}"/sphinx-in/*.rst "${api_dst}/"
-  cp -r "${api_tmp}/sphinx-in/bpy_types_enum_items" "${api_dst}/"
-  cp "${src_dir}"/doc/python_api/examples/*.py "${api_dst}/examples/"
-  rm -rf "${api_tmp}"
-  # The agent toolkit's reference (agent.*.rst, _agent.rst), from the installed package's docstrings.
-  "${agent_blender[@]}" --background --factory-startup -noaudio --python-exit-code 1 \
-    --python "${src_dir}/tools/agent/agent_api_rst.py" -- "${api_dst}" >/dev/null 2>&1 || {
-    echo "generating the agent API reference failed" >&2
-    exit 1
-  }
-
-  # The user manual is not generated from code: copy the stock extension's copy once, if present.
-  manual_src="${stock_mcp_dir}/blmcp/data/manual"
-  if [[ ! -d "${mcp_dst}/blmcp/data/manual" && -d "${manual_src}" ]]; then
-    cp -r "${manual_src}" "${mcp_dst}/blmcp/data/manual"
-  fi
-
-  (cd "${mcp_dst}" && uv sync --quiet)
-  # Parse the pages ahead, so the first search of a session does not wait for it.
-  (cd "${mcp_dst}" && uv run --quiet --no-sync python -m blmcp.tools_helpers.rst_doc_search) ||
-    echo "parsing the documentation ahead failed: the first searches will be slower" >&2
+# The user manual is not generated from code: copy the stock extension's copy once, if present.
+manual_src="${stock_mcp_dir}/blmcp/data/manual"
+if [[ ! -d "${mcp_dst}/blmcp/data/manual" && -d "${manual_src}" ]]; then
+  mkdir -p "${mcp_dst}/blmcp/data"
+  cp -R "${manual_src}" "${mcp_dst}/blmcp/data/manual"
 fi
+
+# MCP server: a stable copy outside the worktree, so the MCP entry survives worktree removal, with
+# the Python API reference of this build.
+BLENDER_AGENT_BIN="${install_dir}/blender" python3 "${src_dir}/tools/agent/ci.py" server >/dev/null
 
 # Unreal tools: the round-trip (roundtrip.py and the scripts it runs in the editor) and the
 # BlenderAgentRuntime plugin's sources; tests and caches stay behind.

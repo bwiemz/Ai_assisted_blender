@@ -123,18 +123,26 @@ def find_program(named: str = "") -> str:
     raise NotFound("Claude Code is not on this computer")
 
 
-def find_server(blender: str, named: str = "") -> str:
-    """BlenderAgent's MCP server, which ``install.sh`` puts beside the build. :raises NotFound: When there is none."""
+def find_server(blender: str, named: str = "") -> list[str]:
+    """
+    The command of BlenderAgent's MCP server: the one a download has in it, or the one ``install.sh`` puts beside
+    the build. :raises NotFound: When there is none.
+    """
     if named:
         path = Path(named).expanduser()
         if not path.is_file():
             raise NotFound(f"{named} is not a program", "SERVER")
-        return str(path)
+        return [str(path)]
+    program = Path(blender).resolve()
+    shared = program.parents[1] / "Resources" if sys.platform == "darwin" else program.parent
+    start = shared / "mcp_server" / "start.py"
+    if start.is_file():
+        return [sys.executable, "-I", str(start)]  # Blender's own Python
     inner = Path(".venv", "Scripts", "blender-agent-mcp.exe") if os.name == "nt" else Path(".venv", "bin", "blender-agent-mcp")
     root = Path(os.environ.get("BLENDER_AGENT_ROOT") or Path.home() / "BlenderAgent").expanduser()
-    for folder in (Path(blender).resolve().parent.parent, root / "install"):
+    for folder in (program.parent.parent, root / "install"):
         if (folder / "mcp_server" / inner).is_file():
-            return str(folder / "mcp_server" / inner)
+            return [str(folder / "mcp_server" / inner)]
     raise NotFound("BlenderAgent's tools are not installed: run tools/agent/install.sh", "SERVER")
 
 
@@ -252,13 +260,21 @@ class _Program:
     def say(self, message: Mapping[str, Any]) -> None:
         self._words.put(json.dumps(message))
 
+    def _terminate(self) -> None:
+        if os.name == "nt" and self.process.poll() is None:
+            # `claude` can be a batch file there, and ending that leaves the program it started.
+            _ = subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.process.pid)], check=False,
+                               capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            self.process.terminate()
+
     def end(self, *, now: bool = False) -> threading.Thread:
         """Let it finish by closing its input (or stop it ``now``), without waiting; the thread that sees to it."""
         self._words.put(None)
 
         def see_to_it() -> None:
-            for stop in (self.process.terminate, self.process.kill) if now else (
-                    lambda: None, self.process.terminate, self.process.kill):
+            for stop in (self._terminate, self.process.kill) if now else (
+                    lambda: None, self._terminate, self.process.kill):
                 stop()
                 try:
                     _ = self.process.wait(_PATIENCE)
@@ -271,7 +287,7 @@ class _Program:
         return thread
 
 
-def _command(program: str, server: str, private: Path, *, model: str, session: str, tools: Mapping[str, str]) -> list[str]:
+def _command(program: str, server: Sequence[str], private: Path, *, model: str, session: str, tools: Mapping[str, str]) -> list[str]:
     """
     Claude Code's command line (https://code.claude.com/docs/en/cli-reference).
 
@@ -279,7 +295,7 @@ def _command(program: str, server: str, private: Path, *, model: str, session: s
     would take it apart.
     """
     rules = {"allow": [f"mcp__{_SERVER}"], "ask": [_PREFIX + name for name in (*ASKED, *_WRITES)], "deny": [_PREFIX + name for name in _WITHHELD]}
-    files = {"tools.json": json.dumps({"mcpServers": {_SERVER: {"command": server, "args": [], "env": dict(tools)}}}),
+    files = {"tools.json": json.dumps({"mcpServers": {_SERVER: {"command": server[0], "args": [*server[1:]], "env": dict(tools)}}}),
              "settings.json": json.dumps({"permissions": rules}), "system.txt": _SYSTEM}
     for name, text in files.items():
         _ = (private / f"agent_chat_{name}").write_text(text, encoding="utf-8")
@@ -381,7 +397,7 @@ class Chat:
 
     # What the person does.
 
-    def say(self, text: str, *, program: str, server: str, tools: Mapping[str, str], note: str = "",
+    def say(self, text: str, *, program: str, server: Sequence[str], tools: Mapping[str, str], note: str = "",
             pictures: Sequence[tuple[str, str]] = (), model: str = "") -> Exchange:
         """
         Send a message, starting the program when it is not running.

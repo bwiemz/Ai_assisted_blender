@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+name: Graphics without a graphics card
+description: >-
+  Give GitHub's machines, which have no graphics card, what Blender needs to draw on the processor
+  (Mesa's lavapipe). macOS has what it needs.
+
+runs:
+  using: composite
+  steps:
+    - name: Linux
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q --no-install-recommends mesa-vulkan-drivers libegl1 libgl1 libgl1-mesa-dri xvfb \
+          libx11-6 libxxf86vm1 libxcursor1 libxi6 libxrandr2 libxinerama1 libxfixes3 libxkbcommon0 libsm6 libice6
+    - name: Windows
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        cd "$RUNNER_TEMP"
+        name=mesa3d-26.3.3-release-msvc.7z
+        curl -sSfL --retry 3 -o "$name" "https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/$name"
+        echo "13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c *$name" | sha256sum -c
+        7z x -y -omesa "$name" x64/lvp_icd.x86_64.json x64/vulkan_lvp.dll > /dev/null
+        # Told by the registry: an administrator's programs, as all are here, ignore VK_DRIVER_FILES.
+        driver="$(cygpath -w "$RUNNER_TEMP/mesa/x64/lvp_icd.x86_64.json")"
+        MSYS2_ARG_CONV_EXCL='*' reg add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$driver" /t REG_DWORD /d 0 /f

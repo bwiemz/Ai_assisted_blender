@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agent_paths import BLENDER, ROOT  # noqa: E402 # pyright: ignore[reportImplicitRelativeImport]
+from agent_paths import BLENDER, ROOT  # pyright: ignore[reportImplicitRelativeImport]
 
 #: Benchmark files: on disk, since /tmp is memory here.
 OUT = ROOT / "bench-out"

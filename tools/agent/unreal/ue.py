@@ -24,7 +24,6 @@ to its own Zen server on ``ZEN_PORT``, which must already run (``run_script`` re
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
@@ -32,12 +31,19 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
+
+MODULES = Path(__file__).resolve().parents[3] / "scripts" / "modules"
+if str(MODULES) not in sys.path:  # agent_labels, when Blender's own modules do not have it first
+    sys.path.append(str(MODULES))
+
+from agent_labels import locks  # scripts/modules
 
 __all__ = ("UERun", "automation_command", "automation_results", "build_command", "build_plugins", "capped",
            "command", "engine_outputs", "engine_root", "environment", "find_editor", "make_project", "parse_log",
@@ -632,14 +638,20 @@ def _lock_path() -> Path:
     return Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()) / "blender_agent_ue.lock"
 
 
+def _kill(process: subprocess.Popen[bytes]) -> None:
+    """End a process of ``_run`` and all that it started."""
+    if sys.platform == "win32":
+        _ = subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True, check=False)
+    else:
+        os.killpg(process.pid, signal.SIGKILL)
+
+
 def _run(line: Sequence[str], log: Path, timeout: float, env: Mapping[str, str]) -> UERun:
     start = time.monotonic()
     lock_path = _lock_path()
-    with lock_path.open("a") as lock:
-        try:  # Unreal runs alone: it takes 10-20 GB, and two editors on one project collide
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as ex:
-            raise RuntimeError(f"another Unreal run holds {lock_path}: Unreal runs alone; wait for it to end") from ex
+    with lock_path.open("a") as held:
+        if not locks.lock(held.fileno()):  # Unreal runs alone: it takes 10-20 GB, and two editors on one project collide
+            raise RuntimeError(f"another Unreal run holds {lock_path}: Unreal runs alone; wait for it to end")
         timed_out = False
         with log.open("w", encoding="utf-8", errors="replace") as out:
             # Its own process group, so that a timeout kills what it started too (UBT's dotnet, the
@@ -649,7 +661,7 @@ def _run(line: Sequence[str], log: Path, timeout: float, env: Mapping[str, str])
             try:
                 returncode = process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
+                _kill(process)
                 returncode, timed_out = -9, True
                 _ = process.wait()
     errors, warnings = parse_log(log.read_text(encoding="utf-8", errors="replace").splitlines())

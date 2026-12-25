@@ -245,7 +245,7 @@ class RoundtripCompareTest(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        type(self).folder = Path(tempfile.mkdtemp(prefix="agent_roundtrip_"))
+        type(self).folder = Path(tempfile.mkdtemp(prefix="agent_roundtrip_")).resolve()  # macOS: a link
 
     @override
     def tearDown(self) -> None:
@@ -814,7 +814,7 @@ class VerifyUnrealTest(unittest.TestCase):
     @override
     def setUp(self) -> None:
         bpy.ops.wm.read_factory_settings(use_empty=True)
-        type(self).folder = Path(tempfile.mkdtemp(prefix="agent_verify_unreal_"))
+        type(self).folder = Path(tempfile.mkdtemp(prefix="agent_verify_unreal_")).resolve()
         mesh = bpy.data.meshes.new("Crate")
         bm = bmesh.new()
         _ = bmesh.ops.create_cube(bm, size=1.0)

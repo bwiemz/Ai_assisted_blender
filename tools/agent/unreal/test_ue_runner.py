@@ -106,7 +106,7 @@ class UERunnerTest(unittest.TestCase):
     def test_refuses_without_its_own_zen(self) -> None:
         with tempfile.TemporaryDirectory() as root, mock.patch.object(ue, "zen_listening", return_value=False), \
                 mock.patch.object(ue, "find_editor", return_value=Path("/ue/UnrealEditor")), \
-                mock.patch("subprocess.Popen") as popen:
+                mock.patch("shutil.which", return_value="/usr/bin/bwrap"), mock.patch("subprocess.Popen") as popen:
             with self.assertRaisesRegex(RuntimeError, "Zen"):
                 _ = ue.run_script(Path(root) / "P.uproject", Path(root) / "x.py")
             with self.assertRaisesRegex(RuntimeError, "Zen"):

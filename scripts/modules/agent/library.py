@@ -24,7 +24,6 @@ import json
 import math
 import os
 import re
-import sys
 import tempfile
 import uuid
 from collections import Counter
@@ -36,6 +35,7 @@ from typing import Any, cast
 import bpy
 import numpy as np
 import numpy.typing as npt
+from agent_labels import locks
 
 from ._numbers import finite, number, real, shown, whole
 from ._result import returns
@@ -66,6 +66,7 @@ _GEOMETRY = frozenset({'MESH', 'CURVE', 'SURFACE', 'META', 'FONT'})  # objects w
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]*")  # an asset name is also its file name
 _LONGEST = 200  # characters in a new asset's name: its files' temporary names add about 20
+_WINDOWS = 259  # characters in a whole path there
 _NO_CATALOG = "00000000-0000-0000-0000-000000000000"  # Blender's catalog_id for none
 _LINKED: dict[str, tuple[int, int]] = {}  # an asset file linked this session: its (mtime_ns, size) then
 _THUMB = 256  # thumbnail pixels
@@ -342,18 +343,13 @@ def _folders(folders: Sequence[Path]) -> list[Path]:
 @contextmanager
 def _locked(root: Path) -> Generator[None]:
     """The library's lock for the duration: another ``Library`` adding or removing, in this
-    process or another, waits for it (an advisory lock on ``root/.lock``; none on Windows)."""
-    if sys.platform == "win32":
-        yield
-        return
-    import fcntl  # Unix only: imported where the platform is known
-
+    process or another, waits for it (a lock on ``root/.lock``)."""
     with open(root / _LOCK, "ab") as stream:
-        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        _ = locks.lock(stream.fileno(), wait=True)
         try:
             yield
         finally:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            locks.unlock(stream.fileno())
 
 
 @contextmanager
@@ -443,6 +439,13 @@ class Library:
         _ = self._index()
 
     # -- Files --------------------------------------------------------------------------------
+
+    @property
+    def longest(self) -> int:
+        """The most characters a new asset's name can have: fewer on Windows, where a whole path is limited."""
+        if os.name != "nt":
+            return _LONGEST
+        return max(0, min(_LONGEST, _WINDOWS - len(str(self.root / "assets" / "..blend.12345678.blend@"))))
 
     def _index(self) -> dict[str, Any]:
         """The index, every entry checked (an error naming the index file for a damaged one)."""
@@ -555,9 +558,10 @@ class Library:
                              f"(it is also a file name), not {label!r}")
         if label[-1] in " .":
             raise ValueError(f"name must not end in a space or '.' (it is also a file name), not {label!r}")
-        if len(label) > _LONGEST:
-            raise ValueError(f"name must be at most {_LONGEST} characters (it is also a file name), not "
-                             f"{len(label)}")
+        if len(label) > self.longest:
+            raise ValueError(f"name must be at most {self.longest} characters (it is also a file name"
+                             f"{'' if self.longest == _LONGEST else f', and Windows allows only {_WINDOWS} for all of its path'}"
+                             f"), not {len(label)}")
         if not isinstance(cast(object, duplicate), bool):
             raise TypeError(f"duplicate must be True or False, not {shown(duplicate)}")
         what = _text(kind, "kind", empty=False).strip()

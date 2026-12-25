@@ -65,9 +65,11 @@ class Clean(unittest.TestCase):
 
 class RiversTest(unittest.TestCase):
     def test_water_runs_down_in_its_bed(self) -> None:
-        for kind, sea in (("ALPINE", None), ("CANYON", None), ("COAST", 0.0)):
-            with self.subTest(kind=kind):
-                before = land(kind)
+        # The second alpine land has a dip in the ground before a lake, the second canyon one within it.
+        for kind, sea, seed in (("ALPINE", None, 3), ("ALPINE", None, 14), ("CANYON", None, 3), ("CANYON", None, 17),
+                                ("COAST", 0.0, 3)):
+            with self.subTest(kind=kind, seed=seed):
+                before = land(kind, seed)
                 copy = before.data.copy()
                 hf, waters = rivers.carve(before, rivers=3, lakes=2, waterfalls=2, sea_level=sea, seed=1)
                 np.testing.assert_array_equal(before.data, copy)

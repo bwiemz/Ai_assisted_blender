@@ -300,8 +300,8 @@ def frames(out_dir: str | Path, *, scene: bpy.types.Scene | None = None, camera:
     todo = [(n, path) for n, path in zip(numbers, paths, strict=True) if overwrite or not path.is_file()]
     current, subframe = scene.frame_current, scene.frame_subframe
     begin = time.perf_counter()
-    with settings(scene, quality, engine=engine, device=device, samples=samples, time_limit=time_limit,
-                  texture_cache=texture_cache) as used:
+    with settings(scene, quality, engine=engine, device=device, samples=samples,  # noqa: SIM117
+                  time_limit=time_limit, texture_cache=texture_cache) as used:
         with _restored([(scene, "camera", view_from), *_output(render, "", transparent=transparent),
                         (render, "resolution_x", width), (render, "resolution_y", height)]):
             try:
