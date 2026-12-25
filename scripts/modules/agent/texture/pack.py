@@ -13,9 +13,14 @@ from __future__ import annotations
 
 import re
 import tempfile
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
+from typing import Any
 
+import _agent
 import bpy
 import numpy as np
 import numpy.typing as npt
@@ -23,7 +28,7 @@ import numpy.typing as npt
 from .._numbers import finite, shown
 from .._result import returns
 from ..schema import suggest
-from ._png import staged_writes, write_png
+from ._png import staged_writes, write_png, write_rows
 from .bake import bake_channels
 from .layers import CHANNELS, LayerStack
 
@@ -47,15 +52,42 @@ TEXTURE_SETS: dict[str, tuple[str, ...]] = {
 
 _UDIM = "<UDIM>"
 _COMPONENTS = "RGBA"
+_ROWS = 256  # how many rows of a file are taken from Blender at once
 
 
 # ---------------------------------------------------------------------------------------------
 # Reading
 
 
-def _load(path: Path) -> tuple[Pixels, int]:
-    """An image file's stored values (no colour transform) as H x W x 4, bottom row first, and
-    its bit depth (16 for float buffers, else 8)."""
+@dataclass(frozen=True, eq=False)
+class _Components:
+    """Some components of a picture as they are stored (bytes, or floats), bottom row first."""
+
+    stored: npt.NDArray[Any]  # H x W x as many as were asked for
+    #: Where in ``stored`` each of the picture's components (0 to 3) is.
+    where: dict[int, int]
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return self.stored.shape[0], self.stored.shape[1]
+
+    def rows(self, first: int, last: int, component: int) -> Pixels:
+        """Rows ``first`` to ``last`` of a component, 0 to 1."""
+        values = self.stored[first:last, :, self.where[component]]
+        if values.dtype == np.uint8:  # as Image.pixels has it: each byte times the float nearest 1 / 255
+            return np.multiply(values, np.float32(1.0 / 255.0), dtype=np.float32)
+        return values
+
+    def resized(self, height: int, width: int, resample: str) -> _Components:
+        if self.shape == (height, width):
+            return self
+        whole = np.stack([self.rows(0, self.shape[0], c) for c in self.where], axis=2)
+        return _Components(_resize(whole, height, width, resample), {c: k for k, c in enumerate(self.where)})
+
+
+@contextmanager
+def _opened(path: Path) -> Generator[tuple[bpy.types.Image, int, int]]:
+    """An image file, its values as they are stored (no colour transform), and its height and width."""
     if not path.is_file():
         raise ValueError(f"no image file at {str(path)!r}")
     try:
@@ -71,12 +103,30 @@ def _load(path: Path) -> tuple[Pixels, int]:
         width, height = int(size[0]), int(size[1])
         if width < 1 or height < 1:
             raise ValueError(f"cannot read image {str(path)!r}")
-        pixels = np.zeros(width * height * 4, dtype=np.float32)
-        image.pixels.foreach_get(pixels)
-        depth = 16 if image.is_float else 8
+        yield image, height, width
     finally:
         bpy.data.images.remove(image)
-    return pixels.reshape(height, width, 4), depth
+
+
+def _load(path: Path, components: Collection[int]) -> tuple[_Components, int]:
+    """The ``components`` (0 to 3 for R, G, B, A) of an image file, and its bit depth (16 for float buffers, else 8)."""
+    wanted = sorted(set(components))
+    with _opened(path) as (image, height, width):
+        out: npt.NDArray[Any] | None = None
+        for start in range(0, height, _ROWS):  # only what is asked for is kept
+            rows = min(_ROWS, height - start)
+            data, channels, is_float = _agent.image_read(image, 0, start, width, rows)
+            band = np.frombuffer(data, dtype=np.float32 if is_float else np.uint8).reshape(rows, width, channels)
+            if out is None:
+                out = np.empty((height, width, len(wanted)), dtype=band.dtype)
+            for k, component in enumerate(wanted):
+                if component == 3 and channels in (1, 3):
+                    out[start:start + rows, :, k] = 1.0 if is_float else 255
+                else:
+                    # Grey stands for R, G and B; with two channels the second is alpha.
+                    out[start:start + rows, :, k] = band[:, :, component if channels > 2 else int(component == 3)]
+        assert out is not None
+        return _Components(out, {component: k for k, component in enumerate(wanted)}), 16 if image.is_float else 8
 
 
 def _array(value: npt.ArrayLike, what: str) -> Pixels:
@@ -250,7 +300,7 @@ def _pack(sources: Mapping[str, str | npt.ArrayLike | float], layout: str | Mapp
     shape = _size(size)
     used = {name for name, _component in resolved.values()}
     constants: dict[str, float] = {}
-    arrays: dict[str, Pixels] = {}
+    arrays: dict[str, _Components] = {}
     paths: dict[str, Path] = {}
     for name in sorted(used):
         value = sources[name]
@@ -261,15 +311,15 @@ def _pack(sources: Mapping[str, str | npt.ArrayLike | float], layout: str | Mapp
                 raise ValueError(f"source {name!r} must be finite, not {shown(value)}")
             constants[name] = float(value)
         else:
-            arrays[name] = _array(value, f"source {name!r}")
+            arrays[name] = _Components(_array(value, f"source {name!r}"), {c: c for c in range(4)})
 
     alpha = "A" in resolved
     for tile in _tiles(paths, out, "pack"):
         images = dict(arrays)
         for name, path in paths.items():
-            images[name] = _load(_tile_path(path, tile))[0]
+            images[name] = _load(_tile_path(path, tile), [c or 0 for source, c in resolved.values() if source == name])[0]
         if shape is None:
-            shapes = {name: image.shape[:2] for name, image in images.items()}
+            shapes = {name: image.shape for name, image in images.items()}
             if not shapes:
                 raise ValueError("every source is a constant: give the size")
             if len(set(shapes.values())) > 1:
@@ -277,16 +327,24 @@ def _pack(sources: Mapping[str, str | npt.ArrayLike | float], layout: str | Mapp
             height, width = next(iter(shapes.values()))
         else:
             height, width = shape
-        resized = {name: _resize(image, height, width, resample) for name, image in images.items()}
-        result = np.zeros((height, width, 4 if alpha else 3), dtype=np.float32)
-        for index, key in enumerate(_COMPONENTS[: result.shape[2]]):
-            if key not in resolved:
-                continue
-            name, component = resolved[key]
-            value = constants[name] if name in constants else resized[name][..., component or 0]
-            result[..., index] = 1.0 - value if key in invert else value
-        _ = write_png(stage(_tile_path(out, tile)), result, bit_depth=bit_depth)
+        for name, image in images.items():
+            images[name] = image.resized(height, width, resample)
+        rows = partial(_packed_rows, resolved, constants, images, width, frozenset(invert))
+        _ = write_rows(stage(_tile_path(out, tile)), (height, width, 4 if alpha else 3), rows, bit_depth=bit_depth)
     return str(out)
+
+
+def _packed_rows(layout: Mapping[str, tuple[str, int | None]], constants: Mapping[str, float], images: Mapping[str, _Components],
+                 width: int, invert: Collection[str], first: int, last: int) -> Pixels:
+    """Rows ``first`` to ``last`` of a packed picture."""
+    out = np.zeros((last - first, width, 4 if "A" in layout else 3), dtype=np.float32)
+    for index, key in enumerate(_COMPONENTS[:out.shape[2]]):
+        if key not in layout:
+            continue
+        name, component = layout[key]
+        value = constants[name] if name in constants else images[name].rows(first, last, component or 0)
+        out[..., index] = 1.0 - value if key in invert else value
+    return out
 
 
 def convert_normal(src: str, dst: str, *, to: str = "DIRECTX") -> str:
@@ -309,10 +367,9 @@ def _convert_normal(src: str, dst: str, *, to: str, stage: Stage) -> str:
     source = Path(bpy.path.abspath(src))
     out = _png_path(dst, "dst")
     for tile in _tiles({"src": source}, out, "convert_normal"):
-        pixels, depth = _load(_tile_path(source, tile))
-        rgb = pixels[..., :3].copy()
-        rgb[..., 1] = 1.0 - rgb[..., 1]
-        _ = write_png(stage(_tile_path(out, tile)), rgb, bit_depth=depth)
+        pixels, depth = _load(_tile_path(source, tile), range(3))
+        rows = partial(_packed_rows, {key: ("n", k) for k, key in enumerate("RGB")}, {}, {"n": pixels}, pixels.shape[1], ("G",))
+        _ = write_rows(stage(_tile_path(out, tile)), (*pixels.shape, 3), rows, bit_depth=depth)
     return str(out)
 
 
@@ -382,7 +439,8 @@ def _export_texture_set(baked: Mapping[str, str], out_dir: str, name: str, *, pr
             continue
         # Only defaults: one image per base-colour tile, at its size.
         for tile in tiles:
-            height, width = _load(_tile_path(base_color, tile))[0].shape[:2]
+            with _opened(_tile_path(base_color, tile)) as (_image, height, width):
+                pass
             _ = _pack(sources, layout, str(_tile_path(Path(target(suffix)), tile)), size=(width, height), bit_depth=8,
                       invert=(), stage=stage)
         written[suffix] = target(suffix)
@@ -390,7 +448,8 @@ def _export_texture_set(baked: Mapping[str, str], out_dir: str, name: str, *, pr
         source = Path(bpy.path.abspath(baked["face_sdf"]))
         out = Path(target("SDF"))
         for tile in _tiles({"sdf": source}, out, "face_sdf"):
-            _ = write_png(stage(_tile_path(out, tile)), _load(_tile_path(source, tile))[0][..., 0], bit_depth=16)
+            grey = _load(_tile_path(source, tile), (0,))[0]
+            _ = write_png(stage(_tile_path(out, tile)), grey.rows(0, grey.shape[0], 0), bit_depth=16)
         written["SDF"] = str(out)
     return written
 
