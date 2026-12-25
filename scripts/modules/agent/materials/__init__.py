@@ -199,7 +199,7 @@ def _wire(material: bpy.types.Material, record: dict[str, Any]) -> None:
             # What lies over it hides its glow, its fuzz and what is seen through it.
             cut = f"Bare {name}"
             if last != LOOK and cut in nodes:
-                wanted[cut, "Value"], wanted[_SHADER, name] = (last, "Cover"), (cut, "Value")
+                wanted[cut, "Value"], wanted[_SHADER, name] = (last, "Cover"), (cut, "Result")
             else:
                 wanted[_SHADER, name] = (LOOK, name)
     ours = {LOOK, *LAYERS, EDGES, HOLLOWS, RELIEF, _SHADER} | {node.name for node in nodes

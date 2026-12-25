@@ -289,6 +289,22 @@ class TestObjects(Case):
         self.assertEqual(checkup.fix()["fixed"], ["TWICE:First.001"])
         self.assertEqual([obj.name for obj in bpy.context.scene.objects], ["First"])
 
+    def test_a_mesh_without_faces_does_not_stop_it(self) -> None:
+        _ = self.box("Floor", (0.0, 0.0, -0.5))
+        _ = self.box("Cup", (0.0, 0.0, 0.35), 0.2)
+        self.assertEqual(self.codes(), {"FLOATING": 1})
+        points = [(3.0, 0.0, -9.0), (4.0, 0.0, -9.0)]  # far below: nothing floats over it
+        for name, vertices, edges in (("Path", points, [(0, 1)]), ("Points", points, []), ("Nothing", [], [])):
+            bare = bpy.data.meshes.new(name)
+            bare.from_pydata(vertices, edges, [])
+            bpy.context.scene.collection.objects.link(bpy.data.objects.new(name, bare))
+        around = self.box("Around")  # draws what is parented to it, not itself, and nothing is
+        around.instance_type = 'FACES'
+        findings = {(item["code"], item["object"]): item["title"] for item in checkup.look()["findings"]
+                    if item["code"] not in _SCENE and item["object"] != "Around"}
+        self.assertEqual(set(findings), {("FLOATING", "Cup"), ("LOOSE", "Path"), ("LOOSE", "Points"), ("NO_FACES", "Nothing")})
+        self.assertEqual(findings["FLOATING", "Cup"], "Floats 25 cm above Floor")
+
     def test_floating_and_flickering(self) -> None:
         _ = self.box("Floor", (0.0, 0.0, -0.5))
         cup = self.box("Cup", (0.0, 0.0, 0.35), 0.2)

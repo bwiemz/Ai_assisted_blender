@@ -318,6 +318,15 @@ def settings_fingerprint(id_: bpy.types.ID) -> bytes:
     return _digest(_rna_values(id_), _id_properties(id_))
 
 
+def data_fingerprint(id_: bpy.types.ID | None) -> bytes:
+    """A hash of everything a mesh, armature, action or other data-block holds, its name left out."""
+    _fields.clear()
+    aspects: dict[str, bytes] = {}
+    if id_ is not None:
+        _HANDLERS[id_.id_type](id_, aspects)
+    return _digest(*(aspects[name] for name in sorted(aspects)))
+
+
 def object_fingerprint(obj: bpy.types.Object, *, place: bool) -> bytes:
     """A hash of an object's modifiers, materials and mesh, and with ``place`` of its own transform: what changes
     when somebody works on it, and not when it is only animated, hidden or renamed."""

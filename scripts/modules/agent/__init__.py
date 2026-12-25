@@ -37,12 +37,16 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``terrain``     heightfields, hydraulic/thermal erosion, terrain masks, engine heightmaps, scattering
 - ``landscape``   whole landscapes in a call: rivers, waterfalls, lakes, caves, biomes with their plants; any
                   of them alone
+- ``landmarks``   what one finds one's way by: watchtowers, castles, temples, lighthouses, standing stones, whole or
+                  in ruins; and ruins of any building, with rubble and ivy
 - ``interior``    furnished rooms and homes: a kitchen, a tavern, a house of rooms, one piece of furniture; or
                   furniture for the walls there are
 - ``lighting``    a scene lit in a mood, fitted to it: golden hour, horror, a product shot; and back again
 - ``weather``     rain, storms, snow and fog over any scene, with wet or white ground; each number can be keyframed
 - ``materials``   worn metal, mossy stone, wet wood, bricks, cloth ... with settings to change, or one of a photo
 - ``shots``       good camera angles of whatever the scene is, with pictures to choose from
+- ``composition`` whether a view of a landscape, a town or a room is a good picture: its faults and what helps,
+                  a better frame, what one sees along a path
 - ``pointing``    what the person at Blender means by "this": their selection, their viewpoint and what
                   they circled or drew an arrow to
 - ``create``      what the Create panel makes: towns, buildings, trees, characters, hair, clothes and more
@@ -112,6 +116,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
                   and VAT clips
 - ``rocks``       faceted rocks: a hull chiselled by planar cuts, soft normals, box-mapped UVs
 - ``water``       rivers on a heightfield: a course traced down its flow, a water surface, flow and shore maps
+- ``geology``     rock formations: arches, hoodoos, buttes, basalt columns, sea stacks, put where a landscape has them
 - ``gameplay``    gameplay metadata: ledges, climbable walls, grapple points, vaults, tags, engine export
 - ``vehicle``     wheeled vehicles: wheels found on a model, a rig with wheel and door bones, engine setup numbers
 - ``library``     a local asset library: assets added with their facts, searched, compared, loaded; Blender catalogs
@@ -146,6 +151,7 @@ if TYPE_CHECKING:
     from . import checkup as checkup
     from . import cinematic as cinematic
     from . import city as city
+    from . import composition as composition
     from . import contact as contact
     from . import create as create
     from . import critique as critique
@@ -164,6 +170,7 @@ if TYPE_CHECKING:
     from . import garment as garment
     from . import gate as gate
     from . import generate as generate
+    from . import geology as geology
     from . import hair as hair
     from . import hairstyle as hairstyle
     from . import hand as hand
@@ -176,6 +183,7 @@ if TYPE_CHECKING:
     from . import interior as interior
     from . import job as job
     from . import kit as kit
+    from . import landmarks as landmarks
     from . import landscape as landscape
     from . import library as library
     from . import lighting as lighting
@@ -292,17 +300,20 @@ SUBMODULES: tuple[str, ...] = (
     "decals",
     "cinematic",
     "variants",
+    "landmarks",
     "landscape",
     "interior",
     "lighting",
     "materials",
     "shots",
+    "composition",
     "create",
     "pointing",
     "rocks",
     "water",
     "weather",
     "gameplay",
+    "geology",
     "vehicle",
     "library",
     "parts",

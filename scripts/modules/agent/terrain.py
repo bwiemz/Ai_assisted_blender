@@ -31,7 +31,8 @@ import numpy.typing as npt
 
 from ._numbers import as_float, finite, number, real, shown, whole
 from ._result import returns
-from .export import EXPORT_SETTINGS, TARGETS, to_engine
+from .export.checks import TARGETS
+from .export.engines import EXPORT_SETTINGS, to_engine
 from .export.layout import _write  # pyright: ignore[reportPrivateUsage] (its all-or-nothing writes)
 from .parts import check_name, stamp
 from .texture._png import write_png
@@ -741,6 +742,7 @@ def export_heightmap(
     *,
     engine: str = "UE5",
     resample_to: int | tuple[int, int] | None = None,
+    span: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """
     Write a 16-bit heightmap, lowest height 0 and highest 65535, and beside it (``.json``) a
@@ -763,6 +765,8 @@ def export_heightmap(
 
     :param path: The file to write (the manifest goes to the same path with ``.json``).
     :param resample_to: Cells a side, or (west-east, south-north); snapped for UE5 and Unity.
+    :param span: The heights (m) of level 0 and level 65535, which must hold the field's; None: its lowest and
+        highest. The same span for a changed field keeps the landscape's scale in the engine.
     :return: The manifest: ``generator``, ``engine``, ``file``, ``format``, ``width``,
         ``height``, ``rows``, ``height_min_m``, ``height_max_m``, ``cell_size_m``, ``extent_m``,
         and ``ue`` (UE5) or ``unity`` (UNITY): the import settings.
@@ -773,8 +777,12 @@ def export_heightmap(
     width, height = _target_size(hf, engine, resample_to)
     data = _resample(hf.data, width, height)
     low, high = float(data.min()), float(data.max())
-    span = high - low
-    unit = (data - np.float32(low)) / np.float32(span) if span > 0.0 else np.zeros(data.shape, dtype=np.float32)
+    if span is not None:
+        if not (finite(span[0]) and finite(span[1]) and span[0] <= low and span[1] >= high and span[1] > span[0]):
+            raise ValueError(f"span must hold the field's heights, {low:.6g} to {high:.6g} m, not {span[0]} to {span[1]}")
+        low, high = float(span[0]), float(span[1])
+    relief = high - low
+    unit = (data - np.float32(low)) / np.float32(relief) if relief > 0.0 else np.zeros(data.shape, dtype=np.float32)
     extent_x, extent_y = hf.extent
     cell = (extent_x / (width - 1), extent_y / (height - 1))
     target = Path(path)
@@ -802,7 +810,7 @@ def export_heightmap(
         "extent_m": [extent_x, extent_y],
     }
     if engine == "UE5":
-        range_cm = max(span * 100.0, 1e-3)  # a flat field still needs a valid scale
+        range_cm = max(relief * 100.0, 1e-3)  # a flat field still needs a valid scale
         scale_z = range_cm / 512.0 * 65536.0 / 65535.0
         manifest["ue"] = {
             "scale": [cell[0] * 100.0, cell[1] * 100.0, scale_z],
@@ -812,7 +820,7 @@ def export_heightmap(
     elif engine == "UNITY":
         manifest["unity"] = {
             "heightmap_resolution": width,
-            "size": [extent_x, max(span, 1e-3), extent_y],  # a flat field still needs a valid size
+            "size": [extent_x, max(relief, 1e-3), extent_y],  # a flat field still needs a valid size
             "position": [-extent_x / 2.0, low, -extent_y / 2.0],
             "byte_order": "Windows (little-endian)",
             "flip_vertically": False,

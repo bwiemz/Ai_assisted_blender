@@ -17,8 +17,9 @@ from mcp.types import ToolAnnotations  # pylint: disable=import-error,no-name-in
 
 from blmcp.tools_helpers.agent_call import call_agent
 
-_Kind = Literal["TOWN", "BUILDING", "MODULAR_BUILDING", "BUILDING_KIT", "ROOF", "STAIRS", "ARCH", "TREE", "ROCK",
-                "RAILING", "BRIDGE", "TRACK", "TUBE", "CHARACTER", "ANIMAL", "HAIR", "GARMENT", "ROOM", "HOME", "FURNITURE"]
+_Kind = Literal["TOWN", "BUILDING", "MODULAR_BUILDING", "BUILDING_KIT", "LANDMARK", "ROOF", "STAIRS", "ARCH", "TREE", "ROCK",
+                "FORMATION", "RAILING", "BRIDGE", "TRACK", "TUBE", "CHARACTER", "ANIMAL", "HAIR", "GARMENT", "ROOM", "HOME",
+                "FURNITURE"]
 
 
 def register(mcp: FastMCP) -> None:
@@ -34,8 +35,10 @@ def register(mcp: FastMCP) -> None:
     ) -> dict[str, Any]:
         """
         Make a finished thing from a few settings, or change one made this way: a town with streets,
-        houses, trees and lamps; a building, one of wall pieces it shares with others (MODULAR_BUILDING, and
-        BUILDING_KIT for the pieces alone), roof, stairs, arch, tree or plant, rock; a railing,
+        houses, trees and lamps, alike throughout or with ``districts`` (a market, shops, homes, works, fields:
+        ``agent_town_district`` then makes one of them anew); a building, one of wall pieces it shares with others
+        (MODULAR_BUILDING, and BUILDING_KIT for the pieces alone), roof, stairs, arch, tree or plant, rock; a rock FORMATION
+        (natural arch, hoodoos, basalt columns, sea stack ...); a LANDMARK (castle, temple, lighthouse ...); a railing,
         bridge, railway or pipe along a curve; a furnished ROOM (kitchen, tavern, bedroom ...), a whole HOME of them, or
         one piece of FURNITURE; a rigged character, and hair and clothes for it; a rigged animal (``agent_animal`` does more).
         The user has the same things, with the same settings, in the Create panel: either of you

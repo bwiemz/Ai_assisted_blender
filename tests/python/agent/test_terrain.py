@@ -262,6 +262,14 @@ class ExportTest(unittest.TestCase):
             levels = load_png(Path(tmp, "ue.png"))  # bottom (south) row first
             decoded = -40.0 + levels.astype(np.float64) * 900.0
             self.assertLessEqual(float(np.abs(decoded - field.data).max()), 900.0 / 65535.0 * 1.01)
+            # Levels of another span than the field's own: the same metres to a level, whatever the field does.
+            manifest = terrain.export_heightmap(field, Path(tmp, "wide.png"), engine="UE5", span=(-100.0, 1000.0))
+            self.assertEqual((manifest["height_min_m"], manifest["height_max_m"]), (-100.0, 1000.0))
+            decoded = -100.0 + load_png(Path(tmp, "wide.png")).astype(np.float64) * 1100.0
+            self.assertLessEqual(float(np.abs(decoded - field.data).max()), 1100.0 / 65535.0 * 1.01)
+            for span in ((0.0, 1000.0), (-100.0, 800.0), (float("nan"), 1000.0)):
+                with self.assertRaisesRegex(ValueError, "span must hold"):
+                    _ = terrain.export_heightmap(field, Path(tmp, "no.png"), engine="UE5", span=span)
             # Unity: little-endian 16-bit raw, south row first, 2^n + 1 square.
             small = terrain.generate(65, kind="HILLS", height_range=(5.0, 37.0), seed=2)
             manifest = terrain.export_heightmap(small, Path(tmp, "unity.raw"), engine="UNITY")

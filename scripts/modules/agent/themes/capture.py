@@ -23,6 +23,7 @@ from .._things import read, thing_of
 from ..building._plan import PLAIN, SLOT_COLOURS, encoded, slots_of
 from ..building.mass import BUILDING_RECORD
 from ..building.styles import COLOURED, merged
+from ..city._quarters import DISTRICT
 from ..city.town import TOWN_RECORD
 from ..landscape._make import LANDSCAPE
 from .library import LAND, TOWN, save
@@ -111,6 +112,17 @@ def _pieces(thing: _Thing) -> list[bpy.types.Object]:
     return pieces_of(thing) if thing_of(thing) is not None else [thing]
 
 
+def _of_style(pieces: list[bpy.types.Object], style: str) -> list[bpy.types.Object]:
+    """The pieces but for those of a town's districts that are built in other styles, such as its works."""
+    others: set[int] = set()
+    for home in bpy.data.collections:
+        raw = home.get(TOWN_RECORD)
+        for each in json.loads(raw).get("districts", []) if isinstance(raw, str) else []:
+            if {str(name).casefold() for name in each.get("styles", ())} - {style.casefold()}:
+                others |= {obj.session_uid for obj in home.all_objects if obj.get(DISTRICT) == each["name"]}
+    return [obj for obj in pieces if obj.session_uid not in others]
+
+
 def _of_record(record: Mapping[str, Any], style: dict[str, Any], notes: list[str]) -> str | None:
     """What ``agent.create`` made a town, a building or a home from, put in ``style``; the style it was made in."""
     kind, given = record["kind"], cast("dict[str, Any]", record["settings"])
@@ -193,7 +205,7 @@ def capture(things: bpy.types.Object | bpy.types.Collection | str | Iterable[bpy
             if base is not None and told != base:
                 raise ValueError(f"things: some are in the style {base!r}, some in {told!r}: capture one of them")
             base = told
-            houses += _pieces(thing)
+            houses += _of_style(_pieces(thing), base)
     if base is None:
         raise ValueError("things: no house among them; give a town, a building or a landscape with a village too")
     if base in STYLES or base in THEMES:
