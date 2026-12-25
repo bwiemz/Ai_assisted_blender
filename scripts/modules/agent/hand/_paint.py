@@ -19,10 +19,12 @@ __all__ = ("BLENDS", "TILE", "bleed", "filled", "gradient", "keep_painted", "new
            "shows_at", "with_image")
 
 import math
+import os
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 import _agent
 import bpy
@@ -53,6 +55,7 @@ from ._work import (
 
 Floats = npt.NDArray[np.float64]
 Bools = npt.NDArray[np.bool_]
+_T = TypeVar("_T")
 Ints = npt.NDArray[np.int64]
 
 BLENDS = ("MIX", "MULTIPLY", "SCREEN", "OVERLAY", "ADD", "BLUR")
@@ -62,8 +65,10 @@ INTO = ("AUTO", "TEXTURE", "VERTICES")
 TILE = 1024  # texels: how much of a texture is worked on at once
 _CHECKED = 512  # texels: how finely it is checked that materials do not lie over each other in the UV map
 _BLEED = 4  # texels: how far colour goes past the edge of an island, against dark seams
+_AT_ONCE = 1 << 16  # texels: a piece of a tile, worked on by one processor
 _NOISE_AT_ONCE = 1 << 15  # places, few enough to stay in the processor's cache
-_PRIMES = np.array((73856093, 19349663, 83492791), dtype=np.int64)
+_PRIMES = np.array((73856093, 19349663, 83492791), dtype=np.uint32)
+_FIFTEEN = np.uint32(15)
 _SKY_TILE = 128  # texels
 _MOST_UNWRAPPED = 150_000  # faces: a finer mesh without UVs is painted by its vertices
 
@@ -471,13 +476,14 @@ def noise_at(places: Floats, seed: int) -> Floats:
             f = at - cell
             f = f * f * (3.0 - 2.0 * f)
             shares = ((1.0 - f[:, 0], f[:, 0]), (1.0 - f[:, 1], f[:, 1]), (1.0 - f[:, 2], f[:, 2]))
-            first = cell.astype(np.int64) @ _PRIMES
+            ways = cell.astype(np.int64).astype(np.uint32)  # 32 bits wide, so that sums and products wrap round
+            first = ways[:, 0] * _PRIMES[0] + ways[:, 1] * _PRIMES[1] + ways[:, 2] * _PRIMES[2]
             for corner in range(8):
                 x, y, z = corner & 1, corner >> 1 & 1, corner >> 2
-                key = (first + int(_PRIMES @ (x, y, z))) & 0xFFFFFFFF
-                key = ((key ^ (key >> 15)) * 0x2C1B3C6D) & 0xFFFFFFFF
-                key = ((key ^ (key >> 12)) * 0x297A2D39) & 0xFFFFFFFF
-                value = ((key ^ (key >> 15)) & 0xFFFF) / 65535.0
+                key = first + np.uint32((int(_PRIMES[0]) * x + int(_PRIMES[1]) * y + int(_PRIMES[2]) * z) & 0xFFFFFFFF)
+                key = (key ^ (key >> _FIFTEEN)) * np.uint32(0x2C1B3C6D)
+                key = (key ^ (key >> np.uint32(12))) * np.uint32(0x297A2D39)
+                value = ((key ^ (key >> _FIFTEEN)) & np.uint32(0xFFFF)) / 65535.0
                 total[part] += weight * value * (shares[0][x] * shares[1][y] * shares[2][z])
     return total
 
@@ -584,11 +590,13 @@ def _surface(obj: bpy.types.Object, uv_maps: set[str], *, hollow: bool) -> _Surf
                     read(mesh.loop_triangles, "loops", np.int32, 3), slots, uvs, bent)
 
 
-def shows_at(work: Work, obj: bpy.types.Object, spots: Floats, depths: Floats, slack: Floats | float) -> Bools:
-    """Which places of an object, by where they are in the picture and how far off, are not hidden there."""
-    view = work.view
+def _farthest(work: Work, obj: bpy.types.Object) -> Floats:
+    """How far off an object may be at each pixel and still show there: minus infinity where it does not show."""
+    sight = work.sight
+    if work.farthest is not None and work.farthest[0] is sight and work.farthest[1] == obj.session_uid:
+        return work.farthest[2]
     own = work.parts_of(obj)
-    farthest = np.where(own, work.sight.depth, -np.inf)
+    farthest = np.where(own, sight.depth, -np.inf)
     # Of the pixels round each: a texel at a thing's edge falls beside the last pixel that shows it.
     for axis in (0, 1):
         moved = np.moveaxis(farthest, axis, 0)
@@ -596,6 +604,13 @@ def shows_at(work: Work, obj: bpy.types.Object, spots: Floats, depths: Floats, s
         wider[1:] = np.maximum(wider[1:], moved[:-1])
         wider[:-1] = np.maximum(wider[:-1], moved[1:])
         farthest = np.moveaxis(wider, 0, axis)
+    work.farthest = (sight, obj.session_uid, farthest)
+    return farthest
+
+
+def shows_at(work: Work, obj: bpy.types.Object, spots: Floats, depths: Floats, slack: Floats | float) -> Bools:
+    """Which places of an object, by where they are in the picture and how far off, are not hidden there."""
+    view, farthest = work.view, _farthest(work, obj)
     good = np.isfinite(spots).all(axis=1)
     at = np.floor(np.where(good[:, None], spots, 0.0)).astype(np.int64)
     good &= (at[:, 0] >= -1) & (at[:, 0] <= view.width) & (at[:, 1] >= -1) & (at[:, 1] <= view.height)
@@ -697,60 +712,83 @@ def _mixed(part: npt.NDArray[Any], at: tuple[Ints, Ints], amount: Floats, colour
     part[at[0], at[1], :channels] = values.astype(np.float32) if whole_ == 1.0 else np.round(values).astype(np.uint8)
 
 
+def _in_pieces(count: int, do: Callable[[slice], _T], size: int = _AT_ONCE) -> list[_T]:
+    """What ``do`` gives for each part of ``count`` items, in order: on several processors, so it may only read and write arrays."""
+    pieces = [slice(start, start + size) for start in range(0, count, size)]
+    if len(pieces) < 2:
+        return [do(piece) for piece in pieces]
+    with ThreadPoolExecutor(min(len(pieces), os.cpu_count() or 1, 8), thread_name_prefix="agent_paint") as pool:
+        return list(pool.map(do, pieces))
+
+
 def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_Side], cover: _Cover | None, ink: _Ink,
              image: bpy.types.Image, places: npt.NDArray[np.float32], here: Ints, chosen: Bools, tile: tuple[int, int, int, int], *, through: bool,
              radius: float) -> int:
     x0, y0, x1, y1 = tile
     wide, tall = x1 - x0, y1 - y0
     triangle, weights = laid_flat(places - np.array((x0, y0), dtype=np.float32), wide, tall)
-    texels = np.flatnonzero(triangle >= 0)
-    texels = texels[chosen[triangle[texels]]]
-    if not len(texels):
-        return 0
+    inside = np.flatnonzero(triangle >= 0)
+    inside = inside[chosen[triangle[inside]]]
     everywhere = cover is None and ink.line is None  # one colour over all: where it shows does not matter
-    world = normals = spots = np.zeros((0, 3))
-    hollow = None
-    amount: Any = 1.0
-    if not (everywhere and ink.is_even):
-        pair = weights[2 * texels[:, None] + np.arange(2)].astype(np.float64)
-        share = np.column_stack([1.0 - pair[:, 0] - pair[:, 1], pair])
-        verts = surface.tris[here[triangle[texels]]]
-        world = np.einsum("nk,nkj->nj", share, surface.world[verts])
-        if not everywhere:
-            amount, spots = _covered(work, obj, sides, cover, world, through=through, slack=2.5)
-            kept = amount > 1.0 / 512.0
-            if not kept.any():
-                return 0
-            if not kept.all():
-                texels, share, verts, world, spots, amount = texels[kept], share[kept], verts[kept], world[kept], spots[kept], amount[kept]
-        if ink.where in {"UP", "DOWN", "SIDE"}:
-            normals = np.einsum("nk,nkj->nj", share, surface.normals[surface.loops[here[triangle[texels]]]])
-        if surface.hollow is not None:
-            hollow = np.einsum("nk,nk->n", share, surface.hollow[verts])
-    amount = np.broadcast_to(np.asarray(amount * ink.share(world, normals, hollow), dtype=np.float64), (len(texels),))
+    if cover is not None and not through and len(inside):
+        _ = _farthest(work, obj)  # looked up by every piece
 
-    rows, columns = np.divmod(texels, wide)
-    r0, c0 = max(int(rows.min()) - _BLEED, 0), max(int(columns.min()) - _BLEED, 0)
-    r1, c1 = min(int(rows.max()) + _BLEED + 1, tall), min(int(columns.max()) + _BLEED + 1, wide)
+    def reached(piece: slice) -> tuple[Ints, Floats, Floats]:
+        """Which of these texels get paint, how much, and the pixels it has its colour by."""
+        texels = inside[piece]
+        world = normals = spots = np.zeros((0, 3))
+        hollow = None
+        amount: Any = 1.0
+        if not (everywhere and ink.is_even):
+            share = np.empty((len(texels), 3))
+            share[:, 1:] = weights.reshape(-1, 2)[texels]
+            share[:, 0] = 1.0 - share[:, 1] - share[:, 2]
+            verts = surface.tris[here[triangle[texels]]]
+            world = np.einsum("nk,nkj->nj", share, surface.world[verts])
+            if not everywhere:
+                amount, spots = _covered(work, obj, sides, cover, world, through=through, slack=2.5)
+                kept = amount > 1.0 / 512.0
+                if not kept.all():
+                    texels, share, verts, world, spots, amount = texels[kept], share[kept], verts[kept], world[kept], spots[kept], amount[kept]
+            if ink.where in {"UP", "DOWN", "SIDE"}:
+                normals = np.einsum("nk,nkj->nj", share, surface.normals[surface.loops[here[triangle[texels]]]])
+            if surface.hollow is not None:
+                hollow = np.einsum("nk,nk->n", share, surface.hollow[verts])
+        return texels, np.broadcast_to(np.asarray(amount * ink.share(world, normals, hollow), dtype=np.float64), (len(texels),)), spots
+
+    found = [entry for entry in _in_pieces(len(inside), reached) if len(entry[0])]
+    if not found:
+        return 0
+    ats = [np.divmod(texels, wide) for texels, _amount, _spots in found]
+    r0, c0 = max(min(int(rows.min()) for rows, _ in ats) - _BLEED, 0), max(min(int(columns.min()) for _, columns in ats) - _BLEED, 0)
+    r1, c1 = min(max(int(rows.max()) for rows, _ in ats) + _BLEED + 1, tall), min(max(int(columns.max()) for _, columns in ats) + _BLEED + 1, wide)
     was = read_part(image, x0 + c0, y0 + r0, c1 - c0, r1 - r0)
     part = was.copy()
     is_linear = _is_linear(image)
-    at = (rows - r0, columns - c0)
-
-    def colour_on(under: Floats) -> Floats:
-        if ink.blend != "BLUR":
-            return _blended(under, ink.colour(spots if len(spots) else under)[:, :under.shape[1]], ink.blend)
-        source = part[..., :under.shape[1]].astype(np.float64) / (1.0 if part.dtype == np.float32 else 255.0)
-        return _softened(encoded(source) if is_linear else source, (triangle >= 0).reshape(tall, wide)[r0:r1, c0:c1], max(1, round(radius)))[at]
-
-    _mixed(part, at, amount, colour_on, is_linear)
-    painted = np.zeros(part.shape[:2], dtype=np.bool_)
-    painted[at] = True
     free = (triangle < 0).reshape(tall, wide)[r0:r1, c0:c1]
+    soft: Floats | None = None
+    if ink.blend == "BLUR":
+        source = part[..., :min(part.shape[2], 3)].astype(np.float64) / (1.0 if part.dtype == np.float32 else 255.0)
+        soft = _softened(encoded(source) if is_linear else source, ~free, max(1, round(radius)))
+    painted = np.zeros(part.shape[:2], dtype=np.bool_)
+
+    def mix(piece: slice) -> None:
+        for (_texels, amount, spots), (rows, columns) in zip(found[piece], ats[piece], strict=True):
+            at = (rows - r0, columns - c0)
+
+            def colour_on(under: Floats, at: tuple[Ints, Ints] = at, spots: Floats = spots) -> Floats:
+                if soft is not None:
+                    return soft[at]
+                return _blended(under, ink.colour(spots if len(spots) else under)[:, :under.shape[1]], ink.blend)
+
+            _mixed(part, at, amount, colour_on, is_linear)
+            painted[at] = True
+
+    _ = _in_pieces(len(found), mix, 1)
     bleed(part, painted, free)
     work.journal.pictures.append((image, x0 + c0, y0 + r0, was))
     write_part(image, x0 + c0, y0 + r0, part)
-    return len(texels)
+    return sum(len(texels) for texels, _amount, _spots in found)
 
 
 def _sky_parts(view: Any, cover: _Cover | None, size: int) -> list[tuple[int, int, int, int]]:
@@ -836,14 +874,28 @@ def pixel_sizes(view: Any, depths: Floats) -> Floats | float:
 
 def bleed(part: npt.NDArray[Any], painted: Bools, free: Bools) -> None:
     """Carry painted colour out over the empty texels beside it, in place."""
-    free = free & ~painted
-    most, least = slice(1, None), slice(None, -1)
+    tall, wide = painted.shape
+    reached = painted.copy()  # what is at most that far from painted texels: only there is anything to do
+    for along in (reached, reached.T):
+        for _round in range(_BLEED):
+            was = along.copy()
+            along[1:] |= was[:-1]
+            along[:-1] |= was[1:]
+    rows, columns = np.nonzero(reached & free & ~painted)
+    # With a border, a texel beside each: never painted beyond the edge.
+    done = np.zeros((tall + 2, wide + 2), dtype=np.bool_)
+    done[1:-1, 1:-1] = painted
+    here, colours = (rows + 1) * (wide + 2) + columns + 1, part.reshape(tall * wide, -1)
+    mine, flags = rows * wide + columns, done.reshape(-1)
     for _round in range(_BLEED):
-        for goal, source in (((most,), (least,)), ((least,), (most,)), ((slice(None), most), (slice(None), least)), ((slice(None), least), (slice(None), most))):
-            at = np.nonzero(painted[source] & free[goal])
-            part[goal][at] = part[source][at]
-            painted[goal][at] = True
-            free[goal][at] = False
+        for step, beside in ((-(wide + 2), -wide), (wide + 2, wide), (-1, -1), (1, 1)):
+            takes = flags[here + step]
+            if takes.any():
+                goal = mine[takes]
+                colours[goal] = colours[goal + beside]
+                flags[here[takes]] = True
+                here, mine = here[~takes], mine[~takes]
+    painted[...] = done[1:-1, 1:-1]
 
 
 def _softened(values: Floats, covered: Bools, reach: int) -> Floats:
@@ -940,7 +992,7 @@ def _paint(work: Work, obj: bpy.types.Object | None, cover: _Cover | None, ink: 
                              "the step {'do': 'surface', 'op': 'UNWRAP'} lays it out anew and keeps its paint")
         raise ValueError(f"nothing of {obj.name!r} was painted: it does not show there"
                          + ("" if ink.where is None else f", or nothing there is {ink.where.lower()}"))
-    work.touch(obj)
+    work.touch(obj, moved=False)
     into_ = slots[0].attribute if slots[0].image is None else slots[0].image.name
     return {"on": obj.name, "into": into_, "texels" if slots[0].image is not None else "vertices": changed}
 

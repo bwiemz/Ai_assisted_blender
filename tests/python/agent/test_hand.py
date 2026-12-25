@@ -115,6 +115,21 @@ class Looking(Case):
         flat = shown(hand.look(view="front", size=SIZE, mode="FLAT", grid=False))
         np.testing.assert_allclose(flat[SIZE // 2, SIZE // 2, :3], (1.0, 0.0, 0.0), atol=0.02)
 
+    def test_toon_shows_every_colour_of_a_thing(self) -> None:
+        """Two forms of two colours joined into one object keep both, shaded in steps as ``agent.toon`` shades."""
+        for name, x, colour in (("Left", -0.5, "#d02020"), ("Right", 0.5, "#2040d0")):
+            obj = ball(name, at=(x, 0, 0))
+            _ = hand.look(view="front", at=(0, 0, 0), across=3.0, size=SIZE)
+            _ = hand.do([{"do": "paint", "on": obj.name, "all": True, "colour": colour, "into": "VERTICES"}])
+        _ = hand.do([{"do": "merge", "op": "JOIN", "on": "Left", "with": "Right"}])
+        pixels = shown(hand.look(view="front", at=(0, 0, 0), across=3.0, size=SIZE, mode="TOON", grid=False))[..., :3]
+        left, right = pixels[SIZE // 2 - 12, SIZE // 2 - SIZE // 6 - 12], pixels[SIZE // 2 - 12, SIZE // 2 + SIZE // 6 - 12]
+        self.assertGreater(float(left[0] - left[2]), 0.4)
+        self.assertGreater(float(right[2] - right[0]), 0.4)
+        reds = pixels[SIZE // 2 - SIZE // 5:SIZE // 2 + SIZE // 5, SIZE // 2 - SIZE // 4:SIZE // 2 - SIZE // 12].reshape(-1, 3)
+        steps = np.unique(np.round(reds[reds[:, 0] - reds[:, 2] > 0.2] * 20.0), axis=0)
+        self.assertLess(len(steps), 16)  # a few flat steps and the soft line between, not a run of shades
+
     def test_only_named_things_show(self) -> None:
         _ = ball("A"), ball("B", at=(3, 0, 0))
         self.assertEqual([entry["name"] for entry in hand.look("A", "front")["shows"]], ["A"])

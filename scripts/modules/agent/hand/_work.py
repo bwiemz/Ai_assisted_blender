@@ -251,6 +251,8 @@ class Work:
     alone: bpy.types.Object | None = None
     #: What the view shows now: of everything (None) and of just one thing (its ``session_uid``).
     _sights: dict[int | None, Sight] = field(default_factory=dict[Any, Any])
+    #: The last answer of ``_paint``'s ``_farthest``: the sight and the thing it is of, and how far off that may be.
+    farthest: tuple[Sight, int, Floats] | None = None
 
     @property
     def view(self) -> Any:
@@ -278,11 +280,13 @@ class Work:
         if text not in self.notes:
             self.notes.append(text)
 
-    def touch(self, obj: bpy.types.Object) -> None:
+    def touch(self, obj: bpy.types.Object, *, moved: bool = True) -> None:
+        """Take note of a change; ``moved`` false when only its colours are others."""
         if obj.name not in self.changed:
             self.changed.append(obj.name)
         obj.update_tag(refresh={'DATA'})
-        self.moved()
+        if moved:
+            self.moved()
 
     def made(self, obj: bpy.types.Object, *, select: bool = True) -> bpy.types.Object:
         """Take note of a new object."""

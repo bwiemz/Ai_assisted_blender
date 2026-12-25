@@ -212,7 +212,7 @@ def _drawn(held: Held, picture: str | None, notes: list[str], marks: Sequence[An
     sight = see(view, only=held.only, extra=skin)
     mode = how.get("mode", "COLOUR")
     covered = sight.part >= 0
-    top = _toon(held, covered) if mode == "TOON" else draw(sight, mode, wire=how.get("wire", False), light=how.get("light"))
+    top = _toon(held, covered) if mode == "TOON" and _has_toon(sight) else draw(sight, mode, wire=how.get("wire", False), light=how.get("light"))
     if mode in {"COLOUR", "FLAT", "TOON"}:
         behind(top, view, covered)
     found: dict[str, Any] = {"view": held.name, "size": [view.width, view.height],
@@ -260,8 +260,15 @@ def _folder() -> Path:
     return Path(_temporary.name)
 
 
+def _has_toon(sight: Any) -> bool:
+    """Whether anything in the view has a toon material's settings, which only ``agent.toon`` draws."""
+    from .. import toon
+
+    return any(toon.settings_of(part.owner) is not None for part in sight.parts)
+
+
 def _toon(held: Held, covered: Any) -> Any:
-    """The view as the toon materials show it: drawn on a square that holds it."""
+    """The view as the toon materials set up on what is in it show it: drawn on a square that holds it."""
     from mathutils import Matrix
 
     from .. import toon

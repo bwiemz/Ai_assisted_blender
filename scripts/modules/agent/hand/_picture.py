@@ -27,6 +27,7 @@ import numpy.typing as npt
 from .. import image
 from .._eye import Sight, by_part
 from ._pixels import read_part
+from ._work import linear
 
 Floats = npt.NDArray[np.float64]
 Bools = npt.NDArray[np.bool_]
@@ -299,7 +300,7 @@ def _wires(sight: Sight, faces: npt.NDArray[np.int32]) -> Bools:
 
 
 def draw(sight: Sight, mode: str, *, wire: bool, light: Sequence[float] | None = None) -> Picture:
-    """The view as a picture, top row first (all modes but TOON, which ``agent.toon`` draws)."""
+    """The view as a picture, top row first (TOON: as ``agent.toon`` shades what has no settings of its own)."""
     view = sight.view
     top = np.empty((view.height, view.width, 4), dtype=np.float32)
     top[...] = (*BACKGROUND, 1.0)
@@ -317,6 +318,8 @@ def draw(sight: Sight, mode: str, *, wire: bool, light: Sequence[float] | None =
         top[rows, columns, :3] = np.clip(0.5 + 0.5 * (facing @ turn), 0.0, 1.0)
         return top
     colours = np.full((len(rows), 3), 0.72) if mode == "CLAY" else _colours(sight, rows, columns, part, face)
+    if mode == "TOON":
+        return _as_toon(sight, top, covered, colours, places, facing, light)
     if mode != "FLAT":
         main = turn @ np.array((-0.45, 0.6, 0.66)) if light is None else np.asarray(light, dtype=np.float64)
         main = main / np.linalg.norm(main)
@@ -337,6 +340,23 @@ def draw(sight: Sight, mode: str, *, wire: bool, light: Sequence[float] | None =
         lines = _wires(sight, faces)
         if lines.sum() < 0.45 * covered.sum():  # closer together than that they hide the form
             top[lines, :3] = 0.55 * top[lines, :3] + 0.45 * np.array((0.05, 0.12, 0.3), dtype=np.float32)
+    return top
+
+
+def _as_toon(sight: Sight, top: Picture, covered: Bools, colours: Floats, places: Floats, facing: Floats, light: Sequence[float] | None) -> Picture:
+    """Two bands of light and thin outlines, by the formulas of the toon material and its settings as they start."""
+    from .. import toon
+
+    own = toon.ToonSettings()
+    main = np.asarray(toon._toon_light_direction() if light is None else light, dtype=np.float64)  # pyright: ignore[reportPrivateUsage]
+    x = np.clip((0.5 * (facing @ (main / np.linalg.norm(main))) + own.shadow_softness) / (2.0 * own.shadow_softness), 0.0, 1.0)
+    lit = (x * x * (3.0 - 2.0 * x))[:, None]
+    tint = np.array(own.shadow_tint[:3])
+    top[covered, :3] = encoded(linear(colours) * (tint + (1.0 - tint) * lit))
+    ends = _edges(sight, covered, places, facing)
+    crowd = blurred(ends.astype(np.float32), max(3, max(ends.shape) // 160))[ends]
+    thick = 1.0 - np.clip(4.0 * crowd - 0.8, 0.0, 1.0)[:, None]  # fine things, such as grass, would be all outline
+    top[ends, :3] += thick * (encoded(np.array(own.outline_color[:3])) - top[ends, :3])
     return top
 
 
