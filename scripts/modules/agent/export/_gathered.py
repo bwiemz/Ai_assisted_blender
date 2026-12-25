@@ -12,25 +12,27 @@ linked duplicate, a collection instance, scattered points), where each of them i
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+import contextlib
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import bpy
 import numpy as np
 import numpy.typing as npt
 
 from ._fingerprint import Print, of_figure, of_mesh, open_materials
-from ._looks import is_volume
+from ._looks import is_volume, laid_by
 from ._records import KEYS, armature_of, record
 
-__all__ = ("EXPORTED", "Figure", "Land", "Model", "Placed", "Seen", "gather", "snapshot")
+__all__ = ("EXPORTED", "Figure", "Land", "Model", "Placed", "Seen", "gather", "laid_first", "snapshot")
 
 Floats = npt.NDArray[np.float64]
+Floats32 = npt.NDArray[np.float32]
 
 #: Counted in every fingerprint: raised when what an export writes for the same content changes, so that all is sent
-#: again.
-EXPORTED = 1
+#: again. 2: each face keeps its slot, and its pictures' UVs come first.
+EXPORTED = 2
 #: Kinds of object that stand for nothing an engine draws, or, from CURVE on, whose surface comes beside them as a
 #: mesh: not told of.
 _SILENT = ('EMPTY', 'ARMATURE', 'LATTICE', 'SPEAKER', 'LIGHT_PROBE', 'CURVE', 'SURFACE', 'FONT', 'META')
@@ -61,12 +63,14 @@ class Model:
 
 @dataclass
 class Figure:
-    """An armature with the meshes it deforms."""
+    """An armature with the meshes it deforms, and those its bones carry, such as eyes."""
 
     armature: bpy.types.Object
     meshes: list[bpy.types.Object]
     print: Print
     place: Floats
+    #: The names of the materials some face of which is seen from behind.
+    open: set[str]
 
 
 @dataclass
@@ -198,6 +202,8 @@ class _Reader:
         self.seen: Seen = Seen()
         self.found: dict[tuple[object, ...], Model] = {}
         self.skinned: dict[bpy.types.Object, list[bpy.types.Object]] = {}
+        #: The meshes that hang on a bone.
+        self.carried: list[bpy.types.Object] = []
 
     def skip(self, why: str, name: str) -> None:
         told = self.seen.skipped.setdefault(why, [])
@@ -212,6 +218,13 @@ class _Reader:
             if (self.inside is not None and holder not in self.inside) or not each.show_self:
                 continue
             self.one(each, shown, obj, holder)
+        for obj in self.carried:
+            assert obj.parent is not None
+            if obj.parent in self.skinned:
+                self.skinned[obj.parent].append(obj)
+            else:  # on bones that deform nothing: a thing like any other
+                shown = self.graph.id_eval_get(obj)
+                self.stands(shown, obj, "", np.array(shown.matrix_world, dtype=np.float64), owned=True)
 
     def one(self, each: Any, shown: Any, obj: bpy.types.Object, holder: bpy.types.Object) -> None:
         """One instance: ``shown`` evaluated of ``obj``, put there by ``holder``."""
@@ -239,12 +252,19 @@ class _Reader:
         matrix = _where(each, shown)
         if owned and self.land(each, obj, matrix):
             return
+        if owned and not each.is_instance and obj.parent is not None and obj.parent_type == 'BONE':
+            self.carried.append(obj)
+            return
+        self.stands(shown, obj, holder.name if each.is_instance else "", matrix, owned=owned)
+
+    def stands(self, shown: Any, obj: bpy.types.Object, holder: str, matrix: Floats, *, owned: bool) -> None:
+        """A model noted where it is; ``holder``: what put it there, "" for one that stands by itself."""
         if abs(float(np.linalg.det(matrix[:3, :3]))) < 1e-12:
             return  # scaled to nothing: nothing to see
         found = self.model(shown, obj, owned=owned)
         if found is not None:
             found.places.append(matrix)
-            found.who.append((obj.name, holder.name if each.is_instance else ""))
+            found.who.append((obj.name, holder))
 
     def unseen(self, each: Any, shown: Any, obj: bpy.types.Object, holder: bpy.types.Object) -> None:
         """Note a light or an empty."""
@@ -285,7 +305,8 @@ class _Reader:
             self.skip("fog and smoke are made in the engine", obj.name)
             return None
         parts = _parts_print(obj.name, self.parts) if obj.name in self.parts and owned else []
-        made = of_mesh(mesh, "model", EXPORTED, [None if slot is None else slot.name_full for slot in slots], parts)
+        made = of_mesh(mesh, "model", EXPORTED, [None if slot is None else slot.name_full for slot in slots],
+                       _laid(mesh, slots), parts)
         found = Model([source], made, slots, open_materials(mesh), owner=obj.name if parts else None)
         self.found[key] = found
         return found
@@ -320,8 +341,11 @@ class _Reader:
             looks = [None if slot.material is None else slot.material.name_full
                      for mesh in whole for slot in mesh.material_slots]
             parts = [_parts_print(each.name, self.parts) for each in (armature, *whole) if each.name in self.parts]
-            made = of_figure(armature, whole, actions, "figure", EXPORTED, looks, parts)
-            out.append(Figure(armature, whole, made, np.array(armature.matrix_world, dtype=np.float64)))
+            laid = [_laid(mesh.data, [slot.material for slot in mesh.material_slots]) for mesh in whole]
+            made = of_figure(armature, whole, actions, "figure", EXPORTED, looks, laid, parts)
+            behind = {look.name_full for mesh in whole for index in open_materials(cast(bpy.types.Mesh, mesh.data))
+                      if index < len(mesh.material_slots) and (look := mesh.material_slots[index].material) is not None}
+            out.append(Figure(armature, whole, made, np.array(armature.matrix_world, dtype=np.float64), behind))
         return out
 
 
@@ -338,6 +362,53 @@ def gather(scope: bpy.types.Collection | None = None, *, terrain: str = "LANDSCA
     reader.seen.models = reader.models()
     reader.seen.figures = reader.figures()
     return reader.seen
+
+
+def _laid(mesh: Any, slots: Sequence[bpy.types.Material | None]) -> list[tuple[int, str]]:
+    """The slots whose pictures are laid by another UV map than the mesh's first, the one an engine reads; and by
+    which."""
+    if len(mesh.uv_layers) < 2:
+        return []
+    active = next((layer.name for layer in mesh.uv_layers if layer.active_render), mesh.uv_layers[0].name)
+    laid = [(slot, laid_by(material)) for slot, material in enumerate(slots)]
+    return [(slot, name or active) for slot, name in laid
+            if name is not None and (name or active) in mesh.uv_layers and (name or active) != mesh.uv_layers[0].name]
+
+
+def _lay_first(mesh: Any, laid: Sequence[tuple[int, str]]) -> Floats32:
+    """Write the UVs the faces of those slots (``_laid``) are laid by into the mesh's first UV map; what that held."""
+    first = np.empty((len(mesh.loops), 2), dtype=np.float32)
+    mesh.uv_layers[0].uv.foreach_get("vector", first.ravel())
+    was = first.copy()
+    index = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("material_index", index)
+    sides = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", sides)
+    of_corner = np.repeat(index, sides)
+    for slot, name in laid:
+        other = np.empty_like(first)
+        mesh.uv_layers[name].uv.foreach_get("vector", other.ravel())
+        first[of_corner == slot] = other[of_corner == slot]
+    mesh.uv_layers[0].uv.foreach_set("vector", first.ravel())
+    return was
+
+
+@contextlib.contextmanager
+def laid_first(figure: Figure) -> Generator[None]:
+    """The figure's meshes with the UVs their pictures are laid by in their first UV map, the one an engine reads, for
+    as long as the block runs."""
+    kept: list[tuple[Any, Floats32]] = []
+    try:
+        for mesh in figure.meshes:
+            laid = _laid(mesh.data, [slot.material for slot in mesh.material_slots])
+            if laid:
+                kept.append((mesh.data, _lay_first(mesh.data, laid)))
+                cast(Any, mesh.data).update()
+        yield
+    finally:
+        for data, was in reversed(kept):
+            data.uv_layers[0].uv.foreach_set("vector", was.ravel())
+            data.update()
 
 
 def snapshot(sources: Sequence[str]) -> dict[str, bpy.types.Mesh]:
@@ -362,5 +433,7 @@ def snapshot(sources: Sequence[str]) -> dict[str, bpy.types.Mesh]:
                 made.materials.append(None)
             for index, slot in enumerate(slots):
                 made.materials[index] = slot
+            if laid := _laid(made, slots):
+                _ = _lay_first(made, laid)
             out[source] = made
     return out

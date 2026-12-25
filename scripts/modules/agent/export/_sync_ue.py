@@ -48,6 +48,8 @@ WORN = "AgentSyncSlots"
 SHARED = "/Game/BlenderAgent"
 SURFACE, GROUND = "M_AgentSurface", "M_AgentGround"
 MASTERS = "1"
+#: What is cut out: where less than this of a surface shows.
+CUT = 0.5
 #: The landscape's edit layer the heights go into. What is sculpted on another layer stays.
 EDIT_LAYER = "Layer"
 #: Landscape components a side per streaming proxy.
@@ -104,6 +106,17 @@ def import_texture(source, folder, name, kind):
     if kind == "NORMAL":
         texture.set_editor_property("flip_green_channel", True)  # Blender's normal maps have Y up, Unreal's down
     return texture
+
+
+def keep_holes(texture, channel):
+    """A texture whose ``channel`` cuts something out keeps as many holes in its small copies: far off, where a pixel
+    is many leaves and gaps, a tree would be cut away whole. None: it cuts out nothing."""
+    texture.set_editor_property("do_scale_mips_for_alpha_coverage", channel is not None)
+    if channel is not None:
+        limits = texture.get_editor_property("alpha_coverage_thresholds")
+        for index, axis in enumerate("xyzw"):
+            setattr(limits, axis, CUT if index == channel else 0.0)
+        texture.set_editor_property("alpha_coverage_thresholds", limits)
 
 
 def transform(row):
@@ -437,7 +450,9 @@ class Sync:
             found = load(self.content + "/Textures/" + name)
             if found is None or tagged(found) != entry["hash"]:
                 kind = "NORMAL" if entry["normal"] else "COLOUR" if entry["srgb"] else "DATA"
-                finish(import_texture(self.path(entry["file"]), self.content + "/Textures", name, kind), entry["hash"])
+                made = import_texture(self.path(entry["file"]), self.content + "/Textures", name, kind)
+                self.trying(name, keep_holes, made, entry.get("cut"))
+                finish(made, entry["hash"])
                 self.did["imported"].append(name)
 
     def materials(self):
@@ -479,6 +494,8 @@ class Sync:
         overrides = made.get_editor_property("base_property_overrides")
         overrides.set_editor_property("override_blend_mode", True)
         overrides.set_editor_property("blend_mode", getattr(unreal.BlendMode, "BLEND_" + entry["blend"]))
+        overrides.set_editor_property("override_opacity_mask_clip_value", True)
+        overrides.set_editor_property("opacity_mask_clip_value", CUT)
         overrides.set_editor_property("override_two_sided", True)
         overrides.set_editor_property("two_sided", bool(entry["two_sided"]))
         made.set_editor_property("base_property_overrides", overrides)

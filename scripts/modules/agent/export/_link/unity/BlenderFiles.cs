@@ -32,7 +32,7 @@ namespace BlenderLink
         internal class Picture
         {
             public string file = "";
-            public bool srgb, normal;
+            public bool srgb, normal, cut;
         }
 
         internal static Files Read(string folder)
@@ -58,6 +58,11 @@ namespace BlenderLink
                     return;
                 picture.textureType = about.normal ? TextureImporterType.NormalMap : TextureImporterType.Default;
                 picture.sRGBTexture = about.srgb && !about.normal;
+                if (about.cut)  // or leaves far off, where a pixel is many leaves and gaps, would be all gaps
+                {
+                    picture.mipMapsPreserveCoverage = true;
+                    picture.alphaTestReferenceValue = 0.5f;
+                }
             }
             else if (assetImporter is ModelImporter model)
             {
