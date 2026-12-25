@@ -5,10 +5,10 @@
 """
 The Chat tab (3D view sidebar): talk to the assistant in Blender's own window (``chat``).
 
-Enter sends, Shift+Enter begins a new line. The answer grows while it is written, newest exchange
-first. Before each message the file is remembered (``agent.checkpoint``), so the person can go back
-to before it; when an answer has changed the file, that is one step of Blender's own undo. Nothing
-of a conversation is kept in the .blend file.
+Enter sends, Shift+Enter begins a new line. It can be spoken too (``voice_panel``). The answer grows
+while it is written, newest exchange first. Before each message the file is remembered
+(``agent.checkpoint``), so the person can go back to before it; when an answer has changed the file,
+that is one step of Blender's own undo. Nothing of a conversation is kept in the .blend file.
 """
 
 # No ``from __future__ import annotations``: Blender reads the operators' property annotations
@@ -35,7 +35,7 @@ from typing import Any, cast
 import bpy
 from bpy.props import CollectionProperty, IntProperty, StringProperty
 
-from . import chat, mcp_to_blender_server
+from . import chat, mcp_to_blender_server, voice_panel
 
 #: The models to choose from: names Claude Code knows, each for the newest of its kind.
 MODELS = (
@@ -224,6 +224,15 @@ def _send_typed() -> None:
     if text or _now.pictures:
         pictures, _now.text, _now.pictures = _now.pictures, "", []
         _send(text or "See the picture", pictures)
+    _redraw()
+
+
+def _spoken(text: str) -> None:
+    """What was said to the microphone goes on after what was typed, and is sent when the person wants that."""
+    typed = _now.text.strip()
+    _now.text = f"{typed} {text}" if typed else text
+    if _preferences().voice_send:
+        _send_typed()
     _redraw()
 
 
@@ -584,6 +593,7 @@ def draw_settings(layout: bpy.types.UILayout, preferences: Any) -> None:
     """The chat's settings, in its popover and in the add-on's preferences."""
     layout.prop(preferences, "chat_model")
     layout.prop(preferences, "chat_ask")
+    voice_panel.draw_settings(layout, preferences)
     layout.prop(preferences, "chat_program", placeholder="Found by itself")
     layout.prop(preferences, "chat_server", placeholder="Found by itself")
 
@@ -630,7 +640,7 @@ class AGENT_BRIDGE_PT_chat(bpy.types.Panel):  # type: ignore[misc]
             _draw_missing(layout, preferences, _now.missing)
             return
         layout.textbox(context.window_manager, "agent_chat_text", text="", initial_visible_lines=3,
-                       placeholder="Ask for something, or about something")
+                       placeholder=voice_panel.placeholder())
         for index, path in enumerate(_now.pictures):
             row = layout.row(align=True)
             row.label(text=Path(path).name, icon='IMAGE_DATA', translate=False)
@@ -641,9 +651,11 @@ class AGENT_BRIDGE_PT_chat(bpy.types.Panel):  # type: ignore[misc]
             row.operator("agent_bridge.chat_stop", icon='CANCEL', text="Stop")
         else:
             row.operator("agent_bridge.chat_send", icon='PLAY')
+        voice_panel.button(row)
         row.operator("agent_bridge.chat_attach", text="", icon='IMAGE_DATA')
         row.operator("agent_bridge.chat_new", text="", icon='FILE_NEW')
         row.popover("AGENT_BRIDGE_PT_chat_settings", text="", icon='PREFERENCES')
+        voice_panel.draw(layout)
         for trouble in filter(None, (_now.problem, talk.trouble)):
             layout.label_multiline(text=trouble, icon='STATUS_WARNING', translate=False)
         if _now.after is not None:
@@ -784,6 +796,7 @@ def register() -> None:
     bpy.types.WindowManager.agent_chat_text = StringProperty(
         name="Message", description="Enter sends it, Shift+Enter begins a new line", get=lambda _self: _now.text, set=_typed)
     bpy.app.handlers.load_post.append(_loaded)
+    voice_panel.now.heard, voice_panel.now.redraw = _spoken, _redraw
 
 
 def unregister() -> None:

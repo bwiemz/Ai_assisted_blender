@@ -25,6 +25,8 @@ from blmcp.tools_helpers.connection import send_code
 _FUNCTIONS: frozenset[str] = frozenset((
     "animal",
     "api_reference",
+    "break_export",
+    "break_thing",
     "build_node_tree",
     "checkpoint",
     "checkup",

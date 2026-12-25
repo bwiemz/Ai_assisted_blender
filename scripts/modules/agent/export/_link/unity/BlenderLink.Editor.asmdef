@@ -1,0 +1,10 @@
+{
+    "name": "BlenderLink.Editor",
+    "rootNamespace": "BlenderLink",
+    "references": [],
+    "includePlatforms": ["Editor"],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "autoReferenced": false,
+    "noEngineReferences": false
+}

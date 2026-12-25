@@ -22,6 +22,7 @@ __all__ = (
     "display_pixels",
     "lab",
     "luminance",
+    "principled_of",
     "sample",
     "to_display",
     "to_linear",
@@ -80,8 +81,9 @@ class BaseColor:
     color: tuple[float, float, float]
 
 
-def _principled(material: bpy.types.Material) -> bpy.types.Node | None:
-    tree = material.node_tree
+def principled_of(material: bpy.types.Material | None) -> bpy.types.Node | None:
+    """The Principled BSDF a material shows, or None."""
+    tree = None if material is None else material.node_tree
     if tree is None:
         return None
     output = next((node for node in tree.nodes if isinstance(node, bpy.types.ShaderNodeOutputMaterial)
@@ -131,7 +133,7 @@ def _uv_map_of(texture: bpy.types.ShaderNodeTexImage) -> str | None:
 
 def base_color_texture(material: bpy.types.Material | None) -> bpy.types.ShaderNodeTexImage | None:
     """The image texture node feeding ``material``'s base colour, if one does."""
-    principled = _principled(material) if material is not None else None
+    principled = principled_of(material)
     if principled is None:
         return None
     socket = next((s for s in principled.inputs or () if s.identifier == "Base Color"), None)
@@ -148,7 +150,7 @@ def base_color(material: bpy.types.Material | None) -> BaseColor:
     viewport = np.zeros(4, dtype=np.float32)
     material.diffuse_color.foreach_get(viewport)
     flat = tuple(float(c) for c in to_display(viewport[:3]))
-    principled = _principled(material)
+    principled = principled_of(material)
     if principled is None:
         return BaseColor(None, None, (flat[0], flat[1], flat[2]))
     socket = next((s for s in principled.inputs or () if s.identifier == "Base Color"), None)

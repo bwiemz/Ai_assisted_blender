@@ -24,7 +24,7 @@ from ._fingerprint import Print, of_figure, of_mesh, open_materials
 from ._looks import is_volume
 from ._records import KEYS, armature_of, record
 
-__all__ = ("EXPORTED", "Figure", "Land", "Model", "Seen", "gather", "snapshot")
+__all__ = ("EXPORTED", "Figure", "Land", "Model", "Placed", "Seen", "gather", "snapshot")
 
 Floats = npt.NDArray[np.float64]
 
@@ -53,6 +53,8 @@ class Model:
     open: set[int]
     #: Where it is, as Blender's world matrices.
     places: list[Floats] = field(default_factory=list[Floats])
+    #: What stands at each of those: the object, and the one that put it there ("" for one that stands by itself).
+    who: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
     #: The object whose LOD levels, collision and sockets come with it, None without any.
     owner: str | None = None
 
@@ -78,12 +80,26 @@ class Land:
 
 
 @dataclass
+class Placed:
+    """A light or an empty, and where it is."""
+
+    obj: bpy.types.Object
+    place: Floats
+    #: The object that put it there; "" for one that stands by itself.
+    holder: str = ""
+
+
+@dataclass
 class Seen:
     """What ``gather`` found."""
 
     models: list[Model] = field(default_factory=list[Model])
     figures: list[Figure] = field(default_factory=list[Figure])
     lands: list[Land] = field(default_factory=list[Land])
+    #: The lights, which are in ``skipped`` too: an engine gets either the one or the other.
+    lights: list[Placed] = field(default_factory=list[Placed])
+    #: The empties that stand by themselves and show nothing, such as a mark for where somebody starts.
+    empties: list[Placed] = field(default_factory=list[Placed])
     #: What an engine does not get from here, and why.
     skipped: dict[str, list[str]] = field(default_factory=dict[str, list[str]])
 
@@ -126,6 +142,11 @@ def _parts_print(name: str, parts: Mapping[str, list[tuple[str, bpy.types.Object
 def _owned(graph: Any, shown: Any, obj: bpy.types.Object) -> bool:
     """Whether an instance shows the mesh of the object ``obj``, not one its nodes or its curve make beside it."""
     return obj.type == 'MESH' and shown.data is not None and graph.id_eval_get(obj).data == shown.data
+
+
+def _where(each: Any, shown: Any) -> Floats:
+    """Where an instance is, as a world matrix."""
+    return np.array(each.matrix_world if each.is_instance else shown.matrix_world, dtype=np.float64)
 
 
 def _slots(shown: Any, *, owned: bool) -> list[bpy.types.Material | None]:
@@ -196,6 +217,7 @@ class _Reader:
         """One instance: ``shown`` evaluated of ``obj``, put there by ``holder``."""
         owned = _owned(self.graph, shown, obj)
         if shown.type != 'MESH' or shown.data is None:
+            self.unseen(each, shown, obj, holder)
             if shown.type not in _SILENT:
                 self.skip(f"{str(shown.type).replace('_', ' ').lower()}s are made in the engine", obj.name)
             return
@@ -214,7 +236,7 @@ class _Reader:
             else:
                 self.skinned.setdefault(armature, []).append(obj)
             return
-        matrix = np.array(shown.matrix_world if not each.is_instance else each.matrix_world, dtype=np.float64)
+        matrix = _where(each, shown)
         if owned and self.land(each, obj, matrix):
             return
         if abs(float(np.linalg.det(matrix[:3, :3]))) < 1e-12:
@@ -222,6 +244,17 @@ class _Reader:
         found = self.model(shown, obj, owned=owned)
         if found is not None:
             found.places.append(matrix)
+            found.who.append((obj.name, holder.name if each.is_instance else ""))
+
+    def unseen(self, each: Any, shown: Any, obj: bpy.types.Object, holder: bpy.types.Object) -> None:
+        """Note a light or an empty."""
+        if holder.hide_render:
+            return
+        if shown.type == 'LIGHT':
+            self.seen.lights.append(Placed(obj, _where(each, shown), holder.name if each.is_instance else ""))
+        elif (shown.type == 'EMPTY' and not each.is_instance and obj.instance_type == 'NONE'
+                and obj.empty_display_type != 'IMAGE' and not _is_part(obj)):
+            self.seen.empties.append(Placed(obj, _where(each, shown)))
 
     def land(self, each: Any, obj: bpy.types.Object, matrix: Floats) -> bool:
         """Whether ``obj`` is a landscape's ground that goes as an engine's landscape: then it is noted."""
@@ -272,6 +305,7 @@ class _Reader:
             else:
                 same.sources.extend(found.sources)
                 same.places.extend(found.places)
+                same.who.extend(found.who)
         return out
 
     def figures(self) -> list[Figure]:
@@ -323,8 +357,10 @@ def snapshot(sources: Sequence[str]) -> dict[str, bpy.types.Mesh]:
         _key, source = tell(shown, obj, owned=owned, slots=slots)
         if source in wanted and source not in out:
             made = bpy.data.meshes.new_from_object(shown, preserve_all_data_layers=True, depsgraph=graph)
-            made.materials.clear()
-            for slot in slots:
-                made.materials.append(slot)
+            # Not cleared: that would give every face the first of them.
+            while len(made.materials) < len(slots):
+                made.materials.append(None)
+            for index, slot in enumerate(slots):
+                made.materials[index] = slot
             out[source] = made
     return out

@@ -6,23 +6,28 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
 """
-A scene kept the same in Unreal: ``send`` writes what changed since the last time, and nothing else, to a folder, and
-the script beside it brings an open level up to date from there::
+A scene kept the same in a game engine: ``send`` writes what changed since the last time, and nothing else, and the
+engine takes that up while it is open::
 
-    agent.export.sync.send(folder="//unreal", name="Harbour")   # the first time; then just send()
+    agent.export.sync.send(engine="GODOT", folder="/games/harbour", name="Harbour")   # the first time; then just send()
 
-and in Unreal's Output Log, ``py "<folder>/sync_Harbour.py"``, or with ``watch`` after it, once: Unreal then takes
-each ``send`` by itself.
+- **What goes.** Every mesh the viewport shows, once however often it is seen, and where each of them is; armatures with
+  the meshes they deform and their actions; materials, as colours, numbers and image files. Cameras, volumes and
+  particles do not, nor keyframes of objects.
+- **What a change costs.** Moving a tree sends where it is; painting a material sends that material; sculpting a rock
+  sends the rock. A mesh or material that is renamed keeps the name it has in the engine.
 
-- **What goes.** Every mesh the viewport shows, once however often it is seen; where each of them is, in square cells
-  that World Partition streams; armatures with the meshes they deform, as skeletal meshes; materials, as colours,
-  numbers and image files; and a landscape's ground, as an Unreal landscape. Lights, cameras, volumes and particles do
-  not.
-- **What a change costs.** Moving a tree sends the cell it is in; painting a material sends that material; sculpting
-  a rock sends the rock. A mesh, material or object that is renamed keeps the name it has in Unreal.
-- **What Unreal does with it.** It changes only what was sent, loading only the actors of the cells concerned. What
-  somebody changed, added or deleted in Unreal stays as it is and is told of (``status``), also where Blender changed
-  the same thing; ``py "<script>" overwrite`` takes Blender's instead. It never deletes an asset.
+**Godot and Unity** (``_project``): ``folder`` is the project's. The level goes to a folder of it as one thing to drag
+into a scene, where everything stands under its name in Blender, with lights and empties, and what one object scattered
+together. The first time, a small link for the editor is put into the project, which has it take in each ``send`` while
+it is open. What somebody changes or adds where they use the level is theirs and stays, as with any imported model.
+
+**Unreal** (this module): ``folder`` is any folder, and the script written there brings an open level up to date: in the
+Output Log, ``py "<folder>/sync_Harbour.py"``, or with ``watch`` after it, once: Unreal then takes each ``send`` by
+itself. Things are put together in square cells that World Partition streams, a landscape's ground becomes an Unreal landscape,
+and lights stay behind. The script changes only what was sent, loading only the actors of the cells concerned. What
+somebody changed, added or deleted in Unreal stays as it is and is told of (``status``), also where Blender changed the
+same thing; ``py "<script>" overwrite`` takes Blender's instead. It never deletes an asset.
 """
 
 from __future__ import annotations
@@ -33,7 +38,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -48,19 +53,38 @@ from ._fingerprint import Print, digest
 from ._gathered import EXPORTED, Figure, Land, Model, gather, snapshot
 from ._lands import COLOURS, HEIGHTS, write_land
 from ._looks import look, stamp
-from ._records import KEYS, owned, record
+from ._project import ENGINES as PROJECTS
+from ._project import send as send_to_project
+from ._project import status as status_of_project
+from ._shared import (
+    SYNC_FORMAT,
+    Names,
+    as_print,
+    aside,
+    at_origin,
+    chosen,
+    compared,
+    name_of,
+    options_of,
+    put,
+    quaternions,
+    read_state,
+    remember,
+    remembered,
+    scope_of,
+    stand_in,
+    unscaled,
+)
 from .engines import _unit_settings, export_asset  # pyright: ignore[reportPrivateUsage]
 
 __all__ = ("SYNC_FORMAT", "send", "status")
 
-#: The ``format`` of the file a folder's state is in, and that file's name.
-SYNC_FORMAT = "AGENT_SYNC"
+#: The file a folder's state is in.
 _STATE = "sync.json"
 #: What the Unreal script writes beside it.
 _ANSWER = "unreal.json"
-#: The scene's custom property that remembers how it is sent.
-_REMEMBERED = "agent_sync"
 _SCRIPT = Path(__file__).with_name("_sync_ue.py")
+_ENGINES = ("UNREAL", *PROJECTS)
 _TERRAINS = ("LANDSCAPE", "MESH")
 #: What of ``export_asset`` can be set for one model or figure.
 _OPTIONS = ("lods", "collision", "animations", "textures", "check_first", "toon", "physics", "springs", "cloth",
@@ -71,88 +95,7 @@ Floats = npt.NDArray[np.float64]
 
 
 # ---------------------------------------------------------------------------------------------
-# Names that last
-
-
-def _clean(name: str) -> str:
-    """``name`` as an Unreal asset can be called."""
-    for prefix in ("SM_", "SK_", "MI_", "T_"):
-        name = name.removeprefix(prefix)
-    return re.sub(r"[^A-Za-z0-9_]", "_", name).strip("_") or "Thing"
-
-
-class _Names:
-    """
-    The names things have in Unreal. Each keeps the one it had, by what it comes from (its ``sources``), or by being
-    the same as something that is not there any more under what it was called, which is a thing renamed; else it gets
-    a new one.
-
-    :param before: What had a name: each entry's ``sources`` and ``print``.
-    """
-
-    def __init__(self, before: Mapping[str, Mapping[str, Any]], prefix: str = "") -> None:
-        self.before: Mapping[str, Mapping[str, Any]] = before
-        self.prefix: str = prefix
-        self.prints: dict[str, Print] = {name: _compared(entry) for name, entry in before.items()}
-        self.by_source: dict[str, list[str]] = {}
-        self.by_form: dict[str, list[str]] = {}
-        for name, entry in before.items():
-            for source in entry["sources"]:
-                self.by_source.setdefault(source, []).append(name)
-            self.by_form.setdefault(self.prints[name].form, []).append(name)
-
-    def __call__(self, found: Sequence[tuple[Sequence[str], Print]]) -> list[str]:
-        """The names of ``found``: the sources and the print of each."""
-        names: list[str | None] = [None] * len(found)
-        given: set[str] = set()
-
-        def give(likely: Callable[[Sequence[str], Print], Iterable[str]]) -> None:
-            for index, (sources, made) in enumerate(found):
-                if names[index] is None:
-                    names[index] = next((name for name in likely(sources, made) if name not in given), None)
-                    given.add(names[index] or "")
-
-        def known(sources: Sequence[str]) -> list[str]:
-            return [name for source in sources for name in self.by_source.get(source, ())]
-
-        give(lambda sources, made: (name for name in known(sources) if self.prints[name].same(made)))
-        give(lambda sources, _made: (name for name in known(sources[:1])
-                                     if self.before[name]["sources"][0] == sources[0]))
-        give(lambda sources, _made: known(sources))
-        give(lambda _sources, made: (name for name in self.by_form.get(made.form, ()) if self.prints[name].same(made)))
-        taken = {name.lower() for name in self.before}
-        out: list[str] = []
-        for (sources, _made), name in zip(found, names, strict=True):
-            if name is None:
-                stem = self.prefix + _clean(sources[0].rsplit(":", 1)[-1])
-                name, count = stem, 1
-                while name.lower() in taken:  # Unreal and Windows take "rock" and "Rock" for one name
-                    count += 1
-                    name = f"{stem}_{count}"
-                taken.add(name.lower())
-            out.append(name)
-        return out
-
-
-# ---------------------------------------------------------------------------------------------
 # Where things are
-
-
-def _quaternions(turned: Floats) -> Floats:
-    """The unit quaternions (x, y, z, w), w >= 0, of N x 3 x 3 rotation matrices."""
-    m = turned
-    xx, yy, zz = m[:, 0, 0], m[:, 1, 1], m[:, 2, 2]
-    # Four times each component times each other: the row of the largest component divides well.
-    rows = np.stack([
-        np.stack([1.0 + xx - yy - zz, m[:, 0, 1] + m[:, 1, 0], m[:, 0, 2] + m[:, 2, 0], m[:, 2, 1] - m[:, 1, 2]], 1),
-        np.stack([m[:, 0, 1] + m[:, 1, 0], 1.0 - xx + yy - zz, m[:, 1, 2] + m[:, 2, 1], m[:, 0, 2] - m[:, 2, 0]], 1),
-        np.stack([m[:, 0, 2] + m[:, 2, 0], m[:, 1, 2] + m[:, 2, 1], 1.0 - xx - yy + zz, m[:, 1, 0] - m[:, 0, 1]], 1),
-        np.stack([m[:, 2, 1] - m[:, 1, 2], m[:, 0, 2] - m[:, 2, 0], m[:, 1, 0] - m[:, 0, 1], 1.0 + xx + yy + zz], 1),
-    ], axis=1)
-    best = np.argmax(np.stack([rows[:, i, i] for i in range(4)], axis=1), axis=1)
-    q = rows[np.arange(len(m)), best]
-    q = q / np.linalg.norm(q, axis=1, keepdims=True)
-    return np.where(q[:, 3:4] < 0.0, -q, q)
 
 
 def _rows(places: Sequence[Floats]) -> Floats:
@@ -169,7 +112,7 @@ def _rows(places: Sequence[Floats]) -> Floats:
     turned[mirrored] *= -1.0
     scale[mirrored] *= -1.0
     location = world[:, :3, 3] @ axes * 100.0
-    out = np.concatenate([np.round(location, 2), np.round(_quaternions(turned), 6), np.round(scale, 5)], axis=1) + 0.0
+    out = np.concatenate([np.round(location, 2), np.round(quaternions(turned), 6), np.round(scale, 5)], axis=1) + 0.0
     return out[np.lexsort(out.T[::-1])]
 
 
@@ -189,98 +132,6 @@ def _cells(models: Mapping[str, Model], side: float) -> dict[str, dict[str, Any]
 
 # ---------------------------------------------------------------------------------------------
 # Writing assets
-
-
-@contextlib.contextmanager
-def _aside() -> Generator[bpy.types.Scene]:
-    """A scene of its own to export from, with the context set to it, so that the scene somebody works in need not be
-    worked out again for each model."""
-    scene = bpy.data.scenes.new("Agent Sync")
-    try:
-        with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
-            yield scene
-    finally:
-        bpy.data.scenes.remove(scene)
-
-
-@contextlib.contextmanager
-def _stand_in(scene: bpy.types.Scene, name: str, mesh: bpy.types.Mesh,
-              owner: str | None) -> Generator[bpy.types.Object]:
-    """
-    An object ``name`` at the origin of ``scene`` showing ``mesh``, with copies of the LOD levels, collision and
-    sockets of the object ``owner``, for as long as the block runs. Where an object stands is part of what it exports,
-    and here its cell says that.
-    """
-    renamed: list[tuple[bpy.types.Object, str]] = []
-    made: list[bpy.types.Object] = []
-    of = None if owner is None else bpy.data.objects[owner]
-    parts = [] if of is None else [(key, part) for key in KEYS for part in owned(of.name, key) if part is not of]
-    # What belongs to an object that is called so goes on naming that one.
-    others = [cast(Any, part[key]) for key in KEYS for part in owned(name, key)]
-
-    def called(obj: bpy.types.Object, wanted: str) -> bpy.types.Object:
-        """``obj`` with the very name ``wanted``, by which Unreal goes: who has it gives it up until the end."""
-        other = bpy.data.objects.get(wanted)
-        if other is not None:
-            renamed.append((other, wanted))
-            other.name = f"{wanted}.agent_sync"
-        obj.name = wanted
-        made.append(obj)
-        scene.collection.objects.link(obj)
-        return obj
-
-    try:
-        for held in others:
-            held["of"] = f"{name}.agent_sync"
-        stand = called(bpy.data.objects.new("Agent Sync", mesh), name)
-        if of is not None:
-            back = of.matrix_world.inverted_safe()
-            first = record(of, "agent_lod")
-            if first is not None:
-                stand["agent_lod"] = {**first, "of": stand.name}
-            for key, part in parts:
-                wanted = part.name
-                copy = cast(bpy.types.Object, part.copy())
-                if part.data is not None:
-                    copy.data = part.data.copy()
-                copy[key] = {**(record(part, key) or {}), "of": stand.name}
-                world = back @ part.matrix_world
-                copy.parent = stand if key == "agent_socket" else None
-                copy.matrix_parent_inverse.identity()
-                copy.matrix_basis = world
-                _ = called(copy, wanted)
-        yield stand
-    finally:
-        meshes = [obj.data for obj in made if isinstance(obj.data, bpy.types.Mesh)]
-        bpy.data.batch_remove(made)
-        bpy.data.batch_remove([each for each in meshes if each.users == 0])
-        for obj, was in reversed(renamed):
-            obj.name = was
-        for held in others:
-            held["of"] = name
-
-
-@contextlib.contextmanager
-def _at_origin(figure: Figure) -> Generator[None]:
-    """The figure stood at the origin, unturned, its size kept, for as long as the block runs."""
-    from mathutils import Matrix
-
-    parts = [figure.armature, *figure.meshes]
-    roots = [obj for obj in parts if obj.parent is None or obj.parent not in parts]
-    where = figure.armature.matrix_world.copy()
-    back = Matrix.LocRotScale(None, None, cast(Any, where.to_scale())) @ where.inverted_safe()
-    kept = [(obj, obj.matrix_basis.copy(), back @ obj.matrix_world) for obj in roots]
-    try:
-        for obj, _basis, moved in kept:
-            obj.matrix_world = moved
-        if bpy.context.view_layer is not None:
-            bpy.context.view_layer.update()
-        yield
-    finally:
-        for obj, basis, _moved in kept:
-            obj.matrix_basis = basis
-        if bpy.context.view_layer is not None:
-            bpy.context.view_layer.update()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -325,38 +176,14 @@ def _read_state(folder: Path) -> dict[str, Any]:
     if not path.is_file():
         return {"revision": 0, "models": {}, "figures": {}, "materials": {}, "pictures": {}, "lands": {}, "cells": {},
                 "unused": {}}
-    try:
-        state = cast(object, json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as ex:
-        raise ValueError(f"{path} cannot be read ({ex}): move the folder away to send everything afresh") from ex
-    if not isinstance(state, dict) or cast(dict[str, Any], state).get("format") != SYNC_FORMAT:
-        raise ValueError(f"{path} is not what sync wrote: choose another folder")
-    return cast(dict[str, Any], state)
+    return read_state(path)
 
 
 def _setting(folder: object, name: object, given: object, cell_size: object, terrain: object,
              options: object) -> _Setting:
     """The settings given, those not given as they were the last time."""
-    held: Any = bpy.context.scene.get(_REMEMBERED)
-    was: dict[str, Any] = {} if held is None else dict(held.to_dict())
-    scope: str | None = None
-    if isinstance(given, str) and not given:
-        pass  # all that is seen, whatever it was before
-    elif given is None:
-        scope = str(was.get("collection") or "") or None
-        if scope is not None and scope not in bpy.data.collections:
-            raise ValueError(f"the collection that was sent, {scope!r}, is gone: say what to send with collection")
-    elif isinstance(given, bpy.types.Collection):
-        scope = given.name
-    elif isinstance(given, str) and given in bpy.data.collections:
-        scope = given
-    else:
-        raise ValueError(f"collection must be a collection or the name of one, not {shown(given)}")
-    if name is None:
-        name = was.get("name") or (Path(bpy.data.filepath).stem if bpy.data.filepath else "Level")
-    if not isinstance(name, str) or not name.strip():
-        raise ValueError(f"name must be what the level is called, not {shown(name)}")
-    name = _clean(name)
+    was = remembered()
+    scope, name = scope_of(given, was), name_of(name, was)
     folder = folder if folder is not None else was.get("folder") or (f"//{name}_unreal" if bpy.data.filepath else None)
     if folder is None:
         raise ValueError("say which folder to send to: the file is not saved, so there is none beside it")
@@ -369,43 +196,14 @@ def _setting(folder: object, name: object, given: object, cell_size: object, ter
     ground = was.get("terrain") or _TERRAINS[0] if terrain is None else terrain
     if not isinstance(ground, str) or ground.upper() not in _TERRAINS:
         raise ValueError(f"terrain must be one of {', '.join(_TERRAINS)}, not {shown(ground)}")
-    chosen = _options(json.loads(was.get("options") or "{}") if options is None else options)
+    single = options_of(json.loads(was.get("options") or "{}") if options is None else options, _OPTIONS)
     path = Path(os.path.normpath(bpy.path.abspath(str(folder))))
     if not path.is_absolute():
         raise ValueError(f"folder must be a whole path, or begin with // for one beside the .blend file, not "
                          f"{str(folder)!r}")
-    remembered = {"folder": str(folder), "name": name, "cell_size": side, "terrain": ground.upper(),
-                  "collection": scope or "", "options": json.dumps(chosen, default=str)}
-    remembered = {**was, **remembered}  # with what the add-on's panel keeps there
-    return _Setting(path, name, side, ground.upper(), scope, chosen, remembered)
-
-
-def _options(given: object) -> dict[str, dict[str, Any]]:
-    if not isinstance(given, Mapping):
-        raise TypeError("options must say, by the name of a mesh, object or armature, how to export it, not "
-                        f"{shown(given)}")
-    out: dict[str, dict[str, Any]] = {}
-    for name, each in cast(Mapping[object, object], given).items():
-        if not isinstance(name, str) or not isinstance(each, Mapping):
-            raise TypeError(f"options[{shown(name)}] must be settings of export_asset, not {shown(each)}")
-        bad = [key for key in cast(Mapping[object, object], each) if key not in _OPTIONS]
-        if bad:
-            raise ValueError(f"options[{name!r}] has {shown(bad[0])}; what can be set is {', '.join(_OPTIONS)}")
-        out[name] = {str(key): value for key, value in cast(Mapping[object, Any], each).items()}
-    return out
-
-
-def _chosen(plan: _Setting, sources: Iterable[str]) -> dict[str, Any]:
-    """The options for what comes from ``sources``."""
-    for source in sources:
-        found = plan.options.get(source.split(":", 1)[-1])
-        if found is not None:
-            return found
-    return {}
-
-
-def _compared(entry: Mapping[str, Any]) -> Print:
-    return Print(**entry["print"])
+    return _Setting(path, name, side, ground.upper(), scope, single, {
+        **was, "engine": "UNREAL", "folder": str(folder), "name": name, "cell_size": side, "terrain": ground.upper(),
+        "collection": scope or "", "options": json.dumps(single, default=str)})
 
 
 def _planned(setting: _Setting) -> _Plan:
@@ -419,20 +217,20 @@ def _planned(setting: _Setting) -> _Plan:
     seen = gather(scope, terrain=setting.terrain)
     figure_sources = [[f"armature:{figure.armature.name}"] for figure in seen.figures]
     assets: list[tuple[list[str], Print]] = [
-        *((model.sources, model.print.joined(_chosen(setting, model.sources))) for model in seen.models),
-        *((sources, figure.print.joined(_chosen(setting, sources)))
+        *((model.sources, model.print.joined(chosen(setting.options, model.sources))) for model in seen.models),
+        *((sources, figure.print.joined(chosen(setting.options, sources)))
           for sources, figure in zip(figure_sources, seen.figures, strict=True))]
     known = {**before["unused"], **before["models"], **before["figures"]}
-    names = _Names(known)(assets)
+    names = Names(known)(assets)
     models = dict(zip(names[:len(seen.models)], seen.models, strict=True))
     figures = dict(zip(names[len(seen.models):], seen.figures, strict=True))
-    lands = dict(zip(_Names(before["lands"])([([f"land:{land.terrain.name}"], land.print.joined(land.place))
+    lands = dict(zip(Names(before["lands"])([([f"land:{land.terrain.name}"], land.print.joined(land.place))
                                               for land in seen.lands]), seen.lands, strict=True))
     used: dict[str, bpy.types.Material] = {}
     for material in (*(each for model in seen.models for each in model.materials),
                      *(slot.material for figure in seen.figures for mesh in figure.meshes
                        for slot in mesh.material_slots
-                       if not _chosen(setting, [f"armature:{figure.armature.name}"]).get("toon"))):
+                       if not chosen(setting.options, [f"armature:{figure.armature.name}"]).get("toon"))):
         if material is not None:
             used[material.name_full] = material
     plan = _Plan(setting, before, models, figures, lands, {}, seen.skipped)
@@ -471,7 +269,7 @@ def _plan_assets(plan: _Plan, assets: Mapping[str, tuple[list[str], Print]]) -> 
             entry: dict[str, Any] = {
                 "sources": sources, "print": made.as_dict(), "hash": made.exact,
                 "script": f"{stem}/import_{name}.py", "asset": f"{plan.state['content']}/{name}/{prefix}{name}"}
-            if was is not None and _compared(was).same(made) and (folder / entry["script"]).is_file():
+            if was is not None and compared(was).same(made) and (folder / entry["script"]).is_file():
                 entry["print"], entry["hash"] = was["print"], was["hash"]  # noise in the last bits is no change
             else:
                 plan.todo[kind].append(name)
@@ -480,8 +278,8 @@ def _plan_assets(plan: _Plan, assets: Mapping[str, tuple[list[str], Print]]) -> 
             else:
                 figure = plan.figures[name]
                 shown_with = [slot.material for mesh in figure.meshes for slot in mesh.material_slots]
-                entry["place"] = _rows([_unscaled(figure.place)])[0].tolist()
-            entry["toon"] = bool(_chosen(plan.setting, sources).get("toon"))
+                entry["place"] = _rows([unscaled(figure.place)])[0].tolist()
+            entry["toon"] = bool(chosen(plan.setting.options, sources).get("toon"))
             entry["slots"] = {} if entry["toon"] else {each.name: slots[each.name_full]
                                                        for each in shown_with if each is not None}
             plan.state[kind][name] = entry
@@ -493,19 +291,6 @@ def _plan_assets(plan: _Plan, assets: Mapping[str, tuple[list[str], Print]]) -> 
         name: {"sources": entry["sources"], "print": entry["print"], "asset": entry["asset"]}
         for name, entry in sorted({**before["unused"], **before["models"], **before["figures"]}.items())
         if name not in now}
-
-
-def _unscaled(place: Floats) -> Floats:
-    """``place`` without its scale, which is in a figure's file (its bones and its animations need it there)."""
-    out = place.copy()
-    out[:3, :3] /= np.linalg.norm(place[:3, :3], axis=0)
-    return out
-
-
-def _as_print(*parts: object) -> Print:
-    """The fingerprint of what is compared to the last digit."""
-    made = digest(*parts)
-    return Print(made, made)
 
 
 def _plan_materials(plan: _Plan, materials: Sequence[bpy.types.Material]) -> None:
@@ -523,9 +308,9 @@ def _plan_materials(plan: _Plan, materials: Sequence[bpy.types.Material]) -> Non
                 held[name] = picture.contents(Path(spare))
             except (OSError, RuntimeError, ValueError) as ex:
                 plan.failed[f"image {name}"] = str(ex)
-    shows = {name: _as_print(stamp(contents), images[name].srgb, name in normals)
+    shows = {name: as_print(stamp(contents), images[name].srgb, name in normals)
              for name, (contents, _suffix) in held.items()}
-    files = _Names(before["pictures"], "T_")([([f"image:{name}"], made) for name, made in shows.items()])
+    files = Names(before["pictures"], "T_")([([f"image:{name}"], made) for name, made in shows.items()])
     by_image = dict(zip(shows, files, strict=True))
     pictures: dict[str, dict[str, Any]] = {
         file: {"sources": [f"image:{name}"], "print": shows[name].as_dict(), "hash": shows[name].exact,
@@ -548,10 +333,10 @@ def _plan_materials(plan: _Plan, materials: Sequence[bpy.types.Material]) -> Non
             "pictures": {what: {"picture": by_image[picture.image.name_full], "channel": picture.channel,
                                 "repeats": list(picture.repeats)}
                          for what, picture in sorted(seen.pictures.items()) if picture.image.name_full in by_image}}
-        made = _as_print(entry)
+        made = as_print(entry)
         entries.append({**entry, "print": made.as_dict(), "hash": made.exact, "approximate": seen.approximate,
                         "sources": [f"material:{source.name_full}"]})
-    names = _Names(before["materials"], "MI_")([(entry["sources"], Print(entry["hash"], entry["hash"]))
+    names = Names(before["materials"], "MI_")([(entry["sources"], Print(entry["hash"], entry["hash"]))
                                                 for entry in entries])
     plan.materials = dict(zip(names, materials, strict=True))
     state["materials"] = dict(zip(names, entries, strict=True))
@@ -585,22 +370,22 @@ def _write_assets(plan: _Plan) -> None:
     if wanted:
         meshes = snapshot(list(wanted))
         try:
-            with _aside() as scene:
+            with aside() as scene:
                 for source, name in wanted.items():
-                    with _stand_in(scene, name, meshes.pop(source), plan.models[name].owner) as stand:
+                    with stand_in(scene, name, meshes.pop(source), plan.models[name].owner) as stand:
                         _export(plan, "models", name, [stand], folder)
         finally:
             bpy.data.batch_remove(list(meshes.values()))
     for name in plan.todo["figures"]:
         figure = plan.figures[name]
-        with _at_origin(figure):
+        with at_origin(figure):
             _export(plan, "figures", name, [figure.armature, *figure.meshes], folder)
 
 
 def _export(plan: _Plan, kind: str, name: str, objects: list[bpy.types.Object], folder: Path) -> None:
-    chosen = _chosen(plan.setting, plan.state[kind][name]["sources"])
+    given = chosen(plan.setting.options, plan.state[kind][name]["sources"])
     try:
-        _ = export_asset(objects, target="UE5", out_dir=str(folder / kind / name), name=name, **chosen)
+        _ = export_asset(objects, target="UE5", out_dir=str(folder / kind / name), name=name, **given)
     except (OSError, RuntimeError, TypeError, ValueError) as ex:
         plan.failed[name] = str(ex)
         was = plan.before[kind].get(name)
@@ -610,21 +395,6 @@ def _export(plan: _Plan, kind: str, name: str, objects: list[bpy.types.Object], 
             plan.state[kind][name] = {**plan.state[kind][name], "print": was["print"], "hash": was["hash"]}
 
 
-def _put(path: Path, contents: bytes) -> None:
-    """A file written whole or not at all."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle, spare = tempfile.mkstemp(prefix=".agent_", dir=path.parent)
-    try:
-        with os.fdopen(handle, "wb") as file:
-            _ = file.write(contents)
-        Path(spare).chmod(0o644)
-        os.replace(spare, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            Path(spare).unlink()
-        raise
-
-
 def _write(plan: _Plan) -> None:
     """All that changed, the state last: until it is there, Unreal sees the folder as it was."""
     folder, state = plan.setting.folder, plan.state
@@ -632,7 +402,7 @@ def _write(plan: _Plan) -> None:
     contents, cells = state.pop("_contents"), state.pop("_cells")
     _write_assets(plan)
     for name in plan.todo["pictures"]:
-        _put(folder / state["pictures"][name]["file"], contents[name])
+        put(folder / state["pictures"][name]["file"], contents[name])
     for name in plan.todo["lands"]:
         try:
             state["lands"][name].update(write_land(plan.lands[name], folder / "lands" / name,
@@ -652,11 +422,11 @@ def _write(plan: _Plan) -> None:
                                            hash=digest([(name, each["hash"]) for name, each in kept.items()]))
         plan.todo["cells"] = [key for key in plan.todo["cells"] if key in cells]
     for key in plan.todo["cells"]:
-        _put(folder / state["cells"][key]["file"], json.dumps(cells[key], separators=(",", ":")).encode())
+        put(folder / state["cells"][key]["file"], json.dumps(cells[key], separators=(",", ":")).encode())
     state["revision"] = plan.before["revision"] + 1
     script = _SCRIPT.read_text(encoding="utf-8").replace('\nWRITTEN_IN = ""\n', f"\nWRITTEN_IN = {str(folder)!r}\n", 1)
-    _put(folder / f"sync_{plan.setting.name}.py", script.encode())
-    _put(folder / _STATE, json.dumps(state, indent=1).encode())
+    put(folder / f"sync_{plan.setting.name}.py", script.encode())
+    put(folder / _STATE, json.dumps(state, indent=1).encode())
     _tidy(plan)
 
 
@@ -680,65 +450,99 @@ def _tidy(plan: _Plan) -> None:
 _KINDS = ("models", "figures", "materials", "pictures", "lands", "cells")
 
 
-@returns("name", "folder", "script", "command", "revision", "changed", "written", "sent", "unchanged", "gone", "renamed",
-         "approximate", "failed", "skipped",
-         nested={"sent": _KINDS, "unchanged": _KINDS, "gone": _KINDS, "renamed": ("*",), "approximate": ("*",),
-                 "failed": ("*",), "skipped": ("*",)})
-def send(collection: bpy.types.Collection | str | None = None, *, folder: str | os.PathLike[str] | None = None,
-         name: str | None = None, cell_size: float | None = None, terrain: str | None = None,
-         options: Mapping[str, Mapping[str, Any]] | None = None, dry_run: bool = False) -> dict[str, Any]:
+#: The kinds of things told of: ``lands`` and ``cells`` are Unreal's, ``things`` the others'.
+_TOLD = ("models", "figures", "materials", "pictures", "lands?", "cells?", "things?")
+
+
+def _engine(given: object) -> str:
+    """The engine to send to: the one given, or the last time's."""
+    if given is None:
+        given = remembered().get("engine") or _ENGINES[0]
+    if not isinstance(given, str) or given.upper() not in _ENGINES:
+        raise ValueError(f"engine must be one of {', '.join(_ENGINES)}, not {shown(given)}")
+    return given.upper()
+
+
+@returns("engine", "name", "folder", "script", "command", "revision", "changed", "written", "sent", "unchanged", "gone",
+         "renamed", "approximate", "kept", "failed", "skipped", "next",
+         nested={"sent": _TOLD, "unchanged": _TOLD, "gone": _TOLD, "renamed": ("*",), "approximate": ("*",),
+                 "kept": ("*",), "failed": ("*",), "skipped": ("*",)})
+def send(collection: bpy.types.Collection | str | None = None, *, engine: str | None = None,
+         folder: str | os.PathLike[str] | None = None, name: str | None = None, cell_size: float | None = None,
+         terrain: str | None = None, solid: bool | None = None, options: Mapping[str, Mapping[str, Any]] | None = None,
+         overwrite: bool = False, dry_run: bool = False) -> dict[str, Any]:
     """
-    Write what changed in the scene since the last time to ``folder``, for Unreal to take up (see the module). What
-    is not given is as it was the last time; the scene remembers it.
+    Write what changed in the scene since the last time to ``folder``, for the engine to take up (see the module).
+    What is not given is as it was the last time; the scene remembers it, for each engine by itself.
 
     The scene is left as it was. A model that cannot be exported does not stop the rest: ``failed`` says why.
 
     :param collection: Send only what is in this collection, and what that puts in the scene; ``""``, and the first
-        time by default: all that is seen. A folder is for one collection, or the whole scene.
-    :param folder: Where to; ``//`` at its start is beside the .blend file. By default ``//<name>_unreal``.
-    :param name: What the level is called in Unreal: its assets go to ``/Game/<name>``. By default the file's name.
-    :param cell_size: How wide (m) the squares are that things are put together in, 128 by default: as wide as
-        Unreal's own streaming cells. Another width sends every cell again.
-    :param terrain: ``LANDSCAPE``: a landscape's ground becomes an Unreal landscape, closed over the mouths of its
-        caves. ``MESH``: a static mesh, open there, in one colour.
+        time by default: all that is seen. A level is for one collection, or the whole scene.
+    :param engine: ``UNREAL`` (the first time by default), ``GODOT`` or ``UNITY``.
+    :param folder: Where to; ``//`` at its start is beside the .blend file. Unreal: any folder, by default
+        ``//<name>_unreal``. Godot and Unity: the project's own (or one in it), the first time always.
+    :param name: What the level is called in the engine: its assets go to ``/Game/<name>``, ``res://blender/<name>`` or
+        ``Assets/Blender/<name>``. By default the file's name.
+    :param cell_size: How wide (m) the squares are that things are put together in: in Unreal all of them, 128 by
+        default, as wide as its own streaming cells; in the others only what is scattered in great numbers, 64 by
+        default. Another width sends them all again.
+    :param terrain: Unreal only. ``LANDSCAPE``: a landscape's ground becomes an Unreal landscape, closed over the
+        mouths of its caves. ``MESH``: a static mesh, open there, in one colour.
+    :param solid: Godot and Unity only: whether one can walk on the models and bump into them, by default yes. A model
+        with collision of its own (``make_collision``) has that; what is scattered in great numbers is never solid in
+        Godot.
     :param options: How ``export_asset`` is to export one thing, by the name of its mesh, object or armature:
         ``{"Hero": {"toon": True, "textures": {...}, "physics": True}}``. Of its settings, ``lods``, ``collision``,
-        ``animations``, ``textures``, ``check_first``, ``toon``, ``physics``, ``springs``, ``cloth``, ``chains`` and
-        ``unit_bones``.
+        ``animations``, ``check_first`` and ``springs``; for Unreal also ``textures``, ``toon``, ``physics``,
+        ``cloth``, ``chains`` and ``unit_bones``, for the others ``solid``.
+    :param overwrite: Godot only: write also the materials somebody changed there (``kept``). Unreal has a word for
+        that after the command; in Unity the materials are Blender's.
     :param dry_run: Only say what would be sent.
     :return: ``sent``, ``unchanged`` (how many) and ``gone``, each by kind: ``models``, ``figures``, ``materials``,
-        ``pictures``, ``lands`` and ``cells``; ``renamed`` (what it was called: what it is called now; Unreal keeps
-        its name); ``approximate`` (materials with nodes only Blender can draw, and the inputs those feed: Unreal gets
-        their viewport colour); ``failed`` (what could not be exported, and why); ``skipped`` (why: which objects);
-        ``changed`` and ``written`` (whether anything was, and whether files were); ``command``, to run in Unreal.
+        ``pictures``, and Unreal's ``lands`` and ``cells`` or the others' ``things`` (what stands in the level, by its
+        name); ``renamed`` (what it was called: what it is called now; the engine keeps its name); ``approximate``
+        (materials with nodes only Blender can draw, and the inputs those feed: the engine gets their viewport
+        colour); ``kept`` (materials left as somebody changed them in Godot); ``failed`` (what could not be exported,
+        and why); ``skipped`` (why: which objects); ``changed`` and ``written`` (whether anything was, and whether
+        files were); ``command``, to run in Unreal; ``next``: what the person has to do in the engine, "" when it
+        follows by itself.
     :raises ValueError: For a folder that holds something else, a bad setting, or a scene without metres.
     :raises TypeError: For ``options`` that are none.
     """
-    if not isinstance(cast(object, dry_run), bool):  # MCP callers send any JSON type
-        raise TypeError(f"dry_run must be true or false, not {shown(dry_run)}")
+    for what, value in (("dry_run", dry_run), ("overwrite", overwrite)):
+        if not isinstance(cast(object, value), bool):  # MCP callers send any JSON type
+            raise TypeError(f"{what} must be true or false, not {shown(value)}")
+    engine = _engine(engine)
     if bpy.context.mode != 'OBJECT':
         raise ValueError("leave Edit, Sculpt or Paint mode first: what is changed there is not in the scene yet")
     _unit_settings(bpy.context.scene)
+    if engine != "UNREAL":
+        return send_to_project(engine, overwrite=overwrite, dry_run=dry_run, collection=collection, folder=folder,
+                             name=name, cell_size=cell_size, terrain=terrain, solid=solid, options=options)
+    if solid is not None or overwrite:
+        raise ValueError(f"{'overwrite' if overwrite else 'solid'} is not for Unreal"
+                         + (': write "overwrite" after the command there' if overwrite else ""))
     plan = _planned(_setting(folder, name, collection, cell_size, terrain, options))
     gone = {kind: sorted(each for each in plan.before[kind] if each not in plan.state[kind]) for kind in _KINDS}
     changed = any(plan.todo.values()) or any(gone.values()) or _otherwise(plan)
     if not dry_run:
-        held: Any = bpy.context.scene.get(_REMEMBERED)
-        if held is None or dict(held.to_dict()) != plan.setting.remembered:
-            bpy.context.scene[_REMEMBERED] = plan.setting.remembered
+        remember(plan.setting.remembered)
         if changed:
             _write(plan)
     script = plan.setting.folder / f"sync_{plan.setting.name}.py"
+    command = f'py "{script}"'
     return {
-        "name": plan.setting.name, "folder": str(plan.setting.folder), "script": str(script), "command": f'py "{script}"',
-        "revision": plan.state["revision"], "changed": changed, "written": changed and not dry_run,
+        "engine": engine, "name": plan.setting.name, "folder": str(plan.setting.folder), "script": str(script),
+        "command": command, "revision": plan.state["revision"], "changed": changed, "written": changed and not dry_run,
         "sent": {kind: [each for each in plan.todo[kind] if each not in plan.failed] for kind in _KINDS},
         "unchanged": {kind: len(plan.state[kind]) - sum(each in plan.state[kind] for each in plan.todo[kind])
                       for kind in _KINDS},
         "gone": gone, "renamed": plan.renamed,
         "approximate": {plan.materials[each].name: entry["approximate"]
                         for each, entry in plan.state["materials"].items() if entry["approximate"]},
-        "failed": plan.failed, "skipped": plan.skipped,
+        "kept": {}, "failed": plan.failed, "skipped": plan.skipped,
+        "next": _next(command),
     }
 
 
@@ -752,22 +556,28 @@ def _otherwise(plan: _Plan) -> bool:
     return said(plan.before) != said(plan.state)
 
 
-@returns("name", "folder", "script", "command", "revision", "holds", "unused", "unreal",
-         optional=(), nested={"holds": _KINDS, "unreal": ("*",)})
-def status(folder: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+@returns("engine", "name", "folder", "script", "command", "revision", "holds", "unused", "answer", "next",
+         nested={"holds": _TOLD, "answer": ("*",)})
+def status(folder: str | os.PathLike[str] | None = None, *, engine: str | None = None,
+           name: str | None = None) -> dict[str, Any]:
     """
-    What a sync folder holds and what Unreal last made of it.
+    What was sent to an engine, and what the engine last made of it.
 
-    :param folder: By default, the one the scene is sent to.
-    :return: ``holds`` (how many of each kind), ``unused`` (assets the scene has no more, which stay in Unreal) and
-        ``unreal``: what the Unreal script last wrote, {} before it ran: the ``revision`` it took, the ``level``, what
-        it ``imported``, ``placed``, ``updated`` and ``removed``, what it ``kept`` because it was changed in Unreal,
-        ``problems`` and ``advice``.
+    :param folder: Unreal's sync folder, or the Godot or Unity project. By default, where the scene is sent to.
+    :param engine: By default, the one the scene was last sent to.
+    :param name: Godot and Unity: which level of the project, by default the scene's.
+    :return: ``holds`` (how many of each kind), ``unused`` (assets the scene has no more; they stay in Unreal) and
+        ``answer``: what the engine's side last wrote, {} before it ran: the ``revision`` it took and its ``problems``;
+        of Unreal also the ``level``, what it ``imported``, ``placed``, ``updated`` and ``removed``, what it ``kept``
+        because it was changed there, and ``advice``; of the others the ``editor``'s version. ``next``: what the person
+        has to do in the engine, "" when it follows by itself.
     :raises ValueError: For a folder without a sync in it.
     """
+    engine = _engine(engine)
+    if engine != "UNREAL":
+        return status_of_project(engine, folder, name)
     if folder is None:
-        held: Any = bpy.context.scene.get(_REMEMBERED)
-        folder = "" if held is None else str(held.to_dict().get("folder") or "")
+        folder = str(remembered().get("folder") or "")
         if not folder:
             raise ValueError("this scene was not sent anywhere yet: send it first, or name a folder")
     path = Path(os.path.normpath(bpy.path.abspath(str(folder))))
@@ -775,12 +585,17 @@ def status(folder: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     if not state["revision"]:
         raise ValueError(f"{path} holds no sync: send the scene there first")
     answer = path / _ANSWER
-    unreal: object = {}
+    said: object = {}
     if answer.is_file():
         with contextlib.suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):  # Unreal is writing it
-            unreal = json.loads(answer.read_text(encoding="utf-8"))
+            said = json.loads(answer.read_text(encoding="utf-8"))
     script = path / f"sync_{state['name']}.py"
-    return {"name": state["name"], "folder": str(path), "script": str(script), "command": f'py "{script}"',
-            "revision": state["revision"], "holds": {kind: len(state[kind]) for kind in _KINDS},
+    return {"engine": engine, "name": state["name"], "folder": str(path), "script": str(script),
+            "command": f'py "{script}"', "revision": state["revision"],
+            "holds": {kind: len(state[kind]) for kind in _KINDS},
             "unused": sorted(entry["asset"] for entry in state["unused"].values()),
-            "unreal": unreal if isinstance(unreal, dict) else {}}
+            "answer": said if isinstance(said, dict) else {}, "next": _next(f'py "{script}"')}
+
+
+def _next(command: str) -> str:
+    return f"Open the level in Unreal and run {command} in its Output Log; with watch after it, once is enough."

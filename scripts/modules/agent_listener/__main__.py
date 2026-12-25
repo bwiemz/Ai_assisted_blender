@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+"""
+The listener from a terminal: ``python3 <this folder> setup|status|remove``.
+
+``setup`` says what it will download, asks, and shows how far it is. ``remove`` deletes the listener
+and its model.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+if __package__ in (None, ""):  # run as a folder: make it the package it is
+    sys.path[0] = str(Path(__file__).resolve().parents[1])
+
+from agent_listener.setup import LISTENER
+
+if __name__ == "__main__":
+    sys.exit(LISTENER.terminal())

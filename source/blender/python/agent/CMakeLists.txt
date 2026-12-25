@@ -15,6 +15,7 @@ set(INC_SYS
 
 set(SRC
   agent_attribute_hash.cc
+  agent_break.cc
   agent_checkpoint.cc
   agent_contact.cc
   agent_dense.cc
@@ -82,6 +83,14 @@ endif()
 
 if(WITH_UV_SLIM)
   add_definitions(-DWITH_UV_SLIM)
+endif()
+
+if(WITH_BULLET)
+  list(APPEND LIB
+    PRIVATE bf::dependencies::optional::bullet
+  )
+  # As Bullet itself is built: its headers have other types without it.
+  add_definitions(-DBT_USE_DOUBLE_PRECISION)
 endif()
 
 blender_add_lib(bf_python_agent "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")

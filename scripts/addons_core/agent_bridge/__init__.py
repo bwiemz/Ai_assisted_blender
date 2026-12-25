@@ -5,24 +5,25 @@
 """
 BlenderAgent MCP bridge: the socket server that BlenderAgent's MCP server talks to.
 
-Forked from Blender Lab's MCP add-on. It listens on port 9877 (the stock add-on uses 9876) so
-the custom build and the stock Blender can both be connected at once, and it can roll a request
-back when the request asks for a checkpoint. Its Asset review panel (``labels_panel``) gives
-explicit verdicts on assets for BlenderAgent's label store; its Picture to 3D panel
-(``generate_panel``) makes models of pictures on this computer, Movement from a Video
-(``video_panel``) has a character move like somebody in a video, one (``landscape_panel``) builds
-landscapes and puts landmarks (``landmarks_panel``, which also lets buildings fall into ruin) and
-rock formations (``formations_panel``) in them, the Create panel (``create_panel``) makes towns,
-buildings, furnished rooms, characters and more (``districts_panel`` has a town's parts), Light &
-Camera (``light_camera_panel``) lights the scene in a mood and suggests camera angles, with what is
-wrong with the view under it (``composition_panel``), Weather (``weather_panel``) makes it rain,
-snow or thunder, Check & Fix (``check_panel``) lists what is wrong with the models with a button to
-mend each, Materials (``materials_panel``) puts worn metal, mossy stone and the like on them with
-sliders, or makes one of a photo, the Recipes panel (``recipes_panel``) makes again what an agent
-made well, Send to Unreal (``sync_panel``) keeps a level there the same as the scene, and in the
-Show the AI panel (``pointing_panel``) the person draws on the model to say which part they mean.
-The Chat tab (``chat_panel``) talks to the person's own Claude Code, which works in this Blender
-through the bridge.
+Forked from Blender Lab's MCP add-on. It listens on port 9877 (the stock add-on uses 9876) so the
+custom build and the stock Blender can both be connected at once, and it can roll a request back
+when the request asks for a checkpoint. Its Asset review panel (``labels_panel``) gives explicit
+verdicts on assets for BlenderAgent's label store; its Picture to 3D panel (``generate_panel``)
+makes models of pictures on this computer, Movement from a Video (``video_panel``) has a character
+move like somebody in a video, one (``landscape_panel``) builds landscapes and puts landmarks
+(``landmarks_panel``, which also lets buildings fall into ruin) and rock formations
+(``formations_panel``) in them, the Create panel (``create_panel``) makes towns, buildings,
+furnished rooms, characters and more (``districts_panel`` has a town's parts), Light & Camera
+(``light_camera_panel``) lights the scene in a mood and suggests camera angles, with what is wrong
+with the view under it (``composition_panel``), Weather (``weather_panel``) makes it rain, snow or
+thunder, Break (``break_panel``) breaks things into pieces and has them come down, Check & Fix
+(``check_panel``) lists what is wrong with the models with a button to mend each, Materials
+(``materials_panel``) puts worn metal, mossy stone and the like on them with sliders, or makes one
+of a photo, the Recipes panel (``recipes_panel``) makes again what an agent made well, Send to
+Game Engine (``sync_panel``) keeps a level in Unreal, Godot or Unity the same as the scene, and in
+the Show the AI panel (``pointing_panel``) the person draws on the model to say which part they mean. The Chat tab
+(``chat_panel``) talks to the person's own Claude Code, which works in this Blender through the
+bridge; what is said to it can be spoken (``voice_panel``).
 """
 
 bl_info = {
@@ -53,6 +54,7 @@ from bpy.props import (
 from . import mcp_to_blender_server
 from . import (
     animal_panel,
+    break_panel,
     composition_panel,
     create_panel,
     districts_panel,
@@ -63,8 +65,8 @@ from . import (
     styles_panel,
     sync_panel,
 )
-from . import chat_panel, check_panel, labels_panel, light_camera_panel, materials_panel, pointing_panel, recipes_panel
-from . import video_panel, weather_panel
+from . import chat_panel, check_panel, helper_panel, labels_panel, light_camera_panel, materials_panel, pointing_panel, recipes_panel
+from . import video_panel, voice_panel, weather_panel
 
 _PORT_MIN = 1024
 _PORT_MAX = 65535
@@ -250,6 +252,11 @@ class _BlenderMCPPreferences(bpy.types.AddonPreferences):  # type: ignore[misc]
         ),
         default=True,
     )
+    voice_send: BoolProperty(  # type: ignore[valid-type]
+        name="Send What Was Spoken",
+        description="Send it as soon as you are done speaking. Off: it is put in the text box, to be read first",
+        default=True,
+    )
     chat_program: StringProperty(  # type: ignore[valid-type]
         name="Claude Code",
         description="The claude program the Chat tab runs. Leave empty to look for it in the usual places",
@@ -395,7 +402,9 @@ _classes = (
     _BlenderMCPPreferences,
     _AGENT_BRIDGE_OT_server_start,
     _AGENT_BRIDGE_OT_server_stop,
+    *helper_panel.classes,
     *chat_panel.classes,
+    *voice_panel.classes,
     *labels_panel.classes,
     *create_panel.classes,
     *styles_panel.classes,
@@ -404,6 +413,7 @@ _classes = (
     *light_camera_panel.classes,
     *weather_panel.classes,
     *composition_panel.classes,
+    *break_panel.classes,
     *check_panel.classes,
     *materials_panel.classes,
     *pointing_panel.classes,
@@ -421,10 +431,12 @@ def register() -> None:
     for cls in _classes:
         bpy.utils.register_class(cls)
     chat_panel.register()
+    voice_panel.register()
     create_panel.register()
     animal_panel.register()
     light_camera_panel.register()
     weather_panel.register()
+    break_panel.register()
     check_panel.register()
     materials_panel.register()
     pointing_panel.register()
@@ -474,11 +486,13 @@ def unregister() -> None:
     pointing_panel.unregister()
     materials_panel.unregister()
     check_panel.unregister()
+    break_panel.unregister()
     weather_panel.unregister()
     composition_panel.unregister()
     light_camera_panel.unregister()
     animal_panel.unregister()
     create_panel.unregister()
+    voice_panel.unregister()
     chat_panel.unregister()
     for cls in reversed(_classes):
         bpy.utils.unregister_class(cls)

@@ -61,7 +61,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `sim` | Cloth, soft bodies, grains and strands cached per frame, and headless Mantaflow and Bullet bakes |
 | `vfx` | Vertex animation textures (VAT) and flipbook sprite sheets |
 | `mocap` | Characterisation, retargeting (BVH included), cleanup, take splicing, and physical checks on motion |
-| `export` | Pre-flight checks and fixes, LODs (keeping shape keys), collision and sockets, HLOD proxies, impostors and level layouts, and FBX/glTF exports for Unreal, Unity and Godot (with toon texture sets, ragdolls, springs and combat events), verified by reading them back and, for Unreal, by a round-trip through the editor; and `export.sync`, which keeps a level in Unreal the same as the scene (below, "Sending a scene to Unreal") |
+| `export` | Pre-flight checks and fixes, LODs (keeping shape keys), collision and sockets, HLOD proxies, impostors and level layouts, and FBX/glTF exports for Unreal, Unity and Godot (with toon texture sets, ragdolls, springs and combat events), verified by reading them back and, for Unreal, by a round-trip through the editor; and `export.sync`, which keeps a level in Unreal, Godot or Unity the same as the scene (below, "Sending a scene to a game engine") |
 | `usd` | Layered USD component assets, variants, override layers, composition checks, and Hydra Storm look-dev renders |
 | `dense` | Region edits on dense meshes without Edit mode, and masked bulk operations driven by expressions |
 | `scene_scale` | Scene audits, shared meshes and collection instances, a reversible display budget, and frozen rigs |
@@ -102,6 +102,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `composition` | Whether a view of a landscape, a town or a room is a good picture: its faults and what helps, a better frame from the same place, and what one sees walking along a path (below, "Is it a good picture?") |
 | `checkup` | Everything that is wrong with the models in plain words, from holes and faces inside out to floating objects and a wrong scale, each with its fix (below, "Check and fix") |
 | `weather` | Rain, thunderstorms, snow, blizzards and fog over any scene, with wet or white ground, all of it to be keyframed, and taken away again without a trace (below, "Weather") |
+| `breaking` | Walls, windows, crates or whole buildings broken into closed pieces that fit, how they come down as keyframes, and files of it for a game engine (below, "Breaking things") |
 | `materials` | Finished materials with settings to change: worn paint, rusty iron, mossy stone, wet wood, bricks, cloth and more, weathered as you like, or one made of a photo (below, "Materials") |
 | `recipes` | Sequences of steps that worked, kept under a name to be made again with other settings (below, "Recipes") |
 | `scenemap` | Where everything is, which places on floors, tables and shelves are free, and where a thing fits (below, "What is where, and what fits") |
@@ -180,9 +181,11 @@ The MCP server adds these tools to the stock set:
 - `agent_weather`: makes it rain, storm, snow or fog over the scene, or changes its weather at a frame (see below)
 - `agent_composition`: what is wrong with the view of a landscape, a town or a room, with a sheet to judge it by eye, and
   a better frame; `agent_walk`: what one sees along a path (see below)
+- `agent_break`: hits, blows up, drops, brings down or rams something, in pieces that fit, and shows a few frames of it;
+  `agent_break_export` writes it for a game engine (see below)
 - `agent_checkup`: lists what is wrong with the models and mends it; `agent_material`: puts a finished material on
   things, makes one of a photo, or changes one (see below)
-- `agent_sync`: keeps a level in Unreal the same as the scene, sending only what changed (see below)
+- `agent_sync`: keeps a level in Unreal, Godot or Unity the same as the scene, sending only what changed (see below)
 - `agent_animal`: gives a four-legged model a skeleton, or makes a new animal, and has it walk or run (see below)
 - `agent_recipes`, `agent_recipe_save`, `agent_recipe_make`: what worked, kept and made again with other settings (see below)
 - `agent_scene_map`: the scene's things and its free places, listed and as a numbered plan (see below)
@@ -1026,6 +1029,45 @@ hero.looks.shade(body, skin=(0.93, 0.68, 0.56))  # what suits each surface's col
   cloth out where the skin or a shirt is too near, and `garment.layers.tuck` draws in what is covered, as far as it would come
   through in a set of poses. `garment.layers.check` counts what still shows. `hero.outfit.fit` does it all.
 
+### Breaking things
+
+*Break*, in the same sidebar, breaks what is selected: a wall, a window, a crate, a vase, a statue, or an empty with a whole
+building under it.
+
+- **Hit** and **Blast**: click on it where that is. A wall gets a hole and stands, or comes down if too little is left to
+  carry what is above.
+- **Drop**: it falls and breaks where it lands. **Collapse**: it gives way at the bottom and comes down on itself.
+- **Ram**: something that is animated goes through it, such as a car or a ball. Select that first and then, with Shift, what
+  it breaks.
+- **Only Pieces**: no movement; do with the pieces what you like.
+
+How it breaks goes by what its materials are called: stone and concrete in rough lumps, bricks along their joints, panes
+in a web around the blow, wood in splinters, pots in shards, ice in blocks; metal and cloth only come apart into the parts
+they were made of. *Breaks Like* says otherwise. Broken faces get a material of their own, the outside keeps what it has.
+
+It breaks at the current frame. Until then the whole is seen, so there are no cracks to notice beforehand. The movement is
+ordinary keyframes, with nothing to simulate again, and the same settings always give the same break. If too little comes
+off, raise *Strength*; *Keep These Pieces* tries another blow quickly. *Mend* takes it all away: the original was only
+hidden.
+
+**For a Game** writes it for Unreal, Unity or Godot, with its materials as pictures: as an *Animation* that plays there as it
+does here (one model with a bone for each piece), or as *Loose Pieces* with colliders for the game's own physics. A file
+`<name>.pieces.json` beside them has each piece's weight, friction and joints, with the blow that breaks each joint.
+
+```python
+from agent import breaking
+
+broken = breaking.smash("Wall", "HIT", pieces=200, at=(0, 0, 1.5), frame=20)["broken"]
+breaking.film(broken, "/tmp/wall.png")                          # four frames of it, to look at
+breaking.simulate(broken, "BLAST", strength=2)                  # the same pieces, another way
+breaking.smash("Tower", "COLLAPSE", pieces=600, seconds=6)      # an empty: all that is under it
+breaking.export(broken, "//wall", target="UE5")                 # or what="PIECES"
+breaking.mend(broken)
+```
+
+A wall of 150 pieces takes a few seconds, a building of 700 about half a minute. Pieces do not bend, and there is no dust.
+The files were read back and checked here, but not yet in the engines themselves.
+
 ### Check and fix
 
 *Check & Fix*, in the same sidebar, looks over the whole scene or what is selected and lists what is wrong with it,
@@ -1052,35 +1094,57 @@ for found in report["findings"]:
 checkup.fix("SAFE")                         # or "HOLES", or one finding's id: "HOLES:Chair"
 ```
 
-### Sending a scene to Unreal
+### Sending a scene to a game engine
 
-*Send to Unreal*, in the same sidebar, keeps a level in Unreal the same as the scene. The first time it writes
-everything to a folder; after that only what changed. *Copy Command* gives the line to type in Unreal's Output Log with
-the level open, which takes what was sent. With *Watch*, typed once, Unreal takes every later send by itself, and with
-*Send When Saving* you only have to save.
+*Send to Game Engine*, in the same sidebar, keeps a level in Unreal, Godot or Unity the same as the scene: change
+something in Blender and see it change in the engine, without exporting again. Choose the engine and the folder and press
+the button. The first time it writes everything, after that only what changed. With *Send As I Work* it sends a moment
+after each change, until you close the file; with *Send When Saving*, whenever you save.
 
 - **What goes**: every mesh you see, once however often it stands there; where each of them is; armatures with their
-  meshes, as skeletal meshes; materials; and a landscape's ground, as an Unreal landscape. Lights, cameras, fog, hair
-  and particles do not, nor what is hidden in renders; the answer names what was left out.
-- **What a change costs**: moving a tree sends the 128 m square it is in, a new colour sends that material, sculpting a
-  rock sends the rock. In a 400 m landscape with a town (45 models, 8,060 things placed) the first send took 1.6 s, one
-  with nothing changed 0.4 s. Names stay as Unreal first got them when you rename something in Blender.
-- **World Partition**: each square is an actor of its own that Unreal streams in and out. Only the squares that changed
-  are loaded and saved.
+  meshes and actions; and materials. To Godot and Unity also lights and empties. Cameras, fog, hair and particles do not,
+  nor what is hidden in renders, nor keyframes of objects; the answer names what was left out.
+- **What a change costs**: moving a tree sends where it is, a new colour sends that material, sculpting a rock sends the
+  rock. A 400 m landscape with a village, 20,000 plants and 35 materials takes 4 s the first time and 0.8 s with nothing
+  changed. Names stay as the engine first got them when you rename something in Blender.
+- **Materials** go as colours, numbers and image files. Nodes that only Blender can draw (noise, wood, brick and the
+  like, so most of the materials made here) arrive as one colour, and the answer lists them under `approximate`: bake
+  the ones that matter (*Pictures for a Game...* in *Materials*, or `texture.bake.bake_channels`).
+
+**Godot (4.3 or later) and Unity (2021.3 or later).** The folder is your project's. The level goes to `blender/<name>` in it
+(Unity: `Assets/Blender/<name>`), as one file to drag into a scene: `<name>.blenderlevel`. Everything stands under its
+name in Blender there. The first time, a small link for the editor is put into the project (`addons/blender_link`, or
+`Assets/BlenderLink`; MIT licensed, so that it can stay in your game's repository). While the editor is open it takes in
+each send within a second or two.
+
+- **What you change where you use the level stays**: nodes you moved, added or gave a script in your scene, as with any
+  imported model. In Godot a material that you changed in its file stays too, and the panel names it. In Unity put a
+  material of your own on the thing instead: those of the level are Blender's.
+- **Lights** are as strong as Blender shows them where an engine's own units allow it. In Unity, take its *Directional Light*
+  out of the scene when Blender has a sun, or you have two. Area lights become wide spots (Godot 4.8 has them as they are),
+  and with Unity's HDRP how bright it looks depends on its exposure.
+- **Solid**: one can walk on the models and bump into them, or, where a model has collision of its own, into that. What one
+  object scattered in great numbers, such as grass, is not solid. In Godot it is drawn as one (`MultiMesh`); in Unity each
+  is a game object of its own.
+
+**Unreal.** The folder is any you like. *Copy Command* gives the line to type in Unreal's Output Log with the level open,
+which takes what was sent. With *Watch*, typed once, Unreal takes every later send by itself.
+
+- A landscape's ground becomes an Unreal landscape. Lights stay behind.
+- **World Partition**: things are put together in squares of 128 m, each an actor of its own that Unreal streams in and
+  out. Only the squares that changed are loaded and saved.
 - **What you do in Unreal stays.** What was moved, added to, deleted or given another material there is left so, and the
   panel names it, also when Blender has changed the same thing since. *Take Blender's Instead* gives the command that
   overwrites it. No asset is ever deleted; what the scene has no more is listed as `unused`.
-- **Materials** go as colours, numbers and image files. Nodes that only Blender can draw (noise, wood, brick and the
-  like, so most of the materials made here) arrive as one colour, and the answer lists them under `approximate`: bake
-  the ones that matter (`texture.bake.bake_channels`).
 
 ```python
 from agent.export import sync
 
-sync.send(folder="//unreal", name="Harbour")      # the first time; later just send()
+sync.send(engine="GODOT", folder="/games/harbour", name="Harbour")   # the first time; later just send()
+sync.send(engine="UNREAL", folder="//unreal", name="Harbour")
 sync.send(dry_run=True)["sent"]                   # what would go
-sync.send(options={"Hero": {"toon": True}})       # how one thing is exported, as export_asset takes it
-sync.status()["unreal"]                           # what Unreal took, kept and could not do
+sync.send(options={"Hero": {"lods": False}})      # how one thing is exported, as export_asset takes it
+sync.status()["answer"]                           # what the engine took, and could not do
 ```
 
 `tools/agent/unreal/sync.py` does the Unreal side without a window, for a build machine: `take(folder,
@@ -1242,6 +1306,7 @@ and what the tools tell about your file go to Claude, as they do when you use Cl
 - **"This" and "here"** are what you have selected or drawn on the model (below). With each message goes
   a line about the file: its name, the mode, the frame, and what is active and selected.
 - **Pictures**: the button beside *Send* adds photos or drawings of what you want.
+- **Speaking** instead of typing: hold F8 and say it (below).
 - **What it did**: under each answer stands what is different in the file, measured and not taken from
   what the AI says. The arrow beside your message goes back to how the file was before it, for the last
   six messages; what you did yourself since then is undone too, and Ctrl+Z brings it back. An answer
@@ -1260,6 +1325,30 @@ The conversation is kept for *Go On with the Last Chat* after Blender was closed
 Claude Code runs in that folder, so settings that came with a downloaded project do not reach it. It is
 put away after a quarter of an hour without a word, and takes the conversation up again with the next
 message.
+
+**Speaking to it.** Hold F8 anywhere in Blender, say what you want, and let go: it is written down and sent.
+A tap on F8, or the button beside *Send*, listens until the next one, or Enter; Esc forgets what was said. What
+was understood so far is shown over the 3D view, in the tab and in the status bar while you speak. In the
+gear, *Hold to Speak* is another key, and with *Send What Was Spoken* off the words go to the text box, to be
+read first. One go is three minutes at most.
+
+![Speaking to the chat](img/speak.png)
+
+It has to be set up once: the first press shows what is downloaded (about 710 MB, 800 MB on the disk, in
+`~/BlenderAgent/listener`) and the licences to agree to. Or in a terminal, from the source tree:
+
+```bash
+python3 scripts/modules/agent_listener setup
+```
+
+The words are recognised on your own computer, without a graphics card or an account, by the model
+[Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) (Moondream and NVIDIA) run by
+[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), in a program of its own beside Blender. Your voice is never
+sent anywhere or written to a file; the words go to the chat as if you had typed them. It knows 25 European
+languages and finds out by itself which one is spoken. It takes about 1 GB of memory while it runs, and is put
+away after five minutes without a word; the first words after that wait two or three seconds longer. On Linux
+it records with `parec`, `pw-record` or `arecord`, one of which desktops come with. On macOS and Windows the system
+has to allow Blender the microphone, and says so.
 
 ### Showing the AI what you mean
 
@@ -1404,6 +1493,9 @@ The tests use the checkout's `scripts/modules`, so a Python change needs no rein
 change needs `build.sh`, then `install.sh`. `mcp_smoke.py` and the tests bind private ports,
 never 9876 or 9877.
 
+`test_sync_project.py` also opens what it sends in Godot itself, if there is one: `AGENT_GODOT` names it, or it is on
+the `PATH`. `test_sync_unity.py` compiles the link to Unity with .NET's SDK, and is skipped without one.
+
 `run_tests.sh` runs one test file per four threads and per 6 GB of free memory at once;
 `BLENDER_AGENT_TEST_JOBS` sets another number. It is `run_tests.py`, which works on any system:
 `--only tools` runs the tools' own tests, `--shard 2/4` the second of four equal parts.
@@ -1537,8 +1629,9 @@ with them here yet.
 
 ## Known limits
 
-- **Sending to Unreal has not run in Unreal yet**: `export.sync`'s script was tried only against a stand-in for the
-  editor that knows the calls it makes and refuses the ones Unreal would.
+- **Sending to Unreal and Unity has not run in those engines yet**: what `export.sync` puts there was tried only against
+  stand-ins that know the calls it makes (Unity's also compiles against Unity 2021's own assemblies). Sending to Godot
+  was tried in Godot 4.3, 4.5 and 4.8.
 - **Guided retopology** does not match ZRemesher. It is QuadriFlow with loop guides and a
   density map: good quads, but edge flow follows the guides you give it.
 - **The layer stack is built from node groups.** Blender's Texture Layer System is unreleased.

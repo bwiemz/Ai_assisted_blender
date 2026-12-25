@@ -1,0 +1,56 @@
+{
+ "licences": {
+  "cc-by-4.0": {
+   "title": "Creative Commons Attribution 4.0",
+   "url": "https://creativecommons.org/licenses/by/4.0/"
+  },
+  "apache-2.0": {
+   "title": "Apache License 2.0",
+   "url": "https://www.apache.org/licenses/LICENSE-2.0",
+   "covers": [
+    "sherpa-onnx, the program that runs it"
+   ]
+  },
+  "mit": {
+   "title": "MIT License",
+   "url": "https://opensource.org/license/mit",
+   "covers": [
+    "ONNX Runtime, inside it, and sounddevice, which opens the microphone"
+   ]
+  }
+ },
+ "files": {
+  "encoder": {
+   "what": "Parakeet Ultra, the model that hears words, by Moondream and NVIDIA",
+   "url": "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8/resolve/4b0343cafa24552cee726dedd0c36d7aaf97d87d/encoder.int8.onnx",
+   "file": "encoder.int8.onnx",
+   "size": 653312951,
+   "sha256": "11c856ea0e80397aeff33bdb14ff80e7adf67d331da1797626a9c57b16aa1250",
+   "licence": "cc-by-4.0"
+  },
+  "decoder": {
+   "what": "Parakeet Ultra, the model that hears words, by Moondream and NVIDIA",
+   "url": "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8/resolve/4b0343cafa24552cee726dedd0c36d7aaf97d87d/decoder.int8.onnx",
+   "file": "decoder.int8.onnx",
+   "size": 11845274,
+   "sha256": "1fab98fe6c12aded87d2da66272cc9e148d0a0044ce3850a12fe56302ec4a922",
+   "licence": "cc-by-4.0"
+  },
+  "joiner": {
+   "what": "Parakeet Ultra, the model that hears words, by Moondream and NVIDIA",
+   "url": "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8/resolve/4b0343cafa24552cee726dedd0c36d7aaf97d87d/joiner.int8.onnx",
+   "file": "joiner.int8.onnx",
+   "size": 6355277,
+   "sha256": "8a71aaccfdba3d451775507a889afd2257d2e754463fd81095a8c8f290f924c2",
+   "licence": "cc-by-4.0"
+  },
+  "tokens": {
+   "what": "Parakeet Ultra, the model that hears words, by Moondream and NVIDIA",
+   "url": "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8/resolve/4b0343cafa24552cee726dedd0c36d7aaf97d87d/tokens.txt",
+   "file": "tokens.txt",
+   "size": 93939,
+   "sha256": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+   "licence": "cc-by-4.0"
+  }
+ }
+}

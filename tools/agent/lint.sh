@@ -20,6 +20,6 @@ for arg in "$@"; do
 done
 if [[ ${#paths[@]} -eq 0 ]]; then
     paths=(scripts/modules/agent scripts/modules/agent_labels scripts/modules/agent_generator
-        scripts/modules/agent_tracker scripts/addons_core/agent_bridge tests/python/agent tools/agent)
+        scripts/modules/agent_listener scripts/modules/agent_tracker scripts/addons_core/agent_bridge tests/python/agent tools/agent)
 fi
 exec "${ruff[@]}" ${options[@]+"${options[@]}"} "${paths[@]}"

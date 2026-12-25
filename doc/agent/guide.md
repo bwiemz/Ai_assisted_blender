@@ -144,9 +144,10 @@ taking away something you meant. Say above what the scene is for: *Pictures*, *A
 Blender's own *File > Export* writes FBX and glTF files, which every game engine reads. Engines cannot read Blender's
 patterns, so first bake each material to pictures: *Pictures for a Game...* in the panel *Materials*.
 
-**A whole scene to Unreal:** open *Send to Unreal*, choose a folder and press the button. *Copy Command* gives a line to type in
-Unreal's Output Log with your level open. After that only what changed is sent, and what you moved in Unreal stays as you left it.
-See [how that works](README.md#sending-a-scene-to-unreal).
+**A whole scene, kept the same:** open *Send to Game Engine*, choose Unreal, Godot or Unity and a folder (for Godot and Unity your
+project's), and press the button. The panel says what to do in the engine the first time. After that only what changed is sent,
+by itself while you work if you tick *Send As I Work*, and what you did with it in the engine stays.
+See [how that works](README.md#sending-a-scene-to-a-game-engine).
 
 For Unreal Engine, Unity and Godot there is more: names, levels of detail, collision, light maps and scripts that put it together
 in the engine. Ask for it in the chat ("export the crates for Unreal"), or read

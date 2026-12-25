@@ -24,6 +24,7 @@ __all__ = (
     "Chat",
     "Exchange",
     "NotFound",
+    "Program",
     "Step",
     "find_program",
     "find_server",
@@ -82,7 +83,8 @@ beat placing lamps and cameras one at a time.
 person has their sliders too: use it before building nodes of your own.
 - agent_checkup lists what is wrong with models and mends most of it. Run it over what you built yourself, and when \
 the person asks what is wrong with a model.
-- agent_sync keeps a level in Unreal the same as the scene: call it again after changes and only those are sent.
+- agent_sync keeps a level in Unreal, Godot or Unity the same as the scene: call it again after changes and only \
+those are sent.
 - After a change, look at the result (agent_snapshot, or agent_render for materials and light) and put right what is \
 wrong before you say it is done.
 - Change what was asked for and leave the rest alone. Do not open, save or replace files unless the person asks. They \
@@ -218,7 +220,7 @@ class Ask:
         return code if isinstance(code, str) else "\n".join(f"{key}: {value}" for key, value in self.given.items())
 
 
-class _Program:
+class Program:
     """The running program and the two threads that read and write its lines."""
 
     def __init__(self, command: Sequence[str], folder: Path, environment: Mapping[str, str]) -> None:
@@ -370,7 +372,7 @@ class Chat:
         #: Why nothing comes, when Claude does not answer and is asked again.
         self.waits: str = ""
         self.trouble: str = ""
-        self._program: _Program | None = None
+        self._program: Program | None = None
         self._ending: list[threading.Thread] = []
         self._model: str = ""
         self._used: dict[str, Step] = {}
@@ -439,7 +441,7 @@ class Chat:
         self._ending = [thread for thread in self._ending if thread.is_alive()]
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
-            self._program = _Program(command, self.folder, _environment())
+            self._program = Program(command, self.folder, _environment())
         except OSError as error:
             raise NotFound(f"{command[0]} does not start: {error}") from error
         self._spent = 0.0
@@ -525,7 +527,7 @@ class Chat:
                 self.put_away()
         return changed
 
-    def _ended(self, program: _Program) -> None:
+    def _ended(self, program: Program) -> None:
         self._program = None
         self.asks.clear()
         if self.busy:

@@ -36,7 +36,7 @@ import agent_generator.jobs as _jobs
 import bpy
 import numpy as np
 from agent_tracker import places as _places
-from agent_tracker import setup as _setup
+from agent_tracker.setup import TRACKER as _TRACKER
 from mathutils import Quaternion, Vector
 
 from . import mocap as _mocap
@@ -71,14 +71,14 @@ def ready() -> dict[str, Any]:
     :return: ``ready``; ``reason``, what is missing in words (None when nothing is); how many
         ``download_mb`` its setup would take.
     """
-    return {"ready": _setup.check() is None, "reason": _missing(), "download_mb": round(_setup.needed()["download"] / 1e6)}
+    return {"ready": _TRACKER.check() is None, "reason": _missing(), "download_mb": round(_TRACKER.needed()["download"] / 1e6)}
 
 
 def _missing() -> str | None:
-    missing = _setup.check()
-    if missing is not None and _setup.unsupported() is None:
+    missing = _TRACKER.check()
+    if missing is not None and _TRACKER.unsupported() is None:
         missing += (": the person can do that in the 3D view's sidebar, Agent tab, Movement from a Video panel, or with "
-                    f"python3 {Path(_setup.__file__).parent} setup")
+                    f"{_TRACKER.command()}")
     return missing
 
 
@@ -140,7 +140,7 @@ def start(
         raise RuntimeError(missing)
     folder = _jobs.create(options, where=_places.takes())
     try:
-        _ = _jobs.spawn("run", folder, python=_setup.python(), package="agent_tracker")
+        _ = _jobs.spawn("run", folder, python=_TRACKER.python(), package="agent_tracker")
     except BaseException:
         shutil.rmtree(folder)
         raise

@@ -326,6 +326,31 @@ def unwrap_trials(
     method: str = "MINIMUM_STRETCH",
     iterations: int = 10,
 ) -> bytes: ...
+def joint_areas(positions: Any, tris: Any, vert_offsets: Any, tri_offsets: Any, reaches: Any) -> tuple[bytes, bytes]: ...
+def rigid_break(
+    hull_points: Any,
+    hull_offsets: Any,
+    hull_piece: Any,
+    centers: Any,
+    masses: Any,
+    frictions: Any,
+    bounces: Any,
+    anchors: Any,
+    bonds: Any,
+    bond_values: Any,
+    events: Any,
+    statics: list[tuple[Any, Any]],
+    movers: list[tuple[Any, Any]],
+    *,
+    frames: int,
+    fps: float,
+    substeps: int,
+    gravity: tuple[float, float, float],
+    velocity: tuple[float, float, float],
+    spin: tuple[float, float, float],
+    floor: float | None,
+    seed: int,
+) -> tuple[bytes, bytes, bytes]: ...
 def contact_pairs(
     positions: Any,
     tris: Any,

@@ -36,7 +36,9 @@ import numpy as np
 from agent import mocap, video_motion
 from agent.mocap import landmarks
 from agent_generator import jobs
-from agent_tracker import places, setup
+from agent_generator.helper import Helper
+from agent_tracker import places
+from agent_tracker.setup import TRACKER
 from film_fixtures import Film, walk
 from mathutils import Vector
 from mocap_rigs import Body, build, mixamo
@@ -153,7 +155,7 @@ class Rooted(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
         for patch in (mock.patch.dict(os.environ, {"BLENDER_AGENT_ROOT": str(self.root), "PYTHONDONTWRITEBYTECODE": "1"}),
-                      mock.patch.object(setup, "unsupported", return_value=None)):
+                      mock.patch.object(Helper, "unsupported", return_value=None)):
             _ = patch.start()
             self.addCleanup(patch.stop)
 
@@ -189,7 +191,7 @@ class SetupTest(Rooted):
     @override
     def setUp(self) -> None:
         super().setUp()
-        listed = setup._listed()
+        listed = TRACKER.listed()
         self.site = type("ThisSite", (Site,), {"files": {}, "asked": []})
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.site)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -202,9 +204,8 @@ class SetupTest(Rooted):
                          sha256=hashlib.sha256(data).hexdigest())
         self.listed = listed
         no_proxy = {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
-        for patch in (mock.patch.object(setup, "_listed", return_value=listed), mock.patch.dict(os.environ, no_proxy),
-                      mock.patch.object(setup, "_install", side_effect=stand_ins), mock.patch.object(setup, "_UNPACKED", 1000),
-                      mock.patch.object(setup, "_try_out")):
+        for patch in (mock.patch.object(Helper, "listed", return_value=listed), mock.patch.dict(os.environ, no_proxy),
+                      mock.patch.object(Helper, "install", side_effect=stand_ins), mock.patch.object(Helper, "try_out")):
             _ = patch.start()
             self.addCleanup(patch.stop)
 
@@ -215,14 +216,14 @@ class SetupTest(Rooted):
         jobs.write(folder, {"id": "setup", "state": "QUEUED", "progress": 0.0, "message": "", "created": time.time(),
                             "options": {"agreed": {"date": "today", "licences": ["Apache-2.0"]}}})
         with contextlib.redirect_stdout(None):
-            _ = setup.main(folder)
+            _ = TRACKER.main(folder)
         return jobs.read(folder)
 
     def test_nothing_without_agreement(self) -> None:
         with self.assertRaises(PermissionError):
-            _ = setup.start()
+            _ = TRACKER.start()
         self.assertFalse(places.home().exists())
-        self.assertIn("not set up", str(setup.check()))
+        self.assertIn("not set up", str(TRACKER.check()))
         self.assertFalse(video_motion.ready()["ready"])
         with self.assertRaisesRegex(RuntimeError, "Movement from a Video panel"):
             _ = video_motion.start(Path(__file__))
@@ -231,38 +232,38 @@ class SetupTest(Rooted):
     def test_whole_setup(self) -> None:
         state = self.run_setup()
         self.assertEqual((state["state"], state.get("error")), ("DONE", None))
-        self.assertIsNone(setup.check())
-        self.assertEqual(setup.needed(), {"download": 0, "disk": 0})
+        self.assertIsNone(TRACKER.check())
+        self.assertEqual(TRACKER.needed(), {"download": 0, "disk": 0})
         self.assertEqual(json.loads((places.home() / "installed.json").read_text())["agreed"]["licences"], ["Apache-2.0"])
         # Once more: nothing is fetched again. A file that changed is, and nothing else.
         self.site.asked.clear()
         self.assertEqual(self.run_setup()["state"], "DONE")
         self.assertEqual(self.site.asked, [])
-        _ = setup.model("fast").write_bytes(b"other")
-        self.assertIn("missing", str(setup.check()))
+        _ = TRACKER.model("fast").write_bytes(b"other")
+        self.assertIn("missing", str(TRACKER.check()))
         self.assertEqual(self.run_setup()["state"], "DONE")
         self.assertEqual(self.site.asked, ["/fast"])
-        with mock.patch.object(setup, "_lock_digest", return_value="newer"):
-            self.assertIn("another version", str(setup.check()))
+        with mock.patch.object(Helper, "lock_digest", return_value="newer"):
+            self.assertIn("another version", str(TRACKER.check()))
 
     def test_damaged_file_and_no_room(self) -> None:
         self.listed["files"]["best"]["sha256"] = "0" * 64
         state = self.run_setup()
         self.assertEqual(state["state"], "FAILED")
         self.assertIn("damaged", state["error"])
-        self.assertIsNotNone(setup.check())
+        self.assertIsNotNone(TRACKER.check())
         with mock.patch.object(shutil, "disk_usage", return_value=shutil._ntuple_diskusage(9, 9, 10)):  # type: ignore[attr-defined]
             self.assertIn("not enough space", self.run_setup()["error"])
 
     def test_what_is_listed(self) -> None:
         mock.patch.stopall()
-        for entry in setup._listed()["files"].values():
+        for entry in TRACKER.listed()["files"].values():
             self.assertRegex(entry["url"], "^https://")
             self.assertRegex(entry["sha256"], "^[0-9a-f]{64}$")
-        packages = (Path(setup.__file__).parent / "requirements.txt").read_text(encoding="utf-8")
+        packages = (Path(places.__file__).parent / "requirements.txt").read_text(encoding="utf-8")
         for name in ("mediapipe==", "numpy==", "--hash=sha256:"):
             self.assertIn(name, packages)
-        self.assertTrue(all(licence["url"].startswith("https://") for licence in setup.licences()))
+        self.assertTrue(all(licence["url"].startswith("https://") for licence in TRACKER.licences()))
 
 
 class Ready(Rooted):
@@ -275,12 +276,12 @@ class Ready(Rooted):
         stand_ins()
         checked: dict[str, list[Any]] = {}
         places.models().mkdir(parents=True)
-        for entry in setup._listed()["files"].values():
+        for entry in TRACKER.listed()["files"].values():
             path = places.models() / entry["file"]
             _ = path.write_bytes(b"model")
             checked[entry["file"]] = [entry["sha256"], 5, path.stat().st_mtime_ns]
         _ = (places.home() / "installed.json").write_text(json.dumps({
-            "lock": setup._lock_digest(), "python": setup.python(), "checked": checked}))
+            "lock": TRACKER.lock_digest(), "python": TRACKER.python(), "checked": checked}))
 
     def video(self, *people: Film, name: str = "walk.mp4", times: Any = None) -> Path:
         """A video of ``people`` for the stand-ins, each a film of the same length."""
@@ -531,7 +532,7 @@ class PanelTest(Ready):
         self.assertEqual(self.panel._State.take["state"], "GONE")
 
     def test_setup_needs_agreement(self) -> None:
-        with mock.patch.object(setup, "start") as start:
+        with mock.patch.object(Helper, "start") as start:
             with self.assertRaisesRegex(RuntimeError, "agree to the licence"):
                 _ = bpy.ops.agent_bridge.video_setup()
             start.assert_not_called()
@@ -541,7 +542,7 @@ class PanelTest(Ready):
 
     def test_licences_open_only_listed_pages(self) -> None:
         with mock.patch("webbrowser.open") as opened:
-            self.assertEqual(bpy.ops.agent_bridge.video_licence(url="https://example.com"), {'CANCELLED'})
+            self.assertEqual(bpy.ops.agent_bridge.helper_licence(url="https://example.com"), {'CANCELLED'})
             opened.assert_not_called()
-            _ = bpy.ops.agent_bridge.video_licence(url=setup.licences()[0]["url"])
+            _ = bpy.ops.agent_bridge.helper_licence(url=TRACKER.licences()[0]["url"])
             opened.assert_called_once()
