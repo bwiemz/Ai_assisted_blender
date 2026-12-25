@@ -33,6 +33,7 @@ from .._numbers import number, shown
 from ..mocap import _pose
 from ..mocap.character import FINGERS, SLOTS
 from ..motion._body import Rig
+from ..rig.joints import follow
 from ..schema import suggest
 from ..skin import MOTIONS, attach
 from ..skin import (
@@ -229,12 +230,14 @@ def _tie(work: Work, armature: bpy.types.Object, wear: object) -> list[str]:
     arms = [(own, Surface(surface.positions, surface.triangles[weights[surface.triangles][:, :, own].sum(axis=(1, 2)) > 1.5]))
             for arm in rig.arms.values() if len(own := _below(armature, arm.upper, names))]
     told: list[str] = []
+    close: list[tuple[bpy.types.Object, Floats]] = []
     for obj in found:
         if not isinstance(obj.data, bpy.types.Mesh):
             work.note(f"{obj.name!r} is a {obj.type.lower()}, not a mesh: it does not follow the figure")
             continue
-        _tie_one(work, obj, armature, names, surface, weights, tall, top, arms, shifts, body)
+        close.append((obj, _tie_one(work, obj, armature, names, surface, weights, tall, top, arms, shifts)))
         told.append(obj.name)
+    _swells(armature, body, close)
     return told
 
 
@@ -349,7 +352,8 @@ def _evened(weights: Floats, links: Ints, lengths: Floats, much: Floats, reach: 
 
 
 def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, names: Sequence[str], surface: Surface, weights: Floats,
-             tall: float, top: int, arms: Sequence[tuple[Ints, Surface]], shifts: Floats, body: bpy.types.Object) -> None:
+             tall: float, top: int, arms: Sequence[tuple[Ints, Surface]], shifts: Floats) -> Floats:
+    """Tie one thing; how closely each of its places lies on the skin, 0 for what hangs free."""
     mesh = work.editable(obj)
     world = work.world(obj, mesh)
     hits = surface.nearest(world)
@@ -377,7 +381,6 @@ def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, name
                 nearer = skin.nearest(world[these])
                 own_corners, own_shares = skin.weights(nearer)
                 mine[these], away[these] = np.einsum("nk,nkb->nb", own_shares, weights[own_corners]), nearer.distance
-                corners[these], shares[these] = own_corners, own_shares
         loose = np.clip((away / tall - 0.008) / 0.02, 0.0, 1.0)
         loose = (loose * loose * (3.0 - 2.0 * loose))[:, None]
         for k in range(-1, len(arms)):
@@ -414,7 +417,6 @@ def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, name
         rest = np.linalg.solve(mixed[:, :, :3], (world - mixed[:, :, 3])[:, :, None])[:, :, 0]
         back = np.linalg.inv(np.array(cast(Any, obj.matrix_world), dtype=np.float64))
         mesh.vertices.foreach_set("co", cast(Any, (rest @ back[:3, :3].T + back[:3, 3]).astype(np.float32).ravel()))
-    _swells(body, obj, corners, shares, (1.0 - free_)[:, 0])
     used = np.flatnonzero(kept.any(axis=0))
     had = {group.name for group in obj.vertex_groups}
     groups = [obj.vertex_groups.get(names[k]) or obj.vertex_groups.new(name=names[k]) for k in used.tolist()]
@@ -432,56 +434,38 @@ def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, name
 
     work.journal.ways.append(undone)
     work.touch(obj)
+    return 1.0 - free_[:, 0]
 
 
-def _swells(body: bpy.types.Object, obj: bpy.types.Object, corners: Ints, shares: Floats, much: Floats) -> None:
-    """Give what lies on the skin the shapes that a body takes at its bent joints: a muscle that swells lifts the sleeve on it, and
-    does not come through. Each follows the body's own."""
-    skin = cast(bpy.types.Mesh, body.data)
-    keys = skin.shape_keys
-    if keys is None or keys.animation_data is None or not much.any():
+def _swells(armature: bpy.types.Object, body: bpy.types.Object, worn: Sequence[tuple[bpy.types.Object, Floats]]) -> None:
+    """Give what lies on the skin the shapes that the body takes at its bent joints: a muscle that swells lifts the sleeve on it, and
+    does not come through. What hangs free, by its share, does not take them."""
+    close = [(obj, much) for obj, much in worn if much.any()]
+    keys = cast(bpy.types.Mesh, body.data).shape_keys
+    if keys is None or not close:
         return
-    driven = {driver.data_path for driver in keys.animation_data.drivers}
-    count = len(skin.vertices)
-    turn = np.linalg.solve(np.array(cast(Any, obj.matrix_world.to_3x3()), dtype=np.float64), np.array(cast(Any, body.matrix_world.to_3x3()), dtype=np.float64))
-    least = 2e-4 * float(np.max(body.dimensions[:]))
-
-    def read(block: bpy.types.ShapeKey) -> Floats:
-        places = np.empty(3 * count, dtype=np.float32)
-        block.points.foreach_get("co", cast(Any, places))
-        return places.reshape(-1, 3).astype(np.float64)
-
-    bases: dict[str, Floats] = {}
-    mesh = cast(bpy.types.Mesh, obj.data)
-    here = np.empty(3 * len(mesh.vertices), dtype=np.float32)
-    mesh.vertices.foreach_get("co", cast(Any, here))
-    for block in keys.key_blocks[1:]:
-        path = f'key_blocks["{bpy.utils.escape_identifier(block.name)}"].value'
-        under = block.relative_key
-        if path not in driven or block.mute:
-            continue
-        if under.name not in bases:
-            bases[under.name] = read(under)
-        steps = read(block) - bases[under.name]
-        if float(np.abs(steps).max()) < least:
-            continue
-        mine = np.einsum("nk,nkj->nj", shares, steps[corners]) * much[:, None] @ turn.T
-        if float(np.linalg.norm(mine, axis=1).max()) < least:
-            continue
-        if mesh.shape_keys is None:
-            _ = obj.shape_key_add(name="Basis", from_mix=False)
-        made = obj.shape_key_add(name=block.name, from_mix=False)
-        made.slider_min, made.slider_max = block.slider_min, block.slider_max
-        made.points.foreach_set("co", here + mine.astype(np.float32).ravel())
-        driver = cast(bpy.types.FCurve, made.driver_add("value")).driver
-        assert driver is not None
-        driver.type = 'AVERAGE'
-        variable = driver.variables.new()
-        variable.name = "body"
-        target = variable.targets[0]
-        target.id_type = 'KEY'
-        target.id = keys
-        target.data_path = path
+    data = cast(bpy.types.Armature, armature.data)
+    stood, hidden = data.pose_position, [entry for entry in body.modifiers if entry.show_viewport and entry.type != 'ARMATURE']
+    try:
+        data.pose_position = 'REST'  # as the body is told to stand, and without the hull of its line
+        for entry in hidden:
+            entry.show_viewport = False
+        bpy.context.view_layer.update()
+        for obj, much in close:
+            _ = follow(obj, body)
+            shapes = cast(bpy.types.Mesh, obj.data).shape_keys
+            if shapes is None or much.min() >= 1.0:
+                continue
+            here, there = (np.empty(3 * len(much), dtype=np.float32) for _ in range(2))
+            cast(Any, shapes.reference_key).points.foreach_get("co", here)
+            for block in shapes.key_blocks[1:]:
+                block.points.foreach_get("co", there)
+                block.points.foreach_set("co", here + (there - here) * np.repeat(much, 3).astype(np.float32))
+    finally:
+        data.pose_position = stood
+        for entry in hidden:
+            entry.show_viewport = True
+        bpy.context.view_layer.update()
 
 
 # -- Moving it ------------------------------------------------------------------------------------
