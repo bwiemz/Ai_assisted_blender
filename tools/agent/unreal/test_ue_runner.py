@@ -36,12 +36,12 @@ LogInit: Display: Engine is initialized. Leaving FEngineLoop::PreInit.
 
 
 def _alive(pid: int) -> bool:
-    """Whether process ``pid`` runs (a zombie, killed but not yet reaped, does not)."""
+    """Whether process ``pid`` runs. One killed but not yet reaped (Z) does not, nor one that is just being reaped (X)."""
     try:
         state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
     except (FileNotFoundError, ProcessLookupError):  # gone before the open, or between it and the read
         return False
-    return state != "Z"
+    return state not in {"Z", "X", "x"}
 
 
 class UERunnerTest(unittest.TestCase):
