@@ -29,8 +29,8 @@ from .._nearest import Surface
 from .._result import returns
 from ..checkpoint import RolledBack, transaction
 from ..health import report as health_report
-from ..retopo import quad_remesh
-from ..rig import build_rig, markers_from_mesh
+from ..retopo import quad_remesh, simplify
+from ..rig import build_rig, guess_markers
 from ..skin import bind, check_deformation, check_weights
 from ..snapshot import multiview
 from ..uv import unwrap
@@ -49,6 +49,8 @@ _CENTRED = 0.01
 #: With ``separate``, the fewest faces a part is remeshed to.
 _MIN_PART_FACES = 200
 _MAX_TEXTURE = 16384
+#: The layouts tried with QuadriFlow before a mesh is only simplified.
+_SEEDS = 3
 
 
 @dataclass
@@ -195,8 +197,22 @@ def _segment(run: _Run) -> Any:
     return segment(_high(run))
 
 
+def _remeshed(obj: bpy.types.Object, faces: int, mirrored: bool) -> tuple[bpy.types.Object, str | None]:
+    """``obj`` in quads, or simplified where QuadriFlow makes nothing of it, and why then."""
+    why = ""
+    for seed in range(_SEEDS):
+        try:
+            return quad_remesh(obj, faces, symmetry_x=mirrored, seed=seed), None
+        except (RuntimeError, ValueError) as error:
+            why = str(error)
+            if isinstance(error, ValueError):
+                break  # about the mesh: another layout has the same
+    return simplify(obj, faces), f"simplified to triangles instead of rebuilt in quads: {why}"
+
+
 def _retopo(run: _Run) -> Any:
     high = _high(run)
+    notes: dict[str, str | None] = {}
     if run.separate:
         pieces = separate(high)
         areas = [_area(piece) for piece in pieces]
@@ -206,13 +222,14 @@ def _retopo(run: _Run) -> Any:
         for piece, area in zip(pieces, areas, strict=True):
             faces = max(_MIN_PART_FACES, round(run.target_faces * area / total))
             mirrored = run.symmetric_x and _mirrors_on_x(symmetry(piece), piece)
-            low = quad_remesh(piece, faces, symmetry_x=mirrored)
+            low, note = _remeshed(piece, faces, mirrored)
+            notes[low.name] = note
             _carry_segments(piece, low)
             piece.hide_set(True)
             lows.append(low)
             sources[low.name] = piece.name
     else:
-        low = quad_remesh(high, run.target_faces, symmetry_x=run.symmetric_x)
+        low, notes[f"{high.name}_retopo"] = _remeshed(high, run.target_faces, run.symmetric_x)
         _carry_segments(high, low)
         lows = [low]
         sources = {low.name: high.name}
@@ -227,11 +244,14 @@ def _retopo(run: _Run) -> Any:
         mesh.polygons.foreach_get("loop_total", sizes)
         report[low.name] = {"faces": len(sizes), "quads": float((sizes == 4).mean()) if len(sizes) else 0.0,
                             "symmetry_x": run.symmetric_x, "source": sources[low.name]}
+        if (note := notes.get(low.name)) is not None:
+            report[low.name]["warning"] = note
     return report
 
 
 def _uv(run: _Run) -> Any:
-    return {name: unwrap(_object(name), texture_size=run.texture_size) for name in run.finals}
+    # Laid flat, however many islands that takes: a face over another would get the other's colours.
+    return {name: unwrap(_object(name), texture_size=run.texture_size, lay_flat=True) for name in run.finals}
 
 
 def _transfer(run: _Run) -> Any:
@@ -269,12 +289,17 @@ def _delight(run: _Run) -> Any:
 
 
 def _rig(run: _Run) -> Any:
-    markers = markers_from_mesh(_high(run))
-    armature = build_rig(markers, name=f"{run.name}_rig")
+    found = guess_markers(_high(run))
+    armature = build_rig(found["markers"], name=f"{run.name}_rig")
     run.rig = armature.name
     data = armature.data
     assert isinstance(data, bpy.types.Armature)
-    return {"armature": armature.name, "bones": len(data.bones), "markers": markers}
+    report = {"armature": armature.name, "bones": len(data.bones), **found}
+    if found["guessed"]:
+        report["warning"] = ("clothes hide some of the body, so a few joints were placed by a person's proportions; "
+                             "look at them before animating: "
+                             + "; ".join(f"{part} ({why})" for part, why in found["guessed"].items()))
+    return report
 
 
 def _skin(run: _Run) -> Any:
@@ -436,10 +461,12 @@ def ingest(
       read it) and its segments are carried to the new faces (nearest face). With ``separate``,
       the mesh is split by segment (``separate``) and each part remeshed on its own, the faces
       shared out by area (200 at least each).
-    - ``uv``: ``uv.unwrap`` at ``texture_size``. ``transfer``: the generated colour baked onto
+      A mesh QuadriFlow makes nothing of is simplified to triangles (``retopo.simplify``), with a warning.
+    - ``uv``: ``uv.unwrap`` at ``texture_size``, every face with a place of its own (``lay_flat``).
+      ``transfer``: the generated colour baked onto
       the retopology (``transfer``). ``delight``: its painted-in lighting taken out (``delight``,
       a constant per carried segment), and the material shown the result.
-    - ``rig`` and ``skin`` (CHARACTER only): ``rig.markers_from_mesh`` on the generated mesh,
+    - ``rig`` and ``skin`` (CHARACTER only): ``rig.guess_markers`` on the generated mesh,
       ``rig.build_rig`` (UE5 mannequin bones) as ``<name>_rig``, ``skin.bind``, then
       ``skin.check_weights`` and ``skin.check_deformation``.
     - ``check``: ``health.report`` and a ``snapshot.multiview`` sheet (clay and UV checker).

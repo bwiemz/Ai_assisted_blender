@@ -409,7 +409,10 @@ class AGENT_BRIDGE_PT_generate(bpy.types.Panel):  # type: ignore[misc]
         if job["state"] == "FAILED":
             lines(layout, str(job["error"]), 'ERROR', width)
         elif job["state"] == "DONE":
-            layout.label(text=f"{job['name']}: {job['faces']:,} faces", icon='CHECKMARK')
+            layout.label(text=f"{job['name']}: {job['faces']:,} faces",
+                         icon='ERROR' if job.get("failed_step") else 'CHECKMARK')
+            if job.get("failed_step"):
+                lines(layout, str(job["message"]), 'NONE', width)
             if job.get("added") != "here":
                 layout.operator(AGENT_BRIDGE_OT_generate_add.bl_idname, icon='ADD').job = job["job"]
         for warning in job["warnings"][:3]:

@@ -124,9 +124,15 @@ class IngestPipelineTest(unittest.TestCase):
                                             steps=("clean", "normalize", "symmetry", "segment"))
         self.assertIsNone(after_segment["failed_step"])
         objects = {obj.name for obj in bpy.data.objects}
-        failed = agent.ingest.ingest(fx.humanoid(name="B"), out_dir=out, target_faces=1)
+
+        def failing(run: Any) -> Any:
+            _ = pipeline._retopo(run)  # pyright: ignore[reportPrivateUsage]
+            raise RuntimeError("it went wrong")
+
+        with mock.patch.dict(pipeline._RUN, {"retopo": failing}):  # pyright: ignore[reportPrivateUsage]
+            failed = agent.ingest.ingest(fx.humanoid(name="B"), out_dir=out, target_faces=1000)
         self.assertEqual(failed["failed_step"], "retopo")
-        self.assertRegex(failed["steps"]["retopo"]["error"], "QuadriFlow")
+        self.assertRegex(failed["steps"]["retopo"]["error"], "it went wrong")
         for step in agent.ingest.STEPS[agent.ingest.STEPS.index("retopo") + 1:-1]:
             self.assertIn("skipped", failed["steps"][step], step)
         self.assertTrue(any("retopo" in warning for warning in failed["warnings"]))
@@ -144,6 +150,18 @@ class IngestPipelineTest(unittest.TestCase):
         np.testing.assert_allclose(positions(b), positions(bpy.data.objects["A"]), atol=1e-6)
         np.testing.assert_array_equal(face_values(b, "segment"), face_values(bpy.data.objects["A"], "segment"))
         self.assertFalse(b.hide_get())
+
+    def test_simplified_where_quadriflow_fails(self) -> None:
+        """Without quads there is still a light model with its texture, and a warning."""
+        with mock.patch.object(pipeline, "quad_remesh", side_effect=RuntimeError("QuadriFlow made nothing")) as tried:
+            made = agent.ingest.ingest(fx.humanoid(name="A"), out_dir=str(self.folder / "out"), target_faces=1000,
+                                       kind="PROP", steps=("clean", "normalize", "symmetry", "retopo", "uv", "transfer"),
+                                       texture_size=512)
+        self.assertIsNone(made["failed_step"])
+        self.assertEqual({call.kwargs["seed"] for call in tried.call_args_list}, {0, 1, 2})
+        self.assertLessEqual(abs(len(mesh_of(made["object"]).polygons) - 2000), 40)
+        self.assertTrue(any("QuadriFlow made nothing" in warning for warning in made["warnings"]), made["warnings"])
+        self.assertLess(made["steps"]["transfer"]["result"]["A_retopo"]["missed_texels"], 0.02)
 
     def test_failed_step_removes_the_files_it_wrote(self) -> None:
         """A failed step's new files are deleted, by the names it writes them under; one it wrote

@@ -5,7 +5,7 @@
 """
 Meshes from image-to-3D services (Meshy, Tripo and the like) made ready to use: imported as one
 object, cleaned (merged seams, loose and degenerate geometry, duplicated and z-fighting faces,
-holes, flipped faces), stood upright at a known height facing -Y, mirrored to symmetry, split
+holes, flipped faces), set upright where they lean, at a known height facing -Y, mirrored to symmetry, split
 into parts by colour, their colour baked onto a retopology, and painted-in lighting taken out;
 ``ingest`` runs it all, through rigging and skinning, in one call.
 """
@@ -25,6 +25,7 @@ from .prep import (
     symmetry,
 )
 from .texture import delight, transfer
+from .upright import upright
 
 __all__ = (
     "AXES",
@@ -42,4 +43,5 @@ __all__ = (
     "symmetrize",
     "symmetry",
     "transfer",
+    "upright",
 )

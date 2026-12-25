@@ -221,6 +221,8 @@ class Worker:
         self.state = read(folder)
         del self.state["folder"]
         self.options: dict[str, Any] = self.state["options"]
+        #: What it says once it is done.
+        self.done: str = "Done"
         self._written = 0.0
 
     def say(self, message: str | None = None, progress: float | None = None, **more: Any) -> None:
@@ -258,7 +260,7 @@ class Worker:
             try:
                 self.say(state="RUNNING", pid=os.getpid(), started=time.time())
                 yield
-                end: dict[str, Any] = {"state": "DONE", "progress": 1.0, "message": "Done"}
+                end: dict[str, Any] = {"state": "DONE", "progress": 1.0, "message": self.done}
             except Cancelled:
                 end = {"state": "CANCELLED", "message": "Cancelled"}
             except Exception as error:  # noqa: BLE001 (whatever it is, the job's reader must learn of it)

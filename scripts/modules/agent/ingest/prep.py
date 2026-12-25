@@ -35,6 +35,7 @@ import numpy.typing as npt
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
+from .._apart import pull_apart
 from .._links import by_label, components
 from .._nearest import Surface
 from .._result import returns
@@ -253,7 +254,7 @@ def _reset_transform(obj: bpy.types.Object) -> None:
 
 
 @returns("merged_vertices", "removed_loose", "removed_degenerate", "removed_duplicate_faces", "z_fighting_faces",
-         "holes_filled", "flipped_fixed", "components")
+         "holes_filled", "flipped_fixed", "pulled_apart", "components")
 def clean(obj: bpy.types.Object, *, merge_distance: float = 1e-5, fill_holes: int = 8,
           z_fighting: bool = True) -> dict[str, Any]:
     """
@@ -269,14 +270,16 @@ def clean(obj: bpy.types.Object, *, merge_distance: float = 1e-5, fill_holes: in
        that from its border), the smaller is removed (``z_fighting_faces``);
     4. holes of at most ``fill_holes`` edges get a face each (``holes_filled``; 0 fills none);
     5. faces are wound consistently, facing out (``flipped_fixed`` counts those turned, not
-       counting the new ones).
+       counting the new ones);
+    6. surfaces that share an edge with a third face or more there (as made, or merged in step 2)
+       get edges of their own, in the same place (``pulled_apart`` edges).
 
     ``merge_distance`` is in world units (divided by the object's mean scale). Edges and
     vertices left without faces by steps 2 and 3 go with them.
 
     :return: {"merged_vertices", "removed_loose", "removed_degenerate",
         "removed_duplicate_faces", "z_fighting_faces", "holes_filled", "flipped_fixed",
-        "components": the connected parts after}.
+        "pulled_apart", "components": the connected parts after}.
     :raises ValueError: For bad options, or a mesh other objects share (they would change too).
     """
     obj, mesh = mesh_object(obj)
@@ -328,6 +331,7 @@ def clean(obj: bpy.types.Object, *, merge_distance: float = 1e-5, fill_holes: in
         _ = bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
         bm.normal_update()
         flipped = sum(1 for face, normal in normals.items() if face.normal.dot(normal) < 0.0)
+        apart = pull_apart(bm)
         bm.to_mesh(mesh)
     finally:
         bm.free()
@@ -341,6 +345,7 @@ def clean(obj: bpy.types.Object, *, merge_distance: float = 1e-5, fill_holes: in
         "z_fighting_faces": fought,
         "holes_filled": len(filled),
         "flipped_fixed": flipped,
+        "pulled_apart": apart,
         "components": int(health["islands"]),
     }
 

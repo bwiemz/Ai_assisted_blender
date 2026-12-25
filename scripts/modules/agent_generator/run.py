@@ -185,6 +185,8 @@ def _finish(worker: jobs.Worker) -> None:
             _ = process.wait()
     found = json.loads((worker.folder / "finished.json").read_text(encoding="utf-8"))
     worker.say(result=found)
+    if found.get("failed_step"):  # there is a model, but not all that was asked of it
+        worker.done = f"Done, but not ready for games: it stopped at {found['failed_step']}"
 
 
 def main(folder: Path) -> int:
