@@ -9,10 +9,12 @@ Forked from Blender Lab's MCP add-on. It listens on port 9877 (the stock add-on 
 the custom build and the stock Blender can both be connected at once, and it can roll a request
 back when the request asks for a checkpoint. Its Asset review panel (``labels_panel``) gives
 explicit verdicts on assets for BlenderAgent's label store; its Picture to 3D panel
-(``generate_panel``) makes models of pictures on this computer, one (``landscape_panel``) builds
+(``generate_panel``) makes models of pictures on this computer, Movement from a Video
+(``video_panel``) has a character move like somebody in a video, one (``landscape_panel``) builds
 landscapes, the Create panel (``create_panel``) makes towns, buildings, furnished rooms, characters
-and more (``districts_panel`` has a town's parts), Light & Camera (``light_camera_panel``) lights the scene in a mood and suggests camera
-angles, Check & Fix (``check_panel``) lists what is wrong with the models with a button to mend
+and more (``districts_panel`` has a town's parts), Light & Camera (``light_camera_panel``) lights
+the scene in a mood and suggests camera angles, Weather (``weather_panel``) makes it rain, snow or
+thunder, Check & Fix (``check_panel``) lists what is wrong with the models with a button to mend
 each, Materials (``materials_panel``) puts worn metal, mossy stone and the like on them with
 sliders, or makes one of a photo, the Recipes panel (``recipes_panel``) makes again what an agent
 made well, and in the Show the AI panel (``pointing_panel``) the person draws on the model to say
@@ -48,6 +50,7 @@ from bpy.props import (
 from . import mcp_to_blender_server
 from . import animal_panel, create_panel, districts_panel, generate_panel, landscape_panel
 from . import chat_panel, check_panel, labels_panel, light_camera_panel, materials_panel, pointing_panel, recipes_panel
+from . import video_panel, weather_panel
 
 _PORT_MIN = 1024
 _PORT_MAX = 65535
@@ -384,11 +387,13 @@ _classes = (
     *districts_panel.classes,
     *animal_panel.classes,
     *light_camera_panel.classes,
+    *weather_panel.classes,
     *check_panel.classes,
     *materials_panel.classes,
     *pointing_panel.classes,
     *recipes_panel.classes,
     *generate_panel.classes,
+    *video_panel.classes,
     *landscape_panel.classes,
 )
 
@@ -400,11 +405,13 @@ def register() -> None:
     create_panel.register()
     animal_panel.register()
     light_camera_panel.register()
+    weather_panel.register()
     check_panel.register()
     materials_panel.register()
     pointing_panel.register()
     recipes_panel.register()
     generate_panel.register()
+    video_panel.register()
     landscape_panel.register()
     _cli_commands.append(bpy.utils.register_cli_command("agent_bridge", _cli_execute_handler))
 
@@ -436,11 +443,13 @@ def unregister() -> None:
     if bpy.app.timers.is_registered(execute_interactive.run):
         bpy.app.timers.unregister(execute_interactive.run)
     landscape_panel.unregister()
+    video_panel.unregister()
     generate_panel.unregister()
     recipes_panel.unregister()
     pointing_panel.unregister()
     materials_panel.unregister()
     check_panel.unregister()
+    weather_panel.unregister()
     light_camera_panel.unregister()
     animal_panel.unregister()
     create_panel.unregister()
