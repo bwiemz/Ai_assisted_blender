@@ -648,10 +648,12 @@ class ToonAntiAliasTest(unittest.TestCase):
 
         _ = took(1), took(2)  # warm
         one = two = math.inf
-        for _try in range(12):  # the best of each, turn about: another program may take the computer for a while
+        for _try in range(24):  # the best of each, turn about: other programs may take the computer for seconds on end
             one, two = min(one, took(1)), min(two, took(2))
-            if _try >= 2 and two <= 4.5 * one:
-                break
+            if _try >= 2:
+                if two <= 4.5 * one:
+                    break
+                time.sleep(0.1 * _try)  # half a minute in all, where a dozen in a row were one second
         self.assertLessEqual(two, 4.5 * one, f"aa=1 {one:.3f} s, aa=2 {two:.3f} s")
 
     def test_toon_aa_keeps_outline_weight(self) -> None:
