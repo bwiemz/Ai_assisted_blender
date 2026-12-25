@@ -20,6 +20,12 @@ records its topology (:func:`topology_hash`), which ``agent.gate.check`` holds T
 keys by group, with ranges and mirror symmetry) on a base character, and ``sliders.set(obj,
 values)`` sets them, clamped to their ranges.
 
+``proportions`` changes how it is built, skeleton and all: ``proportions.set(obj, heads_tall=3)`` or ``{"legs": 1.2}``.
+
+``marks`` finds both from points marked on drawings (chin, eye corners, shoulders, knees ...): ``marks.fit(obj, {"front":
+{"chin": [512, 210], ...}, "right": {...}})`` solves all the drawings together, at once and without rendering, and tells
+which marks contradict the others.
+
 ``fit`` fits them to a concept sheet: ``fit.to_concept(obj, concept)`` searches the sliders whose
 silhouettes (and marked regions: eyes, mouth, hands) best match the concept's views, returning the
 best sets for a pairwise tournament. Name the keys the concept differs in (``keys=``): left out,
@@ -27,6 +33,9 @@ every slider that moves the silhouette is fitted, more than the default budget s
 :func:`measure` gives the hero's height, girths and lengths, and ``outfit`` dresses it:
 ``outfit.fit(obj, spec)`` makes hair, garments sized from those measurements, details and
 accessories with the existing generators, each stamped with parts and bound to the rig.
+
+``looks`` colours it: ``looks.shade(obj, skin=...)`` gives skin, hair, clothes and eyes each the shadow, outline and shine
+that suit their colour, the hair a ring of light, and the forehead the fringe's shadow.
 
 Typical use::
 
@@ -48,9 +57,9 @@ Typical use::
 
 from __future__ import annotations
 
-from . import base, character, fit, outfit, sliders
+from . import base, character, fit, looks, marks, outfit, proportions, sliders
 from .character import base_character, face_loops, topology_hash
 from .fit import measure
 
-__all__ = ("base", "base_character", "character", "face_loops", "fit", "measure", "outfit", "sliders",
-           "topology_hash")
+__all__ = ("base", "base_character", "character", "face_loops", "fit", "looks", "marks", "measure", "outfit",
+           "proportions", "sliders", "topology_hash")

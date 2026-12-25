@@ -19,7 +19,6 @@ __all__ = ("GARMENT", "ON", "PIECE", "RECORD", "THINGS", "Setting", "Thing", "Va
 
 import json
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -143,6 +142,8 @@ _ANIMALS = ("DOG", "CAT", "HORSE", "COW", "DEER", "BEAR")
 _ROOMS = ("LIVING_ROOM", "BEDROOM", "KITCHEN", "DINING_ROOM", "BATHROOM", "STUDY", "TAVERN", "LIBRARY", "CLASSROOM",
           "SHOP", "HALL")
 _FURNISHINGS = ("MODERN", "CLASSIC", "RUSTIC", "INDUSTRIAL")
+_HAIRSTYLES = ("LOOSE", "SHORT", "PONYTAIL", "TWIN_TAILS", "BUN")  # hairstyle.STYLES
+_BANGS = ("FULL", "PARTED", "SWEPT", "NONE")  # hairstyle.BANGS
 _PIECES = ("CHAIR", "ARMCHAIR", "SOFA", "STOOL", "BAR_STOOL", "BENCH", "DESK_CHAIR", "TABLE", "ROUND_TABLE",
            "COFFEE_TABLE", "BEDSIDE_TABLE", "DESK", "BAR", "BED", "BOOKCASE", "WARDROBE", "DRESSER", "SIDEBOARD",
            "WALL_SHELF", "CHEST", "BARREL", "CRATE", "COUNTER", "WALL_CUPBOARD", "FRIDGE", "COOKER", "HOOD",
@@ -335,10 +336,21 @@ def _tube(values: Values, name: str, on: bpy.types.Object | None) -> bpy.types.O
 
 
 def _character(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Object:
-    from .hero import base_character, sliders
+    from .hero import base_character, looks, measure, proportions, sliders
+    from .rig import add_anime_shapes, add_arkit_shapes
 
-    body = bpy.data.objects[base_character(name=name, height=values["height"])["mesh"]]
+    drawn = values["style"] == "ANIME"
+    body = bpy.data.objects[base_character(name=name, height=values["height"], style=values["style"],
+                                           eye_color=values["eyes"] if drawn else None)["mesh"]]
     _ = sliders.build(body)
+    if drawn and values["expressions"]:
+        _ = add_arkit_shapes(body)
+        _ = add_anime_shapes(body)
+    if abs(measure(body)["heads_tall"] - values["heads"]) > 0.05:
+        _ = proportions.set(body, heads_tall=values["heads"])
+        if values["heads"] < 5.0:  # a small figure's torso is plain
+            _ = sliders.set(body, {"build_chest_low": min(1.0, (5.0 - values["heads"]) / 1.5)})
+    _ = looks.shade(body, skin=values["skin"])
     _hide_outline(body)
     return body
 
@@ -388,6 +400,15 @@ def _toon(obj: bpy.types.Object, values: Values, _on: bpy.types.Object | None) -
         _hide_outline(obj)
 
 
+def _sewn(obj: bpy.types.Object, values: Values, on: bpy.types.Object | None) -> None:
+    """Shade clothes as cloth."""
+    from . import toon
+    from .hero.looks import look
+
+    _toon(obj, values, on)
+    _ = toon.setup(obj, toon.settings_of(obj), **look("CLOTH", values["colour"]))
+
+
 def _hide_outline(obj: bpy.types.Object) -> None:
     """Keep the toon outline for renders: in a Solid view its shell hides the surface."""
     from .toon import outline_modifier
@@ -398,47 +419,24 @@ def _hide_outline(obj: bpy.types.Object) -> None:
 
 
 def _hair(values: Values, name: str, on: bpy.types.Object | None) -> bpy.types.Object:
-    import numpy as np
+    from .hairstyle import build
 
-    from ._outline import outline_off
-    from .create._hairstyle import locks
-    from .hair import strands
-    from .hero.base import _landmarks_of  # pyright: ignore[reportPrivateUsage]  (the one landmark reader)
-    from .hero.fit import _at_rest, _positions  # pyright: ignore[reportPrivateUsage]  (the pose it was built in)
-
-    body = _path(on)
-    marks = _landmarks_of(body, ("crown", "chin", "ear_top_L", "ear_top_R", "eye_top_L"), "on")
-    rig = body.parent
-    with ExitStack() as cleanup:
-        _ = outline_off(body, cleanup)
-        _at_rest(body, cleanup)
-        where = body.matrix_world.copy()
-        inverse = np.array(cast(Any, where.inverted()))
-        co = _positions(body) @ inverse[:3, :3].T + inverse[:3, 3]
-        mesh = cast(bpy.types.Mesh, body.data)
-        lines, radius = locks(co, [tuple(face.vertices) for face in mesh.polygons], marks, count=values["locks"],
-                              length=values["length"], fringe=values["fringe"], wave=values["wave"],
-                              spread=values["spread"], seed=values["seed"])
-        turn = np.array(cast(Any, where))
-        world = [(np.array(line) @ turn[:3, :3].T + turn[:3, 3]).tolist() for line in lines]
-        made = strands(world, kind="CLUMP", width=values["thickness"] * radius * 9.0 / values["locks"] ** 0.5,
-                       width_profile=(0.55, 1.0, 0.95, 0.7, 0.0), thickness=0.3, sides=6,
-                       segment_length=0.2 * radius, scalp=body, offset=0.001, seed=values["seed"], name=name)
-    if rig is not None and rig.type == 'ARMATURE' and "head" in cast(bpy.types.Armature, rig.data).bones:
-        group = made.vertex_groups.new(name="head")
-        group.add(list(range(len(cast(bpy.types.Mesh, made.data).vertices))), 1.0, 'REPLACE')
-    return made
+    return build(_path(on), name=name, **{key: value for key, value in values.items() if key not in ("colour", "shine")})
 
 
 def _wear(obj: bpy.types.Object, values: Values, on: bpy.types.Object | None) -> None:
-    """Fix the hair to the head's bone, and give it its colour."""
+    """Fix the hair to the head's bone, and give it its colour, its ring of light and its shadow on the face."""
+    from .hero import looks
     from .skin import attach
 
-    rig = _path(on).parent
+    body = _path(on)
+    rig = body.parent
     if rig is not None and rig.type == 'ARMATURE' and not any(
             isinstance(m, bpy.types.ArmatureModifier) for m in obj.modifiers):
         _ = attach(obj, rig)
     _toon(obj, values, on)
+    looks.hair(obj, body, color=values["colour"], shine=values["shine"])
+    _ = looks.fringe_shadow(body)
 
 
 #: Every kind of thing there is to make, by name.
@@ -549,7 +547,16 @@ THINGS: dict[str, Thing] = {
         Setting("sides", "Sides", 16, 3, 256, 48)), _tube, needs="PATH",
         path=((-1.5, 0.0, 0.5), (0.0, 0.4, 1.0), (1.5, 0.0, 0.5))),
     "CHARACTER": Thing("Character", "A person with a skeleton, and sliders for face and body", 'OUTLINER_OB_ARMATURE', (
-        Setting("height", "Height", 1.65, 0.3, 10.0, 2.5, metres=True),), _character, slow=True, fixed=True,
+        Setting("height", "Height", 1.65, 0.3, 10.0, 2.5, metres=True),
+        Setting("heads", "Heads Tall", 5.8, 2.0, 10.0, 8.0,
+                note="How many of its heads it is tall: a chibi is 2 to 3, most figures 5.5 to 7, a hero 8"),
+        Setting("style", "Head", "ANIME", choices=("ANIME", "BASE"),
+                note="ANIME is drawn, with eyes, lashes and brows; BASE is a plain stylized one without eyes"),
+        Setting("skin", "Skin", (0.93, 0.68, 0.56)),
+        Setting("eyes", "Eyes", (0.10, 0.34, 0.80), only={"style": ("ANIME",)}),
+        Setting("expressions", "Expressions", False, only={"style": ("ANIME",)},
+                note="Shape keys for the face: 52 for face capture and speech, 16 drawn ones")),
+        _character, slow=True, fixed=True,
         undoes=True),
     "ANIMAL": Thing("Animal", "A dog, cat, horse, cow, deer or bear with a skeleton, that walks and runs", 'MONKEY', (
         Setting("kind", "Kind", "DOG", choices=_ANIMALS),
@@ -559,12 +566,24 @@ THINGS: dict[str, Thing] = {
         Setting("natural", "Natural Colours", True),
         Setting("colour", "Colour", (0.26, 0.13, 0.05), only={"natural": (False,)})), _animal, slow=True, fixed=True),
     "HAIR": Thing("Hair", "Goes on the selected character", 'CURVES', (
+        Setting("style", "Style", "LOOSE", choices=_HAIRSTYLES),
         Setting("length", "Length", 0.42, 0.12, 2.0, 1.2, metres=True, note="From the crown to the tips"),
-        Setting("fringe", "Fringe", 0.7, 0.0, 1.0, note="0 combs it aside"),
+        Setting("tie", "Tied", 0.6, 0.0, 1.0, only={"style": ("PONYTAIL", "TWIN_TAILS", "BUN")},
+                note="0 at the nape, 1 near the crown"),
+        Setting("bangs", "Fringe", "FULL", choices=_BANGS),
+        Setting("fringe", "Fringe Length", 0.7, 0.0, 1.0, only={"bangs": ("FULL", "PARTED", "SWEPT")},
+                note="1 hangs over the eyes"),
+        Setting("sides", "Side Locks", 0.5, 0.0, 1.0, only={"bangs": ("FULL", "PARTED", "SWEPT")},
+                note="In front of the ears; 0 leaves them out"),
+        Setting("ahoge", "Standing Lock", 0.0, 0.0, 1.0, note="At the crown"),
         Setting("wave", "Waves", 0.25, 0.0, 1.0),
+        Setting("curl", "Turned Tips", 0.0, -1.0, 1.0, note="Below 0 inward, above it outward"),
         Setting("spread", "Volume", 0.3, 0.0, 1.0),
+        Setting("clump", "Clumps", 0.7, 0.0, 1.0, note="How closely neighbouring locks meet at their tips"),
+        Setting("wisps", "Wisps", 0.4, 0.0, 1.0, note="Fine strands that stand off"),
         Setting("locks", "Locks", 90, 20, 600, 250),
         Setting("thickness", "Lock Width", 1.0, 0.3, 3.0),
+        Setting("shine", "Shine", 0.5, 0.0, 1.0, note="The ring of light round the hair"),
         Setting("colour", "Colour", (0.18, 0.08, 0.04)), _SEED), _hair, _wear, needs="CHARACTER"),
     "GARMENT": Thing("Clothes", "Sewn and draped on the selected character", 'MOD_CLOTH', (
         Setting("kind", "Kind", "SKIRT", choices=("SKIRT", "TOP", "PANTS")),
@@ -573,5 +592,5 @@ THINGS: dict[str, Thing] = {
         Setting("flare", "Flare", 0.4, 0.0, 3.0, 1.5, only={"kind": ("SKIRT",)}),
         Setting("ease", "Looseness", 0.06, 0.0, 0.6, 0.3, metres=True),
         Setting("fabric", "Fabric", "cotton", choices=_FABRICS),
-        Setting("colour", "Colour", (0.16, 0.24, 0.5))), _garment, _toon, needs="CHARACTER", slow=True, undoes=True),
+        Setting("colour", "Colour", (0.16, 0.24, 0.5))), _garment, _sewn, needs="CHARACTER", slow=True, undoes=True),
 }

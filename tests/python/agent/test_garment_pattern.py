@@ -193,6 +193,18 @@ class PatternTest(unittest.TestCase):
                 self.assertEqual(len(used), len(mesh.vertices), "no loose vertices")
                 self.assertEqual(garment.pattern_of(obj), (panels, seams))
 
+    def test_a_long_top_widens_to_its_hem(self) -> None:
+        """Below the waist it is as wide as the body there, and its side seams still match."""
+        panels, seams = garment.top(chest=0.8, waist=0.64, length=0.6, ease=0.08, hem=0.84, hem_drop=0.2)
+        outline = np.array(panels[0].outline)
+        self.assertAlmostEqual(np.ptp(outline[outline[:, 1] < 1e-6][:, 0]).item(), (0.84 + 0.08) / 2.0)
+        self.assertAlmostEqual(np.ptp(outline[np.abs(outline[:, 1] - 0.2) < 1e-6][:, 0]).item(), (0.64 + 0.08) / 2.0)
+        obj = garment.build_pattern(panels, seams, edge_length=0.03, name="Long")
+        self.assertGreater(len(garment.seam_pairs(obj)), 0)
+        for drop in (-0.1, 0.5):
+            with self.subTest(drop=drop), self.assertRaisesRegex(ValueError, "hem_drop"):
+                _ = garment.top(length=0.6, hem_drop=drop)
+
     def test_tube_seam_on_one_panel(self) -> None:
         panels, seams = garment.sleeve()
         obj = garment.build_pattern(panels, seams)

@@ -622,22 +622,30 @@ def skirt(waist: float = 0.68, hip: float = 0.92, length: float = 0.45, *, flare
 def top(chest: float = 0.86, waist: float = 0.70, length: float = 0.42, *, ease: float = 0.08,
         shoulder: float = 0.36, neck: float = 0.16, front_neck_depth: float = 0.08,
         back_neck_depth: float = 0.02, armhole_depth: float = 0.19, shoulder_slope: float = 0.04,
-        fabric: str = "cotton") -> tuple[list[Panel], list[Seam]]:
+        hem: float | None = None, hem_drop: float = 0.0, fabric: str = "cotton") -> tuple[list[Panel], list[Seam]]:
     """
     A sleeveless top (bodice): ``front`` and ``back`` panels joined at the sides and
     shoulders, with curved armholes and neckline left open. Measurements in metres:
     ``chest`` and ``waist`` are body circumferences (``ease`` added), ``shoulder`` and ``neck``
-    are widths across the back, ``length`` runs from the hem to the base of the neck.
+    are widths across the back, ``length`` runs from the hem to the base of the neck. ``hem_drop``
+    is how far the hem lies below the waist and ``hem`` the body's circumference there (``ease``
+    added; None: the waist's): a long top with a hem no wider than the waist rides up.
 
     :return: ``(panels, seams)`` for ``build_pattern``.
     """
     chest_w = (chest + ease) / 4.0
     waist_w = (waist + ease) / 4.0
     arm_y = length - armhole_depth
+    if hem_drop < 0.0 or (hem_drop > 0.0 and hem_drop >= arm_y):
+        raise ValueError(f"hem_drop must be at least 0 and leave the waist below the armholes ({arm_y}), not {hem_drop}")
+    hem_w = waist_w if hem is None else (hem + ease) / 4.0
     tip = (shoulder / 2.0, length - shoulder_slope)
 
     def half(neck_depth: float) -> _Named:
-        named: _Named = [("bottom_l", (-waist_w, 0.0)), ("bottom_r", (waist_w, 0.0)), ("arm_r", (chest_w, arm_y))]
+        named: _Named = [("bottom_l", (-hem_w, 0.0)), ("bottom_r", (hem_w, 0.0))]
+        if hem_drop > 0.0:
+            named += [("waist_r", (waist_w, hem_drop))]
+        named += [("arm_r", (chest_w, arm_y))]
         named += [("", p) for p in _arc((chest_w, arm_y), tip, (tip[0], arm_y + 0.02), 4)]
         named += [("shoulder_r", tip), ("neck_r", (neck / 2.0, length))]
         named += [("", p) for p in _arc((neck / 2.0, length), (0.0, length - neck_depth),
@@ -648,6 +656,8 @@ def top(chest: float = 0.86, waist: float = 0.70, length: float = 0.42, *, ease:
         named += [("neck_l", (-neck / 2.0, length)), ("shoulder_l", (-tip[0], tip[1]))]
         named += [("", p) for p in _arc((-tip[0], tip[1]), (-chest_w, arm_y), (-tip[0], arm_y + 0.02), 4)]
         named += [("arm_l", (-chest_w, arm_y))]
+        if hem_drop > 0.0:
+            named += [("waist_l", (-waist_w, hem_drop))]
         return named
 
     front, fi = _panel("front", half(front_neck_depth), fabric=fabric)
