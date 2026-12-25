@@ -101,6 +101,7 @@ __all__ = (
     "scene_map",
     "shots",
     "snapshot",
+    "styles",
     "take_shot",
 )
 
@@ -749,6 +750,23 @@ def create(kind: str | None = None, object_name: str | None = None, settings: Ma
             raise ValueError("give a kind to make, or an object_name to change")
         return dict(things.describe())
     return dict(things.make(kind, settings, at=at, on=base, name=name))
+
+
+def styles(name: str | None = None, style: Mapping[str, Any] | None = None, things: Sequence[str] | None = None,
+           about: str | None = None, where: str = "FOLDER", replace: bool = False) -> dict[str, Any]:
+    """``agent.themes``: list the styles, tell of the one called ``name``, or keep one, written out or from ``things``."""
+    from . import themes  # here, as most sessions never ask
+
+    if style is not None and things is not None:
+        raise ValueError("give one of style and things: what to keep, or what to take it from")
+    if style is not None:
+        return dict(themes.save(style, name, about=about, where=where, replace=replace))
+    if things is not None:
+        if name is None:
+            raise ValueError("name: say what to call the style")
+        return dict(themes.capture([resolve_object(thing) if thing not in bpy.data.collections else thing for thing in things],
+                                   name, about=about or "", where=where, replace=replace))
+    return dict(themes.describe(name))
 
 
 def material(kind: str | None = None, settings: Mapping[str, Any] | None = None, objects: Sequence[str] | None = None,

@@ -190,6 +190,17 @@ class HairstyleTest(unittest.TestCase):
 
         self.assertLess(nearest(1.0), 0.6 * nearest(0.0))
 
+    def test_no_lock_folds(self) -> None:
+        # One point pushed out of the head and the next one not: behind an ear a lock could turn right back.
+        for style, length in (("LOOSE", 0.8), ("SHORT", 0.24), ("PONYTAIL", 0.7), ("TWIN_TAILS", 0.7)):
+            made = hairstyle.build(self.body(), style=style, length=length, wave=0.6, wisps=0.0)
+            points, (of_point, kinds) = positions(made), strands_of(made)
+            for strand in range(1, len(kinds)):
+                ways = np.diff(ringed(points[of_point == strand]).mean(axis=1), axis=0)
+                ways /= np.linalg.norm(ways, axis=1)[:, None]
+                bend = np.degrees(np.arccos(np.clip((ways[1:] * ways[:-1]).sum(axis=1), -1.0, 1.0)))
+                self.assertLess(bend.max().item(), 50.0, (style, strand, kinds[strand], bend.round().tolist()))
+
     def test_settings(self) -> None:
         body = self.body()
 

@@ -83,7 +83,8 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `eyes` | Anime eyes: an eye texture (iris, pupil, limbal ring, lid shadow, highlights), eye surfaces that close a head's eye holes, gaze, and highlight cards |
 | `expressions` | Expressions drawn as textures: eye expression cells in an atlas the toon material shows one at a time, and overlays a shape key brings on (blush, gloom lines, a sweat drop, an anger mark, tears) |
 | `kit` | Modular building kits made to one grid: walls, openings, floors, stairs and pillars with their pivots and world-aligned UVs, checked against the grid and assembled cell by cell |
-| `building` | Facades from a split grammar in a style (VICTORIAN, MODERN, EAST_ASIAN, GOTHIC, INDUSTRIAL, COTTAGE or your own), whole buildings on a footprint with interior cards behind their windows, and floor plans of rooms and doors |
+| `building` | Facades from a split grammar in a style (VICTORIAN, MODERN, EAST_ASIAN, GOTHIC, INDUSTRIAL, COTTAGE, a place's from `themes`, or your own), whole buildings on a footprint with interior cards behind their windows, buildings put together from wall pieces they share, and floor plans of rooms and doors |
+| `themes` | Styles for whole places: how houses are built and coloured, how the streets run and the land it all stands in. Nine are ready-made; your own are written out, or taken from what you made, and shared as files (below, "Styles of places") |
 | `city` | Road networks (a grid, rings and spokes, or organic streets grown over the terrain), blocks and lots, terrain levelled for the roads, road, sidewalk and marking meshes, street furniture, bridges and railways, and a building on every lot |
 | `dressing` | Set dressing: where props can go (table tops, along walls, corners, walls at hand height, ceilings), props placed there by rules without overlaps, and moss, dirt, wet and snow masks |
 | `decals` | Decal pictures (grime, cracks, puddles, posters, graffiti), decals projected onto a mesh, and decals scattered by rules (convex edges, wall bases, walls, ground) |
@@ -553,7 +554,7 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
   painting and build again. What is left unpainted is gentle country.
 - **Roads and villages.** `villages`, `houses` and `roads` lay out villages on level ground near water,
   roads between them and out to the edges, with beds cut into the slopes and bridges over the rivers;
-  `house_style` is any of `building.STYLES`.
+  `house_style` is any of `building.STYLES`, or a style of a place ("Styles of places", below).
 - **Changing it.** `landscape.change(villages=2)` (`agent_landscape_change`) builds it again with the
   rest as it was; what you added to its collection stays, and ground you sculpted or layered, areas you
   locked and parts made anew are not undone unless you say so. In the panel, *Take Settings of ...* brings a
@@ -612,9 +613,9 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
 
 ### The Create panel
 
-In the 3D view's sidebar, Agent tab, *Create* makes a furnished room or home, a town, building, roof, stairs, arch, plant,
-rock, railing, bridge, railway, pipe, rigged character, hair or clothes at the 3D cursor (*Add >
-Agent* has the same). Select what it made and the panel below, *Change ...*, has its settings:
+In the 3D view's sidebar, Agent tab, *Create* makes a furnished room or home, a town, building, building of shared
+pieces or the pieces alone, roof, stairs, arch, plant, rock, railing, bridge, railway, pipe, rigged character, hair or
+clothes at the 3D cursor (*Add > Agent* has the same). Select what it made and the panel below, *Change ...*, has its settings:
 
 - Quick things change as you drag a slider. What takes longer than about half a second (a town, a
   character, clothes) waits for *Update*, and *Discard* drops the change.
@@ -634,6 +635,55 @@ agent.create.change(house["object"], {"floors": 5})
 
 `agent.create.describe()` lists every kind's settings with their ranges and choices. Either of you can
 change what the other made.
+
+### Styles of places
+
+A style says what a place is like: its houses' facades, colours and roofs, how its streets run and what grows
+along them, and the land around. The same name goes everywhere: the *Style* of a town or building in the Create
+panel, the *Houses* of a landscape, and `style=` in `agent.building` and `agent.city`. Ready-made are
+`MEDITERRANEAN`, `TIMBER_FRAMED`, `DESERT_TOWN`, `NEON_CITY`, `NORDIC`, `BRICK_TERRACE`, `OLD_JAPAN`, `ART_DECO`
+and `DARK_GOTHIC`, beside the six facade styles of `building.STYLES`.
+
+```python
+agent.create.make("TOWN", {"style": "MEDITERRANEAN"})   # with its crooked streets, trees and heights
+agent.landscape.build(**agent.themes.settings("MEDITERRANEAN", "LANDSCAPE"), size=800)
+```
+
+- **What you set comes first.** A style fills in only the settings you do not give. In the panel, choosing one
+  moves the others to it; those you changed yourself stay. Beside a landscape's *Houses*, the globe takes the
+  land that goes with the style.
+- **Your own, from what you made.** Make a town, a building or a landscape, colour it as you like, put materials on
+  it, select it and press *Save Its Style* under *My Styles* (`agent.themes.capture`). A town in mixed styles has
+  none to take.
+- **Your own, written out**, best on top of another, which gives what you leave out:
+
+  ```python
+  agent.themes.save({"name": "Ash Town", "based_on": "TIMBER_FRAMED", "floors": [1, 2],
+                     "colours": {"wall": ["#5B5754", "#6B6460"], "roof": "#2B2624"},
+                     "town": {"tree": "DEAD_TREE"}, "land": {"kind": "VOLCANO", "biomes": ["VOLCANIC"]}})
+  ```
+
+  `colours` may have `wall`, `trim`, `glass`, `frame`, `sign`, `roof`, `street`, `pavement` and `yard`: a colour,
+  several that houses pick from, a material's name (`"OLD_BRICKS"`), or `{"colour": "#FF2D7E", "glow": 5}`. New
+  facades have `start` and `rules` (`agent.building.evaluate`). It is tried before it is kept: what cannot be built
+  is an error, and `too_narrow` lists the widths of house it does not suit.
+- **Sharing.** Each is a JSON file in a folder of your Blender's data (`themes.folder()`; `AGENT_STYLES` in the
+  environment names another, such as one a team shares). *Write to a File* and *Add From a File* pass one on, whole.
+  A .blend file carries the styles of yours that were used in it, so it can be changed on a computer without them.
+- An agent does all of this but removing with `agent_styles`.
+
+**Buildings of shared pieces.** `agent.building.modular` (*Modular Building* in the panel) puts a building together
+from wall pieces one bay wide and one storey high, cut by the style's own rules, with corner pieces and a roof:
+
+```python
+block = agent.building.modular([(0, 0), (12, 0), (12, 9), (0, 9)], floors=4, style="ART_DECO")
+```
+
+Equal pieces are one mesh in all buildings of the file: 15 styles took 11 to 24 meshes for 98 to 217 pieces. So a
+street of them costs an engine little, and a piece you change by hand changes in every building, and in those made
+later. `building.pieces("ART_DECO")` (*Building Kit*) lays the pieces side by side to work on. The outline needs right
+angles, and is fitted to whole bays, so a side can come out up to half a bay longer or shorter. `agent.kit` is
+something else: plain walls, floors and stairs to put on a grid yourself.
 
 ### Furnished rooms
 

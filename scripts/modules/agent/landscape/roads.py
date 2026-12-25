@@ -753,15 +753,21 @@ def _snowy(mesh: bpy.types.Mesh) -> None:
 
 def _cottages(villages: Sequence[Village], style: str, seed: int, name: str) -> dict[tuple[float, float], list[bpy.types.Mesh]]:
     """A few different houses of every size there are places for."""
+    from .._styles import find
+    from ..building.styles import STYLES, resolve
     from ..city.town import _house
 
+    # Villages in the buildings' own styles have had gabled roofs, on one floor or two, from the start.
+    roofs = ("GABLE",) if style in STYLES else resolve(style).roofs or ("GABLE",)
+    least, most = (1, 2) if style in STYLES else (find(style) or {}).get("floors", (1, 2))
     chance = random.Random(seed)
     counts = Counter((house.wide, house.deep) for village in villages for house in village.houses)
     made: dict[tuple[float, float], list[bpy.types.Mesh]] = {}
     for size, places in sorted(counts.items()):
         made[size] = []
         for k in range(1 if places < 4 else 2):
-            mesh = _house((round(size[0]), round(size[1])), 1 + (k + (size[0] > 10.0)) % 2, style, "GABLE",
+            floors = min(most, least + (k + (size[0] > 10.0)) % 2)
+            mesh = _house((round(size[0]), round(size[1])), floors, style, roofs[len(made[size]) % len(roofs)],
                           chance.randrange(2**31), f"{name} House")
             _snowy(mesh)
             made[size].append(mesh)
@@ -775,10 +781,11 @@ def build(ways: Ways, hf: Heightfield, collection: bpy.types.Collection, *, name
     Bridge`` for each bridge, and ``<name> House`` for each house, which share a few meshes.
 
     :param hf: The field ``settle`` returned with them.
-    :param style: The houses' style, a name in ``building.STYLES``.
+    :param style: The houses' style, a name in ``building.STYLES`` or of a place's style (``agent.themes``).
     :param warmth: Each cell's mean temperature (``biomes.Cover.temperature``), for its snow; by default 10
         degrees.
     """
+    from .._styles import carry
     from ..city import bridge
 
     made: list[bpy.types.Object] = []
@@ -809,6 +816,8 @@ def build(ways: Ways, hf: Heightfield, collection: bpy.types.Collection, *, name
             collection.objects.link(deck)
             made.append(deck)
     models = _cottages(ways.villages, style, seed, name)
+    if models:
+        carry(style)
     chance = random.Random(seed + 1)
     for village in ways.villages:
         for house in village.houses:

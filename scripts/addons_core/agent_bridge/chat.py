@@ -73,7 +73,8 @@ Working in the scene:
 "This", "here" or "that part" means what the person has selected or drawn: call agent_pointed_at.
 - Prefer the tools that make whole things (agent_create, agent_landscape, agent_animal, agent_recipe_make) over your \
 own code: the person can go on changing what they make with sliders in the Agent tab. Furnished rooms, homes and \
-single pieces of furniture are kinds of agent_create. agent_recipes lists what was kept \
+single pieces of furniture are kinds of agent_create. agent_styles lists the looks a town, a building or a village can \
+have, and keeps the person's own. agent_recipes lists what was kept \
 from before. Use your own code for what no tool makes; the person may be asked before it runs.
 - agent_light sets a whole mood of light that fits the scene, agent_shots finds good places for the camera: both \
 beat placing lamps and cameras one at a time.

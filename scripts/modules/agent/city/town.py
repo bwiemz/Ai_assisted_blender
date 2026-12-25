@@ -22,7 +22,7 @@ import json
 import math
 import random
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
 import bpy
@@ -32,9 +32,11 @@ from mathutils import Matrix
 
 from .._numbers import number, shown, whole
 from ..building import STYLES, mass
-from ..building._plan import materials
+from ..building._plan import look_material, mark_slots, materials
+from ..building.styles import Look, resolve
 from ..parts import join, stamp
 from ..schema import suggest
+from ..shapes.core import flag
 from .layout import blocks, lots
 from .meshes import furniture, road_mesh
 from .roads import Road, RoadGraph, road_network
@@ -43,14 +45,12 @@ Floats = npt.NDArray[np.float64]
 _Size = tuple[int, int]  # a house's front and depth, in metres
 _Spot = tuple[Floats, float, float]  # a house's front middle, the way it faces, the width there is for it
 
-#: The custom property ``town`` puts on its collection: JSON ``{"lots", "houses", "models", "empty"}``.
+#: The custom property ``town`` puts on its collection: JSON ``{"lots", "houses", "models", "empty", "styles"}``.
 TOWN_RECORD = "agent_town"
 #: How a town's streets can run.
 TOWN_LAYOUTS: tuple[str, ...] = ("GRID", "CROOKED", "RADIAL", "ORGANIC")
 #: The roofs a town's houses take, by style.
-TOWN_ROOFS: dict[str, tuple[str, ...]] = {
-    "VICTORIAN": ("MANSARD", "HIP", "GABLE"), "MODERN": ("FLAT",), "EAST_ASIAN": ("HIP", "GABLE"),
-    "GOTHIC": ("GABLE", "HIP"), "INDUSTRIAL": ("FLAT",), "COTTAGE": ("GABLE",)}
+TOWN_ROOFS: dict[str, tuple[str, ...]] = {name: tuple(style["roofs"]) for name, style in STYLES.items()}
 
 _SIDEWALK, _CURB = 3.0, 0.15
 _VERGE, _BELOW = 20.0, 0.03  # how far the land reaches past the roads, and how far under them it lies
@@ -134,7 +134,7 @@ def _shared_sizes(wanted: Counter[_Size], most: int) -> dict[_Size, _Size]:
     return {size: sizes[best_of[i]] for i, size in enumerate(sizes) if held[i] > 0}
 
 
-def _house(size: _Size, floors: int, style: str, roof: str, seed: int, name: str) -> bpy.types.Mesh:
+def _house(size: _Size, floors: int, style: str | Mapping[str, Any], roof: str, seed: int, name: str) -> bpy.types.Mesh:
     """One house as a single mesh: its front's middle at the origin, facing -Y."""
     wide, depth = size
     outline = [(-0.5 * wide, 0.0), (0.5 * wide, 0.0), (0.5 * wide, float(depth)), (-0.5 * wide, float(depth))]
@@ -142,12 +142,14 @@ def _house(size: _Size, floors: int, style: str, roof: str, seed: int, name: str
     house = join(list(built.objects), name=name)
     mesh = cast(bpy.types.Mesh, house.data)
     mesh.name = name
+    mark_slots(mesh)
     bpy.data.objects.remove(house)
     bpy.data.collections.remove(built)
     return mesh
 
 
-def _ground(outlines: Sequence[Floats], x: float, y: float, name: str, home: bpy.types.Collection) -> bpy.types.Object:
+def _ground(outlines: Sequence[Floats], x: float, y: float, look: Look | None, name: str, home: bpy.types.Collection
+            ) -> bpy.types.Object:
     """The blocks' ground, level with the pavements, and the land round about, under the roads."""
     outlines = [*outlines, np.array([(-x, -y), (x, -y), (x, y), (-x, y)])]
     corners = np.concatenate(outlines)
@@ -162,7 +164,8 @@ def _ground(outlines: Sequence[Floats], x: float, y: float, name: str, home: bpy
     layer = mesh.uv_layers.new(name="UVMap")
     assert layer is not None
     layer.uv.foreach_set("vector", corners.astype(np.float32).ravel())  # one corner of a face to a vertex
-    mesh.materials.append(materials([("AgentCity_yard", (0.16, 0.22, 0.09, 1.0))], [])[0])
+    mesh.materials.append(look_material("yard", look, []))
+    mark_slots(mesh)
     obj = bpy.data.objects.new(name, mesh)
     home.objects.link(obj)
     _ = stamp(obj, "ground")
@@ -224,9 +227,10 @@ def town_trees() -> tuple[str, ...]:
 
 
 def town(size: Sequence[float] = (240.0, 200.0), *, layout: str = "GRID", block: Sequence[float] = (80.0, 60.0),
-         frontage: float = 12.0, style: str = "VICTORIAN", floors: Sequence[int] = (2, 4), gap: float = 0.0,
+         frontage: float = 12.0, style: str | Mapping[str, Any] | Sequence[str | Mapping[str, Any]] = "VICTORIAN",
+         floors: Sequence[int] = (2, 4), gap: float = 0.0,
          setback: float = 0.0, variety: int = 12, tree: str | None = "OAK", greenery: float = 0.5, lamps: bool = True,
-         seed: int = 0, name: str = "Town") -> bpy.types.Collection:
+         markings: bool = True, seed: int = 0, name: str = "Town") -> bpy.types.Collection:
     """
     A town centred on the origin, on flat ground: ``road_network``'s roads with their pavements and
     markings (``road_mesh``), the blocks' ground, a house on every lot (``lots``) with room for one,
@@ -240,7 +244,9 @@ def town(size: Sequence[float] = (240.0, 200.0), *, layout: str = "GRID", block:
         old town), RADIAL (rings and spokes) or ORGANIC (winding streets, some ending on another).
     :param block: A block's length and depth in metres, about.
     :param frontage: A lot's width along its street in metres, about.
-    :param style: A name in ``building.STYLES``, or MIXED for all of them.
+    :param style: A name in ``building.STYLES``, or MIXED for all of them; that of a place's style (``agent.themes``;
+        its ``town`` settings are for ``agent.create``, which gives them); a style dict; or a list of these,
+        the ground in the first one's colours.
     :param floors: The fewest and most floors, 1 to 40.
     :param gap: Metres between neighbouring houses; at 0 they stand wall to wall, stretched up to an
         eighth to meet.
@@ -249,10 +255,11 @@ def town(size: Sequence[float] = (240.0, 200.0), *, layout: str = "GRID", block:
     :param tree: The street trees' kind (``landscape.plants.TREES``), or None.
     :param greenery: How much of the pavements' places for trees to fill, 0 to 1.
     :param lamps: Put street lamps along the pavements.
+    :param markings: Paint lines on the streets.
     :param seed: Picks the streets' wander, the cuts between lots, the houses and the trees.
     :param name: The new collection's name; Blender adds ``.001`` if it is taken.
     :return: A new collection, in the active collection, with every object in it and ``TOWN_RECORD``:
-        ``{"lots", "houses", "models", "empty"}`` (counts; ``empty`` lots had no room for a house).
+        ``{"lots", "houses", "models", "empty"}`` (counts; ``empty`` lots had no room for a house) and ``styles``.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For an unknown name, a number out of range, or a town with no room for a
         block or over 20,000 lots. Nothing is left behind.
@@ -267,7 +274,12 @@ def town(size: Sequence[float] = (240.0, 200.0), *, layout: str = "GRID", block:
         raise TypeError(f"name must be a non-empty string, not {shown(name)}")
     long, deep = (number(value, f"size[{k}]", low=20.0, high=_MOST_SIDE) for k, value in enumerate(size))
     kind = _name_in(layout, "layout", TOWN_LAYOUTS)
-    looks = tuple(STYLES) if style == "MIXED" else (_name_in(style, "style", (*STYLES, "MIXED")),)
+    looks: list[str | Mapping[str, Any]] = [*STYLES] if style == "MIXED" else [style] if isinstance(
+        style, str | Mapping) else list(style)
+    if not looks:
+        raise ValueError("style: no styles given")
+    chosen = [resolve(look) for look in looks]  # and each is a style
+    roofs = [each.roofs or ("FLAT",) for each in chosen]
     fewest, most = (whole(value, f"floors[{k}]", low=1, high=40) for k, value in enumerate(floors))
     if fewest > most:
         raise ValueError(f"floors: the fewest ({fewest}) must not be over the most ({most})")
@@ -277,7 +289,9 @@ def town(size: Sequence[float] = (240.0, 200.0), *, layout: str = "GRID", block:
     different = whole(variety, "variety", low=1, high=64)
     green = number(greenery, "greenery", low=0.0, high=1.0)
     planted = None if tree is None else _name_in(tree, "tree", town_trees())
+    lines = flag(markings, "markings")
     start = whole(seed, "seed", low=0)
+    ground = chosen[0].picked(start)
 
     graph = road_network((-0.5 * long, -0.5 * deep, 0.5 * long, 0.5 * deep), seed=start,
                          kind="RADIAL" if kind == "RADIAL" else "GRID", jitter=0.22 if kind == "CROOKED" else 0.0,
@@ -307,7 +321,7 @@ def town(size: Sequence[float] = (240.0, 200.0), *, layout: str = "GRID", block:
         home = bpy.data.collections.new(name)
         bpy.context.collection.children.link(home)
         prefix = home.name
-        _ = _ground(outlines, 0.5 * long + _VERGE, 0.5 * deep + _VERGE, f"{prefix} Ground", home)
+        _ = _ground(outlines, 0.5 * long + _VERGE, 0.5 * deep + _VERGE, ground.get("yard"), f"{prefix} Ground", home)
         streets: defaultdict[_Size, list[_Spot]] = defaultdict(list)
         for size_wanted, spot in spots:
             if size_wanted in shared:
@@ -326,13 +340,18 @@ def town(size: Sequence[float] = (240.0, 200.0), *, layout: str = "GRID", block:
         for key in sorted(streets):
             models[key] = []
             for _ in range(share[key]):
-                look = looks[made % len(looks)]
-                roofs = TOWN_ROOFS.get(look, ("FLAT",))
+                look, tops = looks[made % len(looks)], roofs[made % len(looks)]
                 tall = fewest + (made % span if different >= span else chance.randrange(span))
-                models[key].append(_house(key, tall, look, roofs[chance.randrange(len(roofs))],
+                models[key].append(_house(key, tall, look, tops[chance.randrange(len(tops))],
                                           chance.randrange(2**31), f"{prefix} House {made}"))
                 made += 1
-        for obj in road_mesh(graph, sidewalk=_SIDEWALK, curb=_CURB, name=f"{prefix} Roads"):
+        for obj, on in zip(road_mesh(graph, sidewalk=_SIDEWALK, curb=_CURB, markings=lines, name=f"{prefix} Roads"),
+                           (("street",), ("pavement", "pavement"), ()), strict=False):
+            paved = cast(bpy.types.Mesh, obj.data)
+            for index, slot in enumerate(on):  # a style's paving goes for the kerbs too
+                if slot in ground:
+                    paved.materials[index] = look_material(slot, ground[slot], [])
+            mark_slots(paved)
             _move(obj, home)
 
         for key in sorted(streets):
@@ -359,7 +378,8 @@ def town(size: Sequence[float] = (240.0, 200.0), *, layout: str = "GRID", block:
             rules["tree"] = {"spacing": 9.0, "offset": 1.1, "chance": green}
         if props:
             _furnish(graph, props, rules, start, home)
-        home[TOWN_RECORD] = json.dumps({"lots": count, "houses": places, "models": made, "empty": count - places})
+        home[TOWN_RECORD] = json.dumps({"lots": count, "houses": places, "models": made, "empty": count - places,
+                                        "styles": [each.name for each in chosen]})
     return home
 
 

@@ -21,7 +21,7 @@ from typing import Any, cast
 
 import bpy
 
-from ._things import Setting, Value
+from ._settings import Setting, Value
 
 #: The custom property a material remembers its kind and its choices in, as JSON.
 RECORD = "agent_material"

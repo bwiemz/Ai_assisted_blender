@@ -359,7 +359,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_animal", "agent_film_strip", "agent_scene_map",
                      "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at",
                      "agent_furnish", "agent_light", "agent_weather", "agent_shots", "agent_take_shot", "agent_checkup",
-                     "agent_material"):
+                     "agent_material", "agent_styles"):
             checks.check(name in tools, f"tool {name} registered")
         # What OpenAI's clients take: Codex shortens larger schemas, and passes structured results on
         # without the pictures beside them.
@@ -473,6 +473,14 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      f"agent_create makes a rock and changes it (got {json.dumps(rock)[:300]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nbpy.data.objects.remove(bpy.data.objects['Smoke Rock'])\nresult = {}")}))
+        styles = [style.get("name") for style in json_of(await session.call_tool("agent_styles", {})).get("styles", [])]
+        checks.check("NORDIC" in styles, f"agent_styles lists the ready-made ones (got {styles})")
+        own = json_of(await session.call_tool("agent_styles", {
+            "name": "Smoke Town", "style": {"based_on": "NORDIC", "colours": {"wall": "#202020"}}, "where": "FILE"}))
+        checks.check(own.get("name") == "Smoke Town" and own.get("where") == "FILE",
+                     f"agent_styles keeps one written out (got {json.dumps(own)[:300]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "from agent import themes\nthemes.remove('Smoke Town')\nresult = {}")}))
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bmesh\nimport bpy\nbm = bmesh.new()\nbmesh.ops.create_icosphere(bm, subdivisions=3, radius=0.5)\n"
             "bm.faces.ensure_lookup_table()\nbmesh.ops.delete(bm, geom=[bm.faces[0]], context='FACES_ONLY')\n"
