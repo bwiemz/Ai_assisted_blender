@@ -22,6 +22,7 @@
     "scripts/modules/agent",
     "scripts/modules/agent_labels",
     "scripts/modules/agent_generator",
+    "scripts/modules/agent_tracker",
     "tests/python/agent",
     "tools/agent"
   ],
