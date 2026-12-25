@@ -19,13 +19,14 @@ from __future__ import annotations
 import contextlib
 import math
 from collections.abc import Generator, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import bpy
 import numpy as np
 import numpy.typing as npt
+from mathutils import Matrix
 
 from .. import _file_summary as summary
 from ._fingerprint import digest
@@ -35,7 +36,7 @@ from ._shared import aside
 from ._surface import Surface, Value, fed_by, feeds, product, wire
 
 __all__ = ("DETAIL", "Detail", "Group", "Pixels", "Prints", "Reads", "Sheet", "Wrap", "able", "dressed", "kept_apart",
-           "lay_on", "put_away", "reads", "sheet_of", "sheet_pictures", "wrap_pictures", "wraps_of")
+           "lay_on", "put_away", "reads", "sheet_of", "sheet_pictures", "worn_by", "wrap_pictures", "wraps_of")
 
 Floats = npt.NDArray[np.float64]
 Pixels = npt.NDArray[np.float32]
@@ -48,6 +49,9 @@ _PAST = 6
 _MORE = 2
 #: How many times as wide as it can be a picture has to be for each of a model's materials to get one of its own.
 _CROWDED = 1.25
+#: And one that would need this many times it, such as a landscape, gets one at least so wide.
+_VAST = 4.0
+_BROAD = 2048
 _LAID = "Agent Layout"
 
 
@@ -87,8 +91,12 @@ class Reads:
     near: bool = False
     #: Something other than the UV map and pictures laid by it.
     mesh: bool = False
+    #: Which object it is on: its number, its colour, or the chance that each has of its own.
+    which: bool = False
     #: The object's own properties, by name.
     properties: set[str] = field(default_factory=set[str])
+    #: Those of them that what scatters it gives each one.
+    given: set[str] = field(default_factory=set[str])
     images: list[bpy.types.Image] = field(default_factory=list[bpy.types.Image])
     repeats: set[tuple[float, float] | None] = field(default_factory=set[tuple[float, float] | None])
 
@@ -150,6 +158,8 @@ def _attribute(out: Reads, node: Any) -> None:
     out.mesh = True
     if node.attribute_type in ('OBJECT', 'INSTANCER'):
         out.properties.add(node.attribute_name)
+    if node.attribute_type == 'INSTANCER':
+        out.given.add(node.attribute_name)
 
 
 def _image(out: Reads, node: Any) -> None:
@@ -184,7 +194,9 @@ def reads(surface: Surface) -> Reads:
         elif kind.startswith("ShaderNodeTex") or kind in _OF_THE_MESH:
             out.mesh = True
             out.near |= kind in ("ShaderNodeBevel", "ShaderNodeAmbientOcclusion")
-            out.place |= kind == "ShaderNodeObjectInfo" and output.name == "Location"
+            if kind == "ShaderNodeObjectInfo":
+                out.place |= output.name == "Location"
+                out.which |= output.name != "Location"
     return out
 
 
@@ -215,6 +227,8 @@ class Sheet:
     size: tuple[int, int]
     repeats: tuple[float, float]
     takes: int
+    #: The values it reads from what wears it.
+    properties: Mapping[str, Any]
     print: str
 
 
@@ -241,6 +255,8 @@ class Wrap:
     place: tuple[tuple[float, ...], ...]
     scale: tuple[float, float, float]
     properties: Mapping[str, Any]
+    #: The name, colour and number of the object it is drawn as, where that shows.
+    which: tuple[str, tuple[float, ...], int] | None
     near: bool
     #: What it is drawn from beside the mesh; and what the mesh's own file depends on of that.
     print: str
@@ -258,6 +274,7 @@ class Prints:
     def __init__(self) -> None:
         self.trees: dict[str, bytes] = {}
         self.found: dict[str, str] = {}
+        self.means: dict[tuple[str, str], tuple[float | list[float], int] | None] = {}
 
     def _tree(self, tree: Any) -> list[bytes]:
         out: list[bytes] = []
@@ -285,6 +302,42 @@ class Prints:
         return self.found[name]
 
 
+    def given(self, name: str, holders: Sequence[str]) -> float | list[float] | None:
+        """The mean of a value that ``holders`` give what they scatter; None where they give none."""
+        for holder in holders:
+            if (name, holder) not in self.means:
+                self.means[name, holder] = _mean_given(name, bpy.data.objects.get(holder))
+        found = [each for each in (self.means[name, holder] for holder in holders) if each is not None]
+        if not found:
+            return None
+        whole = np.average([np.atleast_1d(value) for value, _count in found], axis=0, weights=[n for _value, n in found])
+        # Rounded, so that one more of them is not another look.
+        rounded = [float(f"{each:.2g}") for each in whole]
+        return rounded[0] if len(rounded) == 1 else rounded
+
+
+def _mean_given(name: str, holder: bpy.types.Object | None) -> tuple[float | list[float], int] | None:
+    if holder is None:
+        return None
+    try:
+        shown: Any = holder.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        geometry = shown.evaluated_geometry()  # its points are gone when it is
+        points = geometry.instances_pointcloud()
+    except (RuntimeError, TypeError):  # something without geometry, such as an empty
+        return None
+    layer = None if points is None else points.attributes.get(name)
+    if layer is None or not len(layer.data):
+        return None
+    of, size = {"FLOAT": ("value", 1), "INT": ("value", 1), "BOOLEAN": ("value", 1), "FLOAT_VECTOR": ("vector", 3),
+                "FLOAT_COLOR": ("color", 4)}.get(layer.data_type, ("", 0))
+    if not size:
+        return None
+    values = np.empty(len(layer.data) * size, dtype=np.float32)
+    layer.data.foreach_get(of, values)
+    mean = values.reshape(-1, size).astype(np.float64).mean(axis=0)
+    return (float(mean[0]) if size == 1 else [float(each) for each in mean]), len(layer.data)
+
+
 def _picture_print(image: bpy.types.Image) -> object:
     path = Path(bpy.path.abspath(image.filepath, library=image.library)) if image.filepath else None
     lies = None
@@ -302,7 +355,8 @@ def _wanted(seen: Look) -> frozenset[str]:
 
 
 def sheet_of(material: bpy.types.Material, seen: Look, of: Reads, prints: Prints, detail: Detail) -> Sheet | None:
-    """How ``material`` is drawn once for all; None for one that has to be drawn onto each model."""
+    """How ``material`` is drawn once for all; None for one that has to be drawn onto each model. What it reads from
+    what wears it comes by ``worn_by``."""
     laid = {each for each in of.repeats if each is not None}
     if "opacity" in seen.pictures:
         laid = {seen.pictures["opacity"].repeats}
@@ -314,7 +368,25 @@ def sheet_of(material: bpy.types.Material, seen: Look, of: Reads, prints: Prints
         return None
     each = next(iter(laid))
     made = digest(prints(material, of), wide, high, each, detail.takes)
-    return Sheet(material, seen, _shared(_wanted(seen)), (wide, high), each, detail.takes, made)
+    return Sheet(material, seen, _shared(_wanted(seen)), (wide, high), each, detail.takes, {}, made)
+
+
+def worn_by(sheet: Sheet, of: Reads, owner: bpy.types.Object | None, holders: Sequence[str], prints: Prints) -> Sheet:
+    """``sheet`` with the values that what wears it gives it (see ``_wrap_of``)."""
+    found = _properties([of], owner, holders, prints)
+    return replace(sheet, properties=found, print=digest(sheet.print, found)) if found else sheet
+
+
+def _properties(of: Sequence[Reads], owner: bpy.types.Object | None, holders: Sequence[str],
+                prints: Prints) -> dict[str, Any]:
+    """The values that nodes read from the object by name."""
+    out = {name: _property(owner[name]) for name in sorted({name for each in of for name in each.properties})
+           if owner is not None and name in owner}
+    if holders:
+        for name in sorted({name for each in of for name in each.given}):
+            if (value := prints.given(name, holders)) is not None:
+                out[name] = value
+    return out
 
 
 def _apart(seen: Look, two_sided: bool, drawn: Iterable[str]) -> tuple[Any, ...]:
@@ -337,7 +409,7 @@ def _shared(channels: Iterable[str]) -> frozenset[str]:
 
 def _wrap_of(source: str, materials: Sequence[bpy.types.Material | None], looks: Mapping[str, Look],
             read: Mapping[str, Reads], slots: Iterable[int], open_: Iterable[int], places: Sequence[Floats],
-            owner: bpy.types.Object | None, prints: Prints, detail: Detail) -> Wrap:
+            owner: bpy.types.Object | None, holders: Sequence[str], prints: Prints, detail: Detail) -> Wrap:
     """
     How a model's materials are drawn onto it.
 
@@ -345,6 +417,7 @@ def _wrap_of(source: str, materials: Sequence[bpy.types.Material | None], looks:
     :param open_: The slots seen from behind.
     :param places: Where the model stands. What shows how it stands is drawn as one that stands alone does.
     :param owner: An object that shows it, for its properties.
+    :param holders: What scatters it, for the values each one gets there: they are drawn with their mean.
     """
     slots, behind = sorted(slots), set(open_)
     channels = _shared(name for slot in slots
@@ -361,30 +434,37 @@ def _wrap_of(source: str, materials: Sequence[bpy.types.Material | None], looks:
     groups = tuple(Group(tuple(each), looks[cast(bpy.types.Material, materials[each[0]]).name_full], two_sided)
                    for two_sided, each in alike.values())
     place, scale = _stands(places, turn=any(each.turn for each in of), place=any(each.place for each in of))
-    named = sorted({name for each in of for name in each.properties})
-    properties = {name: _property(owner[name]) for name in named if owner is not None and name in owner}
+    properties = _properties(of, owner, holders, prints)
+    which = None
+    if owner is not None and any(each.which for each in of):
+        which = owner.name, tuple(round(float(each), 4) for each in owner.color), int(owner.pass_index)
     form = digest([group.slots for group in groups], detail.density, detail.most, scale)
     made = digest(form, detail.takes, [prints(each, reads_) for each, reads_ in zip(worn, of, strict=True)],
-                  sorted(channels), place, properties)
-    return Wrap(source, groups, tuple(materials), channels, detail, place, scale, properties,
+                  sorted(channels), place, properties, which)
+    return Wrap(source, groups, tuple(materials), channels, detail, place, scale, properties, which,
                 any(each.near for each in of), made, form)
 
 
 def wraps_of(source: str, materials: Sequence[bpy.types.Material | None], looks: Mapping[str, Look],
              read: Mapping[str, Reads], slots: Sequence[int], open_: Iterable[int], places: Sequence[Floats],
-             owner: bpy.types.Object | None, prints: Prints, detail: Detail, *, split: bool) -> tuple[Wrap, ...]:
+             owner: bpy.types.Object | None, holders: Sequence[str], prints: Prints, detail: Detail, *,
+             split: bool) -> tuple[Wrap, ...]:
     """The same, on more than one set of pictures where ``split`` allows that and the model is too large for one."""
     parts: list[Sequence[int]] = [slots]
-    if split and len(slots) > 1 and owner is not None:
+    if split and owner is not None:
         size = np.ptp(np.array(owner.bound_box, dtype=np.float64), axis=0)
         size *= np.max([np.linalg.norm(each[:3, :3], axis=0) for each in places], axis=0)
         around = 2.0 * float(size[0] * size[1] + size[1] * size[2] + size[2] * size[0])
-        if width(around, detail.density) > _CROWDED * detail.most:
+        wanted = width(around, detail.density)
+        if wanted > _VAST * detail.most:
+            detail = replace(detail, most=max(detail.most, _BROAD))
+        if wanted > _CROWDED * detail.most and len(slots) > 1:
             alike: dict[str, list[int]] = {}
             for slot in slots:
                 alike.setdefault(cast(bpy.types.Material, materials[slot]).name_full, []).append(slot)
             parts = list(alike.values())
-    return tuple(_wrap_of(source, materials, looks, read, each, open_, places, owner, prints, detail) for each in parts)
+    return tuple(_wrap_of(source, materials, looks, read, each, open_, places, owner, holders, prints, detail)
+                 for each in parts)
 
 
 def _property(value: Any) -> Any:
@@ -394,8 +474,6 @@ def _property(value: Any) -> Any:
 def _stands(places: Sequence[Floats], *, turn: bool,
             place: bool) -> tuple[tuple[tuple[float, ...], ...], tuple[float, float, float]]:
     """How a model is drawn as standing: its matrix and its scale."""
-    from mathutils import Matrix
-
     scales = np.array([np.linalg.norm(each[:3, :3], axis=0) for each in places])
     if len(places) == 1 or bool((np.ptp(scales, axis=0) < 1e-3).all()):
         scale = tuple(float(f"{each:.4g}") for each in scales[0])
@@ -523,6 +601,24 @@ def _filled(drawn: Pixels) -> Pixels:
     return out
 
 
+class Shown(NamedTuple):
+    """What was drawn."""
+
+    #: The pictures, by what they show: ``color``, ``emission``, ``normal``, and ``surface`` (how much of it is there,
+    #: how rough it is and how metallic).
+    pictures: dict[str, Pixels]
+    #: How one sees through it: ``OPAQUE`` (not at all), ``MASKED`` (through holes) or ``TRANSLUCENT``.
+    through: str
+
+
+def _through(drawn: Pixels) -> str:
+    """How one sees through what is drawn, by how much of it is there: see ``Shown``."""
+    there = drawn[:, :, 0][drawn[:, :, 3] > 0.0]
+    if not there.size or float(there.min()) > 0.98:
+        return "OPAQUE"
+    return "TRANSLUCENT" if float(np.mean((there > 0.1) & (there < 0.9))) > 0.15 else "MASKED"
+
+
 @contextlib.contextmanager
 def _studio() -> Generator[bpy.types.Scene]:
     """A scene of its own, set up for drawing."""
@@ -538,7 +634,7 @@ def _studio() -> Generator[bpy.types.Scene]:
 
 
 def _draw(obj: bpy.types.Object, drafts: Mapping[int, _Draft], other: _Draft, size: tuple[int, int],
-          channels: frozenset[str], takes: int, few: int) -> dict[str, Pixels]:
+          channels: frozenset[str], takes: int, few: int) -> Shown:
     """
     What each of ``channels`` is on ``obj``'s UV map for that: colours as a screen has them, numbers as they are.
 
@@ -548,6 +644,7 @@ def _draw(obj: bpy.types.Object, drafts: Mapping[int, _Draft], other: _Draft, si
     if channels & {"opacity", "roughness", "metallic"}:
         passes.append("surface")
     out: dict[str, Pixels] = {}
+    through = "OPAQUE"
     with _studio() as scene:
         scene.collection.objects.link(obj)
         layer = scene.view_layers[0]
@@ -569,16 +666,19 @@ def _draw(obj: bpy.types.Object, drafts: Mapping[int, _Draft], other: _Draft, si
                     fine = colours or (what == "surface" and "opacity" in channels)
                     settings.samples = takes if fine else few
                     _bake(obj, "NORMAL" if what == "normal" else "EMIT")
-                    out[what] = _values(image)[:, :, :3] if what == "normal" else _filled(_values(image))
+                    values = _values(image)
+                    if what == "surface" and "opacity" in channels:
+                        through = _through(values)
+                    out[what] = values[:, :, :3] if what == "normal" else _filled(values)
                 finally:
                     bpy.data.images.remove(image)
         finally:
             scene.collection.objects.unlink(obj)
             bpy.data.images.remove(spare)
-    return out
+    return Shown(out, through)
 
 
-def sheet_pictures(sheet: Sheet) -> dict[str, Pixels]:
+def sheet_pictures(sheet: Sheet) -> Shown:
     """What a material that is drawn once looks like: one repeat of its pictures."""
     draft = _draft(sheet.material)
     other = _plain_draft()
@@ -592,6 +692,10 @@ def sheet_pictures(sheet: Sheet) -> dict[str, Pixels]:
         mesh.uv_layers[0].active_render = True
         mesh.uv_layers.active_index = 1
         mesh.materials.append(draft.material)
+        for name, value in sheet.properties.items():
+            obj[name] = value
+        if "opacity" in sheet.seen.pictures:  # leaves lie every way: neither all snow, as what looks up, nor none
+            obj.matrix_world = Matrix.Rotation(math.radians(60.0), 4, 'X')
         return _draw(obj, {0: draft}, other, sheet.size, sheet.channels, sheet.takes, sheet.takes)
     finally:
         bpy.data.objects.remove(obj)
@@ -614,15 +718,27 @@ def lay_on(mesh: bpy.types.Mesh, laid: Laid) -> str:
     return str(layer.name)
 
 
-def wrap_pictures(wrap: Wrap, mesh: bpy.types.Mesh, laid: Laid, drafts: dict[str, _Draft]) -> dict[str, Pixels]:
+def _counted(name: str) -> int:
+    """What Cycles makes the random number that each object has from."""
+    out = 0
+    for letter in name.encode():
+        out = (out * 37 + letter) % 2**32
+    return out
+
+
+def _namesake(name: str) -> str:
+    """Another name that counts up to the same."""
+    left = (_counted(name) - _counted("Agent 0000000")) % 2**32
+    return "Agent " + "".join(chr(ord("0") + left // 37**place % 37) for place in reversed(range(7)))
+
+
+def wrap_pictures(wrap: Wrap, mesh: bpy.types.Mesh, laid: Laid, drafts: dict[str, _Draft]) -> Shown:
     """
     A model's materials drawn onto it.
 
     :param mesh: The model with its places on the pictures (``lay_on``), ``laid``. A copy of it is worked on.
     :param drafts: Copies of materials made before, kept from one model to the next. ``put_away`` removes them.
     """
-    from mathutils import Matrix
-
     copy = cast(bpy.types.Mesh, mesh.copy())
     obj = bpy.data.objects.new("Agent Drawn", copy)
     try:
@@ -637,6 +753,9 @@ def wrap_pictures(wrap: Wrap, mesh: bpy.types.Mesh, laid: Laid, drafts: dict[str
             copy.materials[slot] = worn[slot].material if slot in worn else other.material
         for name, value in wrap.properties.items():
             obj[name] = value
+        if wrap.which is not None:
+            name, obj.color, obj.pass_index = wrap.which
+            obj.name = _namesake(name)
         obj.matrix_world = Matrix(wrap.place)
         few = wrap.detail.takes * (_MORE if wrap.near else 1)
         takes = wrap.detail.takes * (_MORE if wrap.near or laid.coarse > 1.5 else 1)

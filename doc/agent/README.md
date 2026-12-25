@@ -1109,12 +1109,14 @@ after each change, until you close the file; with *Send When Saving*, whenever y
   changed. Names stay as the engine first got them when you rename something in Blender.
 - **Materials** go as colours, numbers and image files. Those only Blender can draw (noise, wood, brick, wear along
   edges, so most of the materials made here) are drawn onto pictures for Godot and Unity, model by model: colour, bumps,
-  how rough and how metallic, glow, and what is cut out. That takes seconds for a model, once; it is done again only when
-  something that shows on it changes. The models go first, in one colour, and the pictures follow while you go on
+  how rough and how metallic, glow, and what is cut out. That takes seconds for a model, once; it is done again only
+  when something that shows on it changes. The models go first, in one colour, and the pictures follow while you go on
   working. *Materials* in the panel says how fine they are: 256 pixels per metre up to 2048 wide, half or twice that, or
-  none. A model's own UV map is used where its faces lie on it apart; if not, the copy that is sent gets another. Your
-  scene is not touched. To Unreal such materials go as one colour, and the answer lists them under `approximate`: bake
-  the ones that matter (*Pictures for a Game...* in *Materials*, or `texture.bake.bake_channels`).
+  none. A furnished room takes most of a minute, a 100 m landscape one or two. Copies of one model get one look: leaves
+  whose colour differs from tree to tree get the mean. A model's own UV map is used where its faces lie on it apart; if
+  not, the copy that is sent gets another. Your scene is not touched. To Unreal such materials go as one colour, and the
+  answer lists them under `approximate`: bake the ones that matter (*Pictures for a Game...* in *Materials*, or
+  `texture.bake.bake_channels`).
 
 **Godot (4.3 or later) and Unity (2021.3 or later).** The folder is your project's. The level goes to `blender/<name>` in it
 (Unity: `Assets/Blender/<name>`), as one file to drag into a scene: `<name>.blenderlevel`. Everything stands under its

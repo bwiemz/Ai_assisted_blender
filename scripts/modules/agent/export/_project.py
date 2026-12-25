@@ -451,7 +451,7 @@ def _paint(plan: _Plan, key: str, what: Sheet | Group, name: str, pictures: _Pic
     asked = painter.asked[key]
     channels = what.channels if isinstance(what, Sheet) else painter.wraps(key)[index].channels
     entry = _material(name, numbers_of(what.seen, channels), pictures, two_sided)
-    entry["blend"] = what.seen.blend
+    entry["blend"] = painter.blend(key, index, what.seen)
     if isinstance(what, Sheet):
         entry["repeats"] = [round(each, 5) for each in what.repeats]
     for of, file in painter.pictures(key, index):
@@ -575,8 +575,8 @@ def _plan_materials(plan: _Plan, grounds: Mapping[str, tuple[bpy.types.Object, P
         state["materials"][name] = entry
         plan.make[f"materials {name}"] = text.encode
     plan.todo["materials"] = _changed(plan, "materials")
-    state["drawn"] = {key: {"print": asked.print, "files": [lies[f"drawn:{key} {file}"] for file in painter.files(key)]}
-                      for key, asked in painter.asked.items()}
+    state["drawn"] = {key: {"print": asked.print, "files": [lies[f"drawn:{key} {file}"] for file in painter.files(key)],
+                            "through": painter.through.get(key, [])} for key, asked in painter.asked.items()}
     state["drawn"] |= {key: before["drawn"][key] for key in (*painter.waiting, *painter.failed)
                        if key in before["drawn"]}
     state["waiting"] = painter.waiting
@@ -1123,14 +1123,17 @@ def _planned(setting: _Setting, *, overwrite: bool, patience: float | None,
     names = Names({**before["unused"], **before["models"], **before["figures"]})(assets)
     skipped = {why: what for why, what in seen.skipped.items() if why != "lights are made in the engine"}
     painter = Painter(setting.detail if able() else "NONE",
-                      {key: each["print"] for key, each in before["drawn"].items()}, setting.engine.key == "UNITY")
+                      {key: each["print"] for key, each in before["drawn"].items()},
+                      {key: each["through"] for key, each in before["drawn"].items()}, setting.engine.key == "UNITY")
     plan = _Plan(setting, before, dict(zip(names[:len(seen.models)], seen.models, strict=True)),
                  dict(zip(names[len(seen.models):], seen.figures, strict=True)), skipped, painter,
                  lights=seen.lights, empties=seen.empties)
     plan.state = {"format": SYNC_FORMAT, "version": 1, "exported": EXPORTED, "engine": setting.engine.key,
                   "name": setting.name, "revision": before["revision"], "scope": setting.scope, "solid": setting.solid,
                   "cell_size": setting.side}
-    grounds = {name: found for name, model in plan.models.items() if (found := _ground(model)) is not None}
+    # Without drawing, a landscape's ground still has its colours.
+    grounds = {name: found for name, model in plan.models.items()
+               if painter.detail == "NONE" and (found := _ground(model)) is not None}
     prints = dict(zip(names, assets, strict=True))
     for name, model in plan.models.items():
         if name not in grounds:

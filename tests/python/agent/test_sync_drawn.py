@@ -185,6 +185,24 @@ class DrawnTest(DrawnCase):
         self.assertGreater(float(held[:, :, 2].min()), 0.0)
         self.assertIn("compress/normal_map=1", (self.out / f"{entry['pictures']['normal']}.import").read_text())
 
+    def test_how_one_sees_through_it(self) -> None:
+        for name, low, high, expected in (("Fence", 0.0, 1.0, "transparency = 2"), ("Pond", 0.3, 0.6, "transparency = 1"),
+                                          ("Wall", 1.0, 1.0, "")):
+            material = surface(name)
+            tree = material.node_tree
+            noise, more, between = (tree.nodes.new(f"ShaderNode{kind}") for kind in ("TexNoise", "Math", "MapRange"))
+            more.operation, more.inputs[1].default_value = 'GREATER_THAN', 0.5
+            between.inputs["To Min"].default_value, between.inputs["To Max"].default_value = low, high
+            _ = tree.links.new(noise.outputs[0], more.inputs[0])
+            _ = tree.links.new(more.outputs[0], between.inputs["Value"])
+            _ = tree.links.new(between.outputs[0], tree.nodes["Principled BSDF"].inputs["Alpha"])
+            _ = put(name, stacked(name, name), 0.0, 0.0, 0.0)
+            _ = self.send()
+            for _again in range(2):  # it is known the next time too, when nothing is drawn
+                text = (self.out / "materials" / f"{name}.tres").read_text()
+                self.assertEqual([line for line in text.splitlines() if "transparency" in line], [expected] * bool(expected))
+                self.assertFalse(self.send()["changed"])
+
     def test_only_what_changed_is_drawn_again(self) -> None:
         material = noisy("Marble")
         _ = noisy("Slate")
@@ -396,6 +414,70 @@ class DrawnTest(DrawnCase):
         rug.update_tag()
         bpy.context.view_layer.update()
         self.assertEqual(self.send()["drawn"], ["Rug"])
+
+    def test_each_has_the_chance_its_name_gives_it(self) -> None:
+        material = surface("Print")
+        tree = material.node_tree
+        about = tree.nodes.new("ShaderNodeObjectInfo")
+        _ = tree.links.new(about.outputs["Random"], tree.nodes["Principled BSDF"].inputs["Base Color"])
+        names = ["Picture", "Picture.001", "Gemälde", "A picture with a name that is rather a lot longer than most"]
+        for index, name in enumerate(names):
+            _ = put(name, stacked(name, "Print", size=1.0 + 0.1 * index), 3.0 * index + 2.0, 0.0, 0.0)
+        _ = self.send()
+        things = sorted(self.read("Harbour.blenderlevel")["things"], key=lambda thing: max(thing["place"]))
+        found = [float(self.pixels(self.entry(thing["of"])["pictures"]["base"])[2, 2, 0]) for thing in things]
+        # What Cycles itself shows there.
+        scene = bpy.context.scene
+        scene.render.engine, scene.cycles.samples, scene.cycles.use_denoising = 'CYCLES', 1, False
+        light = tree.nodes.new("ShaderNodeEmission")
+        _ = tree.links.new(about.outputs["Random"], light.inputs["Color"])
+        _ = tree.links.new(light.outputs[0], tree.nodes["Material Output"].inputs["Surface"])
+        expected: list[float] = []
+        for name in names:
+            image = bpy.data.images.new("Shown", 8, 8, is_data=True)
+            node = tree.nodes.new("ShaderNodeTexImage")
+            node.image, tree.nodes.active = image, node
+            obj = bpy.data.objects[name]
+            if not obj.data.uv_layers:
+                _ = obj.data.uv_layers.new()
+            with bpy.context.temp_override(object=obj, active_object=obj, selected_objects=[obj]):
+                _ = bpy.ops.object.bake(type='EMIT')
+            expected.append(float(np.array(image.pixels).reshape(-1, 4)[:, 0].max()))
+        np.testing.assert_allclose(found, expected, atol=0.02)
+        self.assertGreater(float(np.ptp(found)), 0.1)
+
+    def test_what_scatters_it_gives_it_a_value(self) -> None:
+        material = surface("Leaf")
+        tree = material.node_tree
+        dye = tree.nodes.new("ShaderNodeAttribute")
+        dye.attribute_type, dye.attribute_name = 'INSTANCER', "dye"
+        _ = tree.links.new(dye.outputs["Fac"], tree.nodes["Principled BSDF"].inputs["Base Color"])
+        bush = put("Bush", stacked("Bush", "Leaf"), 0.0, 9.0, 0.0)
+        bush.hide_viewport = True
+        field = put("Field", box("Field", 1.0), 0.0, 0.0, 0.0)
+        group = bpy.data.node_groups.new("Scatter", "GeometryNodeTree")
+        _ = group.interface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+        nodes = group.nodes
+        points, on, store, index, half = (nodes.new(f"GeometryNode{kind}") if not kind.startswith("Shader") else nodes.new(kind)
+                                          for kind in ("MeshLine", "InstanceOnPoints", "StoreNamedAttribute", "InputIndex",
+                                                       "ShaderNodeMath"))
+        points.inputs["Count"].default_value = 2
+        shape = nodes.new("GeometryNodeObjectInfo")
+        shape.inputs["Object"].default_value = bush
+        store.domain = 'INSTANCE'
+        store.inputs["Name"].default_value = "dye"
+        half.operation = 'MULTIPLY'
+        half.inputs[1].default_value = 0.6
+        for start, end in ((points.outputs[0], on.inputs["Points"]), (shape.outputs["Geometry"], on.inputs["Instance"]),
+                           (on.outputs[0], store.inputs["Geometry"]), (index.outputs[0], half.inputs[0]),
+                           (half.outputs[0], store.inputs["Value"]),
+                           (store.outputs[0], nodes.new("NodeGroupOutput").inputs[0])):
+            _ = group.links.new(start, end)
+        field.modifiers.new("Scatter", 'NODES').node_group = group
+        bpy.context.view_layer.update()
+        self.assertEqual(self.send()["drawn"], ["Bush"])
+        for middle, shown in self.shown("Bush", "base"):  # half of the one's 0 and the other's 0.6
+            np.testing.assert_allclose(shown[:3], (0.3, 0.3, 0.3), atol=0.02, err_msg=str(middle))
 
     def test_figure(self) -> None:
         bones, body = rig()

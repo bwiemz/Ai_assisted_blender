@@ -40,6 +40,10 @@ _WIDEN = 1.35
 _THINNEST = 2.0
 #: How much more finely small things are drawn, at the most.
 _CLOSER = 4.0
+#: Of a piece seen from one side, no more than a little may lie so slanted (the cosine).
+_SLANTED = 0.35
+#: The way, of the six along the axes, that stands for a piece's own.
+_WHOLE = 6
 #: How often a piece that lies over itself is cut in two.
 _CUTS = 5
 _MAP = "Agent Layout"
@@ -204,6 +208,12 @@ def _pieces(mesh: bpy.types.Mesh, points: Floats, crossed: Floats, areas: Floats
     normals = crossed / np.maximum(2.0 * areas, 1e-30)[:, None]
     axis = np.argmax(np.abs(normals) * _FIRST, axis=1)
     way = 2 * axis + (normals[np.arange(len(axis)), axis] < 0.0)
+    # What can be seen from one side as a whole, such as a hill, is one piece.
+    none = np.zeros(len(faces), dtype=np.int64)
+    kept, part_of = np.unique(_joined(mesh, points, none, none, of_face, faces), return_inverse=True)
+    if len(kept) < int(faces.sum()):
+        _looks, plain = _looking(crossed[faces], normals[faces], areas[faces], part_of, len(kept))
+        way[faces] = np.where(plain[part_of], _WHOLE, way[faces])
     begins = np.cumsum(totals) - totals
     following = np.arange(len(points)) + 1
     following[begins + totals - 1] = begins
@@ -234,7 +244,7 @@ def _joined(mesh: bpy.types.Mesh, points: Floats, way: Ints, cut: Ints, of_face:
     """A number for each of ``faces``, the same for those that hang together, look the same ``way`` and are not cut."""
     # Such neighbours have the same places at the edge they share, and any others are far apart.
     far = 4.0 * float(np.abs(points).max(initial=1.0))
-    way_of = way[of_face]
+    way_of = way[of_face] % _WHOLE
     flat = np.column_stack((np.einsum("ij,ij->i", points, _RIGHT[way_of]) + far * cut[of_face],
                             np.einsum("ij,ij->i", points, _UP[way_of]) + far * (way_of + 8.0 * ~faces[of_face])))
     layer = cast(Any, mesh.uv_layers).new(name=_MAP, do_init=False)
@@ -254,16 +264,12 @@ def _flat(points: Floats, crossed: Floats, normals: Floats, areas: Floats, way: 
     corners, which corners those are, whose each is, and which way each piece looks."""
     number = np.full(len(faces), -1, dtype=np.int64)
     number[faces] = piece_of
-    mean = np.stack([np.bincount(piece_of, weights=crossed[faces, each], minlength=many) for each in range(3)], 1)
-    mean /= np.maximum(np.linalg.norm(mean, axis=1), 1e-30)[:, None]
-    least = np.ones(many)
-    np.minimum.at(least, piece_of, np.where(areas[faces] > 1e-12, np.einsum("ij,ij->i", normals[faces], mean[piece_of]),
-                                            1.0))
+    mean, plain = _looking(crossed[faces], normals[faces], areas[faces], piece_of, many)
     first = np.zeros(many, dtype=np.int64)
-    first[piece_of] = way[faces]
+    first[piece_of] = way[faces] % _WHOLE
     signs = np.zeros((many, 3))
     signs[np.arange(many), first // 2] = 1.0 - 2.0 * (first % 2)
-    looks = np.where((least > 0.35)[:, None], mean, signs)
+    looks = np.where(plain[:, None], mean, signs)
     up = np.where((np.abs(looks[:, 2]) > 0.7)[:, None], (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
     up = up - looks * np.einsum("ij,ij->i", up, looks)[:, None]
     up /= np.maximum(np.linalg.norm(up, axis=1), 1e-30)[:, None]
@@ -279,6 +285,19 @@ def _flat(points: Floats, crossed: Floats, normals: Floats, areas: Floats, way: 
     whole = np.bincount(piece_of, weights=areas[faces], minlength=many)
     laid *= np.clip(np.sqrt(whole / np.maximum(seen, 1e-30)), 1.0, _WIDEN)[whose, None]
     return laid, order, whose, looks
+
+
+def _looking(crossed: Floats, normals: Floats, areas: Floats, piece_of: Ints,
+             many: int) -> tuple[Floats, npt.NDArray[np.bool_]]:
+    """Which way each of ``many`` pieces looks on the whole, and whether all of it can be seen well from there."""
+    mean = np.stack([np.bincount(piece_of, weights=crossed[:, each], minlength=many) for each in range(3)], 1)
+    mean /= np.maximum(np.linalg.norm(mean, axis=1), 1e-30)[:, None]
+    seen = np.where(areas > 1e-12, np.einsum("ij,ij->i", normals, mean[piece_of]), 1.0)
+    least = np.ones(many)
+    np.minimum.at(least, piece_of, seen)
+    slanted = np.bincount(piece_of, weights=areas * (seen < _SLANTED), minlength=many)
+    whole = np.bincount(piece_of, weights=areas, minlength=many)
+    return mean, (least > 0.02) & (slanted <= 0.01 * whole)
 
 
 def _folded(laid: Floats, order: Ints, whose: Ints, counts: Ints, of_vertex: Ints, to_vertex: Ints,

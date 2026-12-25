@@ -39,6 +39,7 @@ from ._drawn import (
     reads,
     sheet_of,
     sheet_pictures,
+    worn_by,
     wrap_pictures,
     wraps_of,
 )
@@ -75,10 +76,13 @@ class Painter:
 
     :ivar detail: One of ``DETAIL``; ``NONE`` draws nothing.
     :ivar before: What was drawn before: the print of each by its key.
+    :ivar through: How one sees through each of the sets of pictures of what is drawn (see ``blend``), those of before
+        too.
     """
 
     detail: str
     before: Mapping[str, str]
+    through: dict[str, list[str]] = field(default_factory=dict[str, list[str]])
     #: Whether ``surface`` is wanted as Unity's pipelines take it: metallic, and how smooth in the fourth channel.
     smooth: bool = False
     looks: dict[str, Look] = field(default_factory=dict[str, Look])
@@ -93,6 +97,8 @@ class Painter:
     waiting: list[str] = field(default_factory=list[str])
     failed: dict[str, str] = field(default_factory=dict[str, str])
     _sheets: dict[str, Sheet | None] = field(default_factory=dict[str, Sheet | None])
+    #: What scatters things that wear a material.
+    _wearers: dict[str, set[str]] = field(default_factory=dict[str, set[str]])
 
     def look(self, material: bpy.types.Material) -> Look:
         """What ``material`` looks like, worked out once."""
@@ -112,19 +118,28 @@ class Painter:
         sheet = self._sheets[name]
         if sheet is None:
             return True
-        self.asked[f"material:{name}"] = Asked(sheet, sheet.print)
+        _ = self.asked.setdefault(f"material:{name}", Asked(sheet, sheet.print))
         return sheet
 
     def _ask(self, key: str, source: str, materials: Sequence[bpy.types.Material | None], behind: Iterable[int],
-             places: Sequence[Any], owner: bpy.types.Object | None, mesh: str, *, figure: bool) -> None:
-        slots = [index for index, material in enumerate(materials)
-                 if material is not None and self._alone(material) is True]
+             places: Sequence[Any], owner: bpy.types.Object | None, holders: Sequence[str], mesh: str, *,
+             figure: bool) -> None:
+        slots: list[int] = []
+        for index, material in enumerate(materials):
+            alone = material is not None and self._alone(material)
+            if alone is True:
+                slots.append(index)
+            elif isinstance(alone, Sheet):
+                name = alone.material.name_full
+                self._wearers.setdefault(name, set()).update(holders)
+                worn = worn_by(alone, self.read[name], owner, sorted(self._wearers[name]), self.prints)
+                self.asked[f"material:{name}"] = Asked(worn, worn.print)
         if slots:
             detail = DETAIL[self.detail]
             if figure:  # one looks them in the face
                 detail = replace(detail, density=detail.density * _FACE)
-            wraps = wraps_of(source, materials, self.looks, self.read, slots, behind, places, owner, self.prints,
-                                    detail, split=not figure)
+            wraps = wraps_of(source, materials, self.looks, self.read, slots, behind, places, owner, holders,
+                             self.prints, detail, split=not figure)
             self.asked[key] = Asked(wraps, digest([wrap.print for wrap in wraps], mesh), owner if figure else None)
 
     def model(self, key: str, model: Model, made: Print, was: Mapping[str, Any] | None) -> None:
@@ -136,6 +151,7 @@ class Painter:
         same = was is not None and compared(was).same(made)
         owner = bpy.data.objects.get(model.who[0][0]) if model.who else None
         self._ask(key, model.sources[0], model.materials, model.open, model.places, owner,
+                  sorted({holder for _name, holder in model.who if holder}),
                   cast(Mapping[str, Any], was)["print"]["exact"] if same else made.exact, figure=False)
 
     def figure(self, name: str, figure: Figure) -> None:
@@ -146,7 +162,7 @@ class Painter:
                 mesh = digest(summary.data_fingerprint(cast(bpy.types.Mesh, obj.data)),
                               [(each.type, each.name) for each in obj.modifiers])
                 self._ask(self.part_of(name, figure, obj), obj.name, materials, (),
-                          [np.array(obj.matrix_world, dtype=np.float64)], obj, mesh, figure=True)
+                          [np.array(obj.matrix_world, dtype=np.float64)], obj, (), mesh, figure=True)
 
     @staticmethod
     def part_of(name: str, figure: Figure, obj: bpy.types.Object) -> str:
@@ -188,6 +204,13 @@ class Painter:
         """How the material called so is drawn once for all, None for one that is not."""
         found = self.asked.get(f"material:{material}")
         return found.what if found is not None and isinstance(found.what, Sheet) else None
+
+    def blend(self, key: str, index: int, seen: Look) -> str:
+        """How one sees through ``seen``, one of the materials of a set of pictures: as an engine is to show it."""
+        if seen.surface is None or isinstance(seen.surface.opacity, tuple) or "opacity" in seen.pictures:
+            return seen.blend
+        found = self.through.get(key, [])
+        return found[index] if index < len(found) else seen.blend
 
     def held(self, key: str) -> bool:
         """Whether something waits, or failed, that was drawn before: it stays as it is until its turn."""
@@ -237,11 +260,13 @@ class Painter:
     def _one(self, key: str, meshes: Mapping[str, bpy.types.Mesh], drafts: dict[str, Any]) -> None:
         asked = self.asked[key]
         if isinstance(asked.what, Sheet):
-            self.drawn[key] = _files(sheet_pictures(asked.what), asked.what.channels, self.smooth)
+            made = sheet_pictures(asked.what)
+            self.drawn[key], self.through[key] = _files(made.pictures, asked.what.channels, self.smooth), [made.through]
             return
         wraps = asked.what
         out: dict[str, bytes] = {}
         laid: list[Laid] = []
+        through: list[str] = []
         with contextlib.nullcontext(meshes.get(wraps[0].source)) if asked.obj is None else _at_rest(asked.obj) as mesh:
             if mesh is None:
                 raise ValueError(f"{wraps[0].source} is not seen any more")
@@ -250,11 +275,12 @@ class Painter:
                 name = lay_on(mesh, laid[-1])
                 with contextlib.nullcontext(mesh) if asked.obj is None else _modified(asked.obj, mesh) as whole:
                     made = wrap_pictures(wrap, whole, laid[-1], drafts)
-                files = _files(made, wrap.channels, self.smooth)
+                through.append(made.through)
+                files = _files(made.pictures, wrap.channels, self.smooth)
                 out |= {file: files[what] for what, file in self.pictures(key, index)}
                 mesh.uv_layers.remove(mesh.uv_layers[name])
         self.laid[key] = laid
-        self.drawn[key] = out
+        self.drawn[key], self.through[key] = out, through
 
     def dress(self, key: str, mesh: bpy.types.Mesh) -> list[bpy.types.Material]:
         """``mesh``, a copy of the model's, given its places on the pictures and one material for each of ``groups``. The
