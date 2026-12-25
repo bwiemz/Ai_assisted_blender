@@ -467,10 +467,11 @@ def loop_step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
     """
     ``agent.loop.step``: one try at the flaw ``critique`` (the answer to the loop's packet) names.
 
-    :return: {"applied", "pair", "gates", "regenerate", "done", "reason"}; the pair's packets each
-        with "png_base64" ("png_error" when it cannot be sent: the step was taken and waits).
+    :return: {"applied", "pair", "gates", "regenerate", "done", "reason", "rivals", "packet",
+        "verdict"}; the pair's packets each with "png_base64" ("png_error" when it cannot be sent:
+        the step was taken and waits), and so the result, for the second look's packet.
     """
-    return _with_pair(dict(_loop.step(loop, critique)))
+    return _with_sheets(_with_pair(dict(_loop.step(loop, critique))))
 
 
 def _with_pair(found: dict[str, Any]) -> dict[str, Any]:

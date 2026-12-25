@@ -60,7 +60,7 @@ IMPLICIT_WEIGHT: Mapping[str, float] = {"promoted": 0.5, "regenerated": 0.5, "po
 #: Triage queue reasons, most urgent first: the order :func:`next_items` serves them in.
 QUEUE_REASONS = ("bootstrap", "manual_review", "cap_hit", "borderline", "audit")
 #: A refinement loop's status: ``open``, then how it ended (``agent.loop``).
-LOOP_STATUSES = ("open", "clean", "done", "exhausted", "abandoned")
+LOOP_STATUSES = ("open", "clean", "inconclusive", "done", "exhausted", "abandoned")
 
 _DEFAULT_DIR = Path("~/BlenderAgent/labels")
 _FORBIDDEN = Path("~/.config/blender")

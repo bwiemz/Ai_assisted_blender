@@ -220,6 +220,14 @@ class Region:
         self.size: float = float(np.ptp(points, axis=0).max()) if len(points) else 0.0
         self.centroid: Floats = points.mean(axis=0) if len(points) else np.zeros(3)
 
+    def edge_faces(self) -> tuple[Ints, Ints, Ints]:
+        """The mesh's edges two faces share: each one's index and its two faces."""
+        order = np.argsort(self.corner_edges, kind="stable")
+        edges, faces = self.corner_edges[order], self.corner_faces[order]
+        first = np.flatnonzero(np.r_[True, edges[1:] != edges[:-1]])
+        two = first[np.diff(np.r_[first, len(edges)]) == 2]
+        return edges[two], faces[two], faces[two + 1]
+
     @property
     def part_edges(self) -> Ints:
         """The edges of the part's faces, (E, 2) vertex pairs."""

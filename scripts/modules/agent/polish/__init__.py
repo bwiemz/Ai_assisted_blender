@@ -15,7 +15,8 @@ with any face outside the part changed (``PolishFailed``).
 
 The shape operators (``shape``): ``adjust_proportion_lattice``, ``part_translate``,
 ``part_rotate``, ``part_scale``, ``smooth_lumps``, ``sharpen_creases``, ``inflate``,
-``relax_topology`` and ``symmetrize_part``. The surface and topology operators (``surface``):
+``relax_topology`` and ``symmetrize_part``. The side operators (``sides``): ``refit_sides`` and
+``recut_edges``, which rebuild a part from the smooth sides it is made of. The surface and topology operators (``surface``):
 ``bevel_hard_edges``, ``transfer_normal_cage``, ``recalc_weighted_normals``, ``fix_normals``,
 ``weld_seams``, ``fill_holes``, ``place_seams``, ``bake_masks`` and ``clean_part_topology``.
 The material operators (``material``): ``edge_wear``, ``shadow_tint_from_ao``,
@@ -27,6 +28,7 @@ parameter's unit says otherwise.
 Typical use::
 
     agent.polish.apply(hero, "smooth_lumps", "torso", iterations=6, strength=0.8)
+    agent.polish.apply(crate, "refit_sides", "lid")
     agent.polish.apply(crate, "sharpen_creases", "lid", angle=30.0)
     agent.polish.apply(crate, "clean_part_topology", "lid", distance=1e-4)
     agent.polish.apply(crate, "edge_wear", "lid", amount=0.4, width=0.2)
@@ -39,7 +41,7 @@ Typical use::
 
 from __future__ import annotations
 
-from . import material, router, shape, surface
+from . import material, router, shape, sides, surface
 from ._core import (
     DOMAINS,
     OPERATORS,
@@ -71,5 +73,6 @@ __all__ = (
     "register",
     "router",
     "shape",
+    "sides",
     "surface",
 )
