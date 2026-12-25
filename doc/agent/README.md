@@ -690,6 +690,8 @@ landmarks.ruin("Landscape House.002", 0, overgrown=0)       # and whole again
 - In the panels: *Landscape > Landmarks* places one; *Create* makes one at the 3D cursor and has *Ruin* and *Overgrown* among
   the settings of a landmark and a building; *Create > Ruins* does it to the building you select. An agent calls
   `agent_landmark` and `agent_ruin`.
+- **To delete** one with its rubble and plants, right-click it in the Outliner and choose *Delete Hierarchy*: with **X**
+  alone they stay behind.
 - **For a game** each is an object with its rubble, ivy and plants as children; levels of detail and collisions come from
   `agent.export` as for any other. A landmark has up to some 10,000 faces, and its
   rubble up to 14,000.
@@ -723,8 +725,9 @@ geology.make("COLUMNS", at=(30, 0, 0), size=1.5) # one by itself, without a land
   under snow. The snow of a season falls on it as on the land.
 - **After.** Its settings change in the Create panel, or with `create.change`, and it keeps following the ground. After you moved
   one or made it larger, *Fit to the Ground* (`geology.settle`) fits it to where it stands and takes the plants out of its way.
-  What is made anew in the landscape round it, and layers
-  you lay, leave the ground under it alone, and nothing is planted or built in it.
+  What is made anew in the landscape round it, and layers you lay, leave the ground under it alone, and nothing is planted
+  or built in it. To delete one with what grows on it, right-click it in the Outliner and choose *Delete Hierarchy*: with
+  **X** alone its plants stay behind.
 - In the panels: *Landscape > Rock Formations* puts several or one in the land, *Create > Rock Formation* makes one at the 3D
   cursor. An agent calls `agent_formation`.
 - **For a game** they are dense: some 10,000 faces for basalt columns, 20,000 to 67,000 for the others. `detail` below 1

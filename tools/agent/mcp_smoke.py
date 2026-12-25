@@ -489,7 +489,9 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nfrom agent import landscape\nlandscape.remove('Smoke Land')\nlandscape.remove('Smoke Land X1 Y0')\n"
             "bpy.data.objects.remove(bpy.data.objects['Obelisk'])\n"
-            "for o in [o for o in bpy.data.objects if o.name.startswith('Cave') or 'agent_rooted_in' in o]:\n    bpy.data.objects.remove(o)\n"
+            "rocks = [o for o in bpy.data.objects if 'agent_rooted_in' in o]\n"
+            "bpy.data.batch_remove([*rocks, *(plant for o in rocks for plant in o.children_recursive)])\n"
+            "for o in [o for o in bpy.data.objects if o.name.startswith('Cave')]:\n    bpy.data.objects.remove(o)\n"
             "result = {}")}))
         kinds = json_of(await session.call_tool("agent_create", {}))
         checks.check("floors" in kinds.get("BUILDING", {}).get("settings", {}), "agent_create lists what it makes")
