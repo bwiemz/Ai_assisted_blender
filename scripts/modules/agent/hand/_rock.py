@@ -275,30 +275,37 @@ def _meshed(obj: bpy.types.Object, places: Floats, quads: Ints) -> bpy.types.Mes
     return made
 
 
+def _piled(form: Surface, low: Floats, high: Floats, size: Floats, slab: float, foot: float, much: float,
+           noise: np.random.Generator) -> tuple[_Blocks, npt.NDArray[np.bool_]]:
+    """Blocks of a size all over a form, and which of them are there."""
+    blocks = _Blocks.over(low - slab, high + slab, size, much, noise)
+    # A block is there when most of it lies in the form, so that the outline is as it was drawn; a few more stand out of it
+    # or are gone, but none is thrown up on its top.
+    every = 0.2 * float(size.min())
+    grid = [np.arange(a - 0.6 * wide, b + 0.6 * wide, every) for a, b, wide in zip(low, high, size, strict=True)]
+    spots = np.stack(np.meshgrid(*grid, indexing="ij"), axis=-1).reshape(-1, 3)
+    spots += (noise.random(spots.shape) - 0.5) * every
+    owner = blocks.owner(spots)
+    spots[:, 2] = np.maximum(spots[:, 2], foot + 0.02 * float(high[2] - low[2]))  # it goes on down for a little under its foot
+    near = ((spots > low) & (spots < high)).all(axis=1)
+    many = blocks.kept.size
+    share = np.bincount(owner[near], _is_in(form, spots[near]), many) / np.maximum(np.bincount(owner, minlength=many), 1)
+    wild = (0.1 + 0.35 * much) * (noise.random(many) - 0.55)
+    return blocks, share + np.where(blocks.middles()[:, 2] > high[2] - 0.6 * size[2], np.minimum(wild, 0.0), wild) > 0.55
+
+
 def _hewn(form: Surface, slab: float, step: float, much: float, steps: float, noise: np.random.Generator) -> tuple[Floats, Ints]:
     """A form as a pile of blocks of rock, their edges broken off here and there: places and quads, in the world."""
     low, high = form.positions.min(axis=0), form.positions.max(axis=0)
     size = slab * np.array((1.0, 0.85, 1.9 - 1.25 * steps))
     size[2] = min(size[2], 0.55 * float(high[2] - low[2]))  # a boulder lies, it is no column
     foot = float(low[2])
-    for _try in range(5):
-        blocks = _Blocks.over(low - slab, high + slab, size, much, noise)
-        # A block is there when most of it lies in the form, so that the outline is as it was drawn; a few more stand out of it
-        # or are gone, but none is thrown up on its top.
-        every = 0.2 * float(size.min())
-        grid = [np.arange(a - 0.6 * wide, b + 0.6 * wide, every) for a, b, wide in zip(low, high, size, strict=True)]
-        spots = np.stack(np.meshgrid(*grid, indexing="ij"), axis=-1).reshape(-1, 3)
-        spots += (noise.random(spots.shape) - 0.5) * every
-        owner = blocks.owner(spots)
-        spots[:, 2] = np.maximum(spots[:, 2], foot + 0.02 * float(high[2] - low[2]))  # it goes on down for a little under its foot
-        near = ((spots > low) & (spots < high)).all(axis=1)
-        many = blocks.kept.size
-        share = np.bincount(owner[near], _is_in(form, spots[near]), many) / np.maximum(np.bincount(owner, minlength=many), 1)
-        wild = (0.1 + 0.35 * much) * (noise.random(many) - 0.55)
-        kept = share + np.where(blocks.middles()[:, 2] > high[2] - 0.6 * size[2], np.minimum(wild, 0.0), wild) > 0.55
+    blocks, kept = _piled(form, low, high, size, slab, foot, much, noise)
+    for _try in range(4):
         if int(kept.sum()) >= 6:
             break
-        size = size * 0.72
+        size = size * 0.72  # so few blocks have no form
+        blocks, kept = _piled(form, low, high, size, slab, foot, much, noise)
     blocks.kept[...] = kept.reshape(blocks.kept.shape)
     each = float(size.min())
     margin = 0.95 * size

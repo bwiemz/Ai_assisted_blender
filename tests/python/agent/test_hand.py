@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, override
 
 import _agent
+import bmesh
 import bpy
 import numpy as np
 from agent import hand, image, uv
@@ -70,6 +71,7 @@ def state() -> dict[str, Any]:
                     for obj in bpy.data.objects},
         "meshes": {mesh.name: _agent.attribute_hashes(mesh) for mesh in bpy.data.meshes if mesh.users},
         "world": bpy.context.scene.world.name if bpy.context.scene.world else None,
+        "light": bpy.context.scene.get("agent_hand_light"),
         "images": {entry.name: hash(np.array(entry.pixels).tobytes()) for entry in bpy.data.images if entry.source == 'GENERATED'}}
 
 
@@ -107,7 +109,7 @@ class Looking(Case):
         obj = ball()
         obj.data.materials.append(bpy.data.materials.new("Red"))
         obj.data.materials[0].node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (1.0, 0.0, 0.0, 1.0)
-        for mode in ("COLOUR", "CLAY", "FLAT", "TOON", "NORMAL", "SILHOUETTE"):
+        for mode in ("COLOUR", "CLAY", "FLAT", "TOON", "LIT", "NORMAL", "SILHOUETTE"):
             with self.subTest(mode=mode):
                 pixels = shown(hand.look(view="front", size=SIZE, mode=mode, grid=False))
                 middle, corner = pixels[SIZE // 2, SIZE // 2, :3], pixels[5, 5, :3]
@@ -895,6 +897,30 @@ class Painting(Case):
         blue = shown(hand.look(view="back", at=(0, 0, 0), across=4.0, size=SIZE, mode="FLAT", grid=False))
         self.assertEqual(int(((blue[..., 2] > 0.8) & (blue[..., 0] < 0.3)).sum()), 0)
 
+    def test_a_needle_leaves_the_rest_its_room(self) -> None:
+        """A loose sliver unfolds to next to nothing: made as dense as the rest, it would take all of the texture."""
+        obj = ball("Big", radius=1.0)
+        graph = bmesh.new()
+        graph.from_mesh(obj.data)
+        _ = bmesh.ops.subdivide_edges(graph, edges=graph.edges[:], cuts=1, use_grid_fill=True)
+        for k in range(3):  # three corners all but in a line
+            corners = [graph.verts.new((2.0 + 0.5 * step, 0.2 * k, 1e-7 * (step == 1))) for step in range(3)]
+            _ = graph.faces.new(corners)
+        graph.to_mesh(obj.data)
+        graph.free()
+        self.assertGreater(len(obj.data.polygons), 3000)
+        _ = _layout.lay_out(obj, 1024)
+        room = [island.uv_area for island in uv.islands(obj)]
+        self.assertGreater(sum(room), 0.2)
+        self.assertGreater(sum(room) - max(room), 0.1)
+        # Laid out by looking at each piece, when there is no other way: apart, and nothing folded.
+        edges, faces, normals, areas, _lengths = _layout._around(obj, obj.data)
+        self.assertGreater(len(edges), 3000)
+        _ = _layout._pressed(obj, np.zeros(len(normals), dtype=np.int64), faces, normals * areas[:, None], 1024)
+        name = obj.data.uv_layers.active.name
+        self.assertEqual(len(_layout.overlapping(obj.data, name, np.zeros(len(normals), dtype=np.int64))), 0)
+        self.assertGreater(sum(island.uv_area for island in uv.islands(obj)), 0.2)
+
     def test_paint_outlives_fusing_and_unwrapping(self) -> None:
         view = self.fused()
         dab = {"do": "paint", "width": 20, "hardness": 1, "on": "Head"}
@@ -1179,7 +1205,18 @@ EVERY: dict[str, dict[str, Any]] = {
     "band": {"path": [[90, 200], [310, 200]], "on": "Ball"},
     "cloth": {"lines": [[[40, 40], [90, 40]], [[30, 160], [100, 160]]], "folds": 3},
     "toon": {"on": "Ball"},
+    "hair": {"from": [[190, 110], [210, 110]], "tips": [[150, 220], [200, 240], [250, 220]], "onto": "Ball"},
+    "finish": {"on": "Ball", "kind": "METAL"},
+    "trim": {"path": [[200, 100], [220, 130]], "rim": False, "on": "Ball", "width": 8},
+    "light": {"side": 40, "height": 30},
+    "land": {"area": [[80, 220], [180, 220], [180, 300], [80, 300]], "by": 1.5, "on": "Ground"},
+    "rock": {"on": "Box", "size": 12},
+    "water": {"at": [200, 330], "rise": 0.4, "on": "Ground", "texture": 256},
+    "fall": {"path": [[200, 130], [200, 270]], "on": "Ball"},
+    "cloud": {"path": [[100, 120], [300, 120]], "high": 60},
 }
+#: What has tests of its own, as it needs a figure with a skeleton: Posed in test_hand_scene.py.
+ELSEWHERE = {"pose"}
 
 
 class Dressing(Case):
@@ -1470,14 +1507,21 @@ class Together(Case):
         bpy.context.view_layer.update()
 
     def view(self, verb: str) -> str:
-        if verb in {"ridge", "scatter"}:
+        if verb == "cloud":
+            _ = self.do({"do": "sky", "colours": ["#4080d0"], "texture": 1024}, view=self.canvas())
+            history.clear()
+            return str(hand.look(stand=(0, -8, 1.6), toward=(0, 10, 6.0), lens=24, size=SIZE)["view"])
+        if verb == "water":  # a hollow round the ball, for the water to stand in
+            for vertex in bpy.data.objects["Ground"].data.vertices:
+                vertex.co.z = 0.02 * (vertex.co.x ** 2 + vertex.co.y ** 2)
+        if verb in {"ridge", "scatter", "land", "water"}:
             return str(hand.look(view="az0el30", at=(0, 0, 0), across=10.0, size=SIZE)["view"])
         if verb == "block":
             EVERY["block"]["side_view"] = self.canvas(view="right")
         return self.canvas()
 
     def test_undo_gives_back_what_was_there(self) -> None:
-        self.assertEqual(set(EVERY), set(hand.VERBS))
+        self.assertEqual(set(EVERY) | ELSEWHERE, set(hand.VERBS))
         for verb, arguments in EVERY.items():
             with self.subTest(verb=verb):
                 view = self.view(verb)
@@ -1485,7 +1529,7 @@ class Together(Case):
                 told = self.do({"do": verb, **arguments}, view=view)
                 self.assertTrue(told["steps"][0])
                 self.assertNotEqual(state(), before, "the step changed nothing")
-                self.assertEqual(bool(told["changed"]), verb not in {"remove", "sky"})
+                self.assertEqual(bool(told["changed"]), verb not in {"remove", "sky", "light"})
                 self.assertEqual(hand.undo()["notes"], [])
                 self.assertEqual(state(), before)
 

@@ -52,16 +52,16 @@ painting, finishing, judging. Name things so that one name with a star means a g
   forms laid on, not carved.
 
 ## hair
-- A cap a little larger than the skull, then locks on it, in this order: back, sides, fringe, then a few loose ones. `draw` them `onto` the cap: from its edge on they hang by
-  themselves. Draw back and sides from the "top" view or `az180el40`, the fringe from `az0el40`, where whorl and tips both show; look at each from the side.
-- A lock is `draw` with section LOCK, wide in its upper third and pointed (`width` [30, 44, 26, 3]), its path an S or C and never
-  straight. Start it from the whorl or the parting. Neighbours overlap by a third.
-- Clean clumps, not threads: twelve to twenty large locks for the back and sides, seven to eleven for the fringe, each 25 to 60 pixels wide in a view of the head, a few with `strands` 1 or 2.
-- Three sizes: a few large locks make the shape, middle ones break its edge, thin ones fall across. About 60 : 30 : 10. No two next to
-  each other alike in length, width or curve: a row of equal spikes is the commonest mistake.
+- A cap first: `faces` COVER over the skull with `through`, 4 pixels off it and in the hair's colour. Then three to five layers with `hair`, each `onto` the cap and with a
+  name of its own: the back (eight to twelve tips), each side (two or three), the fringe (five to nine), at last a loose one or two with `draw` LOCK.
+- Look at each layer from where whorl and tips both show: the back from `az180el35`, the fringe from `az0el35`, a side from `az75el20`. What lies behind the shoulders belongs
+  to the back: drawn from the side it lies down on the shoulder. Then look at all of it from the front, both sides and the "top".
+- Tips make the fringe: never level nor all alike. The middle one longest, down between the eyes; those beside it to the brows; the outer ones along the cheeks. `part` 0.55 to
+  0.7 for a fringe, 0.7 to 0.8 for sides and back.
+- Large, middle and small locks about 60 : 30 : 10. A row of equal spikes is the commonest mistake, single threads the next.
 - The outline of the hair is what one sees. Look at it as SILHOUETTE.
-- Colour: one `gradient` over `"Hair*"`, or a second hue toward the tips; then `finish` HAIR, which gives it its line and its ring of light. By hand, the sheen is one bright band round the head a third of the way down, broken at each lock: on each lock a short
-  upright wedge or two, wide at the top and pointed below, not a curved dash, which looks like an eyebrow. Then a darker line or two down the large locks (`width` [0, 4, 0]).
+- Colour: one `gradient` over `"Hair*"`, a second hue toward the tips; then `finish` HAIR, which gives it its line and its ring of light.
+- One lock by hand is `draw` with section LOCK, wide in its upper third and pointed (`width` [30, 44, 26, 3]), its path an S or C and never straight.
 
 ## creature
 - Decide the pose first and draw its one long curve: from the nose over the back to the tail's tip. Then proportions: for a cute one the head is as large as the

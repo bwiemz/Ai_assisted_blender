@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
 """
 Hair in clumps, by their tips: a fringe, a side or the back of a head of hair in one step.
 
@@ -34,8 +36,8 @@ def hair(work: Work, *, start: object, tips: object, part: object = 0.6, bend: o
          vary: float = 0.3, strands: int = 0, onto: object = True, name: str = "Hair", colour: object = None, seed: int = 0,
          mirror: object = None) -> dict[str, Any]:
     """A layer of hair from a parting or a whorl: one lock to each tip, side by side without a gap to where they part."""
-    ends = path_arg(tips, "tips")
-    roots = path_arg(start, "start")
+    ends: Floats = path_arg(tips, "tips")
+    roots: Floats = path_arg(start, "start")
     count = len(ends)
     if count > 60:
         raise ValueError(f"tips: {count} locks are more than one step draws; at most 60")
@@ -49,46 +51,46 @@ def hair(work: Work, *, start: object, tips: object, part: object = 0.6, bend: o
         raise TypeError(f"name must be a name, not {shown(name)}")
     noise = np.random.default_rng(whole(seed, "seed", low=0, high=10**6))
 
-    line = smoothed(roots) if len(roots) > 2 else roots
-    across = resampled(line, max(float(np.linalg.norm(np.diff(line, axis=0), axis=1).sum()) / 200.0, 0.01))[0] if len(line) > 1 else line
+    line: Floats = smoothed(roots) if len(roots) > 2 else roots
+    across: Floats = resampled(line, max(float(np.linalg.norm(np.diff(line, axis=0), axis=1).sum()) / 200.0, 0.01))[0] if len(line) > 1 else line
 
     def root(share: Floats) -> Floats:
         at = np.clip(share, 0.0, 1.0) * (len(across) - 1)
-        return np.column_stack([np.interp(at, np.arange(len(across)), across[:, k]) for k in range(2)])
+        each = np.arange(len(across), dtype=np.float64)
+        return np.column_stack([np.interp(at, each, across[:, k]) for k in range(2)])
 
     # Where each border between two locks starts and where it would end, halfway between their tips; one more on either side.
     shares = np.linspace(0.0, 1.0, count + 1)
     if count > 1:
         middle = 0.5 * (ends[1:] + ends[:-1])
-        lower = np.concatenate([[1.5 * ends[0] - 0.5 * ends[1]], middle, [1.5 * ends[-1] - 0.5 * ends[-2]]])
+        lower: Floats = np.concatenate([(1.5 * ends[0] - 0.5 * ends[1])[None], middle, (1.5 * ends[-1] - 0.5 * ends[-2])[None]])
     else:
         aside = np.array((0.22 * float(np.linalg.norm(ends[0] - roots.mean(axis=0))), 0.0))
         lower = np.concatenate([ends - aside, ends + aside])
-    step = np.linalg.norm(np.diff(lower, axis=0), axis=1)
+    step: Floats = np.linalg.norm(np.diff(lower, axis=0), axis=1)
     if count > 1:
         jitter = 0.35 * loose * (noise.random(count + 1) - 0.5)
         jitter[[0, -1]] = 0.0
-        lower = lower + jitter[:, None] * np.gradient(lower, axis=0)
+        lower = lower + jitter[:, None] * cast(Floats, np.gradient(lower, axis=0))
     borders = _fallen(root(shares), lower, np.concatenate([sway[:1], 0.5 * (sway[1:] + sway[:-1]), sway[-1:]]))
     middles = _fallen(root(0.5 * (shares[1:] + shares[:-1])), ends, sway)
     made: list[str] = []
-    layers = [(middles, borders, apart, off, 1.0)]
+    layers: list[tuple[Floats, Floats, Floats, float, float]] = [(middles, borders, apart, off, 1.0)]
     if under and count > 1:  # its tips are at the borders, a little lower than where the locks above part
         short = 0.5 * (apart[1:] + apart[:-1])
         reach = np.clip(short + (1.0 - short) * (0.45 + 0.3 * loose * (noise.random(count - 1) - 0.5)), 0.0, 1.0)
         layers.insert(0, (_cut(borders[1:-1], reach), middles, np.clip(short / np.maximum(reach, 1e-3) * 0.95, 0.05, 0.9), 0.35 * off, 0.8))
     at = np.linspace(0.0, 1.0, _ROWS)
     for level, (runs, edges, where, height, flat) in enumerate(layers):
-        for k in range(len(runs)):
-            run = runs[k]
-            wide = np.linalg.norm(edges[k + 1] - edges[k], axis=1)
+        for k, run in enumerate(runs):
+            wide: Floats = np.linalg.norm(edges[k + 1] - edges[k], axis=1)
             tip = np.clip((at - where[k]) / (1.0 - where[k]), 0.0, 1.0)
-            half = wide * (1.5 - 0.34 * np.minimum(at / 0.45, 1.0) - 0.16 * tip) * (1.0 - tip ** 1.55)
+            half: Floats = wide * (1.5 - 0.34 * np.minimum(at / 0.45, 1.0) - 0.16 * tip) * (1.0 - tip ** 1.55)
             half[0] = max(half[0], 0.12 * float(half.max()))
             raised = height + (0.5 * (k % 2) + 0.35 * loose * float(noise.random())) * 0.10 * float(half.max())
             flush = -(raised + 0.3 * float(half[0])) * np.clip(1.0 - at / 0.3, 0.0, 1.0) ** 1.5  # it grows out of the head
             grown = np.clip(at / 0.6, 0.0, 1.0)  # smooth over the crown, and full where they part
-            deep = 0.42 * full * flat * half * (0.1 + 0.9 * grown * grown * (3.0 - 2.0 * grown))
+            deep: Floats = 0.42 * full * flat * half * (0.1 + 0.9 * grown * grown * (3.0 - 2.0 * grown))
             told = draw(work, path=np.column_stack([run, flush]).tolist(), width=half.tolist(), thick=deep.tolist(), section="LOCK", ends=("ROUND", "POINT"), onto=onto,
                         lift=raised, strands=more if level == len(layers) - 1 else 0, name=f"{name} {len(made)}", colour=colour, mirror=mirror)
             made.append(str(told["made"]))
@@ -121,10 +123,12 @@ def _fallen(roots: Floats, tips: Floats, sway: Floats) -> Floats:
 def _cut(lines: Floats, reach: Floats) -> Floats:
     """The first part of each line, with as many points."""
     at = np.linspace(0.0, 1.0, _ROWS)[None] * reach[:, None] * (_ROWS - 1)
-    out = [np.column_stack([np.interp(at[k], np.arange(_ROWS), lines[k, :, axis]) for axis in range(2)]) for k in range(len(lines))]
-    return np.array(out)
-
-
+    each = np.arange(_ROWS, dtype=np.float64)
+    out = np.empty((len(lines), _ROWS, 2))
+    for k, line in enumerate(lines):
+        for axis in range(2):
+            out[k, :, axis] = np.interp(at[k], each, line[:, axis])
+    return out
 
 
 def _rounded(work: Work, obj: bpy.types.Object, head: bpy.types.Object) -> None:
@@ -135,17 +139,17 @@ def _rounded(work: Work, obj: bpy.types.Object, head: bpy.types.Object) -> None:
     middle = 0.5 * (low + high)
     places = work.world(obj, mesh) - middle
     places[:, 2] = np.maximum(places[:, 2], 0.0)  # below the head it faces away from the neck
-    round_ = places / np.maximum(np.linalg.norm(places, axis=1, keepdims=True), 1e-9)
+    round_: Floats = places / np.maximum(np.linalg.norm(places, axis=1, keepdims=True), 1e-9)
     turn = np.array(cast(Any, obj.matrix_world.to_3x3()), dtype=np.float64)
     round_ = round_ @ turn
     round_ /= np.maximum(np.linalg.norm(round_, axis=1, keepdims=True), 1e-12)
     mesh.shade_smooth()
     count = len(mesh.loops)
     verts, own = np.empty(count, dtype=np.int32), np.empty(3 * count, dtype=np.float32)
-    mesh.loops.foreach_get("vertex_index", cast(Any, verts))
-    mesh.corner_normals.foreach_get("vector", cast(Any, own))
+    cast(Any, mesh.loops).foreach_get("vertex_index", verts)
+    cast(Any, mesh.corner_normals).foreach_get("vector", own)
     own_ = own.reshape(-1, 3).astype(np.float64)
     outer = np.clip(np.einsum("nk,nk->n", own_, round_[verts]) + 0.4, 0.0, 1.0)[:, None]  # what faces the head stays as it is
     mixed = own_ + (_ROUND * outer / (1.0 - _ROUND)) * round_[verts]
     mixed /= np.maximum(np.linalg.norm(mixed, axis=1, keepdims=True), 1e-9)
-    mesh.normals_split_custom_set(cast(Any, mixed.tolist()))
+    mesh.normals_split_custom_set(mixed.tolist())

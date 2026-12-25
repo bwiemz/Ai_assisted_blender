@@ -233,7 +233,7 @@ def _tie(work: Work, armature: bpy.types.Object, wear: object) -> list[str]:
         if not isinstance(obj.data, bpy.types.Mesh):
             work.note(f"{obj.name!r} is a {obj.type.lower()}, not a mesh: it does not follow the figure")
             continue
-        _tie_one(work, obj, armature, names, surface, weights, tall, top, arms, shifts)
+        _tie_one(work, obj, armature, names, surface, weights, tall, top, arms, shifts, body)
         told.append(obj.name)
     return told
 
@@ -333,7 +333,7 @@ def _evened(weights: Floats, links: Ints, lengths: Floats, much: Floats, reach: 
     def meaned(table: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
         """Each vertex as the mean of those it is joined to, as far as it takes part."""
         around = np.column_stack([np.bincount(a, table[b, k], count) + np.bincount(b, table[a, k], count) for k in range(len(used))]).astype(np.float32)
-        return left * table + share * around
+        return (left * table + share * around).astype(np.float32)
 
     # So many rounds of going half way to the mean, written out in Chebyshev polynomials of it: the late ones hardly count.
     here = weights[:, used].astype(np.float32)
@@ -349,7 +349,7 @@ def _evened(weights: Floats, links: Ints, lengths: Floats, much: Floats, reach: 
 
 
 def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, names: Sequence[str], surface: Surface, weights: Floats,
-             tall: float, top: int, arms: Sequence[tuple[Ints, Surface]], shifts: Floats) -> None:
+             tall: float, top: int, arms: Sequence[tuple[Ints, Surface]], shifts: Floats, body: bpy.types.Object) -> None:
     mesh = work.editable(obj)
     world = work.world(obj, mesh)
     hits = surface.nearest(world)
@@ -362,6 +362,7 @@ def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, name
     if top >= 0 and float(mine[highest][:, top].mean()) > 0.6:  # hair, a hat: it hangs from the head, however long it is
         mine = np.zeros_like(mine)
         mine[:, top] = 1.0
+        free_ = np.ones((len(world), 1))
     else:
         # What lies on the skin goes with the skin right under it; what hangs free, with all that is near: with both legs, not one.
         away = hits.distance.copy()
@@ -376,6 +377,7 @@ def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, name
                 nearer = skin.nearest(world[these])
                 own_corners, own_shares = skin.weights(nearer)
                 mine[these], away[these] = np.einsum("nk,nkb->nb", own_shares, weights[own_corners]), nearer.distance
+                corners[these], shares[these] = own_corners, own_shares
         loose = np.clip((away / tall - 0.008) / 0.02, 0.0, 1.0)
         loose = (loose * loose * (3.0 - 2.0 * loose))[:, None]
         for k in range(-1, len(arms)):
@@ -393,23 +395,26 @@ def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, name
         mean = np.zeros((len(count), mine.shape[1]))
         np.add.at(mean, label, mine)
         mine = np.where(small[label][:, None], (mean / count[:, None])[label], mine)
+        free_ = np.where(small[label][:, None], 1.0, loose)
     mine /= np.maximum(mine.sum(axis=1, keepdims=True), 1e-12)
-    # Four bones a place, as game engines take them; each fades out before the next takes its turn, so that nothing jumps.
+    # Four bones a place, as game engines take them, for what hangs free. What lies on the skin has the skin's own weights, up to
+    # eight: with others it bends otherwise, and the skin comes through. Each bone fades out before the next takes its turn.
+    kept = mine
     if mine.shape[1] > 4:
-        fifth = np.partition(mine, -5, axis=1)[:, [-5]]
-        kept = np.maximum(mine - fifth, 0.0)
-        rank = np.argsort(-kept, axis=1)[:, 4:]
-        np.put_along_axis(kept, rank, 0.0, axis=1)
+        order = -np.sort(-mine, axis=1)
+        ninth = order[:, [8]] if mine.shape[1] > 8 else np.zeros((len(mine), 1))
+        kept = np.maximum(mine - (free_ * order[:, [4]] + (1.0 - free_) * ninth), 0.0)
         even = kept.sum(axis=1) <= 1e-9
         kept[even] = mine[even]
-    else:
-        kept = mine
+        rank = np.argsort(-kept, axis=1)
+        np.put_along_axis(kept, rank[:, 8:], 0.0, axis=1)
     kept = kept / np.maximum(kept.sum(axis=1, keepdims=True), 1e-12)
     if not np.allclose(shifts, np.eye(3, 4), atol=1e-6):  # made in this pose: how it would be in the one the figure was built in
         mixed = np.einsum("nb,bij->nij", kept, shifts)
         rest = np.linalg.solve(mixed[:, :, :3], (world - mixed[:, :, 3])[:, :, None])[:, :, 0]
         back = np.linalg.inv(np.array(cast(Any, obj.matrix_world), dtype=np.float64))
         mesh.vertices.foreach_set("co", cast(Any, (rest @ back[:3, :3].T + back[:3, 3]).astype(np.float32).ravel()))
+    _swells(body, obj, corners, shares, (1.0 - free_)[:, 0])
     used = np.flatnonzero(kept.any(axis=0))
     had = {group.name for group in obj.vertex_groups}
     groups = [obj.vertex_groups.get(names[k]) or obj.vertex_groups.new(name=names[k]) for k in used.tolist()]
@@ -427,6 +432,56 @@ def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, name
 
     work.journal.ways.append(undone)
     work.touch(obj)
+
+
+def _swells(body: bpy.types.Object, obj: bpy.types.Object, corners: Ints, shares: Floats, much: Floats) -> None:
+    """Give what lies on the skin the shapes that a body takes at its bent joints: a muscle that swells lifts the sleeve on it, and
+    does not come through. Each follows the body's own."""
+    skin = cast(bpy.types.Mesh, body.data)
+    keys = skin.shape_keys
+    if keys is None or keys.animation_data is None or not much.any():
+        return
+    driven = {driver.data_path for driver in keys.animation_data.drivers}
+    count = len(skin.vertices)
+    turn = np.linalg.solve(np.array(cast(Any, obj.matrix_world.to_3x3()), dtype=np.float64), np.array(cast(Any, body.matrix_world.to_3x3()), dtype=np.float64))
+    least = 2e-4 * float(np.max(body.dimensions[:]))
+
+    def read(block: bpy.types.ShapeKey) -> Floats:
+        places = np.empty(3 * count, dtype=np.float32)
+        block.points.foreach_get("co", cast(Any, places))
+        return places.reshape(-1, 3).astype(np.float64)
+
+    bases: dict[str, Floats] = {}
+    mesh = cast(bpy.types.Mesh, obj.data)
+    here = np.empty(3 * len(mesh.vertices), dtype=np.float32)
+    mesh.vertices.foreach_get("co", cast(Any, here))
+    for block in keys.key_blocks[1:]:
+        path = f'key_blocks["{bpy.utils.escape_identifier(block.name)}"].value'
+        under = block.relative_key
+        if path not in driven or block.mute:
+            continue
+        if under.name not in bases:
+            bases[under.name] = read(under)
+        steps = read(block) - bases[under.name]
+        if float(np.abs(steps).max()) < least:
+            continue
+        mine = np.einsum("nk,nkj->nj", shares, steps[corners]) * much[:, None] @ turn.T
+        if float(np.linalg.norm(mine, axis=1).max()) < least:
+            continue
+        if mesh.shape_keys is None:
+            _ = obj.shape_key_add(name="Basis", from_mix=False)
+        made = obj.shape_key_add(name=block.name, from_mix=False)
+        made.slider_min, made.slider_max = block.slider_min, block.slider_max
+        made.points.foreach_set("co", here + mine.astype(np.float32).ravel())
+        driver = cast(bpy.types.FCurve, made.driver_add("value")).driver
+        assert driver is not None
+        driver.type = 'AVERAGE'
+        variable = driver.variables.new()
+        variable.name = "body"
+        target = variable.targets[0]
+        target.id_type = 'KEY'
+        target.id = keys
+        target.data_path = path
 
 
 # -- Moving it ------------------------------------------------------------------------------------

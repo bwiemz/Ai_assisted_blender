@@ -27,7 +27,7 @@ from ._work import LAID_OUT, Work, check_colour, linear
 if TYPE_CHECKING:
     from ..toon import ToonSettings
 
-_LINE = 0.002  # metres: the outline of a person-sized thing
+LINE = 0.002  # metres: the outline of a person-sized thing
 _MOST = 800_000  # faces that are laid out in a picture
 
 
@@ -55,7 +55,7 @@ def toon(work: Work, *, on: object, width: float | None = None, line: object = N
         if off:
             if before is not None:
                 _toon.remove(obj)
-                work.journal.ways.append(_again(obj, before))
+                work.journal.ways.append(look_again(obj, before))
                 work.touch(obj)
                 done.append(obj.name)
             continue
@@ -72,10 +72,10 @@ def toon(work: Work, *, on: object, width: float | None = None, line: object = N
             middle = work.view.project(_middle(obj))[1]
             settings["outline_width"] = thick * work.view.pixel_size(float(middle[0]))
         elif before is None:
-            settings["outline_width"] = min(_LINE, 0.004 * max(obj.dimensions[:]))
+            settings["outline_width"] = min(LINE, 0.004 * max(obj.dimensions[:]))
         # Without a colour of its own, setup takes the one of the thing's material.
         _ = _toon.setup(obj, {**settings, **given} if "base_color" in settings else None, **({} if "base_color" in settings else {**settings, **given}))
-        work.journal.ways.append(_again(obj, before))
+        work.journal.ways.append(look_again(obj, before))
         work.touch(obj)
         done.append(obj.name)
     if not done:
@@ -122,7 +122,7 @@ def _middle(obj: bpy.types.Object) -> Any:
     return (corners.mean(axis=0) @ matrix[:3, :3].T + matrix[:3, 3])[None]
 
 
-def _again(obj: bpy.types.Object, before: ToonSettings | None) -> Callable[[], None]:
+def look_again(obj: bpy.types.Object, before: ToonSettings | None) -> Callable[[], None]:
     """What puts an object's toon look back to how it was."""
     from .. import toon as _toon
 

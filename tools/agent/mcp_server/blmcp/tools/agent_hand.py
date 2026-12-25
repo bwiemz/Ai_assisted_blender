@@ -68,8 +68,8 @@ def register(mcp: FastMCP) -> None:
         from there. All or nothing: if a step fails, the error names it and nothing is changed.
 
         steps: a list of {"do": verb, ...}. Verbs: sculpt, move, bend (an elbow, a knee), outline (bring the
-        silhouette to a drawn line), detail (a finer mesh), draw (limbs, hair locks, ribbons along a line), form (a solid from its
-        outline), block (from its front and side outlines), revolve (pots, skirts with pleats), add,
+        silhouette to a drawn line), detail (a finer mesh), draw (limbs, ribbons, one lock along a line), hair (a fringe, a side
+        or the back, by the tips of its locks), form (a solid from its outline), block (from its front and side outlines), revolve (pots, skirts with pleats), add,
         poly, band (belt, cuff, hem: fitted right round), trim (a strap or a row of small things along an edge),
         cloth (a cape in folds), ridge (hills by their skyline), land (raise, lower, level a ground), rock (hew a
         form into a cliff), water (fill a hollow), fall (a waterfall), faces (extrude, inset, COVER with cloth ...),

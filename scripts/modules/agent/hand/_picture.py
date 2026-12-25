@@ -188,13 +188,13 @@ def seen_values(sight: Sight, part: int, name: str | None, uv_map: str | None, r
     source = None if name is None else bpy.data.images.get(name)
     own = cast(_Skin, sight.table(part).extra)
     uvs = own.uvs.get(uv_map or "", own.uvs.get(own.uv_map or ""))
-    if source is None or uvs is None or source.size[0] * source.size[1] == 0:
+    wide, tall = (0, 0) if source is None else (int(source.size[0]), int(source.size[1]))
+    if source is None or uvs is None or not wide * tall:
         return None
     b = sight.weights[rows, columns].astype(np.float64)
     spots = np.einsum("nk,nkj->nj", np.column_stack([1.0 - b[:, 0] - b[:, 1], b]), uvs[own.corners[triangle]])
     if mirrored is not None:
         spots[:, 0] = 2.0 * mirrored - spots[:, 0]
-    wide, tall = source.size
     x, y = spots[:, 0] * wide - 0.5, spots[:, 1] * tall - 0.5
     left, low = np.floor(x).astype(np.int64), np.floor(y).astype(np.int64)
     fx, fy = (x - left)[:, None], (y - low)[:, None]

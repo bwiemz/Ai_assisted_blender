@@ -15,7 +15,7 @@ __all__ = ("cloud",)
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any, cast, override
 
 import bpy
 import numpy as np
@@ -40,6 +40,7 @@ class _Painted(Ink):
 
     layers: tuple[Cover, ...] = field(default=())
 
+    @override
     def colour(self, spots: Floats) -> Floats:
         return np.column_stack([layer.at(spots) for layer in self.layers])
 
@@ -51,7 +52,7 @@ def cloud(work: Work, *, path: object, high: object = None, kind: str = "BILLOW"
         raise ValueError("cloud: the scene has no sky to paint; make one first with the step sky")
     if not work.view.perspective:
         raise ValueError("cloud: the sky shows only in views with perspective: look with stand and toward, or through the camera")
-    if not isinstance(kind, str) or kind.upper() not in KINDS:
+    if not isinstance(cast(object, kind), str) or kind.upper() not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(KINDS)}, not {shown(kind)}")
     points = path_arg(path, "path", least=2)
     line = resampled(smoothed(points) if len(points) > 2 else points, 2.0)[0]
@@ -93,7 +94,7 @@ def cloud(work: Work, *, path: object, high: object = None, kind: str = "BILLOW"
 def _sun(work: Work) -> Floats:
     """Where the light comes from as seen in the picture: right, up and towards the viewer. Never quite from behind the cloud."""
     toward = np.array(light_of(bpy.context.scene).toward, dtype=np.float64)
-    seen = np.array(cast(Any, work.view.view_to_world), dtype=np.float64)[:3, :3].T @ (toward / np.linalg.norm(toward))
+    seen = np.array(work.view.view_to_world, dtype=np.float64)[:3, :3].T @ (toward / np.linalg.norm(toward))
     seen[1], seen[2] = max(float(seen[1]), 0.35), max(float(seen[2]), 0.3)
     return seen / np.linalg.norm(seen)
 

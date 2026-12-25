@@ -99,6 +99,7 @@ def water(work: Work, *, at: object, rise: float = 0.0, colour: object = "#7fe0d
 def _in_world(obj: bpy.types.Object) -> Surface:
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
     mesh = evaluated.to_mesh()
+    assert mesh is not None
     try:
         own = Surface.of(mesh)
         matrix = world_matrix(obj)
@@ -287,7 +288,7 @@ def _painted(others: Surface | None, low: Floats, high: Floats, level: float, we
         if line is not None:
             near = line.nearest(places, reach=4.0 * edge)
             away = np.minimum(away, np.where(near.triangle >= 0, near.distance, np.inf))
-    finer = np.clip((np.arange(size) + 0.5) / 2.0 - 0.5, 0.0, half - 1.0)
+    finer: Floats = np.clip((np.arange(size, dtype=np.float64) + 0.5) / 2.0 - 0.5, 0.0, half - 1.0)
     away = _between(away.reshape(half, half), finer, finer) / edge
     wobble, torn = noise(1.3 * edge, seed + 7), noise(0.45 * edge, seed + 8)
     full = _eased(0.12, 0.0, away - 0.25 - 0.7 * wobble - 0.35 * (torn - 0.5))

@@ -596,7 +596,7 @@ def _drawn_taut(mesh: bpy.types.Mesh, taut: float, slack: float) -> None:
         near = np.column_stack([np.bincount(a, places[b, k], count) + np.bincount(b, places[a, k], count) for k in range(3)])
         hollow = np.einsum("nk,nk->n", near / many[:, None] - places, out)
         places += (0.6 * free * np.maximum(hollow, 0.0))[:, None] * out
-    mesh.vertices.foreach_set("co", cast(Any, places.astype(np.float32).ravel()))
+    mesh.vertices.foreach_set("co", places.astype(np.float32).ravel())
     mesh.update()
 
 
@@ -859,7 +859,7 @@ def _rim_sharp(mesh: bpy.types.Mesh) -> None:
     mesh.loops.foreach_get("edge_index", cast(Any, met))
     sharp = np.empty(len(mesh.edges), dtype=np.bool_)
     mesh.edges.foreach_get("use_edge_sharp", cast(Any, sharp))
-    mesh.edges.foreach_set("use_edge_sharp", cast(Any, sharp | (np.bincount(met, minlength=len(mesh.edges)) == 1)))
+    mesh.edges.foreach_set("use_edge_sharp", sharp | (np.bincount(met, minlength=len(mesh.edges)) == 1))
 
 
 def fewer(work: Work, obj: bpy.types.Object, many: int, *, quads: bool, alike: bool) -> None:

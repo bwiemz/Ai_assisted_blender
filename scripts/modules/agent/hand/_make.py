@@ -483,11 +483,12 @@ def _strand(frame: _Frame, half: Floats, deep: Floats, index: int, rng: np.rando
     thin = broad * rng.uniform(0.2, 0.38) * np.clip(np.minimum(own / 0.3, (1.0 - own) / 0.62), 0.0, 1.0) ** 0.75
     over = depth * np.sqrt(np.clip(1.0 - (across / np.maximum(room, 1e-9)) ** 2, 0.0, 1.0)) + 0.1 * thin
     places = between(line) + between(side) * across[:, None] + between(out) * over[:, None]
-    tangent, _normal, _arc = frames(places, closed=False, up=None)
-    out_ = between(out)
+    tangent: Floats = frames(places, closed=False, up=None)[0]
+    out_: Floats = between(out)
     out_ -= np.einsum("nk,nk->n", out_, tangent)[:, None] * tangent
     out_ /= np.maximum(np.linalg.norm(out_, axis=1, keepdims=True), 1e-12)
-    return (places, tangent, np.cross(out_, tangent), out_), thin, 0.6 * thin
+    beside: Floats = np.cross(out_, tangent)
+    return (places, tangent, beside, out_), thin, 0.6 * thin
 
 
 def _swept(build: Build, frame: _Frame, half: Floats, deep: Floats, section: tuple[Floats, bool], ends: tuple[str, str], bent: float,

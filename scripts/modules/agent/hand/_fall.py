@@ -79,7 +79,7 @@ def fall(work: Work, *, path: object, width: object = 40, on: str | None = None,
     index = np.arange(rows * (_ACROSS + 1)).reshape(rows, -1)
     parts = [(places.reshape(-1, 3), np.stack([index[:-1, :-1], index[1:, :-1], index[1:, 1:], index[:-1, 1:]], axis=-1).reshape(-1, 4),
               np.column_stack([u.ravel(), v.ravel()]))]
-    parts += [_strand(places, lift, wide, noise) for _ in range(many)]
+    parts += [_strand(places, lift, noise) for _ in range(many)]
     if spray > 0.0:
         parts += _foam(places[-1], work.view.eye if work.view.perspective else None, wide, spray, noise)
     obj = _joined(work, name, parts)
@@ -146,7 +146,7 @@ def _sheet(work: Work, cliff: bpy.types.Object, line: Floats, half: Floats) -> t
     return places, np.clip(struck, 0.0, 1.0), lift
 
 
-def _strand(places: Floats, lift: float, wide: float, noise: np.random.Generator) -> tuple[Floats, Ints, Floats]:
+def _strand(places: Floats, lift: float, noise: np.random.Generator) -> tuple[Floats, Ints, Floats]:
     """A stream over the sheet, pointed at both ends, or a little beside it: places, faces and where in the picture."""
     rows, across = places.shape[0], places.shape[1] - 1
     first = 0.04 + noise.random() ** 1.5 * 0.7 if noise.random() < 0.7 else 0.04

@@ -79,13 +79,18 @@ class Light:
         return json.dumps(dataclasses.asdict(self))
 
 
+def light_from(kept: str) -> Light:
+    """A light as it was written down."""
+    given = cast("dict[str, Any]", json.loads(kept))
+    return cast(Any, Light)(**{key: tuple(cast("list[Any]", value)) if isinstance(value, list) else value for key, value in given.items()})
+
+
 def light_of(scene: bpy.types.Scene | None) -> Light:
     """The light a scene is looked at in: as set by hand, else its sun, else as the toon look starts."""
     kept = None if scene is None else scene.get(KEY)
     if isinstance(kept, str):
         try:
-            given = json.loads(kept)
-            return Light(**{key: tuple(value) if isinstance(value, list) else value for key, value in given.items()})
+            return light_from(kept)
         except (TypeError, ValueError):
             pass
     from .. import toon
@@ -182,7 +187,7 @@ def _toon_part(sight: Sight, k: int, own: ToonSettings, spots: Any, base: Floats
     face = np.zeros(count, dtype=bool)
     if own.sdf is not None and own.face_group is not None:
         table = sight.table(k)
-        weights = cast(Any, table.extra).faces.get(toon.FACE_ATTRIBUTE)
+        weights = table.extra.faces.get(toon.FACE_ATTRIBUTE)
         matrix = sight.parts[k].matrix[:3, :3]
         if weights is not None:
             face = weights[table.verts[triangle]].mean(axis=1) > 0.5
@@ -223,7 +228,7 @@ def _toon_part(sight: Sight, k: int, own: ToonSettings, spots: Any, base: Floats
     return out, bright, face
 
 
-def _air(view: View, rows: Any, columns: Any, places: Floats, colours: Floats, light: Light, toward: Floats) -> Floats:
+def _air(view: View, places: Floats, colours: Floats, light: Light, toward: Floats) -> Floats:
     """What the air between leaves of colours, and puts to them: more of it far off and low down."""
     assert light.haze is not None
     way = places - view.eye
@@ -247,7 +252,7 @@ def _glow(picture: Floats32, much: float) -> Floats32:
         wide = max(1, round(reach * max(picture.shape[:2]) / 2560))
         soft = blurred(blurred(small, wide), wide)
         out += share * np.repeat(np.repeat(soft, 2, axis=0), 2, axis=1)[:out.shape[0], :out.shape[1]]
-    return picture + much * 2.0 * out
+    return (picture + much * 2.0 * out).astype(np.float32)
 
 
 def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Picture:
@@ -263,7 +268,7 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
     covered = sight.part >= 0
     if view.perspective:
         behind(top, view, covered)
-    top[..., :3] = linear(top[..., :3])
+    top[..., :3] = linear(top[..., :3].astype(np.float64))
     if covered.any():
         rows, columns = np.nonzero(covered)
         part, _face, places, normals = sight.at(rows, columns)
@@ -297,7 +302,7 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
             corner[here[face]] *= 0.2  # a face stays clean: its form is in its own shadow and lines
         colours *= 1.0 + (_CORNER - 1.0) * corner * (0.75 - 0.4 * bright)
         if view.perspective and given.haze is not None:
-            colours = _air(view, rows, columns, places, colours, given, toward)
+            colours = _air(view, places, colours, given, toward)
         top[rows, columns, :3] = colours
         wet = np.array([WATER in entry.owner for entry in sight.parts])
         if wet.any() and (here := np.flatnonzero(wet[part])).size:
@@ -308,7 +313,7 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
         edge_lines(sight, top, covered, places, normals, ink, [0.0 if own is None else own.outline_width for own in looks])
     out = _glow(top[..., :3], given.glow) if given.glow > 0.0 else top[..., :3]
     if given.vivid > 0.0:
-        grey = (out @ np.float32((0.2126, 0.7152, 0.0722)))[..., None]
+        grey = (out @ np.array((0.2126, 0.7152, 0.0722), dtype=np.float32))[..., None]
         out = np.maximum(grey + (1.0 + 0.8 * given.vivid) * (out - grey), 0.0)
     # A soft shoulder: what is brighter than the screen can show keeps its colour.
     out = np.where(out > 0.75, 0.75 + 0.25 * (1.0 - np.exp(-(out - 0.75) / 0.25)), out)
@@ -319,7 +324,7 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
 def halved(picture: Picture) -> Picture:
     """A picture at half its size, each pixel the mean of four."""
     tall, wide = picture.shape[0] // 2, picture.shape[1] // 2
-    rgb = linear(picture[:2 * tall, :2 * wide, :3]).reshape(tall, 2, wide, 2, 3).mean(axis=(1, 3))
+    rgb = linear(picture[:2 * tall, :2 * wide, :3].astype(np.float64)).reshape(tall, 2, wide, 2, 3).mean(axis=(1, 3))
     out = np.ones((tall, wide, 4), dtype=np.float32)
     out[..., :3] = encoded(rgb)
     return out

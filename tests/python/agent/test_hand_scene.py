@@ -20,6 +20,7 @@ import numpy as np
 from agent import hand, hero, image, toon
 from agent.hand import _eyes
 from agent.hand._work import LAID_OUT, history
+from mathutils.bvhtree import BVHTree
 
 SIZE = 400
 
@@ -227,7 +228,8 @@ class Ground(Case):
         empty()
         np.testing.assert_allclose(places(self.hewn(seed=3)), first, atol=1e-5)
         empty()
-        self.assertNotEqual(len(places(self.hewn(seed=4))), len(first))
+        other = places(self.hewn(seed=4))
+        self.assertFalse(len(other) == len(first) and np.allclose(other, first, atol=0.1))
 
     def test_rock_is_not_hewn_from_a_sheet(self) -> None:
         _ = plane()
@@ -443,6 +445,61 @@ class Shaped(Case):
             _ = self.do({**step, "section": "ROUND", "strands": 2}, view=view)
 
 
+class Hair(Case):
+    """Locks that share their borders, so that the head does not show between them."""
+
+    TIPS: ClassVar = [[130, 220], [165, 250], [200, 235], [235, 250], [270, 220]]
+
+    def fringe(self, **options: Any) -> dict[str, Any]:
+        _ = ball("Head")
+        self.view = self.canvas()
+        return self.do({"do": "hair", "from": [[180, 104], [220, 104]], "tips": self.TIPS, "onto": "Head", "name": "Fringe", "colour": "#ff0000", **options},
+                       view=self.view)["steps"][0]
+
+    def test_a_lock_to_each_tip_in_one_piece(self) -> None:
+        told = self.fringe(under=False)
+        self.assertEqual((told["made"], told["locks"]), ("Fringe", 5))
+        self.assertEqual(sorted(obj.name for obj in bpy.context.view_layer.objects), ["Fringe", "Head"])
+        spots = hand._eyes.held(self.view).view.project(places(bpy.data.objects["Fringe"]))[0]
+        for tip in self.TIPS:
+            self.assertLess(float(np.linalg.norm(spots - tip, axis=1).min()), 6.0, tip)
+        self.assertEqual(self.do({"do": "hair", "from": [200, 104], "tips": self.TIPS[:3], "onto": "Head"}, view=self.view)["steps"][0]["locks"], 5)  # and two under them
+
+    def test_nothing_shows_between_them_to_where_they_part(self) -> None:
+        _ = self.fringe(part=0.7)
+        seen = self.seen(self.view, mode="FLAT")
+        for y in (125, 145, 165):  # the tips are at 220 and below, so they part at some 185
+            half = 0.8 * (18 + 0.55 * (y - 104))
+            row = seen[y, round(200 - half):round(200 + half)]
+            self.assertGreater(float((row[:, 0] - row[:, 1] > 0.5).mean()), 0.97, y)
+        below = seen[215, 130:270]
+        self.assertLess(float((below[:, 0] - below[:, 1] > 0.5).mean()), 0.9)  # and further down there are gaps
+
+    def test_it_lies_on_the_head(self) -> None:
+        _ = self.fringe()
+        away = np.linalg.norm(places(bpy.data.objects["Fringe"]), axis=1)
+        self.assertLess(away.max(), 1.35)
+        self.assertGreater(away.min(), 0.85)
+
+    def test_light_falls_on_it_as_on_the_head(self) -> None:
+        """Its shading is nearer to the head's roundness than its own form is."""
+        _ = self.fringe()
+        mesh = bpy.data.objects["Fringe"].data
+        spots = places(bpy.data.objects["Fringe"])
+        out = spots / np.linalg.norm(spots, axis=1, keepdims=True)
+        corners = np.array([loop.vertex_index for loop in mesh.loops])
+        shaded = np.array([entry.vector[:] for entry in mesh.corner_normals])
+        mesh.attributes.remove(mesh.attributes["custom_normal"])
+        plain = np.array([entry.vector[:] for entry in mesh.corner_normals])
+        front = ((plain * out[corners]).sum(axis=1) > 0.2) & (out[corners, 2] > 0.1)  # below its middle they look aside, away from the neck
+        self.assertGreater(float((shaded * out[corners]).sum(axis=1)[front].mean()), float((plain * out[corners]).sum(axis=1)[front].mean()) + 0.02)
+
+    def test_wrong_words(self) -> None:
+        for options, words in (({"tips": [[200, 200]] * 61}, "tips"), ({"part": 2}, "part"), ({"bend": 9}, "bend"), ({"vary": 4}, "vary"), ({"name": 3}, "name")):
+            with self.subTest(words=words), self.assertRaisesRegex((ValueError, TypeError), words):
+                _ = self.fringe(**options)
+
+
 class Posed(unittest.TestCase):
     """A figure with a skeleton, made once and put back after each test."""
 
@@ -517,6 +574,43 @@ class Posed(unittest.TestCase):
         _ = hand.undo()
         self.assertIsNone(hat.find_armature())
         np.testing.assert_allclose(np.array(hat.matrix_world)[:3, 3], before, atol=1e-6)
+
+    def test_a_glove_stays_on_the_skin_of_a_bent_arm(self) -> None:
+        """What lies on the skin bends just as it does, and swells with it: no skin comes through."""
+        joints = self.do({"do": "pose", "stance": "STAND", "rest": True, "on": self.figure.name})["steps"][0]["joints"]
+        _ = hand.undo()
+        joints = self.do({"do": "pose", "rest": True, "on": self.figure.name})["steps"][0]["joints"]
+        a, b = np.array(joints["shoulder_l"], dtype=float), np.array(joints["hand_l"], dtype=float)
+        along = (b - a) / np.linalg.norm(b - a)
+        aside = np.array([-along[1], along[0]]) * 45.0
+        from_, to = a + 0.3 * (b - a), a + 0.9 * (b - a)
+        area = [(from_ + aside).tolist(), (to + aside).tolist(), (to - aside).tolist(), (from_ - aside).tolist()]
+        _ = self.do({"do": "faces", "op": "COVER", "on": self.body.name, "area": area, "through": True, "by": 0.5, "name": "Glove"})
+        glove = bpy.data.objects["Glove"]
+        self.assertGreater(len(glove.data.vertices), 50)
+        _ = self.do({"do": "pose", "turn": {"forearm_l": ["flex", 75]}, "on": self.figure.name})
+        self.assertEqual(glove.find_armature(), self.figure)
+        graph = bpy.context.evaluated_depsgraph_get()
+        for modifier in self.body.modifiers:  # the skin alone, without the hull that its line is drawn with
+            modifier.show_viewport = modifier.type == 'ARMATURE'
+        graph.update()
+        skin = self.body.evaluated_get(graph)
+        tree = BVHTree.FromPolygons([skin.matrix_world @ vertex.co for vertex in skin.data.vertices], [face.vertices[:] for face in skin.data.polygons])
+        worn = glove.evaluated_get(graph)
+        over = []
+        for vertex in worn.data.vertices:
+            spot = worn.matrix_world @ vertex.co
+            near, normal, _index, _far = tree.find_nearest(spot)
+            over.append((spot - near).dot(normal))
+        for modifier in self.body.modifiers:
+            modifier.show_viewport = True
+        self.assertGreater(float((np.array(over) > 0.0).mean()), 0.985)
+
+    def test_nothing_is_left_of_a_pose_that_fails(self) -> None:
+        before = self.bases()
+        with self.assertRaisesRegex(ValueError, "step 2 of 2"):
+            _ = self.do({"do": "pose", "stance": "CAST", "on": self.figure.name}, {"do": "remove", "on": "Nobody"})
+        np.testing.assert_allclose(self.bases(), before, atol=1e-6)
 
     def test_hands_and_turns(self) -> None:
         before = self.bases()

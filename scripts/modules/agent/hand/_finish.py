@@ -35,7 +35,7 @@ from .._nearest import Surface
 from .._numbers import number, shown
 from ..schema import suggest
 from ..snapshot import SKIP_ATTRIBUTE
-from ._cel import _LINE, _again, one_picture
+from ._cel import LINE, look_again, one_picture
 from ._eyes import things, visible
 from ._paint import in_pieces, noise_at, used_elsewhere
 from ._picture import encoded, paints_of
@@ -217,7 +217,7 @@ def _hidden(laid: _Laid, around: Surface, reach: float) -> Floats32:
             for axis in (0, 1):
                 moved = np.moveaxis(picture, axis, 0)
                 moved[1:-1] = 0.25 * moved[:-2] + 0.5 * moved[1:-1] + 0.25 * moved[2:]
-    return out / np.maximum(share, 1e-3)
+    return (out / np.maximum(share, 1e-3)).astype(np.float32)
 
 
 def _at(picture: Floats32, texels: npt.NDArray[np.int64], size: int) -> Floats:
@@ -431,12 +431,12 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
         if thick is not None:
             settings["outline_width"] = thick * work.view.pixel_size(work.held.focus_depth)
         elif before is None:
-            settings["outline_width"] = look.line * min(_LINE, 0.004 * max(obj.dimensions[:]))
+            settings["outline_width"] = look.line * min(LINE, 0.004 * max(obj.dimensions[:]))
         settings["uv_map"] = uv_map if len(mesh.uv_layers) > 1 else None
         _ = toon.setup(obj, settings)
         kept = obj.get(_DONE)
         obj[_DONE] = name
-        work.journal.ways.append(_again(obj, before))
+        work.journal.ways.append(look_again(obj, before))
         work.journal.ways.append(lambda obj=obj, kept=kept: obj.pop(_DONE, None) if kept is None else obj.__setitem__(_DONE, kept))
         work.touch(obj, moved=False)
         done.append(obj.name)
@@ -594,7 +594,7 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
     where = (np.bincount(spots, here, small * small) / count).reshape(small, small).astype(np.float32)
     shining = gloss * where
     if look.metal <= 0.0 and name != "GEM":  # the same shine is much louder on something dark
-        light = np.bincount(spots, new[laid.texels, :3].astype(np.float32) @ np.float32((0.3, 0.6, 0.1)) / scale, small * small) / count
+        light = np.bincount(spots, new[laid.texels, :3].astype(np.float32) @ np.array((0.3, 0.6, 0.1), dtype=np.float32) / scale, small * small) / count
         shining = shining * (0.2 + 0.8 * light.reshape(small, small)).astype(np.float32)
     return shining, hidden * much, where, small
 

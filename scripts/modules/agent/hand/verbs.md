@@ -39,6 +39,12 @@ of them; `onto` true or a name lays it on what shows there, `lift` off it: a LOC
 its edge, in front of what is there; `lean` turns it about its line, in degrees, one or several;
 `strands` with LOCK: so many thin ones beside it; `depth` a name or a pixel to be as far off as, `nearer` pixels from there; `steps`, `sides`; `smooth` false keeps corners; `name`; `colour`; `mirror`.
 
+## hair
+A layer of hair in clumps, by their tips: a fringe, a side, the back. One lock to each of `tips`, from the parting or whorl `from` (a pixel, or a line across
+which the roots stand). Neighbours share their border down to where they `part` (0 to 1 of their length, one number or one a lock; 0.6), so that no scalp shows.
+`bend` sways each to the right (below 0 left), one or several; `under` false leaves out the second, shorter layer that fills the gaps; `lift` pixels off the head; `thick` 1;
+`vary` 0 to 1 how uneven; `strands` so many thin ones beside each; `onto` the cap; `name`; `colour`; `seed`; `mirror`. It is one object with the head's own round shading. Order: back, sides, fringe.
+
 ## form
 A solid from its outline. `outline` pixels all round; `profile` ROUND (blown up like a cushion) or FLAT (a plate, `rim` pixels of
 rounding); `thick` pixels in all (default: as thick as it is wide); `back` 1 the same behind, 0 flat behind; `cell` size of its faces;

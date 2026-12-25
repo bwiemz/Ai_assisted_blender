@@ -25,7 +25,7 @@ import numpy.typing as npt
 
 from .._numbers import number
 from ._eyes import place_at
-from ._lit import KEY, Light, light_of
+from ._lit import KEY, Light, light_from, light_of
 from ._sky import painted_sky, sky_towards
 from ._work import Work, check_colour, linear, point_arg
 
@@ -102,8 +102,7 @@ def light(work: Work, *, side: float | None = None, height: float | None = None,
 def _put(work: Work, scene: bpy.types.Scene, now: Light | None) -> None:
     """Keep a light with the scene, and make its sun, world and compositor; None takes them away."""
     kept = scene.get(KEY)
-    before = None if not isinstance(kept, str) else Light(**{
-        key: tuple(value) if isinstance(value, list) else value for key, value in json.loads(kept).items()})
+    before = None if not isinstance(kept, str) else light_from(kept)
 
     def back() -> None:
         _set(scene, before)
@@ -125,7 +124,7 @@ def _set(scene: bpy.types.Scene, now: Light | None) -> None:
                 settings.view_transform, settings.look = told["view"]
                 sun = bpy.data.objects.get(told["sun"]) if told["made"] else None
                 if sun is not None:
-                    data = sun.data
+                    data: Any = sun.data
                     bpy.data.objects.remove(sun)
                     if isinstance(data, bpy.types.Light) and data.users == 0:
                         bpy.data.lights.remove(data)
