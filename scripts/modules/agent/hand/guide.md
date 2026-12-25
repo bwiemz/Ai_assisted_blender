@@ -37,8 +37,8 @@ painting, finishing, judging. Name things so that one name with a star means a g
   Shares that worked: `turn` the pelvis `tilt` -4, spine_01 3, spine_03 7, the head -9; the hips 8 pixels over the standing foot and 6 up in a picture 1.8 m across, until that leg is straight. A foot's `flex` lowers its toes, `abduct` swings them out, `twist`
   only rolls it; heel up, the ball bends back as far as the foot goes down. Then look from the "right" whether both soles are on one line.
   Livelier: the free foot a foot's length back and out, its heel up (`to` 26 pixels aside and 12 up in a picture 1.8 m across, `nearer` -50), the knee `toward` the viewer.
-  Two legs that slant the same way look like stilts. The surest cure: the free foot nearly under its own hip (17 pixels aside of it there, `nearer` -45, its toes `flex` -48 and the ball 48) and its knee pulled 120 pixels
-  `toward` the standing leg and to the viewer: the thighs close, the shins part. A hand that offers something reads best open and
+  Two legs that slant the same way look like stilts, and knees that touch look knock-kneed. Between the two: the free foot a little out from under its own hip (33 pixels aside of it there, `nearer` -20, its toes `flex`
+  -41 and the ball 41) and its knee pulled 70 pixels `toward` the standing leg and to the viewer. Show the figure on some ground: without a shadow under its soles any figure hangs in the air. A hand that offers something reads best open and
   low before the hip, `palm` up; an arm that holds a staff is nearly straight, for a sharp elbow at the mouth of a glove looks broken. Any other
   is posed before it is dressed: weight on one leg, the hips tipped down to the free side and the shoulders the other way, the free knee `bend` a little and that foot set out
   and forward, elbows never straight, wrists and fingers curved. Straight parallel legs and level shoulders look like a doll.
