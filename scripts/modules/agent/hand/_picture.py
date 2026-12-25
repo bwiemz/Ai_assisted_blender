@@ -383,7 +383,9 @@ def _pieces(sight: Sight) -> npt.NDArray[np.int64]:
 
 def _edges(sight: Sight, covered: Bools, places: Floats, normals: Floats, step: Picture | None = None) -> Bools:
     """Where one thing, or one piece of a joined one, ends in front of another; ``places`` and ``normals`` are those of the
-    covered pixels. ``step`` takes how far off, in metres, what lies behind is there."""
+    covered pixels. ``step`` takes how far off, in metres, what lies behind is there. Where two pieces lie nearly flush, as a
+    trim on its cloth, the line is all along on the one that is in front for the most part, and is there or not for a whole
+    stretch: pixel by pixel it would be dots."""
     ids = _pieces(sight)
     depth = np.where(covered, sight.depth, 1e30)
     view = sight.view
@@ -391,15 +393,36 @@ def _edges(sight: Sight, covered: Bools, places: Floats, normals: Floats, step: 
     index = np.full(ids.shape, -1, dtype=np.int64)
     index[covered] = np.arange(len(places))
     found = np.zeros(ids.shape, dtype=np.bool_)
+    met: list[tuple[int, Any, Any, Any]] = []
+    kept: list[Any] = []
+    flush: list[tuple[Any, Any, Any, Any]] = []
+    borders = [np.zeros(ids.shape, dtype=np.float32) for _ in range(2)]  # where flush pieces meet, and where that is lined
+    count = int(ids.max(initial=0)) + 1
     for axis in (0, 1):
         a, b = np.moveaxis(ids, axis, 0), np.moveaxis(depth, axis, 0)
         c, k = np.moveaxis(pixel, axis, 0), np.moveaxis(index, axis, 0)
         fine = np.minimum(c[1:], c[:-1])
         jump = (a[1:] != a[:-1]) | (np.abs(b[1:] - b[:-1]) > JUMP * fine)
+        meets = (a[1:] != a[:-1]) & (k[1:] >= 0) & (k[:-1] >= 0) & (np.abs(b[1:] - b[:-1]) < 6.0 * fine)
         both = np.nonzero(jump & (k[1:] >= 0) & (k[:-1] >= 0))
         one, other = k[1:][both], k[:-1][both]
         jump[both] = ~goes_on(places[one], normals[one], places[other], normals[other], fine[both])
         nearer = b[1:] < b[:-1]
+        close = np.nonzero(meets)
+        np.moveaxis(borders[0], axis, 0)[1:] += meets
+        np.moveaxis(borders[1], axis, 0)[1:] += meets & jump
+        one, other = a[1:][close].astype(np.int64), a[:-1][close].astype(np.int64)
+        met.append((axis, jump, nearer, b))
+        kept.append(meets)
+        flush.append((close, np.minimum(one, other) * count + np.maximum(one, other), one > other, (b[1:] - b[:-1])[close] / fine[close]))
+    _pairs, which = np.unique(np.concatenate([entry[1] for entry in flush]), return_inverse=True)
+    ahead = np.bincount(which, np.concatenate([np.where(entry[2], entry[3], -entry[3]) for entry in flush])) < 0.0  # of a pair, the later one
+    start = 0
+    lined = blurred(borders[1], 4) > 0.5 * blurred(borders[0], 4)
+    for (axis, jump, nearer, b), meets, (close, _keys, later, _gaps) in zip(met, kept, flush, strict=True):
+        nearer[close] = ahead[which[start:start + len(later)]] == later
+        start += len(later)
+        jump[meets] = np.moveaxis(lined, axis, 0)[1:][meets]
         out = np.moveaxis(found, axis, 0)
         out[1:] |= jump & nearer
         out[:-1] |= jump & ~nearer

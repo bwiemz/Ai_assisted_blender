@@ -394,6 +394,28 @@ class Ground(Case):
         rates = drawn[big] / long[big]
         self.assertLess(float(np.percentile(rates.max(axis=1) / np.maximum(rates.min(axis=1), 1e-9), 95)), 3.0)
 
+    def test_the_tops_of_blocks_are_level(self) -> None:
+        """Grass and trees stand on them: they are no tents, and none is a thin slab that lies there like a hat."""
+        level, up = 0.0, 0.0
+        for seed in range(4):
+            empty()
+            mesh: Any = self.hewn(seed=seed, size=80).data
+            for poly in mesh.polygons:
+                if poly.normal.z > 0.5:
+                    up += poly.area
+                    level += poly.area * (poly.normal.z > math.cos(math.radians(15.0)))
+        self.assertGreater(level / up, 0.32)  # as tents, 0.24
+
+    def test_a_great_face_has_smaller_forms_in_it(self) -> None:
+        """Thin flakes are gone from it, their steps clean: of its front, no one plane is a blank wall."""
+        found = []
+        for seed in range(4):
+            empty()
+            depth = self.front(self.hewn(seed=seed, size=90, ledges=0.0), np.linspace(-6.0, 6.0, 60))
+            bends = np.abs(np.diff(depth, 2, axis=1))
+            found.append(float((bends[np.isfinite(bends)] > 0.02).mean()))
+        self.assertGreater(float(np.mean(found)), 0.5, found)
+
     def test_a_boulder_is_one_mass(self) -> None:
         """With blocks asked for as large as itself, a stone has a few broad sides, however low it is, and is no heap of small ones."""
         low = [[50, 250], [62, 220], [130, 196], [250, 190], [340, 212], [360, 250]]
@@ -514,6 +536,17 @@ class Ground(Case):
         self.assertNotIn("Fall", bpy.data.objects)
         with self.assertRaisesRegex(ValueError, "path"):
             _ = self.do({"do": "fall", "path": [[200, 108], [201, 109]], "on": "Cliff"}, view=view)
+
+    def test_a_fall_begins_at_the_edge_of_the_rock(self) -> None:
+        """Drawn from above it, water would hang in the air."""
+        view = self.canvas()
+        _ = self.do({"do": "add", "kind": "BOX", "at": [200, 200], "metres": [2.0, 1.0, 1.6], "name": "Cliff"}, view=view)
+        edge = float(hand._eyes.held(view).view.project(np.array([[0.0, -0.5, 0.8]]))[0][0, 1])
+        told = self.do({"do": "fall", "path": [[200, edge - 30], [200, edge + 60], [200, edge + 130]], "width": 30, "on": "Cliff", "foam": 0, "mist": 0, "strands": 0},
+                       view=view)
+        self.assertAlmostEqual(told["steps"][0]["lip"][1], edge, delta=4.0)
+        self.assertIn("edge", " ".join(told["notes"]))
+        self.assertLess(float(places(bpy.data.objects["Fall"])[:, 2].max()), 0.9)
 
     def test_a_fall_is_white_and_blue_with_ragged_sides(self) -> None:
         _ = self.hewn()
@@ -681,6 +714,61 @@ class Finished(Case):
             found[kind] = float(np.percentile(self.seen(view)[120:280, 120:280].min(axis=-1), 99.5))
             _ = self.do({"do": "remove", "on": kind}, view=view)
         self.assertGreater(found["METAL"], found["CLOTH"] + 0.15, found)
+
+    def test_folds_are_painted_and_a_smooth_cloth_is_not(self) -> None:
+        """The light passes over pleats, so their shade is in the colours: about as dark on blue as on white, and none where they run out."""
+        view = self.canvas()
+        for name, colour, pleats in (("White", "#f4f0e8", 14), ("Blue", "#3a50c0", 14), ("Plain", "#f4f0e8", 0)):
+            with self.subTest(name=name):
+                _ = self.do({"do": "revolve", "profile": [[180, 100], [90, 300]], "axis": [[200, 60], [200, 340]], "close": False, "sides": 160, "name": name, "colour": colour,
+                             **({"pleats": pleats, "fold": 22} if pleats else {})}, {"do": "finish", "on": name, "kind": "CLOTH", "corners": 1}, view=view)
+                seen = self.seen(view, mode="FLAT").mean(axis=-1)
+                hem, waist = seen[270:285, 130:270].mean(axis=0), seen[102:105, 190:210].mean(axis=0)
+                deep = hem < 0.86 * np.percentile(hem, 90)
+                if pleats:
+                    self.assertGreater(int((np.diff(deep.astype(int)) == 1).sum()), 2)  # one shade in each pleat
+                    self.assertTrue(0.15 < float(deep.mean()) < 0.6, deep.mean())
+                    self.assertGreater(float(waist.min() / waist.max()), 0.9)
+                else:
+                    self.assertFalse(bool(deep.any()))
+                bpy.data.objects.remove(bpy.data.objects[name])
+
+    def test_a_line_between_what_is_flush_is_whole(self) -> None:
+        """Where a trim sinks into its cloth neither is in front: the line lies all along on one of them, and does not go over pixel by pixel."""
+        from agent._eye import see
+        from agent.hand._picture import _edges
+        for name, way in (("Cloth", 1.0), ("Trim", -1.0)):  # they meet in a groove, a little aslant in the picture
+            obj = plane(name, size=1.0, cuts=20)
+            for vertex in obj.data.vertices:
+                off, up = vertex.co.x + 0.5, 2.0 * vertex.co.y
+                vertex.co = (way * off + 0.04 * up, -1.5 * off, up)
+        sight = see(hand._eyes.held(self.canvas()).view)
+        covered = sight.part >= 0
+        rows, columns = np.nonzero(covered)
+        _part, _face, spots, normals = sight.at(rows, columns)
+        lined = _edges(sight, covered, spots, normals)[130:270, 180:220]
+        self.assertGreater(float(lined.any(axis=1).mean()), 0.9)
+        self.assertEqual(len(np.unique(sight.part[130:270, 180:220][lined])), 1)
+
+    def test_bands_on_metal_are_not_torn_by_uneven_faces(self) -> None:
+        """What turns a little more or less than its neighbours is evened out, and nothing is across a sharp edge."""
+        from agent.hand._finish import _corners_of
+        noise = np.random.default_rng(2)
+        round_ = ball("Round")
+        for vertex in round_.data.vertices:
+            vertex.co *= 1.0 + 0.006 * float(noise.normal())
+        round_.data.shade_smooth()
+        off = []
+        for calm in (0, 6):
+            spots, normals = _corners_of(round_, round_.data, calm=calm)
+            true = spots / np.linalg.norm(spots, axis=1)[:, None]
+            belt = np.abs(true[:, 2]) < 0.8
+            off.append(float(np.degrees(np.arccos(np.clip((normals * true).sum(axis=1) / np.linalg.norm(normals, axis=1), -1.0, 1.0)))[belt].mean()))
+        self.assertGreater(off[0], 1.5)
+        self.assertLess(off[1], 0.5 * off[0])
+        bpy.ops.mesh.primitive_cube_add()
+        cube: Any = bpy.context.object
+        np.testing.assert_allclose(_corners_of(cube, cube.data, calm=6)[1], _corners_of(cube, cube.data)[1], atol=1e-5)
 
     def test_a_flat_metal_face_has_dark_and_light(self) -> None:
         """Each piece has its own run from dark to light, however far off the others of the same mesh are."""
@@ -1270,6 +1358,27 @@ class Posed(unittest.TestCase):
         for modifier in self.body.modifiers:
             modifier.show_viewport = True
         self.assertGreater(float((np.array(over) > 0.0).mean()), 0.985)
+
+    def test_a_rim_stays_on_its_cuff(self) -> None:
+        """What lies on a thing goes as that does where a limb bends: by the skin alone, the two would sink into each other."""
+        scale = 600 / (1.4 * self.tall)
+
+        def at(x: float, z: float) -> list[float]:
+            return [300 + x * self.tall * scale, 300 - (z - 0.5) * self.tall * scale]
+
+        def off() -> Any:
+            graph = bpy.context.evaluated_depsgraph_get()
+            rim, cuff = (bpy.data.objects[name].evaluated_get(graph) for name in ("Rim", "Cuff"))
+            tree = BVHTree.FromPolygons([cuff.matrix_world @ vertex.co for vertex in cuff.data.vertices], [face.vertices[:] for face in cuff.data.polygons])
+            return np.array([tree.find_nearest(rim.matrix_world @ vertex.co)[3] for vertex in rim.data.vertices])
+
+        knee = float(self.figure.matrix_world.to_translation().z + self.figure.data.bones["calf_l"].head_local.z) / self.tall
+        _ = self.do({"do": "band", "path": [at(0.0, knee), at(0.2, knee)], "width": 40, "on": self.body.name, "lift": 3, "name": "Cuff"})
+        _ = self.do({"do": "band", "path": [at(0.0, knee + 0.02), at(0.2, knee + 0.02)], "width": 5, "on": "Cuff", "lift": 1, "name": "Rim"})
+        before = off()
+        _ = self.do({"do": "pose", "turn": {"calf_l": ["flex", 60]}, "on": self.figure.name})
+        parted = np.abs(off() - before)
+        self.assertLess(float(np.percentile(parted, 95)), 0.003 * self.tall)  # tied by the skin alone, 0.0064
 
     def test_skin_under_clothes_is_left_out(self) -> None:
         """What a stocking covers cannot come through it; round its top, and under a skirt, the skin is there."""

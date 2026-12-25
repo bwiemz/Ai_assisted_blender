@@ -47,6 +47,7 @@ Ints = npt.NDArray[np.int64]
 _ACROSS = 14  # faces of the sheet, from side to side
 _SIZE = 1024
 _WHITE = 0.8  # of the picture's width, the sheet's part; beside it are the colours of strands and foam
+_TONES = (0.28, 0.62, 1.0)  # of those, from left to right: how white each is
 
 
 def fall(work: Work, *, path: object, width: object = 40, on: str | None = None, colour: object = "#ffffff", deep: object = "#7cc8e6",
@@ -68,6 +69,11 @@ def fall(work: Work, *, path: object, width: object = 40, on: str | None = None,
     line = smoothed(points) if len(points) > 2 else points
     length = float(np.linalg.norm(np.diff(line, axis=0), axis=1).sum())
     line = resampled(line, max(length / 60.0, 3.0))[0]
+    seen, spot = work.parts_of(cliff), np.round(line).astype(np.int64)
+    there = seen[np.clip(spot[:, 1], 0, seen.shape[0] - 1), np.clip(spot[:, 0], 0, seen.shape[1] - 1)]
+    if not there[0] and there.any() and (over := int(there.argmax())) < 0.4 * len(line):  # drawn from above the edge: it begins at it
+        line = line[max(over - 1, 0):]
+        work.note(f"fall: the rock's edge is at [{line[0][0]:.0f}, {line[0][1]:.0f}], and it begins there")
     rows = len(line)
     if rows < 3:
         raise ValueError("path: water falls at least 10 pixels")
@@ -97,7 +103,7 @@ def fall(work: Work, *, path: object, width: object = 40, on: str | None = None,
     if hazy > 0.0:
         obj[MIST] = _mist(places[-1], wide, hazy, noise, obj).ravel().tolist()
     work.marks.append(line)
-    return {"made": obj.name, "on": cliff.name, "metres": [round(wide, 2), round(float(down[-1]), 2)]}
+    return {"made": obj.name, "on": cliff.name, "lip": [round(float(value), 1) for value in line[0]], "metres": [round(wide, 2), round(float(down[-1]), 2)]}
 
 
 def _sheet(work: Work, cliff: bpy.types.Object, line: Floats, half: Floats) -> tuple[Floats, Floats, float]:
@@ -153,6 +159,11 @@ def _sheet(work: Work, cliff: bpy.types.Object, line: Floats, half: Floats) -> t
     return places, np.clip(struck, 0.0, 1.0), lift
 
 
+def _tone(which: int) -> float:
+    """Where in the picture's width one of the plain tones lies."""
+    return _WHITE + (1.0 - _WHITE) * (which + 0.5) / len(_TONES)
+
+
 def _strand(places: Floats, lift: float, noise: np.random.Generator) -> tuple[Floats, Ints, Floats]:
     """A stream over the sheet, pointed at both ends, or a little beside it: places, faces and where in the picture."""
     rows, across = places.shape[0], places.shape[1] - 1
@@ -184,7 +195,7 @@ def _strand(places: Floats, lift: float, noise: np.random.Generator) -> tuple[Fl
     raised = lift * (0.5 + 1.2 * noise.random()) * toward
     k = np.arange(steps)
     faces = np.column_stack([2 * k, 2 * k + 2, 2 * k + 3, 2 * k + 1])
-    tone = 1.0 - 0.06 * noise.random() if noise.random() < 0.72 else _WHITE + 0.02 + 0.05 * noise.random()
+    tone = _tone(int(noise.choice(3, p=(0.3, 0.36, 0.34))))  # white is for the crests alone, or it is one blank strip
     spots = np.stack([left, right], axis=1).reshape(-1, 3) + raised
     return spots, faces, np.column_stack([np.full(len(spots), tone), np.repeat(1.0 - t / (rows - 1), 2) * 0.98 + 0.01])
 
@@ -207,7 +218,7 @@ def _foam(foot: Floats, eye: Floats | None, wide: float, spray: float, noise: np
         at[2] = floor + wide * up
         spots = ball * (1.0, 1.0, flat)
         spots = spots[:, [0]] * long * along + spots[:, [1]] * toward + spots[:, [2]] * (0.0, 0.0, 1.0)
-        tone = np.where(ball[:, 2] > (0.3 if flat > 0.2 else -2.0), 0.985, _WHITE + 0.035)  # white above and a little blue below
+        tone = np.where(ball[:, 2] > (0.3 if flat > 0.2 else -2.0), _tone(2), _tone(1))  # white above and a little blue below
         out.append((at + wide * size * spots, faces, np.column_stack([tone, np.full(len(ball), 0.5)])))
 
     for _ in range(round(38 * spray)):
@@ -324,8 +335,8 @@ def _picture(light: Floats, dark: Floats, struck: Floats, slender: float, seed: 
     sheet = np.mod(down * max(0.55 * slender, 1.6) + 1.5 * begins, 1.0)
     thin = _eased(0.12, 0.0, np.minimum(across, 1.0 - across))
     value = 0.58 * fine + 0.42 * broad + 0.34 * white + 0.24 * (0.45 - sheet) - 0.1 * thin
-    tone = 0.45 * _eased(0.45, 0.48, value) + 0.55 * _eased(0.59, 0.62, value)
-    tone = np.where(x > _WHITE, np.where(x > _WHITE + 0.12, 1.0, 0.55), tone)
+    tone = 0.25 * _eased(0.38, 0.4, value) + 0.33 * _eased(0.5, 0.53, value) + 0.42 * _eased(0.595, 0.625, value)
+    tone = np.where(x > _WHITE, np.array(_TONES)[np.clip((x - _WHITE) / (1.0 - _WHITE) * len(_TONES), 0, len(_TONES) - 1).astype(np.int64)], tone)
     shade = dark * (0.75 + 0.25 * (1.0 - down))[..., None]
     rgb = shade + tone[..., None] * (light - shade)
     return np.where(rgb <= 0.0031308, 12.92 * rgb, 1.055 * np.power(np.maximum(rgb, 1e-9), 1.0 / 2.4) - 0.055).clip(0.0, 1.0)

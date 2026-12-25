@@ -23,7 +23,7 @@ __all__ = ("KINDS", "finish")
 import math
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, cast
+from typing import Any, cast, final
 
 import _agent
 import bmesh
@@ -110,7 +110,28 @@ class _Laid:
     normals: Floats
 
 
-def _corners_of(obj: bpy.types.Object, mesh: bpy.types.Mesh, *, plain: bool = False) -> tuple[Floats32, Floats32]:
+def _calmed(mesh: bpy.types.Mesh, verts: npt.NDArray[np.int32], normals: Floats32, times: int) -> Floats32:
+    """Corners' normals, evened out along what is smooth: a band of light on polished metal has a clean border, and faces that turn
+    by a degree more or less than their neighbours would tear it. Nothing goes across a sharp edge, where normals are not shared."""
+    keys = np.column_stack([verts.astype(np.int64), np.round(normals * 512.0).astype(np.int64)])
+    _groups, first, group = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+    group = group.ravel()
+    starts, totals = np.empty(len(mesh.polygons), dtype=np.int32), np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_start", cast(Any, starts))
+    mesh.polygons.foreach_get("loop_total", cast(Any, totals))
+    after = np.arange(len(verts)) + 1
+    after[starts + totals - 1] = starts  # the next corner of the same face
+    one, two = group, group[after]
+    own = normals[first].astype(np.float64)
+    count = np.maximum(np.bincount(one, minlength=len(own)) + np.bincount(two, minlength=len(own)), 1)[:, None]
+    for _ in range(times):
+        beside = np.column_stack([np.bincount(one, own[two, k], len(own)) + np.bincount(two, own[one, k], len(own)) for k in range(3)]) / count
+        own = 0.5 * own + 0.5 * beside
+        own /= np.maximum(np.linalg.norm(own, axis=1), 1e-9)[:, None]
+    return own[group].astype(np.float32)
+
+
+def _corners_of(obj: bpy.types.Object, mesh: bpy.types.Mesh, *, plain: bool = False, calm: int = 0) -> tuple[Floats32, Floats32]:
     """Every corner's place and normal, in the world."""
     matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
     verts = np.empty(len(mesh.loops), dtype=np.int32)
@@ -124,14 +145,16 @@ def _corners_of(obj: bpy.types.Object, mesh: bpy.types.Mesh, *, plain: bool = Fa
         normals = own.reshape(-1, 3)[verts]
     else:
         mesh.corner_normals.foreach_get("vector", normals)
+    if calm:
+        normals = _calmed(mesh, verts, normals.reshape(-1, 3), calm).ravel()
     places = (co.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3])[verts]
     return places.astype(np.float32), (normals.reshape(-1, 3) @ np.linalg.pinv(matrix[:3, :3])).astype(np.float32)
 
 
-def _laid(obj: bpy.types.Object, uv_map: str, size: int, *, plain: bool = False) -> _Laid:
-    """``plain``: with the normals of its form, not those it is shaded by."""
+def _laid(obj: bpy.types.Object, uv_map: str, size: int, *, plain: bool = False, calm: int = 0) -> _Laid:
+    """``plain``: with the normals of its form, not those it is shaded by; ``calm``: how many times these are evened out."""
     mesh = cast(bpy.types.Mesh, obj.data)
-    places, normals = _corners_of(obj, mesh, plain=plain)
+    places, normals = _corners_of(obj, mesh, plain=plain, calm=calm)
     raw, covers = _agent.uv_rasterize(mesh, uv_map, np.concatenate([places, normals], axis=1), 6, size, size, padding=1)
     texels = np.flatnonzero(np.frombuffer(covers, dtype=np.uint8))
     values = np.frombuffer(raw, dtype=np.float32).reshape(-1, 6)[texels].astype(np.float64)
@@ -444,11 +467,11 @@ def _sheer(colours: Floats, normals: Floats, under: Floats) -> Floats:
 
 
 def _ring(places: Floats, normals: Floats, middle: Floats, radius: float, at: float) -> Floats:
-    """The sheen of hair: a band round the head, on each lock a wedge that is pointed below."""
+    """The sheen of hair: a band round the head, on each lock a wedge that is pointed below. It lies at one height, or it would
+    break where a lock lies on another."""
     out_from = places - middle
-    away = np.maximum(np.linalg.norm(out_from, axis=1), 1e-9)
-    out_from /= away[:, None]
-    up = out_from[:, 2]
+    away = np.linalg.norm(out_from, axis=1)
+    up = out_from[:, 2] / max(radius, 1e-9)
     round_ = np.arctan2(out_from[:, 0], -out_from[:, 1])
     # Where a lock's surface faces the way the whole head does there is its ridge; its sides turn away.
     level = np.column_stack([np.cos(round_), np.sin(round_), np.zeros(len(round_))])
@@ -474,7 +497,7 @@ def _strands(places: Floats, middle: Floats, radius: float) -> Floats:
     """The strands of hair that falls from the top of a head: streaks, 0 to 1, that run down and break off here and there."""
     out_from = (places - middle) / max(radius, 1e-9)
     round_ = np.arctan2(out_from[:, 0], -out_from[:, 1])
-    down = np.where(out_from[:, 2] > 0.0, np.hypot(out_from[:, 0], out_from[:, 1]) - 1.0, -out_from[:, 2])
+    down = np.where(out_from[:, 2] > 0.0, np.arctan2(np.hypot(out_from[:, 0], out_from[:, 1]), out_from[:, 2]) - 0.5 * math.pi, -out_from[:, 2])
     fine: Floats = np.column_stack([np.cos(round_), np.sin(round_), np.zeros(len(round_))])
     return 0.62 * noise_at(fine * 9.0 + (0.0, 0.0, 1.0) * (0.7 * down)[:, None], 91) + 0.38 * noise_at(fine * 24.0 + (0.0, 0.0, 1.0) * (1.3 * down)[:, None], 92)
 
@@ -537,7 +560,7 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
         again = _DONE in obj
         if (calm is not None or not (again or only is not None)) and (look.even if calm is None else calm) > 0.0:
             _evened(work, obj, look.even if calm is None else calm)
-        laid = _laid(obj, uv_map, size)
+        laid = _laid(obj, uv_map, size, calm=min(max(round(len(mesh.vertices) / 800), 6), 24) if look.metal > 0.0 else 0)
         if not len(laid.texels) or image.size[0] != image.size[1]:
             work.note(f"finish: {obj.name!r} has no square picture laid out: it only got its shadow and line")
             laid = None
@@ -576,31 +599,66 @@ def _put_back(obj: bpy.types.Object, kept: dict[str, Any]) -> None:
             obj[key] = value
 
 
+@final
+class _Wide:
+    """The mean of values round each vertex of a cloth, as wide as its small folds are; not across sharp edges."""
+
+    def __init__(self, mesh: bpy.types.Mesh, places: Floats) -> None:
+        self.ways = np.empty(3 * len(mesh.vertices), dtype=np.float32)
+        cast(Any, mesh.vertex_normals).foreach_get("vector", self.ways)
+        self.ways = self.ways.reshape(-1, 3)
+        ends = np.empty(2 * len(mesh.edges), dtype=np.int32)
+        mesh.edges.foreach_get("vertices", cast(Any, ends))
+        a, b = ends.reshape(-1, 2).T
+        share = np.clip((np.einsum("nk,nk->n", self.ways[a], self.ways[b]) - 0.3) / 0.4, 0.0, 1.0)
+        each = max(float(np.median(np.linalg.norm(places[a] - places[b], axis=1))), 1e-9)
+        self.times = min(max(round((0.09 * float(np.median(np.ptp(places, axis=0))) / each) ** 2), 2), 160)
+        self.a, self.b, self.twice = np.concatenate([a, b]), np.concatenate([b, a]), np.concatenate([share, share])
+        self.met = 1.0 + np.bincount(self.a, self.twice, len(places))
+
+    def of(self, values: npt.NDArray[np.floating]) -> Floats:
+        wide = values.astype(np.float64)
+        for _ in range(self.times):
+            wide = np.column_stack([(wide[:, k] + np.bincount(self.a, self.twice * wide[self.b, k], len(wide))) / self.met for k in range(wide.shape[1])])
+        return wide
+
+
 def _evened(work: Work, obj: bpy.types.Object, much: float) -> None:
     """Shade a thing partly as if it had no small folds, so that the border of its shade is one clean line, as it is drawn: the
     folds are still there to see, by what is painted in them. Sharp edges stay."""
     mesh = cast(bpy.types.Mesh, obj.data)
     if not len(mesh.edges):
         return
-    ways, own = np.empty(3 * len(mesh.vertices), dtype=np.float32), np.empty(3 * len(mesh.loops), dtype=np.float32)
-    cast(Any, mesh.vertex_normals).foreach_get("vector", ways)
+    own, verts = np.empty(3 * len(mesh.loops), dtype=np.float32), np.empty(len(mesh.loops), dtype=np.int32)
     cast(Any, mesh.corner_normals).foreach_get("vector", own)
-    ends, verts = np.empty(2 * len(mesh.edges), dtype=np.int32), np.empty(len(mesh.loops), dtype=np.int32)
-    mesh.edges.foreach_get("vertices", ends)
-    mesh.loops.foreach_get("vertex_index", verts)
-    ways, own, ends = ways.reshape(-1, 3), own.reshape(-1, 3), ends.reshape(-1, 2)
-    places = work.world(obj, mesh)
-    share = np.clip((np.einsum("nk,nk->n", ways[ends[:, 0]], ways[ends[:, 1]]) - 0.3) / 0.4, 0.0, 1.0)
-    each = max(float(np.median(np.linalg.norm(places[ends[:, 0]] - places[ends[:, 1]], axis=1))), 1e-9)
-    times = min(max(round((0.09 * float(np.median(np.ptp(places, axis=0))) / each) ** 2), 2), 160)
-    a, b, twice = np.concatenate([ends[:, 0], ends[:, 1]]), np.concatenate([ends[:, 1], ends[:, 0]]), np.concatenate([share, share])
-    met = 1.0 + np.bincount(a, twice, len(ways))
-    wide = ways.astype(np.float64)
-    for _ in range(times):
-        wide = np.column_stack([(wide[:, k] + np.bincount(a, twice * wide[b, k], len(ways))) / met for k in range(3)])
+    mesh.loops.foreach_get("vertex_index", cast(Any, verts))
+    around = _Wide(mesh, work.world(obj, mesh))
+    wide = around.of(around.ways)
     wide /= np.maximum(np.linalg.norm(wide, axis=1), 1e-9)[:, None]
-    mixed = own + much * (wide - ways)[verts]
+    mixed = own.reshape(-1, 3) + much * (wide - around.ways)[verts]
     mesh.normals_split_custom_set((mixed / np.maximum(np.linalg.norm(mixed, axis=1), 1e-9)[:, None]).tolist())
+
+
+def _folds(work: Work, laid: _Laid) -> Floats:
+    """How deep in a fold each texel of a cloth lies, 0 to 1: the light passes over folds, so their shade is painted, its border as
+    clean as that of the light. It ends where the fold does."""
+    mesh = cast(bpy.types.Mesh, laid.obj.data)
+    if not len(mesh.edges):
+        return np.zeros(len(laid.texels))
+    places = work.world(laid.obj, mesh)
+    around = _Wide(mesh, places)
+    turn = np.array(cast(Any, laid.obj.matrix_world), dtype=np.float64)[:3, :3]
+    ways = around.ways @ np.linalg.pinv(turn)
+    rise = np.einsum("nk,nk->n", places - around.of(places), ways / np.maximum(np.linalg.norm(ways, axis=1), 1e-9)[:, None])[:, None]
+    rise = rise - around.of(rise)
+    high = np.sqrt(np.maximum(around.of(rise * rise), 1e-18))
+    size = float(np.median(np.ptp(places, axis=0)))
+    verts = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", cast(Any, verts))
+    given = np.column_stack([-rise / (1.4 * high), high / max(size, 1e-9)]).astype(np.float32)[verts]
+    raw, _covers = _agent.uv_rasterize(mesh, laid.uv_map, given, 2, laid.size, laid.size, padding=1)
+    deep, much = np.frombuffer(raw, dtype=np.float32).reshape(-1, 2)[laid.texels].T.astype(np.float64)
+    return _eased(np.clip((deep - 0.3) / 0.3, 0.0, 1.0)) * _eased(np.clip((much - 0.002) / 0.006, 0.0, 1.0))
 
 
 def _turned_out(work: Work, obj: bpy.types.Object, mesh: bpy.types.Mesh) -> None:
@@ -711,6 +769,7 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
 
     # A lock has its own light on its ridge, whichever way it is shaded.
     rise, flatness = _by_piece(laid) if look.metal > 0.0 else (np.zeros(0), np.zeros(0))
+    folds = _folds(work, laid) if look.even > 0.0 and much > 0.0 else None
     plain = laid.normals if head[2] is None else _laid(laid.obj, laid.uv_map, size, plain=True).normals
 
     def colour(piece: slice) -> None:
@@ -730,6 +789,11 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
         if much > 0.0:
             shaded = np.clip(1.5 * (_at(hidden, texels, size) - 0.12), 0.0, 1.0)[:, None] * much
             out = out * (1.0 + shaded * (np.array(look.corner) - 1.0))
+        if folds is not None:
+            weigh, tone = np.array((0.3, 0.6, 0.1)), np.log(np.array(look.shadow))
+            least = (out * np.array(look.shadow)) @ weigh / np.maximum(out @ weigh, 1e-6)
+            strong = np.clip(math.log(0.5) / np.log(np.clip(least, 0.1, 0.95)), 0.8, 1.8)  # as much darker on blue as on white
+            out = out * (1.0 + (much * folds[piece])[:, None] * (np.exp(strong[:, None] * tone) - 1.0))
         worn: Any = 1.0
         if rock:  # chipped here and whole there, as a dry brush leaves it, and for whole stretches not at all
             worn = np.clip(2.6 * noise_at(places / (0.12 * slab), 26) - 0.6, 0.0, 1.0) * np.clip(4.0 * noise_at(places / (0.9 * slab), 28) - 1.3, 0.0, 1.0)

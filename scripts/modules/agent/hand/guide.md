@@ -121,7 +121,7 @@ The order that works, each step looked at in LIT before the next:
 2. `land`: a lake's bed 4 to 6 metres down with coves and a tongue of land, never an oval; low hills behind; knolls near by. Then `sky`, `light` (from the side, 35 to 45 up, so that every rock has
    a bright and a dark side; `haze`; `vivid` 0.1 to 0.25) and `cloud`.
 3. Cliffs as frame: one tall at a side, cut by the picture's edge, another lower across from it, each a `form` with an uneven stepped outline; behind them two to four pale pillars or mountains, bluer the
-   farther. Then `rock`, `size` a quarter to a sixth of the cliff's height, `ledges` 0.3, `strata` 0.6: try four or five `seed`s in CLAY and keep the one with the best outline, and `finish` ROCK (`edges` 0.4 for the far ones).
+   farther. Then `rock`, `size` a quarter to a sixth of the cliff's height, `ledges` 0.3, `strata` 0.5 (more of it, fewer chipped faces): try four or five `seed`s in CLAY and keep the one with the best outline, and `finish` ROCK (`edges` 0.4 for the far ones).
 4. `water`, `at` a pixel of the shore; foam finds what you put into it afterwards. A `fall` needs a source: hew the cliff as two or three forms
    of other heights that stand side by side (`rock` each, its own `size` and `seed`), JOIN them, and start its path back in the notch between them, higher than its lip. A thin one far off.
 5. One landmark, off the middle, against the bright sky, a quarter to a third of the picture high, darker or lighter than what is behind it. Give it a view of its own to build it in (`stand` the same, a long lens):

@@ -100,7 +100,7 @@ Shape a ground mesh from any view. An `area` or a `path` of `width` 60; `by` met
 which it goes over into what is round it; `rough` 0 to 1; `smooth` false keeps corners; `on` the ground; `seed`. From `view: "top"` a pixel is a place on a map.
 
 ## rock
-Hew a `form` or `block` that has about the right outline into rock: blocks that lie in layers, with flat sides, ledges, worn beds and broken corners; what could not stand is left out. `on` one name or several; `size` 60 pixels, how large
+Hew a `form` or `block` that has about the right outline into rock: blocks that lie in layers, with flat sides that thin flakes came off, level tops to plant on, ledges, worn beds and broken corners; what could not stand is left out. `on` one name or several; `size` 60 pixels, how large
 the middle blocks are: a cliff four to six of them high also gets gullies from its top to its foot, blocks three times as large on the buttresses between them and small ones in them, and keeps the outline you drew; with `size` about as wide as the thing
 itself it is one boulder: a few broad sides, shoulders aslant, `ledges` where pieces are gone; `ledges` 0 tall columns to 1 low slabs; `strata` 0 to 1, how much hard and soft beds run on through all blocks at one height, as in a real cliff; `rough` 0 to 1, how uneven; `faces` in all; `seed`. Then `finish` ROCK, then `paint` with `where` UP for grass on its ledges.
 
@@ -110,7 +110,7 @@ Fill a hollow of a ground with water. `at` a pixel of its shore, not of its bott
 and wets stone and sand just above it, `shore` wide.
 
 ## fall
-Water that falls over a cliff. `path` from its lip down to where it lands; `width` 40 pixels, or several along it; `on` the cliff: it follows the rock, and springs off what stands out;
+Water that falls over a cliff. `path` from its lip down to where it lands (drawn from above the rock's edge, it begins at the edge; `lip` in the answer says where: set stones and grass on both sides of it, as where a stream comes out); `width` 40 pixels, or several along it; `on` the cliff: it follows the rock, and springs off what stands out;
 `colour`, `deep`; `strands` 26; `foam` 1, at its foot (0 for one far off); `mist` 1, over its foot, in LIT pictures (up to 3); `name`; `seed`. After the `water` it lands in, which it then churns up.
 
 ## faces
@@ -177,12 +177,12 @@ What a thing is made of: its toon look, set and painted as studios do it. Darker
 SILK, LEATHER, METAL, GEM, HAIR (with a ring of light), ROCK, GLOW (shines of itself: runes, falling water), SHEER (thin over skin, `under` its colour); `corners`, `edges`, `shine` 0 to 1; `part` a colour: only what is
 painted so, for a dress with gold on it; `ring` -1 to 1, how high the light on hair lies; `line` a colour and `width` pixels of the outline; `shadow` a colour;
 `even` 0 to 1, how much of the small folds the border of the shade leaves out (cloth 0.7); `cast_on` 0 to 1, how much the shadows of other things show on it in LIT (cloth 0.3, hair 0.25, skin and
-stone 1): a costume is shaded by its own form, or it is all blots. After the flat colours, instead of `toon`. JOIN many small things of one kind first.
+stone 1): a costume is shaded by its own form, or it is all blots. The folds of CLOTH, SILK and LEATHER, such as the `pleats` of a skirt, are painted dark in their depth, so give them real depth. After the flat colours, instead of `toon`. JOIN many small things of one kind first.
 
 ## pose
 Pose a figure that has a skeleton; what it wears is tied to the skin under it and comes along, so dress it first (the skin under tight clothes is then left out, so it cannot come through; a skirt hangs from the hips and goes with a leg only as far as that swings). `stance` STAND, POISE, READY, WALK, CAST, LEAP, SIT or KNEEL; then `at` a pixel on a hand, a foot, the head or the
-hips and `to` the pixel it goes to, `nearer` pixels as well; `toward` a pixel the elbow or knee of that limb points at; for a hand `fingers` a pixel they point at and `palm` one it faces, each
-`[x, y]` or `[x, y, nearer]` seen from the wrist (a hand on the hip: `fingers` past the belly, `palm` on the body, `hands` RELAXED); `turn` parts by their motions, such as `{"forearm_l": ["flex", 40], "head": [["twist", 15], ["tilt", 5]]}`;
+hips and `to` the pixel it goes to, `nearer` pixels as well; `toward` a pixel the elbow or knee of that limb points at; for a hand `fingers` the pixel they point at and `palm` the one it faces: places
+in the picture like `to`, not steps from the wrist, `[x, y]` or `[x, y, nearer]` than the wrist (a hand on the hip: `fingers` past the belly, `palm` on the body, `hands` RELAXED); `turn` parts by their motions, such as `{"forearm_l": ["flex", 40], "head": [["twist", 15], ["tilt", 5]]}`;
 `hands` OPEN, RELAXED, GRACEFUL, SPREAD, FIST, GRIP, POINT or PEACE, or `{"L": ..., "R": ...}`; `wear` names to tie, where it does not find them; `rest` true first puts it back as it was built; `on`.
 It tells where the joints are in the picture: a hand's or a foot's can be given as `at` even where a sleeve hides it. What is posed can still be touched up as it is seen: `move`, `bend`, `outline`, `clear` and `sculpt` work where the picture shows it, on both sides with `mirror`.
 

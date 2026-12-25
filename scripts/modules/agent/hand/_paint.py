@@ -1154,7 +1154,7 @@ def _smallest(work: Work, points: Floats, obj: bpy.types.Object | None) -> float
 def _is_away(work: Work, obj: bpy.types.Object, cover: Cover) -> bool:
     """Whether a thing shows where it is to be painted, but nowhere there within the cover's ``facing``."""
     rows, columns = np.nonzero(work.parts_of(obj))
-    here = cover.at(np.column_stack([columns, rows]) + 0.5) > 1.0 / 512.0
+    here = cover.at(np.column_stack([columns, rows]).astype(np.float64) + 0.5) > 1.0 / 512.0
     if cover.facing is None or not here.any():
         return False
     _part, _face, places, normals = work.sight.at(rows[here], columns[here])

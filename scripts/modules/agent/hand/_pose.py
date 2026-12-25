@@ -8,7 +8,8 @@
 Posing a figure that has a skeleton: take hold of a hand, a foot, the head or the hips in the picture and pull.
 
 What the figure wears follows. A thing that is not yet tied to the skeleton takes the weights of the skin under it: a small
-piece as a whole, so that it stays hard, a cloth place by place. The skeleton stands as it did when the figure was built after
+piece as a whole, so that it stays hard, a cloth place by place. What lies on another thing, such as a trim on its cloth or a
+strap on a boot, takes the weights of that thing, or the two would part or sink into each other where a limb bends. The skeleton stands as it did when the figure was built after
 ``rest``, so that it goes to a game engine as any other.
 """
 
@@ -60,6 +61,7 @@ HANDS: dict[str, tuple[tuple[float, float, float], tuple[float, float, float], t
 _UNDER = "under clothes"  # the vertex group and the modifier of the skin that is left out
 _SWING = ((15.0, 60.0), (0.35, 1.0))  # degrees that a leg swings, and the share of a skirt that goes with it
 _WRIST = 75.0  # degrees that a wrist bends
+_ON = 0.008  # of the figure's height: what is no farther off a larger thing lies on it
 _THUMB = ("thumb", "index", "middle", "ring", "pinky")
 
 
@@ -202,9 +204,19 @@ def _freed(work: Work, obj: bpy.types.Object) -> None:
 # -- What it wears --------------------------------------------------------------------------------
 
 
-def _tie(work: Work, armature: bpy.types.Object, wear: object) -> list[tuple[bpy.types.Object, Floats]]:
-    """Tie things to a skeleton by the skin under them: those that were, and how far each of their places is off it, of the
-    figure's height."""
+@dataclass(frozen=True, eq=False)
+class _Worn:
+    """A thing that was tied to a skeleton."""
+
+    obj: bpy.types.Object
+    off: Floats  #: how far each of its places is off the skin, of the figure's height
+    close: Floats  #: how closely each goes with the skin, 0 for what hangs free
+    on: bpy.types.Object | None = None  #: the thing it lies on
+    lent: Callable[[Floats], Floats] | None = None  #: its weights, by those of that thing
+
+
+def _tie(work: Work, armature: bpy.types.Object, wear: object) -> list[_Worn]:
+    """Tie things to a skeleton by the skin under them, or by what they lie on: those that were."""
     bodies = [obj for obj in visible() if obj.type == 'MESH' and obj.find_armature() == armature]
     if not bodies:
         raise ValueError(f"nothing is tied to {armature.name!r}: agent.skin.bind ties a body to its skeleton")
@@ -233,21 +245,43 @@ def _tie(work: Work, armature: bpy.types.Object, wear: object) -> list[tuple[bpy
     top = names.index(head) if (head := rig.head) in names else -1
     arms = [(own, Surface(surface.positions, surface.triangles[weights[surface.triangles][:, :, own].sum(axis=(1, 2)) > 1.5]))
             for arm in rig.arms.values() if len(own := _below(armature, arm.upper, names))]
-    close: list[tuple[bpy.types.Object, Floats]] = []
-    hangs: list[tuple[bpy.types.Object, Floats]] = []
-    over = [Surface.of(worn, work.world(obj, worn)) for obj in found if isinstance(worn := obj.data, bpy.types.Mesh)]
+    meshes = [obj for obj in found if isinstance(obj.data, bpy.types.Mesh)]
     for obj in found:
-        if not isinstance(obj.data, bpy.types.Mesh):
+        if obj not in meshes:
             work.note(f"{obj.name!r} is a {obj.type.lower()}, not a mesh: it does not follow the figure")
-            continue
-        lies, off = _tie_one(work, obj, armature, names, surface, weights, tall, top, arms, shifts)
-        close.append((obj, lies))
-        hangs.append((obj, off))
-    _swells(armature, body, close)
+    over = [Surface.of(worn, work.world(obj, worn)) for obj in meshes if isinstance(worn := obj.data, bpy.types.Mesh)]
+    order, under = _stacked(over, tall)
+    tied: dict[int, _Worn] = {}
+    for k in order:
+        carrier = None if under[k] < 0 else (over[under[k]], tied[under[k]])
+        tied[k] = _tie_one(work, meshes[k], armature, names, surface, weights, tall, top, arms, shifts, carrier)
+    _swells(armature, body, list(tied.values()))
     if over:
         crown = weights[:, _below(armature, names[top], names)].sum(axis=1) > 0.5 if top >= 0 else np.zeros(len(now), dtype=np.bool_)
         _under(work, body, now, crown, over, tall)
-    return hangs
+    return list(tied.values())
+
+
+def _stacked(things_: Sequence[Surface], tall: float) -> tuple[list[int], list[int]]:
+    """Which worn thing each one lies on, -1 for the skin, and an order in which what is under comes before what lies on it. It lies
+    on the nearest of those that are at least twice as large, if nearly all of it is close to that."""
+    corners = [entry.positions[entry.triangles] for entry in things_]
+    areas = np.array([0.5 * float(np.linalg.norm(np.cross(at[:, 1] - at[:, 0], at[:, 2] - at[:, 0]), axis=1).sum()) for at in corners])
+    boxes = [(entry.positions.min(axis=0), entry.positions.max(axis=0)) for entry in things_]
+    order = np.argsort(-areas, kind="stable").tolist()
+    under = [-1] * len(things_)
+    for place, k in enumerate(order):
+        own = things_[k].positions
+        own = own[np.linspace(0, len(own) - 1, min(len(own), 400)).astype(np.int64)]
+        best = _ON * tall
+        for other in order[:place]:
+            low, high = boxes[other]
+            if areas[other] < 2.0 * areas[k] or ((own > low - best) & (own < high + best)).all(axis=1).mean() < 0.9:
+                continue
+            far = float(np.quantile(things_[other].nearest(own).distance, 0.9))
+            if far < best:
+                best, under[k] = far, other
+    return order, under
 
 
 def _under(work: Work, body: bpy.types.Object, places: Floats, head: npt.NDArray[np.bool_], worn: Sequence[Surface], tall: float) -> None:
@@ -467,9 +501,29 @@ def _evened(weights: Floats, links: Ints, lengths: Floats, much: Floats, reach: 
     weights[:, used] = np.maximum(out, 0.0)
 
 
+def _small(world: Floats, links: Ints, tall: float) -> tuple[Ints, npt.NDArray[np.bool_]]:
+    """The piece that each place belongs to, and whether that is a small one."""
+    label = components(len(world), links)
+    count = int(label.max(initial=-1)) + 1
+    lows, highs = np.full((count, 3), np.inf), np.full((count, 3), -np.inf)
+    np.minimum.at(lows, label, world)
+    np.maximum.at(highs, label, world)
+    return label, (np.linalg.norm(highs - lows, axis=1) < 0.05 * tall)[label]
+
+
+def _as_one(values: Floats, label: Ints, small: npt.NDArray[np.bool_]) -> Floats:
+    """All places of a small piece the same."""
+    if not small.any():
+        return values
+    mean = np.zeros((int(label.max()) + 1, values.shape[1]))
+    np.add.at(mean, label, values)
+    return np.where(small[:, None], (mean / np.maximum(np.bincount(label), 1)[:, None])[label], values)
+
+
 def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, names: Sequence[str], surface: Surface, weights: Floats,
-             tall: float, top: int, arms: Sequence[tuple[Ints, Surface]], shifts: Floats) -> tuple[Floats, Floats]:
-    """Tie one thing; how closely each of its places goes with the skin, 0 for what hangs free, and how far it is off the skin."""
+             tall: float, top: int, arms: Sequence[tuple[Ints, Surface]], shifts: Floats,
+             carrier: tuple[Surface, _Worn] | None = None) -> _Worn:
+    """Tie one thing. ``carrier``: the thing it lies on, which is tied."""
     mesh = work.editable(obj)
     world = work.world(obj, mesh)
     hits = surface.nearest(world)
@@ -479,7 +533,20 @@ def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, name
     mesh.edges.foreach_get("vertices", cast(Any, ends))
     links = ends.reshape(-1, 2).astype(np.int64)
     highest = world[:, 2] >= world[:, 2].max() - 0.1 * float(np.ptp(world[:, 2]))
-    if top >= 0 and float(mine[highest][:, top].mean()) > 0.6:  # hair, a hat: it hangs from the head, however long it is
+    borrowed: Callable[[Floats], Floats] | None = None
+    if carrier is not None:
+        cloth, other = carrier
+        corners, shares = cloth.weights(cloth.nearest(world))
+        small = _small(world, links, tall)
+
+        def lent(theirs: Floats) -> Floats:
+            return _as_one(np.einsum("nk,nkb->nb", shares, theirs[corners]), *small)
+
+        borrowed = lent
+        mine = lent(_weights_of(other.obj, names))
+        free_ = np.where(small[1], 1.0, 1.0 - (shares * other.close[corners]).sum(axis=1))[:, None]
+        off = _as_one((shares * other.off[corners]).sum(axis=1)[:, None], *small)[:, 0]
+    elif top >= 0 and float(mine[highest][:, top].mean()) > 0.6:  # hair, a hat: it hangs from the head, however long it is
         mine = np.zeros_like(mine)
         mine[:, top] = 1.0
         free_, off = np.ones((len(world), 1)), np.zeros(len(world))  # it is not tied to a leg
@@ -505,17 +572,10 @@ def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, name
                 skin = surface if k < 0 else arms[k][1]
                 mine[free] += loose[free] * (_around(skin, weights, world[free], away[free], tall) - mine[free])
         _evened(mine, links, np.linalg.norm(world[links[:, 0]] - world[links[:, 1]], axis=1), np.clip((away / tall - 0.002) / 0.004, 0.0, 1.0), 0.02 * tall)
-        # A button, a buckle, a gem: each small piece goes as a whole.
-        count = np.maximum(np.bincount(label), 1)
-        lows, highs = np.full((len(count), 3), np.inf), np.full((len(count), 3), -np.inf)
-        np.minimum.at(lows, label, world)
-        np.maximum.at(highs, label, world)
-        small = np.linalg.norm(highs - lows, axis=1) < 0.05 * tall
-        mean = np.zeros((len(count), mine.shape[1]))
-        np.add.at(mean, label, mine)
-        mine = np.where(small[label][:, None], (mean / count[:, None])[label], mine)
-        free_ = np.where(small[label][:, None], 1.0, loose)
-        off = np.where(small[label], (np.bincount(label, away) / count)[label], away) / tall
+        small = _small(world, links, tall)  # a button, a buckle, a gem: each goes as a whole
+        mine = _as_one(mine, *small)
+        free_ = np.where(small[1][:, None], 1.0, loose)
+        off = _as_one(away[:, None], *small)[:, 0] / tall
     mine /= np.maximum(mine.sum(axis=1, keepdims=True), 1e-12)
     # Four bones a place, as game engines take them, for what hangs free. What lies on the skin has the skin's own weights, up to
     # eight: with others it bends otherwise, and the skin comes through. Each bone fades out before the next takes its turn.
@@ -551,14 +611,14 @@ def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, name
 
     work.journal.ways.append(undone)
     work.touch(obj)
-    return 1.0 - free_[:, 0], off
+    return _Worn(obj, off, 1.0 - free_[:, 0], None if carrier is None else carrier[1].obj, borrowed)
 
 
-def _hung(figure: _Figure, worn: Sequence[tuple[bpy.types.Object, Floats]]) -> None:
+def _hung(figure: _Figure, worn: Sequence[_Worn]) -> None:
     """Let what hangs round the legs hang from the hips: a leg takes a skirt with it as far as it swings, and a short step does not lift
-    its hem. What is tied to the legs goes over to the hips for as much as they do not swing. ``worn``: things, and how far off the
-    skin each of their places is; only that counts, so that a cloth and the trim on it stay together. A boot is no skirt,
-    however wide."""
+    its hem. What is tied to the legs goes over to the hips for as much as they do not swing. Only how far off the skin a place is
+    counts, and what lies on another thing goes as that does, so that a cloth and the trim on it stay together. A boot is no
+    skirt, however wide. ``worn``: what is under comes before what lies on it."""
     names = [bone.name for bone in cast(bpy.types.Armature, figure.obj.data).bones if bone.use_deform]
     legs: list[tuple[Ints, Ints, int, int, float]] = []
     for leg in figure.rig.legs.values():
@@ -573,7 +633,14 @@ def _hung(figure: _Figure, worn: Sequence[tuple[bpy.types.Object, Floats]]) -> N
         thigh = names.index(leg.thigh) if leg.thigh in names else int(own[0])
         share = float(np.interp(math.degrees(rest.angle(now, 0.0)), *_SWING))
         legs.append((own, _below(figure.obj, leg.calf, names), thigh, names.index(over.name), share))
-    for obj, off in worn:
+    changed: set[bpy.types.Object] = set()
+    for entry in worn:
+        obj, off = entry.obj, entry.off
+        if entry.on is not None and entry.lent is not None:
+            if entry.on in changed:
+                changed.add(obj)
+                _reassigned(obj, names, entry.lent(_weights_of(entry.on, names)))
+            continue
         weights = _weights_of(obj, names)
         whole, low = np.zeros(len(weights)), np.zeros(len(weights))
         for own, lower, _thigh, _hips, _share in legs:
@@ -602,14 +669,19 @@ def _hung(figure: _Figure, worn: Sequence[tuple[bpy.types.Object, Floats]]) -> N
         least = np.take_along_axis(weights, order[:, 4:], axis=1)
         np.put_along_axis(weights, order[:, 4:], np.where(loose[:, None] > 0.5, 0.0, least), axis=1)
         weights /= np.maximum(weights.sum(axis=1, keepdims=True), 1e-12)
-        used = np.flatnonzero(weights.any(axis=0) | np.array([name in obj.vertex_groups for name in names]))
-        _weights.assign(obj, [obj.vertex_groups.get(names[k]) or obj.vertex_groups.new(name=names[k]) for k in used.tolist()], weights[:, used])
+        _reassigned(obj, names, weights)
+        changed.add(obj)
 
 
-def _swells(armature: bpy.types.Object, body: bpy.types.Object, worn: Sequence[tuple[bpy.types.Object, Floats]]) -> None:
+def _reassigned(obj: bpy.types.Object, names: Sequence[str], weights: Floats) -> None:
+    used = np.flatnonzero(weights.any(axis=0) | np.array([name in obj.vertex_groups for name in names]))
+    _weights.assign(obj, [obj.vertex_groups.get(names[k]) or obj.vertex_groups.new(name=names[k]) for k in used.tolist()], weights[:, used])
+
+
+def _swells(armature: bpy.types.Object, body: bpy.types.Object, worn: Sequence[_Worn]) -> None:
     """Give what lies on the skin the shapes that the body takes at its bent joints: a muscle that swells lifts the sleeve on it, and
     does not come through. What hangs free, by its share, does not take them."""
-    close = [(obj, much) for obj, much in worn if much.any()]
+    close = [entry for entry in worn if entry.close.any()]
     keys = cast(bpy.types.Mesh, body.data).shape_keys
     if keys is None or not close:
         return
@@ -620,7 +692,8 @@ def _swells(armature: bpy.types.Object, body: bpy.types.Object, worn: Sequence[t
         for entry in hidden:
             entry.show_viewport = False
         bpy.context.view_layer.update()
-        for obj, much in close:
+        for entry in close:
+            obj, much = entry.obj, entry.close
             _ = follow(obj, body)
             shapes = cast(bpy.types.Mesh, obj.data).shape_keys
             if shapes is None or much.min() >= 1.0:
@@ -965,7 +1038,7 @@ def pose(work: Work, *, at: object = None, to: object = None, nearer: float = 0.
         if obj.type == 'MESH' and (obj.find_armature() == armature or _hangs_on(obj, armature)):
             work.touch(obj)
     if tied:
-        told["tied"] = [obj.name for obj, _off in tied]
+        told["tied"] = [entry.obj.name for entry in tied]
     rig = figure.rig
     marks = {"head": rig.head, **{f"{part}_{side}": name for side, arm in rig.arms.items() for part, name in
                                   (("shoulder", arm.upper), ("elbow", arm.fore), ("hand", arm.hand))},
