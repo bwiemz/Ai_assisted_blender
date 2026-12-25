@@ -331,7 +331,8 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_landscape_extend",
                      "agent_animal", "agent_film_strip", "agent_scene_map",
                      "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at",
-                     "agent_furnish", "agent_light", "agent_shots", "agent_take_shot", "agent_checkup", "agent_material"):
+                     "agent_furnish", "agent_light", "agent_shots", "agent_take_shot", "agent_checkup", "agent_material",
+                     "agent_sync"):
             checks.check(name in tools, f"tool {name} registered")
         # What OpenAI's clients take: Codex shortens larger schemas, and passes structured results on
         # without the pictures beside them.

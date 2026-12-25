@@ -15,7 +15,8 @@
 //   check_combat_import.py, check_gameplay_import.py, check_sequence_import.py,
 //   check_layout_import.py, roundtrip_ue.py,
 //   gym_ue.py, perf_ue.py, anim_ue.py, fx_ue.py, world_ue.py, pcg_ue.py in tools/agent/unreal)
-//   import its `unreal` module, which has no stubs here: they are not checked.
+//   import its `unreal` module, which has no stubs here: they are not checked. Nor is
+//   scripts/modules/agent/export/_sync_ue.py, which export.sync writes beside what it sends.
 {
   "include": [
     "scripts/modules/agent",
@@ -45,7 +46,8 @@
     "tools/agent/unreal/anim_ue.py",
     "tools/agent/unreal/fx_ue.py",
     "tools/agent/unreal/world_ue.py",
-    "tools/agent/unreal/pcg_ue.py"
+    "tools/agent/unreal/pcg_ue.py",
+    "scripts/modules/agent/export/_sync_ue.py"
   ],
   "extraPaths": ["tools/agent/typing", "scripts/addons_core", "tests/python/agent", "tools/agent/unreal"],
   "stubPath": "tools/agent/stubs",
