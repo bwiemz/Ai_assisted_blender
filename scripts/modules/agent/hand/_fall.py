@@ -218,16 +218,37 @@ def _foam(foot: Floats, eye: Floats | None, wide: float, spray: float, noise: np
         at[2] = floor + wide * up
         spots = ball * (1.0, 1.0, flat)
         spots = spots[:, [0]] * long * along + spots[:, [1]] * toward + spots[:, [2]] * (0.0, 0.0, 1.0)
-        tone = np.where(ball[:, 2] > (0.3 if flat > 0.2 else -2.0), _tone(2), _tone(1))  # white above and a little blue below
+        # White, with a little blue below: a heap of many small ones shows where each begins, and none has a broad blue side.
+        slant = 0.9 * (noise.random() - 0.5)
+        tone = np.where(ball @ (slant, 0.0, 1.0) > (-0.45 if flat > 0.2 else -2.0), _tone(2), _tone(1))
         out.append((at + wide * size * spots, faces, np.column_stack([tone, np.full(len(ball), 0.5)])))
 
-    for _ in range(round(38 * spray)):
-        beside = 1.6 * (noise.random() - 0.5) + 0.08 * noise.normal()
-        far = min(abs(beside) / 0.8, 1.0)
-        size = (0.08 + 0.16 * noise.random()) * (1.0 - 0.55 * far) * grown
-        puff(beside, abs(noise.normal()) * 0.16, 0.2 * size + 0.3 * noise.random() ** 1.5 * (1.0 - far) * grown, size, 0.75 + 0.3 * noise.random(), 1.0 + 0.4 * noise.random())
-    for _ in range(round(16 * spray)):
-        puff(1.5 * (noise.random() - 0.5), 0.1 + 0.3 * noise.random(), 0.1 + 0.4 * noise.random() ** 2, 0.012 + 0.022 * noise.random(), 1.0, 1.0)
+    def spout(beside: float, away: float, out_: float, up: float, thick: float) -> None:
+        """Water thrown up and outward, which ends in a point."""
+        t = np.linspace(0.0, 1.0, 7)
+        way = np.column_stack([beside + out_ * t, np.full(7, away), up * (1.6 * t - 0.75 * t ** 2.0)])
+        course = np.gradient(way[:, [0, 2]], axis=0)
+        course /= np.maximum(np.linalg.norm(course, axis=1), 1e-9)[:, None]
+        half = thick * (1.0 - t) ** 0.7
+        spots = np.stack([way + sign * half[:, None] * np.column_stack([-course[:, 1], np.zeros(7), course[:, 0]]) for sign in (-1.0, 1.0)], axis=1).reshape(-1, 3)
+        placed = middle + wide * (spots[:, [0]] * along + spots[:, [1]] * toward)
+        placed[:, 2] = floor + wide * spots[:, 2]
+        k = 2 * np.arange(6)
+        out.append((placed, np.column_stack([k, k + 2, k + 3, k + 1]), np.column_stack([np.full(14, _tone(2)), np.full(14, 0.5)])))
+
+    # The heap: billows, large ones behind and small ones before them, high in the middle and in two or three places beside it.
+    first, second = 6.3 * noise.random(2)
+    for _ in range(round(75 * spray)):
+        beside = float(np.clip(0.34 * noise.normal(), -0.85, 0.85))
+        away = abs(noise.normal()) * 0.16
+        crest = max(1.0 - (abs(beside) / 0.9) ** 1.6, 0.0) * (0.75 + 0.25 * math.sin(7.0 * beside + first) + 0.2 * math.sin(15.0 * beside + second))
+        size = (0.035 + 0.07 * noise.random() ** 1.4) * (1.0 - 0.45 * abs(beside)) * grown
+        puff(beside, away, max(0.27 * crest * grown * noise.random() ** 0.8 * (1.0 - 1.4 * min(away, 0.5)), 0.0), size, 0.8 + 0.25 * noise.random(), 1.0 + 0.35 * noise.random())
+    for _ in range(round(13 * spray)):
+        beside = float(np.clip(0.3 * noise.normal(), -0.6, 0.6))
+        spout(beside, 0.03 + 0.12 * noise.random(), (0.4 * beside + 0.07 * noise.normal()) * grown, (0.16 + 0.26 * noise.random()) * (1.0 - abs(beside)) * grown, 0.018 + 0.022 * noise.random())
+    for _ in range(round(26 * spray)):
+        puff(1.6 * (noise.random() - 0.5), 0.05 + 0.3 * noise.random(), (0.08 + 0.5 * noise.random() ** 1.7) * grown, 0.006 + 0.014 * noise.random() ** 2, 1.0, 1.0)
     for _ in range(round(22 * spray)):
         away = 0.15 + 1.5 * noise.random() ** 1.4
         puff((1.1 + 1.1 * away) * (noise.random() - 0.5) * 1.6, away, 0.006, (0.05 + 0.16 * noise.random()) / (0.7 + away), 0.05, 1.6 + 1.6 * noise.random())

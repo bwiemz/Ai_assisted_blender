@@ -577,6 +577,19 @@ class Ground(Case):
         if fall is not None:
             self.assertGreater(float(np.ptp(fall[:, 0, 0])), 0.1)
 
+    def test_foam_is_white_and_billows(self) -> None:
+        """With every puff blue but for its top, their sides ran together into the steps of a stair."""
+        _ = self.hewn()
+        view = self.canvas(across=40.0)
+        white = []
+        for seed in range(3):
+            _ = self.do({"do": "fall", "path": [[200, 108], [200, 200], [200, 296]], "width": 60, "on": "Cliff", "strands": 0, "mist": 0, "foam": 1.5, "seed": seed}, view=view)
+            foot = int(np.ceil(float(hand._eyes.held(view).view.project(places(bpy.data.objects["Fall"]))[0][:, 1].max())))
+            inside = self.seen(view, mode="FLAT")[foot - 12:foot - 3, 185:215].reshape(-1, 3)
+            white.append(float((inside.min(axis=1) > 0.85).mean()))
+            _ = hand.undo()
+        self.assertGreater(float(np.mean(white)), 0.6, white)
+
     def test_a_shore_is_no_dark_fold(self) -> None:
         """Water meets the land at a slant all along its shore; that is not a corner where light is lost."""
         ground = plane(size=40.0)
