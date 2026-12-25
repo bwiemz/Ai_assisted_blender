@@ -2,6 +2,9 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+# The stubs give foreach_get/foreach_set an ndarray of unknown dtype:
+# pyright: reportUnknownMemberType=false
+
 """
 A head made for anime: large eye openings, a small mouth, a point of a nose, a pointed chin and simple ears.
 
@@ -118,9 +121,10 @@ def _on_line(line: Floats, angle: float, middle: tuple[float, float], half: tupl
     q = (line - np.array(middle)) / np.array(half)
     turns = np.unwrap(np.arctan2(q[:, 1], q[:, 0]))
     order = np.argsort(turns)
-    x = np.interp(angle, turns[order], line[order, 0], period=2.0 * math.pi)
-    z = np.interp(angle, turns[order], line[order, 1], period=2.0 * math.pi)
-    return float(x), float(z)
+    at = np.array([angle])
+    x = np.asarray(np.interp(at, turns[order], line[order, 0], period=2.0 * math.pi), dtype=np.float64)
+    z = np.asarray(np.interp(at, turns[order], line[order, 1], period=2.0 * math.pi), dtype=np.float64)
+    return x.item(), z.item()
 
 
 def _block(columns: tuple[int, int], rows: tuple[int, int]) -> list[tuple[int, int]]:
@@ -315,7 +319,7 @@ def _cap(made: Cage, skull: Skull) -> None:
     edge = {at: np.array(made.co[index]) for at, index in cap.items()}
     base = np.array((0.0, 0.010, 0.120))
     inner = [(a, b) for a in range(-half + 1, half) for b in range(-half + 1, half)]
-    ways = []
+    ways: list[Floats] = []
     for a, b in inner:
         s, t = (a + half) / (2 * half), (b + half) / (2 * half)
         point = ((1 - s) * edge[-half, b] + s * edge[half, b] + (1 - t) * edge[a, -half] + t * edge[a, half]
@@ -324,7 +328,7 @@ def _cap(made: Cage, skull: Skull) -> None:
         lift = (1.0 - (a / half) ** 2) * (1.0 - (b / half) ** 2)
         point = point - base + np.array((0.0, 0.0, 0.06 * lift))
         ways.append(point / np.linalg.norm(point))
-    way = np.array(ways)
+    way: Floats = np.array(ways, dtype=np.float64)
     for at, point in zip(inner, skull.met(base + 0.2 * way, -way, 0.2).tolist(), strict=True):
         cap[at] = made.add((0.0 if at[0] == 0 else point[0], *point[1:]))
     for a in range(-half, half):
@@ -359,8 +363,8 @@ def _relaxed(made: Cage, skull: Skull, rounds: int = 60) -> None:
     free[list(made.fixed)] = False
     middle = np.abs(co[:, 0]) < 1e-12
     for _ in range(rounds):
-        mean = np.stack([np.bincount(both[:, 0], weights=co[both[:, 1], axis], minlength=len(co)) for axis in range(3)],
-                        axis=1) / count[:, None]
+        sums: list[Floats] = [np.bincount(both[:, 0], weights=co[both[:, 1], axis], minlength=len(co)) for axis in range(3)]
+        mean = np.stack(sums, axis=1) / count[:, None]
         moved = skull.settled(co[free] + 0.5 * (mean[free] - co[free]), 2)
         co[free] = moved
         co[middle, 0] = 0.0

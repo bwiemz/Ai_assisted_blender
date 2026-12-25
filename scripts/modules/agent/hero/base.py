@@ -39,6 +39,7 @@ import numpy.typing as npt
 from mathutils import Matrix
 from mathutils.bvhtree import BVHTree
 
+from .. import _weights
 from .._numbers import shown, whole
 from .._result import returns
 from ..parts import assign as _assign_parts
@@ -520,6 +521,7 @@ def join_neck(body: bpy.types.Object, head: bpy.types.Object, *, rings: int = 2,
             data = cast(bpy.types.Mesh, cast(bpy.types.Mesh, obj.data).copy())
             made += [copy, data]
             copy.data = data
+            _drop_orphan_weights(data, len(obj.vertex_groups))
             copy.matrix_world = body.matrix_world.copy()
             for collection in body.users_collection or (cast(bpy.types.Scene, bpy.context.scene).collection,):
                 collection.objects.link(copy)
@@ -561,6 +563,24 @@ def join_neck(body: bpy.types.Object, head: bpy.types.Object, *, rings: int = 2,
                 bpy.data.meshes.remove(block)
         raise
     return {"object": joined.name, "loop_count": count, **result}
+
+
+def _drop_orphan_weights(mesh: bpy.types.Mesh, groups: int) -> None:
+    """Remove weights in groups the object does not have: joined, they would be in the other object's."""
+    _, index, _ = _weights.sparse(mesh)
+    if not len(index) or int(index.max()) < groups:
+        return
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        layer = bm.verts.layers.deform.active
+        assert layer is not None
+        for vert in bm.verts:
+            for group in [g for g, _ in vert[layer].items() if g >= groups]:
+                del vert[layer][group]
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
 
 
 def _check_winding(lower: Floats, upper: Floats) -> None:

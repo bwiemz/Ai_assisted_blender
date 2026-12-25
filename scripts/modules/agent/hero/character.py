@@ -55,7 +55,7 @@ from ..normals import from_proxy
 from ..parts import auto as _auto_parts
 from ..parts import faces_of
 from ..parts import stamp as _stamp
-from ..retopo.templates import LANDMARKS
+from ..retopo.templates import LANDMARKS, TEMPLATE_ID
 from ..rig.builder import build_rig
 from ..rig.markers import markers_from_mesh
 from ..rig.rbf import add_pose_driver, make_corrective
@@ -66,7 +66,7 @@ from ..skin import (
 )
 from ..toon import setup as _toon_setup
 from ..uv import pack as _pack_uvs
-from . import anime
+from .anime import head as anime_head
 from .base import (
     _landmarks_of,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one landmark reader)
     _mesh_object,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one mesh-object check)
@@ -251,7 +251,7 @@ def _joined(name: str, style: str, face: Mapping[str, float]) -> tuple[bpy.types
     """The body with ``style``'s head on it, both shaded smooth, as one object, and its landmarks."""
     recorded, marks = _read_landmarks()
     body = load("BODY")
-    head = load("HEAD") if style == "BASE" else anime.head(name="HeroAnimeHead", **face)
+    head = load("HEAD") if style == "BASE" else anime_head(name="HeroAnimeHead", **face)
     # The bundled head is shaded flat, the body smooth: shaded smooth before the join, as the
     # seam's custom normals the join sets are read in the faces' smooth fans (smoothing after it
     # would read them again in other fans, and crease the neck).
@@ -301,8 +301,9 @@ def base_character(*, name: str = "Hero", height: float = 1.65, style: str = "BA
       blending into the head's over a few rings (vertex group :data:`FACE_NORMALS_GROUP`), then the toon look
       (``agent.toon.setup``) with a face SDF baked into UV map ``FaceSDF`` (the face projected
       from the front, mirror-symmetric about u = 0.5), its image packed;
-    - with ``style="ANIME"``, the eyes (``agent.eyes``, on bone ``head``) and the drawn lines of the
-      face (:func:`agent.hero.drawn.lines`);
+    - with ``style="ANIME"``, the eyes (``agent.eyes``, on bone ``head``), the drawn lines of the
+      face (:func:`agent.hero.drawn.lines`) and ``agent_template``: ``agent.rig.add_arkit_shapes`` and
+      ``add_anime_shapes``, expressions and lip sync work on it;
     - ``obj["agent_hero"] = {"topology": topology_hash(obj)}``, which ``gate.check`` holds T1
       characters to.
 
@@ -353,6 +354,7 @@ def base_character(*, name: str = "Hero", height: float = 1.65, style: str = "BA
         _face_shading(obj, faces)
         eyes: list[str] = []
         if style == "ANIME":
+            obj["agent_template"] = TEMPLATE_ID  # its head takes face shapes as the template's does
             eyes = [eye.name for eye in build_eyes(obj, texture=layered_texture(_EYE_SIZE), iris_share=_ANIME_IRIS)]
             _ = lines(obj)
         topology = topology_hash(obj)

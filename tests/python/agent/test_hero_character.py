@@ -88,7 +88,7 @@ class HeroCharacterTest(unittest.TestCase):
         skinned (no vertex over 8 bones), its elbows not collapsing at 120 degrees, correctives on
         shoulders, elbows, hips and knees, and its topology recorded."""
         obj, armature = self.obj, self.armature
-        self.assertEqual(sorted(self.built), ["armature", "landmarks", "mesh", "topology"])
+        self.assertEqual(sorted(self.built), ["armature", "eyes", "landmarks", "mesh", "topology"])
         self.assertEqual((obj.name, obj.type, armature.type), ("Hero", "MESH", "ARMATURE"))
         co = positions(obj)
         self.assertAlmostEqual(float(co[:, 2].max() - co[:, 2].min()), 1.65, places=3)

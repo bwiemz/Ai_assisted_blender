@@ -47,7 +47,7 @@ _NECK: tuple[tuple[float, ...], ...] = (
 )
 
 
-def curve(at: npt.ArrayLike, knots: Sequence[float], values: Sequence[float]) -> Floats:
+def curve(at: npt.ArrayLike, knots: Sequence[float] | Floats, values: Sequence[float] | Floats) -> Floats:
     """A smooth line through the knots that never overshoots them (Fritsch and Carlson's), level beyond its ends."""
     x, y = np.asarray(knots, dtype=np.float64), np.asarray(values, dtype=np.float64)
     step = np.diff(x)
@@ -107,7 +107,7 @@ class Skull:
 
     def _section(self, p: Floats) -> Floats:
         """How far out of its section each point is: 0 on the skin, -1 in the middle."""
-        table = np.array(_SECTIONS)
+        table = np.array(_SECTIONS, dtype=np.float64)
         z = p[..., 2]
         top = table[-1, 0]
         width, front, back, middle, square = (curve(z, table[:, 0], table[:, k]) for k in range(1, 6))
@@ -133,7 +133,7 @@ class Skull:
 
     @staticmethod
     def _neck(p: Floats) -> Floats:
-        table = np.array(_NECK)
+        table = np.array(_NECK, dtype=np.float64)
         z = p[..., 2]
         middle, width, deep = (curve(z, table[:, 0], table[:, k]) for k in range(1, 4))
         q = np.stack((p[..., 0] / width, (p[..., 1] - middle) / deep), axis=-1)

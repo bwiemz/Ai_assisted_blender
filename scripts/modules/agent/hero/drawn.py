@@ -2,6 +2,9 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+# The stubs give foreach_get/foreach_set an ndarray of unknown dtype:
+# pyright: reportUnknownMemberType=false
+
 """
 The drawn lines of an anime face: lashes, the crease over each eye, brows and the line of the mouth.
 
@@ -27,6 +30,8 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from .._hung import ROOTS, SHARES
+from .._hung import follow as hung_follow
 from .._images import keep
 from .._numbers import number, shown
 from .._result import returns
@@ -49,8 +54,6 @@ Floats = npt.NDArray[np.float64]
 
 _KIND = "LINES"
 _OUTLINE = "OutlineNormal"  # ``agent.toon``'s usual ``outline_attribute``
-#: Point attributes of the strips: the three skin vertices each point hangs on, and each one's share (0 off the strips).
-_ROOTS, _SHARES = "agent_line_roots", "agent_line_shares"
 _ROWS = ("mouth", "crease", "brow", "lash")  # the picture's rows of colour, from the bottom
 _SIZE = 64
 _OFF = 0.0005  # how far the strips stand off the skin, for a head of _TALL
@@ -126,7 +129,7 @@ def _rims(obj: bpy.types.Object, co: Floats, overlays: set[int]) -> dict[str, Fl
             for vert in loop:
                 at = co[vert.index]
                 inward = [co[e.other_vert(vert).index] for e in vert.link_edges if not e.is_boundary]
-                back = [p for p in inward if at[1] - p[1] > 0.9 * float(np.linalg.norm(p - at))]
+                back = [p for p in inward if float(at[1] - p[1]) > 0.9 * math.dist(p, at)]
                 points.append(back[0] if len(back) == 1 else at)
             rims[name] = np.array(points)
     finally:
@@ -170,12 +173,13 @@ def _eye_strips(rim: Floats, inner: Floats, outer: Floats, brow: Floats, unit: f
         way[:, 0] *= 0.55
         return np.asarray(way / np.linalg.norm(way, axis=1, keepdims=True), dtype=np.float64)
 
-    # The upper lashes: a band on the lid's edge, thickest towards its outer end, that runs out in a wing.
+    # The upper lashes: a band on the lid's edge, thickest towards its outer end, that runs out in a wing. It hangs a little
+    # over the opening, and so over the hair's breadth closed lids stay apart.
     shares = np.linspace(0.0, 1.0, 21)
     roots = _along(upper, shares)
     out = away(roots)
     wide = lash * unit * curve(shares, (0.0, 0.12, 0.45, 0.78, 1.0), (0.0003, 0.0011, 0.0024, 0.0036, 0.0030))
-    under = lash * unit * curve(shares, (0.0, 0.3, 1.0), (0.0001, 0.0006, 0.0006))
+    under = lash * unit * curve(shares, (0.0, 0.12, 0.35, 1.0), (0.0002, 0.0012, 0.0018, 0.0014))
     band = np.stack((roots - under[:, None] * out, roots + 0.5 * wide[:, None] * out, roots + wide[:, None] * out), axis=1)
     hung = np.repeat(roots[:, None], 3, axis=1)
     steps = np.array((0.35, 0.7, 1.0))[:, None]
@@ -224,7 +228,8 @@ def _eye_strips(rim: Floats, inner: Floats, outer: Floats, brow: Floats, unit: f
         slope = np.gradient(z, x)
         across = np.stack((-slope, 0.0 * slope, np.ones(len(x))), axis=1) / np.hypot(slope, 1.0)[:, None]
         points = np.stack((centre - half[:, None] * across, centre, centre + half[:, None] * across), axis=1)
-        strips.append(_Strip(points, points, "brow"))
+        # Hung by its middle line: the skin stretches there as the lids close, and a drawn brow must not swell.
+        strips.append(_Strip(points, np.repeat(centre[:, None], 3, axis=1), "brow"))
     return strips
 
 
@@ -268,50 +273,16 @@ def _bone_groups(obj: bpy.types.Object) -> set[int]:
     return {group.index for group in obj.vertex_groups if group.name in names}
 
 
-def _vectors(mesh: bpy.types.Mesh, name: str) -> Floats | None:
-    found = mesh.attributes.get(name)
-    if found is None or found.domain != 'POINT' or found.data_type != 'FLOAT_VECTOR':
-        return None
-    values = np.zeros(len(mesh.vertices) * 3, dtype=np.float32)
-    cast(bpy.types.FloatVectorAttribute, found).data.foreach_get("vector", values)
-    return values.reshape(-1, 3).astype(np.float64)
-
-
 def follow(obj: bpy.types.Object) -> int:
     """
-    Move ``obj``'s drawn lines as the skin under them moves, in every shape key: call it after making keys on a head that
-    has its lines already (``agent.hero.sliders.build`` and ``agent.rig``'s face shapes do).
+    Move ``obj``'s drawn lines as the skin under them moves, in every shape key: call it after making keys of your own on a
+    head that has its lines already (``agent.hero.sliders.build`` and the face shapes of ``agent.rig`` do it themselves).
 
     :return: How many points of the lines moved with the skin; 0 for a head without lines.
     :raises TypeError: For an ``obj`` that is not a mesh object.
     :raises ValueError: For one in Edit mode, or whose lines hang on points it no longer has.
     """
-    mesh = cast(bpy.types.Mesh, _mesh_object(obj, "obj").data)
-    hangs, shares = _vectors(mesh, _ROOTS), _vectors(mesh, _SHARES)
-    if hangs is None or shares is None or mesh.shape_keys is None:
-        return 0
-    points = np.flatnonzero(shares.sum(axis=1) > 0.5)
-    if not len(points):
-        return 0
-    corners = np.rint(hangs[points]).astype(np.int64)
-    if int(corners.max()) >= len(mesh.vertices):
-        raise ValueError(f"obj: the lines of {obj.name!r} hang on points it no longer has: draw them anew (hero.drawn.lines)")
-    share = shares[points] / shares[points].sum(axis=1, keepdims=True)
-    keys = mesh.shape_keys
-    rest = np.zeros(len(mesh.vertices) * 3)
-    keys.reference_key.data.foreach_get("co", rest)
-    rest = rest.reshape(-1, 3)
-    for block in keys.key_blocks:
-        if block == keys.reference_key:
-            continue
-        co = np.zeros(len(mesh.vertices) * 3)
-        block.data.foreach_get("co", co)
-        co = co.reshape(-1, 3)
-        co[points] = rest[points] + ((co - rest)[corners] * share[:, :, None]).sum(axis=1)
-        block.data.foreach_set("co", co.astype(np.float32).ravel())
-    keys.update_tag()
-    mesh.update_tag()
-    return len(points)
+    return hung_follow(cast(bpy.types.Mesh, _mesh_object(obj, "obj").data))
 
 
 def _add(obj: bpy.types.Object, surface: _Surface, strips: list[_Strip], slot: int) -> int:
@@ -328,8 +299,8 @@ def _add(obj: bpy.types.Object, surface: _Surface, strips: list[_Strip], slot: i
         deform = bm.verts.layers.deform.active
         bones = _bone_groups(obj)
         vectors = bm.verts.layers.float_vector
-        hangs = vectors.get(_ROOTS) or vectors.new(_ROOTS)
-        shares = vectors.get(_SHARES) or vectors.new(_SHARES)
+        hangs = vectors.get(ROOTS) or vectors.new(ROOTS)
+        shares = vectors.get(SHARES) or vectors.new(SHARES)
         skin = list(bm.verts)
         uv = bm.loops.layers.uv.get(OVERLAY_UV) or bm.loops.layers.uv.new(OVERLAY_UV)
         others = [(name, layer) for name, layer in bm.loops.layers.uv.items() if name != OVERLAY_UV and name in surface.uv_maps]
@@ -386,12 +357,13 @@ def _not_outlined(obj: bpy.types.Object, slot: int) -> None:
     if found is None:
         shown_colour = mesh.color_attributes.active_color_index
         found = mesh.color_attributes.new(name, 'FLOAT_COLOR', 'CORNER')
-        if shown_colour >= 0:
+        if shown_colour is not None and shown_colour >= 0:
             mesh.color_attributes.active_color_index = shown_colour
         rgba = np.tile(np.array((0.5, 0.5, 1.0, 1.0), dtype=np.float32), (len(mesh.loops), 1))
     else:
-        rgba = np.empty(len(found.data) * 4, dtype=np.float32)
-        found.data.foreach_get("color", rgba)
+        kept = cast(bpy.types.FloatColorAttribute, found).data
+        rgba = np.empty(len(kept) * 4, dtype=np.float32)
+        kept.foreach_get("color", rgba)
         rgba = rgba.reshape(-1, 4)
     slots = np.zeros(len(mesh.polygons), dtype=np.int64)
     mesh.polygons.foreach_get("material_index", slots)
@@ -404,7 +376,7 @@ def _not_outlined(obj: bpy.types.Object, slot: int) -> None:
         verts = np.zeros(len(mesh.loops), dtype=np.int64)
         mesh.loops.foreach_get("vertex_index", verts)
         rgba[verts[corners], 3] = 0.0
-    found.data.foreach_set("color", rgba.ravel())
+    cast(bpy.types.FloatColorAttribute, found).data.foreach_set("color", rgba.ravel())
     if own is not None and own.outline_attribute is None:
         _ = _toon_setup(obj, own, outline_attribute=name)
 
@@ -479,8 +451,11 @@ def lines(obj: bpy.types.Object, *, lash_color: Sequence[float] = (0.022, 0.012,
     off = _OFF * unit
     strips = [_laid(strip, surface, off) for strip in left]
     strips += [_mirrored(strip) for strip in strips]
-    strips.append(_laid(_mouth_strip(rims["mouth"], co[marks["mouth_corner_L"]], co[marks["mouth_corner_R"]], unit), surface,
-                        0.6 * off))
+    mouth = _laid(_mouth_strip(rims["mouth"], co[marks["mouth_corner_L"]], co[marks["mouth_corner_R"]], unit), surface,
+                  0.6 * off)
+    # Its two halves too are mirror images, whichever way the skin's quads are split.
+    mouth.points[:] = 0.5 * (mouth.points + mouth.points[::-1] * (-1.0, 1.0, 1.0))
+    strips.append(mouth)
     name = f"AgentLines_{obj.name}"
     image = _picture(name, colours, tint)
     material = _overlay_material(name, image, _KIND)

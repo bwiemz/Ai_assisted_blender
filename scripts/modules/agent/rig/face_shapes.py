@@ -37,6 +37,8 @@ import numpy.typing as npt
 from mathutils import kdtree
 
 from .. import _weights
+from .._hung import follow as _lines_follow
+from .._lids import join as _lids_join
 from .._numbers import number
 from .._result import returns
 from ..retopo._common import edge_pairs, mesh_object, positions
@@ -217,8 +219,8 @@ class _Opening:
         if focus < 0.05 * max(wide, tall):
             return np.arctan2(y, s)
         if wide > tall:
-            return np.arccosh((s + 1j * y) / focus).imag
-        turned: Array = np.arccosh((y - 1j * s) / focus).imag + 0.5 * math.pi
+            return np.asarray(np.imag(np.arccosh((s + 1j * y) / focus)), dtype=np.float64)
+        turned: Array = np.asarray(np.imag(np.arccosh((y - 1j * s) / focus)), dtype=np.float64) + 0.5 * math.pi
         return np.where(turned > math.pi, turned - 2.0 * math.pi, turned)
 
     @property
@@ -341,7 +343,7 @@ class _Face:
             sides = np.zeros(len(mesh.polygons), dtype=np.int32)
             mesh.polygons.foreach_get("loop_total", sides)
             corner_edges = corner_edges[np.repeat(~np.isin(material, overlays), sides)]  # corners in face order
-        rims = self.edges[np.bincount(corner_edges, minlength=len(mesh.edges)) == 1]
+        rims = self.edges[np.bincount(corner_edges, minlength=len(mesh.edges)) == 1].astype(np.int64)
         self.eyes: dict[str, _Opening] = {}
         for side, sign in (("L", 1.0), ("R", -1.0)):
             ring = weights.get(f"eye_ring_{side}")
@@ -909,6 +911,8 @@ def _add_shapes(head_obj: bpy.types.Object, recipes: dict[str, Callable[[_Face],
             block = head_obj.shape_key_add(name=name, from_mix=False)
             block.value = 0.0  # Blender adds a key at 1: the head must look as it did
         block.data.foreach_set("co", (face.co + moves[name]).reshape(-1))
+    _ = _lids_join(head_obj)
+    _ = _lines_follow(mesh)
     mesh.update()
     return names
 

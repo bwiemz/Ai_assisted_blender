@@ -69,6 +69,9 @@ _PUPIL_SHARE, _LID_SHARE, _LIMBAL_SHARE = 0.15, 0.5, 0.6
 #: ``eyeLookUp`` together), and the template's skin falls back at most about 0.4 as far as it
 #: reaches out, so the skirt stays behind the skin at rest.
 _SKIRT = 0.6
+#: The least of its reach the skirt keeps where the head is too narrow for all of it, and how far behind
+#: the skin it must end, as a share of the opening's height (at its full reach).
+_SKIRT_LEAST, _SKIRT_CLEAR = 0.3, 0.3
 _RECORD = "agent_eye"
 _STILL = 1e-4  # a shape key that moves the opening by less than this share of its size leaves the eye alone
 _GAZE, _GAZE_KEY, _GAZE_VERSION = "AgentGaze", "agent_eyes_gaze", 1
@@ -358,6 +361,7 @@ class _Eye:
     v: npt.NDArray[np.float64]
     metres: float  # metres per texture unit
     height: float  # the opening's height
+    skin: BVHTree  # the head's faces
 
     def __init__(self, head: bpy.types.Object, side: str, landmarks: dict[str, int], share: float) -> None:
         mesh = cast(bpy.types.Mesh, head.data)
@@ -388,6 +392,7 @@ class _Eye:
                              f"eye_bottom_{side} meet)")
         self.metres = share * height / (2.0 * IRIS_RADIUS)
         self.height = height
+        self.skin = BVHTree.FromPolygons(_co(mesh.vertices).tolist(), [tuple(face.vertices) for face in mesh.polygons])
         # Counter-clockwise seen from the front, so faces face the viewer.
         turning = np.cross(hole - self.plane_centre, np.roll(hole, -1, axis=0) - self.plane_centre) @ normal
         self.ring = hole if float(turning.sum()) > 0.0 else hole[::-1]
@@ -398,7 +403,7 @@ class _Eye:
 
     def surface(self, depth: float, segments: int) -> tuple[npt.NDArray[np.float64], list[tuple[int, ...]]]:
         """Points and faces of the concave surface closing the ring, ``depth`` behind it at the
-        centre, then the skirt: a ring ``_SKIRT`` of the opening's height out from the rim and as
+        centre, then the skirt: a ring up to ``_SKIRT`` of the opening's height out from the rim and as
         far behind it, joined to the rim by the last ``segments`` faces. A lid that a shape key
         opens shows the skirt, not the inside of the head."""
         edge = _resampled(self.ring, segments)
@@ -418,11 +423,25 @@ class _Eye:
         outward = edge - self.plane_centre
         outward -= np.outer(outward @ self.normal, self.normal)
         outward /= np.maximum(np.linalg.norm(outward, axis=1), 1e-12)[:, None]
-        reach = _SKIRT * self.height
-        points.append(edge + outward * reach - self.normal * reach)
+        points.append(self._skirt(edge, outward - self.normal))
         skirt = centre + 1
         faces += [(skirt + i, skirt + (i + 1) % segments, (i + 1) % segments, i) for i in range(segments)]
         return np.vstack(points), faces
+
+    def _skirt(self, edge: npt.NDArray[np.float64], way: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """The skirt's outer ring: ``_SKIRT`` of the opening's height along ``way`` from the rim, or as much of it as
+        leaves it well inside the head (large eyes reach round to the temples)."""
+        reach = _SKIRT * self.height * way
+        out = edge + _SKIRT_LEAST * reach
+        for k in range(len(edge)):
+            for share in np.linspace(1.0, _SKIRT_LEAST, 9):
+                point = edge[k] + share * reach[k]
+                near, normal, _, _ = self.skin.find_nearest(Vector(point.tolist()))
+                if near is None or normal is None or float((point - np.array(near)) @ np.array(normal)) \
+                        < -_SKIRT_CLEAR * share * self.height:
+                    out[k] = point
+                    break
+        return out
 
     def record(self, depth: float, segments: int) -> dict[str, Any]:
         return {"side": self.side, "centre": self.centre.tolist(), "normal": self.normal.tolist(),

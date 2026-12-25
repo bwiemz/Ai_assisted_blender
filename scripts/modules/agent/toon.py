@@ -1683,7 +1683,7 @@ def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _
                 continue
             opaque = drawn[:, 3] >= 0.5
             shaded[here[opaque]] = drawn[opaque, :3]  # overlays are drawn flat, unlit
-            normals[here[opaque]] = np.nan  # and no edge of the surface: nothing to outline
+            normals[here[opaque]] = np.nan  # and are no edge of the surface: nothing to outline
             over[here[opaque]] |= flagged
     return np.clip(shaded, 0.0, 1.0), normals, over
 
@@ -1886,6 +1886,7 @@ def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None, outlines: b
     projection = np.array(gbuffer.projection, dtype=np.float64)
     distance = np.where(covered, -(gbuffer.depth.astype(np.float64) - projection[2, 3]) / projection[2, 2], np.inf)
     edge = np.zeros((height, width), dtype=np.bool_)
+    flat = np.isnan(normals[..., 0])  # overlays' pixels: drawn on the surface, no edge of it
     for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
         other = _shift(gbuffer.object, dr, dc, -1)
         other_distance = _shift(distance, dr, dc, np.inf)
@@ -1894,8 +1895,8 @@ def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None, outlines: b
             jump = np.abs(distance - other_distance) > 0.02 * np.minimum(distance, other_distance)
         along = normals * _shift(normals, dr, dc, 0.0)
         bend = along[..., 0] + along[..., 1] + along[..., 2] < 0.5
-        edge |= ~same | (same & (jump | bend))
-    edge &= covered
+        edge |= ~same | (same & (jump | bend) & ~_shift(flat, dr, dc, False))
+    edge &= covered & ~flat
     pixel_size = 2.0 / (projection[0, 0] * width)
     for index, own in enumerate(settings):
         if not outlines or own.outline_width <= 0.0:
@@ -1908,6 +1909,7 @@ def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None, outlines: b
                 for dc in (-1, 0, 1):
                     grown |= _shift(lines, dr, dc, False)
             lines = grown & mask
+        lines &= ~flat
         linear[lines] = own.outline_color[:3]
 
     if factor > 1:
