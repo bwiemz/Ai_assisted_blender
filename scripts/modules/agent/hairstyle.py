@@ -778,7 +778,8 @@ def build(
         templates have them), facing -Y.
     :param style: One of :data:`STYLES`.
     :param bangs: One of :data:`BANGS`.
-    :param length: Metres from the crown down to the tips; of SHORT hair, 0.3 of it is a lock's length.
+    :param length: Metres from the crown down to the tips, whatever the head's size; of SHORT hair, 0.3 of it is a lock's
+        length.
     :param fringe: How far the fringe comes down: 0 leaves the forehead half free, 1 covers the eyes' upper part.
     :param sides: How long the locks in front of the ears are: 0 none, 0.5 to the jaw, 1 to the chest.
     :param wave: 0 to 1: how much the locks wave, a clump's together.
@@ -790,7 +791,8 @@ def build(
     :param thickness: A lock's width over its usual one.
     :param tie: Tied hair: how high the tie is, 0 at the nape to 1 near the crown.
     :param ahoge: 0 to 1: the size of a lock that stands up at the crown.
-    :return: The hair, in the current collection. Parts: ``hair_cap``, ``hair_bangs``, ``hair_side_L``/``_R``,
+    :return: The hair, in the current collection, weighted to the bone of the head where the character has one
+        (``agent.skin.attach(hair, rig)`` then makes it follow). Parts: ``hair_cap``, ``hair_bangs``, ``hair_side_L``/``_R``,
         ``hair_back``, ``hair_tail``/``hair_tail_L``/``_R``, ``hair_bun`` and ``hair_ahoge``, as the style has them.
     :raises TypeError: For an argument of the wrong type.
     :raises ValueError: For a value out of range or an unknown style, or a body without the landmarks or a height.
@@ -858,6 +860,9 @@ def build(
     made = _mesh(name, build_, np.array(build_.uv, dtype=np.float64), kinds)
     widths = cast(bpy.types.Mesh, made.data).attributes.new(WIDTH, 'FLOAT', 'POINT')
     cast(bpy.types.FloatAttribute, widths).data.foreach_set("value", np.concatenate(wide).astype(np.float32))
+    rig = body.parent
+    if rig is not None and isinstance(rig.data, bpy.types.Armature) and "head" in rig.data.bones:
+        made.vertex_groups.new(name="head").add(list(range(len(cast(bpy.types.Mesh, made.data).vertices))), 1.0, 'REPLACE')
     return made
 
 

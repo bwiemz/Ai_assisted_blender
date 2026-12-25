@@ -93,14 +93,12 @@ class Skull:
     One head's shape.
 
     :ivar jaw: -1 round and soft to 1 lean and pointed.
-    :ivar length: How long the lower face is: -1 a child's to 1 an adult's.
     :ivar cheeks: -1 hollow to 1 full.
     :ivar nose: How far the nose stands out, 1 as drawn on most girls.
     :ivar eyes: The eyes' middle (x, z) and half their width and height, for their hollows.
     """
 
     jaw: float = 0.0
-    length: float = 0.0
     cheeks: float = 0.0
     nose: float = 1.0
     eyes: tuple[float, float, float, float] = (0.0400, 0.0900, 0.0225, 0.0215)

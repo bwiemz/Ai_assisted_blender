@@ -336,7 +336,7 @@ def _tube(values: Values, name: str, on: bpy.types.Object | None) -> bpy.types.O
 
 
 def _character(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Object:
-    from .hero import base_character, looks, sliders
+    from .hero import base_character, looks, measure, proportions, sliders
     from .rig import add_anime_shapes, add_arkit_shapes
 
     drawn = values["style"] == "ANIME"
@@ -346,6 +346,10 @@ def _character(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.t
     if drawn and values["expressions"]:
         _ = add_arkit_shapes(body)
         _ = add_anime_shapes(body)
+    if abs(measure(body)["heads_tall"] - values["heads"]) > 0.05:
+        _ = proportions.set(body, heads_tall=values["heads"])
+        if values["heads"] < 5.0:  # a small figure's torso is plain
+            _ = sliders.set(body, {"build_chest_low": min(1.0, (5.0 - values["heads"]) / 1.5)})
     _ = looks.shade(body, skin=values["skin"])
     _hide_outline(body)
     return body
@@ -417,13 +421,7 @@ def _hide_outline(obj: bpy.types.Object) -> None:
 def _hair(values: Values, name: str, on: bpy.types.Object | None) -> bpy.types.Object:
     from .hairstyle import build
 
-    body = _path(on)
-    rig = body.parent
-    made = build(body, name=name, **{key: value for key, value in values.items() if key not in ("colour", "shine")})
-    if rig is not None and rig.type == 'ARMATURE' and "head" in cast(bpy.types.Armature, rig.data).bones:
-        group = made.vertex_groups.new(name="head")
-        group.add(list(range(len(cast(bpy.types.Mesh, made.data).vertices))), 1.0, 'REPLACE')
-    return made
+    return build(_path(on), name=name, **{key: value for key, value in values.items() if key not in ("colour", "shine")})
 
 
 def _wear(obj: bpy.types.Object, values: Values, on: bpy.types.Object | None) -> None:
@@ -550,6 +548,8 @@ THINGS: dict[str, Thing] = {
         path=((-1.5, 0.0, 0.5), (0.0, 0.4, 1.0), (1.5, 0.0, 0.5))),
     "CHARACTER": Thing("Character", "A person with a skeleton, and sliders for face and body", 'OUTLINER_OB_ARMATURE', (
         Setting("height", "Height", 1.65, 0.3, 10.0, 2.5, metres=True),
+        Setting("heads", "Heads Tall", 5.8, 2.0, 10.0, 8.0,
+                note="How many of its heads it is tall: a chibi is 2 to 3, most figures 5.5 to 7, a hero 8"),
         Setting("style", "Head", "ANIME", choices=("ANIME", "BASE"),
                 note="ANIME is drawn, with eyes, lashes and brows; BASE is a plain stylized one without eyes"),
         Setting("skin", "Skin", (0.93, 0.68, 0.56)),
