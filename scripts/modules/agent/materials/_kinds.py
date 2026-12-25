@@ -22,7 +22,7 @@ from typing import Any
 import bpy
 
 from .._materials import KINDS
-from .._things import Setting, Value
+from .._settings import Setting, Value
 from ._nodes import Group, Input, group
 
 #: What a choice sets that is no setting: setting -> choice -> input -> value.

@@ -24,6 +24,8 @@ from typing import Any
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 
+from .styles_panel import Styles
+
 _KINDS = (
     ("ALPINE", "Alpine", "High ranges between broad valleys"),
     ("MOUNTAINS", "Mountains", "Sharp crests all over"),
@@ -80,6 +82,15 @@ _HOUSES = (
     ("EAST_ASIAN", "East Asian", "Timber posts and tiled eaves"),
     ("MODERN", "Modern", "Glass and flat roofs"),
     ("INDUSTRIAL", "Industrial", "Brick piers and roller doors"),
+    ("MEDITERRANEAN", "Mediterranean", "Pale plaster, arches and clay tiles"),
+    ("TIMBER_FRAMED", "Timber Framed", "Dark beams, plaster and steep roofs"),
+    ("DESERT_TOWN", "Desert Town", "Mud brick and flat roofs"),
+    ("NEON_CITY", "Neon City", "Dark towers and glowing signs"),
+    ("NORDIC", "Nordic", "Painted boards and white trim"),
+    ("BRICK_TERRACE", "Brick Terrace", "Tall brick houses, wall to wall"),
+    ("OLD_JAPAN", "Old Japan", "White plaster under grey tiled eaves"),
+    ("ART_DECO", "Art Deco", "Pale ribbed fronts, stepped at the top"),
+    ("DARK_GOTHIC", "Dark Gothic", "Black stone and pointed arches"),
 )
 _PARTS = (
     ("LAND", "The Ground, Again", "The same lie of the land, with other ridges and hollows, and new plants on it"),
@@ -192,7 +203,8 @@ class AGENT_BRIDGE_PG_landscape(bpy.types.PropertyGroup):  # type: ignore[misc]
     houses: IntProperty(name="Houses Each", default=14, min=0, max=200)  # type: ignore[valid-type]
     roads: IntProperty(name="Roads Out", default=0, min=0, max=12,  # type: ignore[valid-type]
                        description="How many roads lead out to the edge of the land")
-    house_style: EnumProperty(name="Houses", items=_HOUSES, default="COTTAGE")  # type: ignore[valid-type]
+    house_style: EnumProperty(name="Houses", items=Styles(_HOUSES).items(), default=0,  # type: ignore[valid-type]
+                              description="The style of the villages' houses, or one of your own")
     month: FloatProperty(name="Month", default=7.0, min=1.0, max=12.9, step=10, precision=1,  # type: ignore[valid-type]
                          update=_month_changed, description="1: January, 7: July. It snows, leaves turn and fall, as "
                                                             "far as the climate has seasons")
@@ -316,6 +328,29 @@ class AGENT_BRIDGE_OT_landscape(_Slow, bpy.types.Operator):  # type: ignore[misc
             self.report({'INFO'}, note)
         self.report({'INFO'}, f"Built {made['collection']} in {made['seconds']:.0f} s: "
                               f"{sum(made['plants'].values()):,} plants and rocks")
+        return {'FINISHED'}
+
+
+class AGENT_BRIDGE_OT_landscape_style(bpy.types.Operator):  # type: ignore[misc]
+    """Take the land that goes with the houses' style: its shape, climate, rivers and villages"""
+
+    bl_idname = "agent_bridge.landscape_style"
+    bl_label = "Take the Land of This Style"
+    bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from agent import themes
+
+        given: Any = context.scene.agent_landscape
+        said = themes.settings(given.house_style, "LANDSCAPE")
+        known = {key: value for key, value in said.items() if key in type(given).__annotations__ and key != "house_style"}
+        if not known:
+            self.report({'WARNING'}, "This style says nothing of the land")
+            return {'CANCELLED'}
+        given.choose = known.get("biomes") is not None
+        for key, value in known.items():
+            if value is not None:
+                setattr(given, key, set(value) if key == "biomes" else value)
         return {'FINISHED'}
 
 
@@ -891,8 +926,11 @@ class AGENT_BRIDGE_PT_landscape(bpy.types.Panel):  # type: ignore[misc]
         for name in ("rivers", "lakes", "waterfalls", "caves"):
             column.prop(given, name)
         column = layout.column(align=True)
-        for name in ("villages", "roads", "houses", "house_style"):
+        for name in ("villages", "roads", "houses"):
             column.prop(given, name)
+        row = column.row(align=True)
+        row.prop(given, "house_style")
+        row.operator(AGENT_BRIDGE_OT_landscape_style.bl_idname, text="", icon='WORLD')
         column = layout.column()
         for name in ("density", "seed", "name", "sky", "replace"):
             column.prop(given, name)
@@ -1051,6 +1089,7 @@ class AGENT_BRIDGE_PT_landscape_extend(bpy.types.Panel):  # type: ignore[misc]
 classes = (
     AGENT_BRIDGE_PG_landscape,
     AGENT_BRIDGE_OT_landscape,
+    AGENT_BRIDGE_OT_landscape_style,
     AGENT_BRIDGE_OT_landscape_settings,
     AGENT_BRIDGE_OT_landscape_key,
     AGENT_BRIDGE_OT_landscape_map,

@@ -336,7 +336,8 @@ def build(
     :param houses: How many houses a village has at most (0 to 200).
     :param roads: How many roads lead out to the edge of the land (0 to 12); with no village, 1 runs
         from edge to edge.
-    :param house_style: The houses' style, one of ``building.STYLES``.
+    :param house_style: The houses' style: one of ``building.STYLES``, or of a place's (``agent.themes``, whose
+        ``settings`` has the land to go with it).
     :param field: A heightfield of your own in place of ``kind``, ``size``, ``detail`` and ``relief``.
     :param painted: A map of the land (``painted``), in place of ``kind``: what is where, as shapes (``[{"what":
         "MOUNTAINS", "at": (-100, 120), "radius": 90}, {"what": "RIVER", "path": [...]}, ...]``), a picture,
@@ -514,13 +515,14 @@ def _take_place(old: bpy.types.Collection, home: bpy.types.Collection, name: str
 
 
 def style_named(name: object) -> str:
-    """A name in ``building.STYLES``."""
-    from ..building import STYLES
+    """The name of a style of houses, as it is written where it is: in ``building.STYLES`` or ``agent.themes``."""
+    from .._styles import find, names
 
-    style = str(name).upper()
-    if style not in STYLES:
-        raise ValueError(f"house_style must be one of {', '.join(STYLES)}, not {name!r}{suggest(style, STYLES)}")
-    return style
+    found = find(name) if isinstance(name, str) else None
+    if found is None:
+        known = names()
+        raise ValueError(f"house_style must be one of {', '.join(known)}, not {name!r}{suggest(str(name).upper(), known)}")
+    return str(found["name"])
 
 
 def _wanting(rivers: int, lakes: int, waterfalls: int, villages: int, land: Land) -> list[str]:

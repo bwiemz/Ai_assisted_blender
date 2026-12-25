@@ -47,7 +47,7 @@ from bpy.props import (
 )  # pylint: disable=import-error
 
 from . import mcp_to_blender_server
-from . import animal_panel, create_panel, generate_panel, landscape_panel
+from . import animal_panel, create_panel, generate_panel, landscape_panel, styles_panel
 from . import chat_panel, check_panel, labels_panel, light_camera_panel, materials_panel, pointing_panel, recipes_panel
 from . import video_panel, weather_panel
 
@@ -383,6 +383,7 @@ _classes = (
     *chat_panel.classes,
     *labels_panel.classes,
     *create_panel.classes,
+    *styles_panel.classes,
     *animal_panel.classes,
     *light_camera_panel.classes,
     *weather_panel.classes,

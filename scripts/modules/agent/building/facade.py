@@ -37,8 +37,12 @@ from ..parts import assign, check_name, stamp
 from ..schema import suggest
 from ..shapes import arch, railing
 from ..shapes.core import Grid, Layout, add_grid, name_arg
-from ._plan import SLOTS, TEXEL_DENSITY, TEXTURE_SIZE, slot_materials
-from .grammar import Cell, _given_args, evaluate  # pyright: ignore[reportPrivateUsage] (the package's own rules)
+from ._plan import SLOTS, TEXEL_DENSITY, TEXTURE_SIZE, mark_slots, slot_materials
+from .grammar import (
+    Cell,
+    _given_args,  # pyright: ignore[reportPrivateUsage]  (the package's own rules)
+    evaluate,
+)
 from .styles import resolve
 
 #: The face attribute holding each face's cell: its index in ``obj["agent_facade"]["cells"]``.
@@ -733,7 +737,7 @@ def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VIC
     its coil housing).
 
     The mesh has material slots ``SLOTS`` (wall, trim, glass, frame, sign, with materials
-    ``AgentFacade_<slot>`` made once and shared), flat faces, world-aligned UVs at 512 px/m (of a
+    ``AgentFacade_<slot>`` made once and shared, or the style's own ``colours``), flat faces, world-aligned UVs at 512 px/m (of a
     2048 texture) in ``UVMap``, parts (``agent.parts``: ``wall`` for the wall slot, else ``window``,
     ``door``, ``cornice``, ``balcony``, ``eave``, ``post``, ``buttress``, ``pier`` or ``trim`` by
     the cell's terminal), the face int attribute
@@ -743,9 +747,10 @@ def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VIC
 
     :param width: The facade's width in metres.
     :param height: Its height in metres.
-    :param style: A name in ``STYLES`` or a style dict (``start``, ``rules``, and optionally
-        ``name``, ``floor_height``, ``floor_rules`` and ``corner``).
-    :param seed: Picks the rules' ``choose`` options.
+    :param style: A name in ``STYLES``, that of a place's style (``agent.themes``), or a style dict (``start``
+        and ``rules``, or ``based_on``, and optionally ``name``, ``floor_height``, ``floor_rules``, ``corner``,
+        ``colours`` and ``roofs``; see ``styles``).
+    :param seed: Picks the rules' ``choose`` options, and among several ``colours``.
     :param name: The object's name; Blender adds ``.001`` if it is taken.
     :param part: One part (``agent.parts``) for every face instead of the parts by terminal.
     :param ends: How far the wall's back starts in from x = 0 and stops short of the far end, in
@@ -782,8 +787,9 @@ def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VIC
         created: list[bpy.types.Material] = []
         try:
             builder.finish(mesh)
-            for material in slot_materials(created):
+            for material in slot_materials(created, chosen.picked(seed)):
                 mesh.materials.append(material)
+            mark_slots(mesh)
             obj = bpy.data.objects.new(label, mesh)
         except BaseException:
             bpy.data.meshes.remove(mesh)

@@ -32,7 +32,10 @@ from bpy.props import (
     FloatVectorProperty,
     IntProperty,
     PointerProperty,
+    StringProperty,
 )
+
+from .styles_panel import Styles
 
 #: Settings asked for but not made yet, on the thing, as JSON.
 _DRAFT = "agent_create_draft"
@@ -108,10 +111,38 @@ def _ask(obj: bpy.types.Object, setting: Setting, value: Any) -> None:
         _update(obj)
 
 
-def _property(setting: Setting, *, of_thing: bool) -> Any:
+def _follow(group: Any, kind: str) -> None:
+    """Give a kind's other settings what its new style says of them, and take back what the last one said."""
+    from agent import themes
+
+    usual = {setting.key: setting.default for setting in THINGS[kind].settings}
+    for key, value in json.loads(group.of_style or "{}").items():
+        if getattr(group, key) == value:  # you have not changed it since
+            setattr(group, key, usual[key])
+    said = {} if group.style == "MIXED" else {key: value for key, value in themes.settings(group.style, kind).items()
+                                              if key != "style"}
+    for key, value in said.items():
+        setattr(group, key, value)
+    group.of_style = json.dumps({key: getattr(group, key) for key in said})
+
+
+def _style_property(kind: str, setting: Setting, options: dict[str, Any], *, of_thing: bool) -> Any:
+    """The property of a setting that takes a style: its choices go on with your own."""
+    styles = Styles([(name, _title(name), "") for name in setting.choices])
+    if of_thing:
+        options["get"] = lambda self: styles.number(_held(self.id_data, setting))
+        options["set"] = lambda self, value: _ask(self.id_data, setting, styles.name(value))
+    else:
+        options["update"] = lambda self, _context: _follow(self, kind)
+    return EnumProperty(items=styles.items(), default=styles.number(str(setting.default)), **options)
+
+
+def _property(kind: str, setting: Setting, *, of_thing: bool) -> Any:
     """The Blender property of a setting: stored in its group, or read from and made on the thing."""
     default: Any = setting.default
     options: dict[str, Any] = {"name": setting.label, "description": setting.note}
+    if setting.styles:
+        return _style_property(kind, setting, options, of_thing=of_thing)
     choices = [(name, _title(name), "") for name in setting.choices]
     if of_thing:
         options["get"] = lambda self: _held(self.id_data, setting)
@@ -141,7 +172,8 @@ def _group(kind: str, thing: Thing, *, of_thing: bool) -> type:
     """The property group with a thing's settings."""
     name = f"AGENT_BRIDGE_PG_{'made' if of_thing else 'create'}_{kind.lower()}"
     return type(name, (bpy.types.PropertyGroup,), {"__annotations__": {
-        setting.key: _property(setting, of_thing=of_thing) for setting in thing.settings}})
+        "of_style": StringProperty(options={'HIDDEN'}),  # what its style said of the other settings, as JSON
+        **{setting.key: _property(kind, setting, of_thing=of_thing) for setting in thing.settings}}})
 
 
 def _all(name: str, groups: dict[str, type], extra: dict[str, Any]) -> type:

@@ -25,7 +25,6 @@ _Climate = Literal["TEMPERATE", "TROPICAL", "SAVANNA", "ARID", "MEDITERRANEAN", 
 _BiomeName = Literal["SNOW", "TUNDRA", "TAIGA", "MEADOW", "FOREST", "GRASSLAND", "SHRUBLAND", "SAVANNA", "DESERT", "JUNGLE",
                      "SWAMP", "AUTUMN", "BLOSSOM", "VOLCANIC", "BADLANDS", "MUSHROOM", "CRYSTAL"]
 
-_Houses = Literal["COTTAGE", "VICTORIAN", "GOTHIC", "EAST_ASIAN", "MODERN", "INDUSTRIAL"]
 _Season = Literal["SPRING", "SUMMER", "AUTUMN", "WINTER"]
 
 
@@ -55,7 +54,7 @@ def register(mcp: FastMCP) -> None:
         villages: int = 0,
         roads: int = 0,
         houses: int = 14,
-        house_style: _Houses = "COTTAGE",
+        house_style: str = "COTTAGE",
         map: list[dict[str, Any]] | str | None = None,
         season: _Season | float | None = None,
         hour: float | None = None,
@@ -164,7 +163,7 @@ def register(mcp: FastMCP) -> None:
         relief: float | None = None,
         density: float | None = None,
         houses: int | None = None,
-        house_style: _Houses | None = None,
+        house_style: str | None = None,
     ) -> dict[str, Any]:
         """
         Make one part of a landscape anew and leave the rest exactly as it is, hand work too. Use it when the

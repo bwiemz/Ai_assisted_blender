@@ -19,37 +19,15 @@ __all__ = ("GARMENT", "ON", "PIECE", "RECORD", "THINGS", "Setting", "Thing", "Va
 
 import json
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, cast
 
 import bpy
+from mathutils import Matrix
 
-Value = bool | int | float | str | tuple[float, float, float]
+from ._settings import Setting, Value
+
 Values = Mapping[str, Any]
-
-
-@dataclass(frozen=True)
-class Setting:
-    """
-    One setting of a thing. Its kind is its default's: a switch, a whole number, a number, one of
-    ``choices``, or a colour (three numbers, linear).
-
-    :ivar low, high: The least and most a number may be.
-    :ivar reach: The slider's end, where ``high`` is far beyond the usual.
-    :ivar metres: It is a length.
-    :ivar only: Another setting -> the values of it this one matters for.
-    """
-
-    key: str
-    label: str
-    default: Value
-    low: float | None = None
-    high: float | None = None
-    reach: float | None = None
-    choices: tuple[str, ...] = ()
-    note: str = ""
-    metres: bool = False
-    only: Mapping[str, tuple[Value, ...]] = field(default_factory=dict[str, tuple[Value, ...]])
 
 
 @dataclass(frozen=True)
@@ -132,7 +110,8 @@ _ROOM_SETTINGS = (
     Setting("lamps", "Lamps Lit", True, note="Lamps are real lights"),
     Setting("see_in", "See In", True, note="Walls and ceiling that cannot be seen from outside"))
 # The builders' own lists, written out so as not to load them (``test_create`` holds them equal).
-_STYLES = ("VICTORIAN", "MODERN", "EAST_ASIAN", "GOTHIC", "INDUSTRIAL", "COTTAGE")
+_STYLES = ("VICTORIAN", "MODERN", "EAST_ASIAN", "GOTHIC", "INDUSTRIAL", "COTTAGE", "MEDITERRANEAN", "TIMBER_FRAMED",
+           "DESERT_TOWN", "NEON_CITY", "NORDIC", "BRICK_TERRACE", "OLD_JAPAN", "ART_DECO", "DARK_GOTHIC")
 _LAYOUTS = ("GRID", "CROOKED", "RADIAL", "ORGANIC")
 _ROOFS = ("FLAT", "GABLE", "HIP", "MANSARD")
 _TREES = ("OAK", "BIRCH", "PINE", "SAKURA", "ACACIA", "PALM", "JUNGLE_TREE", "AUTUMN_OAK", "AUTUMN_BIRCH", "SNOWY_PINE",
@@ -174,7 +153,7 @@ def _town(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.
                 style=values["style"], floors=sorted((values["floors_least"], values["floors_most"])),
                 gap=values["gap"], setback=values["setback"], variety=values["variety"],
                 tree=None if values["tree"] == "NONE" else values["tree"], greenery=values["greenery"],
-                lamps=values["lamps"], seed=values["seed"], name=name)
+                lamps=values["lamps"], markings=values["markings"], seed=values["seed"], name=name)
 
 
 def _usual(value: float, least: float) -> float | None:
@@ -223,6 +202,7 @@ def _footprint(shape: str, x: float, y: float) -> list[tuple[float, float]]:
 
 def _building(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Object:
     from .building import mass
+    from .building._plan import mark_slots
     from .parts import join
 
     built = mass(_footprint(values["shape"], values["width"], values["depth"]), floors=values["floors"],
@@ -232,7 +212,31 @@ def _building(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.ty
     for obj in pieces:
         home.objects.link(obj)
     bpy.data.collections.remove(built)
-    return join(pieces, name=name)
+    joined = join(pieces, name=name)
+    mark_slots(cast(bpy.types.Mesh, joined.data))
+    return joined
+
+
+def _modular(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Collection:
+    from .building import MODULE_RECORD, modular
+
+    built = modular(_footprint(values["shape"], values["width"], values["depth"]), floors=values["floors"],
+                    bay=values["bay"] or None, style=values["style"], roof=values["roof"], seed=values["seed"], name=name)
+    roof = min(built.objects, key=lambda obj: obj.session_uid)
+    shared = cast(bpy.types.Mesh, roof.data)
+    mesh = cast(bpy.types.Mesh, shared.copy())  # it stands for the whole building: its own, on the ground
+    del mesh[MODULE_RECORD]
+    mesh.transform(roof.matrix_basis)
+    roof.data, roof.matrix_basis = mesh, Matrix()
+    if shared.users == 0:
+        bpy.data.meshes.remove(shared)
+    return built
+
+
+def _kit(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Collection:
+    from .building import pieces
+
+    return pieces(values["style"], bay=values["bay"] or None, seed=values["seed"], name=name)
 
 
 def _roof(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Object:
@@ -448,7 +452,7 @@ THINGS: dict[str, Thing] = {
         Setting("depth", "Depth", 200.0, 80.0, 2000.0, 1000.0, metres=True),
         Setting("block_length", "Block Length", 80.0, 30.0, 400.0, 200.0, metres=True, note="From street to street"),
         Setting("block_depth", "Block Depth", 60.0, 30.0, 400.0, 200.0, metres=True, note="From street to street"),
-        Setting("style", "Style", "VICTORIAN", choices=(*_STYLES, "MIXED")),
+        Setting("style", "Style", "VICTORIAN", choices=(*_STYLES, "MIXED"), styles=True),
         Setting("floors_least", "Fewest Floors", 2, 1, 40, 12),
         Setting("floors_most", "Most Floors", 4, 1, 40, 12),
         Setting("frontage", "Lot Width", 12.0, 6.0, 60.0, 30.0, metres=True, note="How wide the houses' lots are"),
@@ -457,15 +461,29 @@ THINGS: dict[str, Thing] = {
         Setting("variety", "Different Houses", 12, 1, 64, 24, note="More take longer to build"),
         Setting("tree", "Street Trees", "OAK", choices=("NONE", *_TREES)),
         Setting("greenery", "How Many", 0.5, 0.0, 1.0, only={"tree": _TREES}),
-        Setting("lamps", "Street Lamps", True), _SEED), _town, slow=True),
+        Setting("lamps", "Street Lamps", True), Setting("markings", "Road Markings", True, note="Lines painted on the streets"),
+        _SEED), _town, slow=True),
     "BUILDING": Thing("Building", "One building with doors, windows and a roof", 'MOD_BUILD', (
-        Setting("style", "Style", "VICTORIAN", choices=_STYLES),
+        Setting("style", "Style", "VICTORIAN", choices=_STYLES, styles=True),
         Setting("shape", "Shape", "RECTANGLE", choices=("RECTANGLE", "L", "T")),
         Setting("width", "Width", 14.0, 6.0, 200.0, 60.0, metres=True),
         Setting("depth", "Depth", 10.0, 6.0, 200.0, 60.0, metres=True),
         Setting("floors", "Floors", 3, 1, 100, 20),
         Setting("roof", "Roof", "HIP", choices=_ROOFS, note="A mansard needs a rectangle"), _SEED),
         _building),
+    "MODULAR_BUILDING": Thing("Modular Building", "A building of wall pieces it shares with the others: little memory, and "
+                              "changing one piece changes it everywhere", 'MOD_ARRAY', (
+        Setting("style", "Style", "VICTORIAN", choices=_STYLES, styles=True),
+        Setting("shape", "Shape", "RECTANGLE", choices=("RECTANGLE", "L", "T")),
+        Setting("width", "Width", 15.0, 6.0, 200.0, 60.0, metres=True, note="Fitted to whole bays"),
+        Setting("depth", "Depth", 9.0, 6.0, 200.0, 60.0, metres=True, note="Fitted to whole bays"),
+        Setting("floors", "Floors", 4, 1, 100, 20),
+        Setting("bay", "Bay Width", 0.0, 0.0, 12.0, 6.0, metres=True, note="How wide the pieces are; 0 is the style's own"),
+        Setting("roof", "Roof", "HIP", choices=_ROOFS, note="A mansard needs a rectangle"), _SEED), _modular),
+    "BUILDING_KIT": Thing("Building Kit", "The wall pieces of a style side by side, to change or to export", 'ASSET_MANAGER', (
+        Setting("style", "Style", "VICTORIAN", choices=_STYLES, styles=True),
+        Setting("bay", "Bay Width", 0.0, 0.0, 12.0, 6.0, metres=True, note="How wide the pieces are; 0 is the style's own"),
+        Setting("seed", "Seed", 0, 0, 1_000_000, 100, note="Picks among a style's colours, as for a building")), _kit),
     "ROOM": Thing("Furnished Room", "A kitchen, tavern, bedroom and more, with its furniture and lamps", 'HOME', (
         Setting("kind", "Room", "LIVING_ROOM", choices=_ROOMS),
         Setting("style", "Style", "AUTO", choices=("AUTO", *_FURNISHINGS), note="Automatic is what suits the room"),

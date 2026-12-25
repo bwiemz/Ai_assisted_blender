@@ -98,8 +98,10 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``regen``       part regeneration: the concept cropped to a part for a paid image-to-3D call, its result
                   integrated in the part's place
 - ``kit``         modular building kits: pieces made to one grid, checked against it, assembled cell by cell
-- ``building``    buildings: facades from a split grammar in a style, whole buildings on a footprint,
-                  interior cards, floor plans
+- ``building``    buildings: facades from a split grammar in a style, whole buildings on a footprint or
+                  put together from pieces they share, interior cards, floor plans
+- ``themes``      styles for whole places, houses, streets and land: ready-made, one's own, or captured
+                  from what was made
 - ``city``        cities: road networks, blocks and lots, terrain levelled for the roads, road meshes,
                   street furniture, bridges, railways and a building on every lot
 - ``dressing``    set dressing: where props can go, props placed by rules, moss, dirt, wet and snow masks
@@ -210,6 +212,7 @@ if TYPE_CHECKING:
     from . import terrain as terrain
     from . import texgraph as texgraph
     from . import texture as texture
+    from . import themes as themes
     from . import toon as toon
     from . import usd as usd
     from . import uv as uv
@@ -246,6 +249,7 @@ SUBMODULES: tuple[str, ...] = (
     "recipes",
     "skin",
     "texture",
+    "themes",
     "uv",
     "garment",
     "texgraph",
