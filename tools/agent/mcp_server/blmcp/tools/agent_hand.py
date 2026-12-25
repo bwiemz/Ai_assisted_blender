@@ -64,8 +64,10 @@ def register(mcp: FastMCP) -> None:
 
         steps: a list of {"do": verb, ...}. Verbs: sculpt, move, outline (bring the silhouette to a
         drawn line), detail, draw (limbs, hair locks, ribbons along a line), form (a solid from its
-        outline), block (from its front and side outlines), revolve, add, poly, ridge, faces, edges,
-        slice, surface, merge, paint, gradient, place, scatter, remove. agent_hand_guide("steps") says what each takes. Lengths are pixels. Example:
+        outline), block (from its front and side outlines), revolve (pots, skirts with pleats), add,
+        poly, ridge (hills by their skyline), faces (extrude, inset, COVER with cloth ...), edges,
+        slice, surface, merge, paint, gradient, sky (one to paint clouds on), place, scatter, remove.
+        agent_hand_guide("steps") says what each takes. Lengths are pixels. Example:
         [{"do": "draw", "path": [[300, 80], [280, 200], [310, 330]], "width": [30, 44, 4],
         "section": "LOCK", "ends": ["ROUND", "POINT"], "onto": "Head", "name": "Lock", "mirror": "X"}]
 

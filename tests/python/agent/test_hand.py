@@ -439,6 +439,15 @@ class Faces(Case):
         _ = hand.undo()
         np.testing.assert_array_equal(places(obj), before)
 
+    def test_a_tiny_edge_does_not_take_the_bevel_away(self) -> None:
+        view = hand.look(view="front", at=(0, 0, 0), across=4.0, size=SIZE)["view"]
+        _ = self.do({"do": "add", "kind": "BOX", "metres": 2.0, "name": "Crate"},
+                    {"do": "slice", "on": "Crate", "path": [[98, 104], [106, 96]], "keep": "RIGHT", "close": True}, view=view)
+        told = self.do({"do": "edges", "on": "Crate", "op": "BEVEL", "sharp": 20, "by": 12, "pieces": 1}, view=view)
+        self.assertIn("closed up", " ".join(told["notes"]))
+        mesh = bpy.data.objects["Crate"].data
+        self.assertAlmostEqual(min(vertex.co.x for vertex in mesh.vertices if abs(vertex.co.z) > 0.999), -0.88, delta=0.03)
+
     def test_joined_parts_share_a_texture(self) -> None:
         """Plain parts that become one object need one texture, not one each, and a stroke on one is on no other."""
         view = self.canvas()
@@ -615,6 +624,19 @@ class Painting(Case):
         self.assertLess(ragged[185:215, 110:290].mean(), 0.98)
         np.testing.assert_array_equal(ragged, again)
         self.assertGreater((ragged != other).sum(), 100)
+
+
+    def test_a_flat_face_is_painted_whole(self) -> None:
+        """``where`` goes by how a face is shaded: the flat top of a box is all top, its sides are none of it."""
+        view = hand.look(view="three_quarter", at=(0, 0, 0), across=3.0, size=SIZE)["view"]
+        _ = self.do({"do": "add", "kind": "BOX", "metres": 1.4, "name": "Crate", "colour": "#000000"},
+                    {"do": "paint", "all": True, "colour": "#ffffff", "where": "UP", "on": "Crate"}, view=view)
+        seen = shown(hand.look(view=view, mode="FLAT", grid=False))[..., 0]
+        sight = _eyes.held(view).view
+        for place, wanted in (((0.6, -0.6, 0.7), 1.0), ((-0.6, 0.6, 0.7), 1.0), ((0.6, 0.6, 0.7), 1.0), ((0.0, 0.0, 0.7), 1.0),
+                              ((0.0, -0.7, 0.6), 0.0)):
+            x, y = sight.project(np.array([place]))[0][0]
+            self.assertAlmostEqual(float(seen[int(y), int(x)]), wanted, delta=0.05, msg=str(place))
 
 
 class Sky(Case):

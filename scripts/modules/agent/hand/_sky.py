@@ -62,14 +62,18 @@ def _spots(ways: Floats, size: int) -> Floats:
     return np.column_stack([np.clip(u, 0.5 / size, 1.0 - 0.5 / size), v])
 
 
-def directions(columns: Floats, rows: Floats, size: int) -> Floats:
-    """The ways texels lie, as unit vectors."""
+def directions(columns: npt.NDArray[Any], rows: npt.NDArray[Any], size: int) -> Floats:
+    """The ways the texels of some columns and rows lie, row after row, as unit vectors."""
     half = size // 2
     away = rows >= half
     round_ = ((columns + 0.5) / size - 0.5) * math.pi
     up = (rows - half * away) / (half - 1) * _TALL - math.radians(_LOWEST)
     side = np.where(away, -1.0, 1.0) * np.cos(up)
-    return np.column_stack([np.sin(round_) * side, np.cos(round_) * side, np.sin(up)])
+    out = np.empty((len(rows), len(columns), 3))
+    np.multiply.outer(side, np.sin(round_), out=out[..., 0])
+    np.multiply.outer(side, np.cos(round_), out=out[..., 1])
+    out[..., 2] = np.sin(up)[:, None]
+    return out.reshape(-1, 3)
 
 
 def behind(top: Picture, view: Any, covered: npt.NDArray[np.bool_]) -> None:

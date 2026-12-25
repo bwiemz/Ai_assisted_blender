@@ -491,6 +491,7 @@ def edges(work: Work, *, op: str, path: object = None, sharp: float | None = Non
         found: list[Any] = [graph.edges[k] for k in picked]
         if kind == "BEVEL":
             wide = (4.0 if by is None else number(by, "by", low=0.0, high=1e5)) * pixel
+            found = _roomy(work, graph, found, wide)
             _ = bmesh.ops.bevel(graph, geom=found, offset=wide, offset_type='OFFSET', segments=whole(pieces, "pieces", low=1, high=32),
                                 profile=0.5, affect='EDGES', clamp_overlap=True, harden_normals=False)
         elif kind in {"SHARP", "SEAM", "CLEAR"}:
@@ -522,6 +523,23 @@ def edges(work: Work, *, op: str, path: object = None, sharp: float | None = Non
     else:
         _graph(work, obj, change, topology=kind not in {"SHARP", "SEAM", "CLEAR"})
     return {"on": obj.name, "chosen": len(picked), "faces": len(cast(bpy.types.Mesh, obj.data).polygons)}
+
+
+def _roomy(work: Work, graph: bmesh.types.BMesh, found: list[Any], wide: float) -> list[Any]:
+    """Make room for a bevel: no part of it gets wider than the shortest edge it meets, so one tiny edge would take the
+    whole bevel away. The points of a few such edges are joined; the edges to bevel then."""
+    met = {edge for chosen in found for vert in chosen.verts for edge in vert.link_edges}
+    short = [edge for edge in met if edge.calc_length() < 0.7 * wide]
+    if not short:
+        return found
+    if len(short) > max(3, len(graph.edges) // 6):
+        work.note(f"the bevel is narrower than asked: {len(short)} edges there are shorter than it is wide. Give a smaller 'by', or "
+                  "thin the mesh first (detail)")
+        return found
+    _ = bmesh.ops.collapse(graph, edges=short, uvs=True)
+    _ = bmesh.ops.dissolve_degenerate(graph, dist=1e-6 * wide, edges=list(graph.edges))
+    work.note(f"{len(short)} edges shorter than the bevel were closed up to make room for it")
+    return [edge for edge in found if edge.is_valid]
 
 
 def _rims(graph: bmesh.types.BMesh, found: Sequence[Any]) -> list[Any]:

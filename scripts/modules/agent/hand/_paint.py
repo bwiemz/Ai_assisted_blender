@@ -21,6 +21,7 @@ __all__ = ("BLENDS", "filled", "gradient", "keep_painted", "new_material", "nois
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any, cast
 
 import _agent
@@ -59,7 +60,7 @@ INTO = ("AUTO", "TEXTURE", "VERTICES")
 _TILE = 1024  # texels: how much of a texture is worked on at once
 _CHECKED = 512  # texels: how finely it is checked that materials do not lie over each other in the UV map
 _BLEED = 4  # texels: how far colour goes past the edge of an island, against dark seams
-_SKY_TILE = 512  # texels
+_SKY_TILE = 128  # texels
 _MOST_UNWRAPPED = 150_000  # faces: a finer mesh without UVs is painted by its vertices
 
 
@@ -500,7 +501,7 @@ class _Surface:
     """An object as it shows, for painting."""
 
     world: Floats  # each vertex
-    normals: Floats
+    normals: Floats  # each face corner, as it is shaded: a flat face has one all over
     tris: npt.NDArray[np.int32]
     loops: npt.NDArray[np.int32]
     slots: npt.NDArray[np.int32]  # each triangle's material
@@ -538,7 +539,7 @@ def _surface(obj: bpy.types.Object, uv_maps: set[str], *, hollow: bool) -> _Surf
     normals = read(mesh.vertex_normals, "vector", np.float32, 3).astype(np.float64)
     bent = _hollow(local, normals, read(mesh.edges, "vertices", np.int32, 2)) if hollow else None
     world = local @ matrix[:3, :3].T + matrix[:3, 3]
-    turned = normals @ np.linalg.pinv(matrix[:3, :3])
+    turned = read(mesh.corner_normals, "vector", np.float32, 3).astype(np.float64) @ np.linalg.pinv(matrix[:3, :3])
     turned /= np.maximum(np.linalg.norm(turned, axis=1, keepdims=True), 1e-12)
     faces = read(mesh.loop_triangles, "polygon_index", np.int32, 1)
     slots = read(mesh.polygons, "material_index", np.int32, 1)[faces]
@@ -713,7 +714,7 @@ def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_
         return 0
     if not kept.all():
         texels, share, verts, world, spots, amount = texels[kept], share[kept], verts[kept], world[kept], spots[kept], amount[kept]
-    normals = np.einsum("nk,nkj->nj", share, surface.normals[verts])
+    normals = np.einsum("nk,nkj->nj", share, surface.normals[surface.loops[here[triangle[texels]]]])
     hollow = None if surface.hollow is None else np.einsum("nk,nk->n", share, surface.hollow[verts])
     amount = amount * ink.share(world, normals, hollow)
 
@@ -741,6 +742,29 @@ def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_
     return len(texels)
 
 
+def _sky_parts(view: Any, cover: _Cover | None, size: int) -> list[tuple[int, int, int, int]]:
+    """The parts of a sky's image, left, low, right and high, that may show in the box of a cover."""
+    edges = np.append(np.arange(0, size, _SKY_TILE), size)
+    many = len(edges) - 1
+    if cover is None:
+        return [(0, int(low), size, int(high)) for low, high in pairwise(edges)]
+    # Four steps across each tile: from one to the next a line on the sky hardly bends.
+    line = np.minimum(np.linspace(edges[:-1], edges[1:], 5, axis=1), size - 1).ravel()
+    spots = view.project(view.eye + directions(line, line, size) * FAR)[0]
+    net = spots.reshape(many, 5, many, 5, 2).transpose(0, 2, 1, 3, 4)
+    margin = np.maximum(np.abs(np.diff(net, axis=2)).max(axis=(2, 3)), np.abs(np.diff(net, axis=3)).max(axis=(2, 3)))
+    low, high = net.min(axis=(2, 3)) - margin, net.max(axis=(2, 3)) + margin
+    left, top, right, bottom = cover.box
+    outside = (low[..., 0] > right) | (high[..., 0] < left) | (low[..., 1] > bottom) | (high[..., 1] < top)  # false for NaN
+    near = ~outside & np.isfinite(spots).all(axis=1).reshape(many, 5, many, 5).any(axis=(1, 3))
+    out: list[tuple[int, int, int, int]] = []
+    for r in range(many):
+        chosen = np.flatnonzero(near[r])
+        for run in np.split(chosen, np.flatnonzero(np.diff(chosen) > 1) + 1) if len(chosen) else ():
+            out.append((int(edges[run[0]]), int(edges[r]), int(edges[run[-1] + 1]), int(edges[r + 1])))
+    return out
+
+
 def _on_sky(work: Work, cover: _Cover | None, ink: _Ink, *, radius: float) -> dict[str, Any]:
     """Paint the sky: behind whatever stands before it too, so that nothing shows when the viewer moves."""
     if ink.where is not None:
@@ -749,45 +773,30 @@ def _on_sky(work: Work, cover: _Cover | None, ink: _Ink, *, radius: float) -> di
     assert image is not None
     size, changed = int(image.size[0]), 0
     eye, reach = view.eye, max(1, round(radius * size / math.pi * view.pixel_size(1.0))) if ink.blend == "BLUR" else 0
-    coarse = np.linspace(0.0, _SKY_TILE - 1.0, 9)
-    for y0 in range(0, size, _SKY_TILE):
-        for x0 in range(0, size, _SKY_TILE):
-            tall, wide = min(_SKY_TILE, size - y0), min(_SKY_TILE, size - x0)
-            if cover is not None:
-                c, r = np.meshgrid(x0 + np.minimum(coarse, wide - 1), y0 + np.minimum(coarse, tall - 1))
-                spots = view.project(eye + directions(c.ravel(), r.ravel(), size) * FAR)[0]
-                ahead = np.isfinite(spots).all(axis=1)
-                if not ahead.any():
-                    continue
-                if ahead.all():
-                    net, (left, top, right, bottom) = spots.reshape(9, 9, 2), cover.box
-                    margin = max(float(np.abs(np.diff(net, axis=axis)).max()) for axis in (0, 1))
-                    low, high = spots.min(axis=0) - margin, spots.max(axis=0) + margin
-                    if low[0] > right or high[0] < left or low[1] > bottom or high[1] < top:
-                        continue
-            rows, columns = np.divmod(np.arange(tall * wide), wide)
-            ways = directions((columns + x0).astype(np.float64), (rows + y0).astype(np.float64), size)
-            spots = view.project(eye + ways * FAR)[0]
-            amount = np.ones(len(ways)) if cover is None else cover.at(np.where(np.isfinite(spots), spots, -1e6))
-            kept = amount > 1.0 / 512.0
-            if not kept.any():
-                continue
-            rows, columns, ways, spots, amount = rows[kept], columns[kept], ways[kept], spots[kept], amount[kept]
-            amount = amount * ink.share(ways * FAR, ways, None)
-            # What a blur takes in lies round the tile too.
-            c0, c1 = max(x0 + int(columns.min()) - 2 * reach, 0), min(x0 + int(columns.max()) + 1 + 2 * reach, size)
-            r0, r1 = max(y0 + int(rows.min()) - 2 * reach, 0), min(y0 + int(rows.max()) + 1 + 2 * reach, size)
-            was = read_part(image, c0, r0, c1 - c0, r1 - r0)
-            part, at = was.copy(), (rows + y0 - r0, columns + x0 - c0)
-            soft = _softened(was[..., :3] / 255.0, np.ones(was.shape[:2], dtype=np.bool_), reach)[at] if reach else None
+    for x0, y0, x1, y1 in _sky_parts(view, cover, size):
+        ways = directions(np.arange(x0, x1), np.arange(y0, y1), size)
+        spots = view.project(eye + ways * FAR)[0]
+        amount = np.ones(len(ways)) if cover is None else cover.at(np.where(np.isfinite(spots), spots, -1e6))
+        kept = np.flatnonzero(amount > 1.0 / 512.0)
+        if not len(kept):
+            continue
+        rows, columns = np.divmod(kept, x1 - x0)
+        ways, spots = ways[kept], spots[kept]
+        amount = amount[kept] * ink.share(ways * FAR, ways, None)
+        # What a blur takes in lies round the part too.
+        c0, c1 = max(x0 + int(columns.min()) - 2 * reach, 0), min(x0 + int(columns.max()) + 1 + 2 * reach, size)
+        r0, r1 = max(y0 + int(rows.min()) - 2 * reach, 0), min(y0 + int(rows.max()) + 1 + 2 * reach, size)
+        was = read_part(image, c0, r0, c1 - c0, r1 - r0)
+        part, at = was.copy(), (rows + y0 - r0, columns + x0 - c0)
+        soft = _softened(was[..., :3] / 255.0, np.ones(was.shape[:2], dtype=np.bool_), reach)[at] if reach else None
 
-            def colour_on(under: Floats, soft: Floats | None = soft, spots: Floats = spots) -> Floats:
-                return _blended(under, ink.colour(spots), ink.blend) if soft is None else soft
+        def colour_on(under: Floats, soft: Floats | None = soft, spots: Floats = spots) -> Floats:
+            return _blended(under, ink.colour(spots), ink.blend) if soft is None else soft
 
-            _mixed(part, at, amount, colour_on, False)
-            work.journal.pictures.append((image, c0, r0, was))
-            write_part(image, c0, r0, part)
-            changed += len(rows)
+        _mixed(part, at, amount, colour_on, False)
+        work.journal.pictures.append((image, c0, r0, was))
+        write_part(image, c0, r0, part)
+        changed += len(rows)
     if not changed:
         raise ValueError("none of the sky was painted: the stroke is outside the picture, or where the sky ends, 15 degrees below the horizon")
     if SKY not in work.changed:
