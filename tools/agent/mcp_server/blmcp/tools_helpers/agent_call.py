@@ -82,6 +82,7 @@ _FUNCTIONS: frozenset[str] = frozenset((
     "style_check",
     "take_shot",
     "toon_snapshot",
+    "town_district",
 ))
 
 _JSON_SCALARS = (str, int, float, bool, type(None))

@@ -11,7 +11,7 @@ back when the request asks for a checkpoint. Its Asset review panel (``labels_pa
 explicit verdicts on assets for BlenderAgent's label store; its Picture to 3D panel
 (``generate_panel``) makes models of pictures on this computer, one (``landscape_panel``) builds
 landscapes, the Create panel (``create_panel``) makes towns, buildings, furnished rooms, characters
-and more, Light & Camera (``light_camera_panel``) lights the scene in a mood and suggests camera
+and more (``districts_panel`` has a town's parts), Light & Camera (``light_camera_panel``) lights the scene in a mood and suggests camera
 angles, Check & Fix (``check_panel``) lists what is wrong with the models with a button to mend
 each, Materials (``materials_panel``) puts worn metal, mossy stone and the like on them with
 sliders, or makes one of a photo, the Recipes panel (``recipes_panel``) makes again what an agent
@@ -46,7 +46,7 @@ from bpy.props import (
 )  # pylint: disable=import-error
 
 from . import mcp_to_blender_server
-from . import animal_panel, create_panel, generate_panel, landscape_panel
+from . import animal_panel, create_panel, districts_panel, generate_panel, landscape_panel
 from . import chat_panel, check_panel, labels_panel, light_camera_panel, materials_panel, pointing_panel, recipes_panel
 
 _PORT_MIN = 1024
@@ -381,6 +381,7 @@ _classes = (
     *chat_panel.classes,
     *labels_panel.classes,
     *create_panel.classes,
+    *districts_panel.classes,
     *animal_panel.classes,
     *light_camera_panel.classes,
     *check_panel.classes,

@@ -356,7 +356,8 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_landscape_extend",
                      "agent_animal", "agent_film_strip", "agent_scene_map",
                      "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at",
-                     "agent_furnish", "agent_light", "agent_shots", "agent_take_shot", "agent_checkup", "agent_material"):
+                     "agent_furnish", "agent_light", "agent_shots", "agent_take_shot", "agent_checkup", "agent_material",
+                     "agent_town_district"):
             checks.check(name in tools, f"tool {name} registered")
         # What OpenAI's clients take: Codex shortens larger schemas, and passes structured results on
         # without the pictures beside them.
@@ -465,6 +466,18 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      f"agent_create makes a rock and changes it (got {json.dumps(rock)[:300]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nbpy.data.objects.remove(bpy.data.objects['Smoke Rock'])\nresult = {}")}))
+        _ = json_of(await session.call_tool("agent_create", {"kind": "TOWN", "name": "Smoke Town", "at": [900, 0, 0], "settings": {
+            "districts": "VILLAGE", "length": 170, "depth": 130, "variety": 2, "style": "COTTAGE", "floors_most": 2,
+            "tree": "NONE", "lamps": False}}))
+        parts = json_of(await session.call_tool("agent_town_district", {})).get("districts", [])
+        homes = next((each["name"] for each in parts if each["kind"] == "HOMES"), "Homes")
+        parts = json_of(await session.call_tool("agent_town_district", {"district": homes, "kind": "MARKET"}))
+        made: dict[str, Any] = parts.get("made") or {}
+        checks.check(made.get("kind") == "MARKET" and len(parts.get("districts", [])) > 1,
+                     f"agent_town_district lists a town's parts and makes one anew (got {json.dumps(parts)[:300]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nfrom agent import create\n"
+            "bpy.data.batch_remove(create.pieces_of(bpy.data.objects['Smoke Town']))\nresult = {}")}))
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bmesh\nimport bpy\nbm = bmesh.new()\nbmesh.ops.create_icosphere(bm, subdivisions=3, radius=0.5)\n"
             "bm.faces.ensure_lookup_table()\nbmesh.ops.delete(bm, geom=[bm.faces[0]], context='FACES_ONLY')\n"

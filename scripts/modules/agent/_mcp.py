@@ -101,6 +101,7 @@ __all__ = (
     "shots",
     "snapshot",
     "take_shot",
+    "town_district",
 )
 
 #: Largest contact sheet returned to a client, in pixels (keeps MCP messages small).
@@ -721,6 +722,28 @@ def create(kind: str | None = None, object_name: str | None = None, settings: Ma
             raise ValueError("give a kind to make, or an object_name to change")
         return dict(things.describe())
     return dict(things.make(kind, settings, at=at, on=base, name=name))
+
+
+def town_district(town: str | None = None, district: str | None = None, options: Mapping[str, Any] | None = None,
+                  lock: bool | None = None) -> dict[str, Any]:
+    """``agent.city.renew``: make a town's district anew, or lock it; ``districts``, and ``made`` (the one, or None)."""
+    from . import city  # here, as most sessions never ask
+    from .city._remaking import home_of
+
+    home, _record = home_of(town)
+    given = {key: value for key, value in (options or {}).items() if value is not None}
+    ask = {key for key in given if key != "force"}
+    made: dict[str, Any] | None = None
+    if district is None:
+        if ask or lock is not None:
+            raise ValueError("district: say which one to make anew or to lock")
+    elif lock is not None:
+        if ask:
+            raise ValueError("lock: lock a district once it is made; leave out what to make of it")
+        _ = city.lock_district(district, lock, town=home)
+    else:
+        made = dict(city.renew(district, town=home, **given))
+    return {"districts": [dict(each) for each in city.districts(home)], "made": made}
 
 
 def material(kind: str | None = None, settings: Mapping[str, Any] | None = None, objects: Sequence[str] | None = None,
