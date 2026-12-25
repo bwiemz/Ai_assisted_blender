@@ -73,7 +73,7 @@ from .base import (
     load,
     topology_hash,
 )
-from .drawn import lines
+from .drawn import lines, mouth
 
 Floats = npt.NDArray[np.float64]
 
@@ -300,7 +300,7 @@ def base_character(*, name: str = "Hero", height: float = 1.65, style: str = "BA
       (``agent.toon.setup``) with a face SDF baked into UV map ``FaceSDF`` (the face projected
       from the front, mirror-symmetric about u = 0.5), its image packed;
     - with ``style="ANIME"``, the eyes (``agent.eyes``, on bone ``head``), the drawn lines of the
-      face (:func:`agent.hero.drawn.lines`) and ``agent_template``: ``agent.rig.add_arkit_shapes`` and
+      face (:func:`agent.hero.drawn.lines`), the inside of its mouth (:func:`agent.hero.drawn.mouth`) and ``agent_template``: ``agent.rig.add_arkit_shapes`` and
       ``add_anime_shapes``, expressions and lip sync work on it;
     - ``obj["agent_hero"] = {"topology": topology_hash(obj)}``, which ``gate.check`` holds T1
       characters to.
@@ -360,6 +360,7 @@ def base_character(*, name: str = "Hero", height: float = 1.65, style: str = "BA
             obj["agent_template"] = TEMPLATE_ID  # its head takes face shapes as the template's does
             eyes = [eye.name for eye in build_eyes(obj, texture=painted, iris_share=_ANIME_IRIS)]
             _ = lines(obj)
+            _ = mouth(obj)
         topology = topology_hash(obj)
         obj["agent_hero"] = {"topology": topology}
     return {"mesh": obj.name, "armature": armature.name, "landmarks": dict(marks), "topology": topology, "eyes": eyes}

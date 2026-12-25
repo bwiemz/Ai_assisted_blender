@@ -4,9 +4,10 @@
 
 # pyright: reportUnknownMemberType=false
 
-"""The hero's anime head (agent.hero.anime), its drawn lines (agent.hero.drawn) and eyes on the whole character: clean
-quads in mirror images, loops round the eyes and the mouth, lids that close over the eyes at every eye size, lines and eyes
-that follow the sliders and the expressions, and the topology the gate holds it to."""
+"""The hero's anime head (agent.hero.anime), its drawn lines and mouth (agent.hero.drawn) and eyes on the whole character:
+clean quads in mirror images, loops round the eyes and the mouth, lids that close over the eyes at every eye size, lines and
+eyes that follow the sliders and the expressions, a mouth that shows its inside when it opens and only then, and the topology
+the gate holds it to."""
 
 import os
 import tempfile
@@ -17,10 +18,12 @@ from typing import Any, ClassVar, cast, override
 import bpy
 import numpy as np
 import numpy.typing as npt
-from agent import _hung, _lids, eyes, hero, parts, toon
+from agent import _hung, _lids, eyes, hero, lipsync, parts, toon
+from agent.expressions import OVERLAY_UV
 from agent.hero import anime, drawn, sliders
 from agent.retopo.templates import LANDMARKS, VERTEX_GROUPS
 from agent.rig import face_shapes
+from mathutils.bvhtree import BVHTree
 
 Floats = npt.NDArray[np.float64]
 LIDS = ("eyeBlinkLeft", "eyeHappyL", "eyeClosedFlatL")
@@ -96,6 +99,32 @@ def gap(obj: bpy.types.Object, values: dict[str, float], side: str = "L") -> flo
         return np.asarray(np.interp(x, line[:, 0], line[:, 2]), dtype=np.float64)
 
     return (height(upper) - height(lower)).max().item() / tall(rest[rim])
+
+
+def seen_in_mouth(obj: bpy.types.Object, key: str | None = None) -> list[str]:
+    """
+    What someone in front sees between the lips with ``key`` at 1 (closed without one), along the middle of the mouth from its
+    lower lip up: ``skin``, or the piece of the drawn mouth.
+    """
+    mesh = mesh_of(obj)
+    co = positions(obj, key)
+    slot = _hung.slot_of(obj, "MOUTH")
+    uvs = mesh.uv_layers[OVERLAY_UV].uv
+    tree = BVHTree.FromPolygons(co.tolist(), [tuple(face.vertices) for face in mesh.polygons])
+    marks = cast(dict[str, int], cast(Any, obj["agent_landmarks"]).to_dict())
+    bottom, top = co[marks["lip_bottom"]], co[marks["lip_top"]]
+    size = tall(co[[marks["chin"], marks["crown"]]])
+    seen: list[str] = []
+    for z in np.linspace(float(bottom[2]) - 0.01 * size, float(top[2]) + 0.01 * size, 40):
+        _, _, face, _ = tree.ray_cast((0.0004 * size, float(top[1]) - size, float(z)), (0.0, 1.0, 0.0), 2.0 * size)
+        if face is None or mesh.polygons[face].material_index != slot:
+            piece = "skin"
+        else:
+            row = uvs[mesh.polygons[face].loop_start].vector[1]
+            piece = ("inside", "tongue", "teeth")[int(row * 3.0)]
+        if not seen or seen[-1] != piece:
+            seen.append(piece)
+    return seen
 
 
 def clear_file() -> None:
@@ -207,6 +236,48 @@ class DrawnLinesTest(unittest.TestCase):
         moved = positions(self.head, "eyeBlinkLeft")[points] - positions(self.head, "Basis")[points]
         self.assertGreater(float(np.abs(moved).max()), 0.01)  # the lashes come down with the lid
 
+    def test_an_open_mouth_shows_its_inside(self) -> None:
+        """And a closed one neither teeth nor tongue, whether the shapes that open it were made before or after."""
+        other = anime.head(name="Other")
+        _ = face_shapes.add_arkit_shapes(self.head)
+        _ = drawn.mouth(self.head)
+        _ = drawn.mouth(other)
+        _ = face_shapes.add_arkit_shapes(other)
+        for head in (self.head, other):
+            self.assertEqual(seen_in_mouth(head), ["skin", "inside", "skin"])  # their line
+            self.assertEqual(seen_in_mouth(head, "jawOpen"), ["skin", "tongue", "inside", "teeth", "skin"])
+        np.testing.assert_allclose(positions(self.head, "jawOpen"), positions(other, "jawOpen"), atol=2e-6)
+        points = lines_of(self.head)[0]
+        self.assertLess(farthest_twin(positions(self.head)[points]), 1e-5)
+        self.assertLess(farthest_twin(positions(self.head, "jawOpen")[points]), 1e-5)
+
+    def test_a_mouth_without_teeth_or_tongue(self) -> None:
+        whole = drawn.mouth(self.head)
+        bare = drawn.mouth(self.head, teeth=False, tongue=False)
+        self.assertLess(cast(int, bare["faces"]), cast(int, whole["faces"]))
+        _ = face_shapes.add_arkit_shapes(self.head)
+        self.assertEqual(seen_in_mouth(self.head, "jawOpen"), ["skin", "inside", "skin"])
+        with self.assertRaisesRegex(TypeError, "teeth"):
+            _ = drawn.mouth(self.head, teeth=cast(Any, "white"))
+
+    def test_erased_the_head_is_as_before(self) -> None:
+        count, slots = len(mesh_of(self.head).polygons), len(self.head.material_slots)
+        lines = drawn.lines(self.head)
+        mouth = drawn.mouth(self.head)
+        with self.assertRaisesRegex(ValueError, "drawn mouth"):  # it would hide a modelled one
+            _ = lipsync.mouth_interior(self.head)
+        self.assertEqual(drawn.erase(self.head), mouth["faces"])
+        self.assertEqual(drawn.erase(self.head), 0)
+        self.assertNotIn(cast(str, mouth["material"]), bpy.data.materials)
+        slot = _hung.slot_of(self.head, "LINES")
+        self.assertEqual(sum(face.material_index == slot for face in mesh_of(self.head).polygons), lines["faces"])
+        self.assertEqual(drawn.erase(self.head, "LINES"), lines["faces"])
+        self.assertEqual(len(mesh_of(self.head).polygons), count)
+        self.assertLessEqual(len(self.head.material_slots), max(slots, 1))
+        self.assertTrue(lipsync.mouth_interior(self.head)["bag"])
+        with self.assertRaisesRegex(ValueError, "kind"):
+            _ = drawn.erase(self.head, "EYES")
+
     def test_refuses_a_head_without_openings(self) -> None:
         with self.assertRaisesRegex(TypeError, "obj"):
             _ = drawn.lines(cast(Any, "head"))
@@ -257,8 +328,17 @@ class AnimeHeroTest(unittest.TestCase):
         self.assertGreater(float(co[rings, 2].min()), float(co[marks["chin"], 2]))
 
     def test_redrawn_lines_keep_the_record_true(self) -> None:
-        _ = drawn.lines(self.obj, brow=0.0)
-        self.assertEqual(cast(Any, self.obj["agent_hero"]).to_dict(), {"topology": hero.topology_hash(self.obj)})
+        for change in (lambda: drawn.lines(self.obj, brow=0.0), lambda: drawn.mouth(self.obj, teeth=False),
+                       lambda: drawn.erase(self.obj)):
+            _ = change()
+            self.assertEqual(cast(Any, self.obj["agent_hero"]).to_dict(), {"topology": hero.topology_hash(self.obj)})
+
+    def test_opens_its_mouth(self) -> None:
+        """At every size of mouth, and in the anime shapes too."""
+        for key in ("jawOpen", "mouthSmallO", "mouthTriangle"):
+            self.assertIn("tongue", seen_in_mouth(self.obj, key), key)
+        for key in ("Basis", "mouth_width", "mouth_height", "mouth_depth", "jaw_width"):
+            self.assertLessEqual(set(seen_in_mouth(self.obj, key)), {"skin", "inside"}, key)
 
     def test_lids_close_at_every_size_of_eye(self) -> None:
         for lid in LIDS:

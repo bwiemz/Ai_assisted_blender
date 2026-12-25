@@ -660,6 +660,9 @@ hero.looks.shade(body, skin=(0.93, 0.68, 0.56))  # what suits each surface's col
 - **The head** (`style="ANIME"`) is made for drawing: large eye openings and a small mouth in rings of quads, a point of a
   nose, a pointed chin, simple ears. It has eyes in layers, lashes, lid creases and brows that follow the face, and
   takes the same face shapes, expressions and lip sync as any template head. `style="BASE"` is the plain one.
+- **The mouth** shows a dark inside with teeth and a tongue when it opens, drawn flat behind the lips (`hero.drawn.mouth` sets
+  the colours, or leaves out the teeth). For a modelled one take it off with `hero.drawn.erase(body)` and use
+  `lipsync.mouth_interior`.
 - **Proportions** lengthen, widen or enlarge the parts of the body along their bones. The skeleton, the shape keys, the
   eyes, and the hair and clothes it wears go along, and it can be set again at any time.
 - **From drawings**: mark where the chin, eye corners, shoulders, knees and so on are, in one view or several, and

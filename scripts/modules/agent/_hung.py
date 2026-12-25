@@ -13,13 +13,16 @@ lines along too.
 
 from __future__ import annotations
 
-__all__ = ("ROOTS", "SHARES", "follow", "points")
+__all__ = ("ROOTS", "SHARES", "follow", "points", "slot_of")
 
+import json
 from typing import cast
 
 import bpy
 import numpy as np
 import numpy.typing as npt
+
+from .toon import OVERLAY_KEY
 
 Floats = npt.NDArray[np.float64]
 
@@ -40,6 +43,15 @@ def _positions(block: bpy.types.ShapeKey, count: int) -> Floats:
     co = np.zeros(count * 3)
     block.data.foreach_get("co", co)
     return co.reshape(-1, 3)
+
+
+def slot_of(obj: bpy.types.Object, kind: str) -> int | None:
+    """The material slot of what is drawn on ``obj`` of one kind (``LINES``, or ``MOUTH`` for the inside of the mouth)."""
+    for k, slot in enumerate(obj.material_slots):
+        raw = slot.material.get(OVERLAY_KEY) if slot.material is not None else None
+        if isinstance(raw, str) and json.loads(raw).get("kind") == kind:
+            return k
+    return None
 
 
 def points(mesh: bpy.types.Mesh) -> npt.NDArray[np.bool_] | None:
