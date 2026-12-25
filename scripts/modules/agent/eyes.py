@@ -700,6 +700,10 @@ def build(head_obj: bpy.types.Object, *, sides: Sequence[str] = _SIDES, depth: f
             mesh.from_pydata(points.tolist(), [], faces)
             mesh.validate()
             mesh.shade_smooth()
+            ends = np.empty(len(mesh.edges) * 2, dtype=np.int32)
+            mesh.edges.foreach_get("vertices", ends)
+            # The rim folds back into the skirt: smooth, its shade would spread over the white.
+            mesh.edges.foreach_set("use_edge_sharp", (ends.reshape(-1, 2) < count).all(axis=1))
             layer = mesh.uv_layers.new(name=_UV_MAP)
             assert layer is not None
             corner_vertices = np.empty(len(mesh.loops), dtype=np.int64)
