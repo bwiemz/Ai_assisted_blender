@@ -83,6 +83,9 @@ class Light:
     clouds: float = 0.0
     cloud_size: float = 60.0
     cloud_seed: int = 0
+    #: Places in the world, each with how far round it: there the clouds let the sun through, or there one stands before it.
+    sunlit: tuple[tuple[float, float, float, float], ...] = ()
+    shaded: tuple[tuple[float, float, float, float], ...] = ()
 
     def to_json(self) -> str:
         return json.dumps(dataclasses.asdict(self))
@@ -158,10 +161,21 @@ def _shadowed(sight: Sight, places: Floats, normals: Floats, away: Floats, towar
 
 def _clouded(places: Floats, toward: Floats, light: Light) -> Floats32:
     """How much of the sun the clouds leave each place, 0 to 1: large soft shapes on the land, that part a wide green."""
-    ground = places[:, :2] - places[:, [2]] * (toward[:2] / max(float(toward[2]), 0.15))
+    slant = toward[:2] / max(float(toward[2]), 0.15)
+    ground = places[:, :2] - places[:, [2]] * slant
     flat = np.column_stack([ground, np.zeros(len(ground))]) / light.cloud_size
     form = 0.7 * noise_at(flat, 7000 + light.cloud_seed) + 0.3 * noise_at(2.7 * flat, 7100 + light.cloud_seed)
     edge = 0.5 + 0.42 * (0.5 - light.clouds)
+    if light.clouds <= 0.0:
+        form = np.full(len(ground), edge - 0.3)
+    for spots, level in ((light.shaded, edge + 0.3), (light.sunlit, edge - 0.3)):
+        for k, (x, y, z, wide) in enumerate(spots):
+            off = np.linalg.norm(ground - (np.array((x, y)) - z * slant), axis=1) / wide
+            near = np.flatnonzero(off < 4.0)
+            # No lamp's round spot: here and there its border runs out to more than twice as far.
+            here = np.column_stack([ground[near], np.zeros(len(near))]) / wide
+            torn = 0.7 * noise_at(1.3 * here, 7200 + light.cloud_seed + k) + 0.3 * noise_at(4.0 * here, 7300 + light.cloud_seed + k)
+            form[near] += (level - form[near]) * _step(1.45, 0.85, off[near] * (1.0 - 0.62 * np.clip((torn - 0.36) / 0.28, 0.0, 1.0)))
     return (1.0 - 0.8 * _step(edge - 0.035, edge + 0.035, form)).astype(np.float32)
 
 
@@ -375,7 +389,7 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
         normals = np.where(backs[:, None], -normals, normals)
         base = linear(seen_base(sight, rows, columns, smooth=True))
         sunlit = _shadowed(sight, _on_the_curve(sight, rows, columns, part, places, backs), normals, away, toward, only)
-        if given.clouds > 0.0 and toward[2] > 0.0:
+        if (given.clouds > 0.0 or given.shaded) and toward[2] > 0.0:
             sunlit = np.minimum(sunlit, _clouded(places, toward, given))
         # Of a shadow on water little is seen: most of its light is the sky's, thrown back.
         wet = np.array([WATER in entry.owner for entry in sight.parts])

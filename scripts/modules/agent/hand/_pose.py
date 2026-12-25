@@ -800,6 +800,17 @@ def _spot(value: object, arg: str) -> tuple[Floats, float]:
     return point_arg(value, arg), 0.0
 
 
+def _joint_at(work: Work, figure: _Figure, spot: Floats) -> str | None:
+    """The hand or the foot whose joint is at a pixel, as an earlier step told it: a wide sleeve or a skirt may lie over it there."""
+    names = [*(arm.hand for arm in figure.rig.arms.values()), *(leg.foot for leg in figure.rig.legs.values())]
+    if not names:
+        return None
+    pixels = work.view.project(np.array([(figure.obj.matrix_world @ figure.at(name))[:] for name in names]))[0]
+    off = np.nan_to_num(np.linalg.norm(pixels - spot, axis=1), nan=1e9)
+    nearest = int(off.argmin())
+    return names[nearest] if off[nearest] <= 2.0 else None
+
+
 def _held_by(work: Work, figure: _Figure, spot: Floats) -> str:
     """The bone that carries the place a pixel shows."""
     obj = work.target(spot[None], edit=False)
@@ -821,10 +832,14 @@ def _dragged(work: Work, figure: _Figure, at: Floats, to: object, nearer: float,
     """Take hold of the figure at a pixel and pull that place to another."""
     here = figure.obj.matrix_world
     back = here.inverted()
-    place = work.places(at[None], None)[0][0]
-    if not np.isfinite(place).all():
-        raise ValueError(f"at: the figure is not at [{at[0]:g}, {at[1]:g}]")
-    held = _held_by(work, figure, at)
+    held = _joint_at(work, figure, at)
+    if held is None:
+        place = work.places(at[None], None)[0][0]
+        if not np.isfinite(place).all():
+            raise ValueError(f"at: the figure is not at [{at[0]:g}, {at[1]:g}]")
+        held = _held_by(work, figure, at)
+    else:
+        place = np.array((here @ figure.at(held))[:], dtype=np.float64)
     start = back @ Vector(place.tolist())
     offset = figure.matrices[held].inverted() @ start
     depth = float(work.view.project(place[None])[1][0])

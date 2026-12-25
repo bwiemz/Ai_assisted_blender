@@ -21,8 +21,7 @@ import numpy.typing as npt
 
 from .._numbers import number, shown, whole
 from .._strokes import inside
-from ..snapshot import SKIP_ATTRIBUTE
-from ._eyes import place_at
+from ._eyes import own_faces, place_at
 from ._faces import surface
 from ._make import (
     Build,
@@ -70,12 +69,7 @@ def _outer(obj: bpy.types.Object) -> tuple[Floats, Ints, Floats]:
         mesh.loop_triangles.foreach_get("vertices", cast(Any, verts))
         mesh.loop_triangles.foreach_get("loops", cast(Any, loops))
         mesh.corner_normals.foreach_get("vector", cast(Any, normals))
-        kept = np.ones(corners // 3, dtype=np.bool_)
-        extra = cast(Any, mesh.attributes.get(SKIP_ATTRIBUTE))
-        if extra is not None and extra.domain == 'POINT':  # a toon outline
-            left = np.empty(count, dtype=np.bool_)
-            extra.data.foreach_get("value", left)
-            kept = ~left[verts.reshape(-1, 3)].any(axis=1)
+        kept = own_faces(mesh, verts.reshape(-1, 3))
     finally:
         evaluated.to_mesh_clear()
     matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)

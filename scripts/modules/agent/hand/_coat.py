@@ -28,7 +28,7 @@ from mathutils.bvhtree import BVHTree
 
 from .._numbers import number, shown, whole
 from .._strokes import inside
-from ._eyes import things
+from ._eyes import own_faces, things
 from ._paint import noise_at, shows_at, with_vertices
 from ._picture import Paints, colours_on, paints_of
 from ._picture import skin as paint_skin
@@ -111,7 +111,10 @@ def _skin(obj: bpy.types.Object, uv_map: str | None, attribute: str | None) -> _
     normals = _read(mesh.corner_normals, "vector", np.float32, 3).astype(np.float64) @ np.linalg.pinv(matrix[:3, :3])
     normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
     tris, loops = (_read(mesh.loop_triangles, prop, np.int32, 3) for prop in ("vertices", "loops"))
-    slots = _read(mesh.polygons, "material_index", np.int32)[_read(mesh.loop_triangles, "polygon_index", np.int32)]
+    faces = _read(mesh.loop_triangles, "polygon_index", np.int32)
+    own = own_faces(mesh, tris)
+    tris, loops, faces = tris[own], loops[own], faces[own]
+    slots = _read(mesh.polygons, "material_index", np.int32)[faces]
     uvs = tints = None
     if uv_map is not None and mesh.uv_layers.get(uv_map) is not None:
         uvs = _read(mesh.uv_layers[uv_map].uv, "vector", np.float32, 2)
@@ -149,10 +152,17 @@ def thing_of(work: Work, obj: bpy.types.Object) -> Thing:
     places = _read(mesh.vertices, "co", np.float32, 3).astype(np.float64) @ matrix.T
     normals = _read(mesh.corner_normals, "vector", np.float32, 3).astype(np.float64) @ np.linalg.pinv(matrix)
     normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+    faces, starts = _read(mesh.loops, "vertex_index", np.int32), _read(mesh.polygons, "loop_start", np.int32)
+    mine = own_faces(mesh, faces[starts][:, None])  # without its outline: what is made of the copies has one of its own
+    corners = np.repeat(mine, np.diff(np.append(starts, len(faces))))
+    if not mine.all():
+        used, faces = np.unique(faces[corners], return_inverse=True)
+        starts = np.append(0, np.cumsum(np.diff(np.append(starts, len(corners)))[mine])[:-1]).astype(np.int32)
+        places, normals, faces = places[used], normals[corners], faces.astype(np.int32)
     middle = places.mean(axis=0)
     _values, ways = np.linalg.eigh(np.cov((places - middle).T))
     out = ways[:, 0]  # its thinnest way
-    facing = _read(mesh.polygons, "area", np.float32) @ (_read(mesh.polygons, "normal", np.float32, 3) @ np.linalg.pinv(matrix))
+    facing = _read(mesh.polygons, "area", np.float32)[mine] @ (_read(mesh.polygons, "normal", np.float32, 3)[mine] @ np.linalg.pinv(matrix))
     if abs(float(facing @ out)) > 1e-6 * float(np.linalg.norm(facing)) + 1e-12:
         out = out * math.copysign(1.0, float(facing @ out))
     elif float(out @ work.view.direction) > 0.0:
@@ -163,9 +173,8 @@ def thing_of(work: Work, obj: bpy.types.Object) -> Thing:
     frame = np.column_stack([np.cross(up, out), up, out])
     seen = (places - middle) @ frame
     seen -= np.array((0.5 * (seen[:, 0].min() + seen[:, 0].max()), seen[:, 1].min(), 0.0))
-    uvs = None if mesh.uv_layers.active is None else _read(mesh.uv_layers.active.uv, "vector", np.float32, 2)
-    return Thing(seen, _read(mesh.loops, "vertex_index", np.int32), _read(mesh.polygons, "loop_start", np.int32), normals @ frame,
-                  _read(mesh.polygons, "use_smooth", np.bool_), _read(mesh.polygons, "material_index", np.int32), uvs,
+    uvs = None if mesh.uv_layers.active is None else _read(mesh.uv_layers.active.uv, "vector", np.float32, 2)[corners]
+    return Thing(seen, faces, starts, normals @ frame, _read(mesh.polygons, "use_smooth", np.bool_)[mine], _read(mesh.polygons, "material_index", np.int32)[mine], uvs,
                   [slot.material for slot in obj.material_slots], bool(np.linalg.det(matrix) < 0.0))
 
 

@@ -32,7 +32,8 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - From the side it is an S: chest forward, belly back, thighs forward, calves back.
 - To start a hero, do not build a body from balls: `agent_create` (or `agent.hero`) gives a well made one with a skeleton and a face to work on; then everything that makes it
   someone is by hand, in this order: clothes close to the skin, what hangs, trims, the face, hair, small things, `finish`, `light`, `pose`.
-- A figure with a skeleton is dressed as it stands and posed last with `pose`: a `stance`, then one or two pulls with `at` and `to`, then `hands`. Any other
+- A figure with a skeleton is dressed as it stands and posed last with `pose`: a `stance`, then one or two pulls with `at` and `to`, then `hands`. What takes the
+  stiffness out of POISE: the hips a hand's breadth further over the standing foot, both feet put back where they were (`at` and `to` the same), the free knee `toward` the other and the viewer, the chest and the head each `tilt` 4 to 6 to that side. Any other
   is posed before it is dressed: weight on one leg, the hips tipped down to the free side and the shoulders the other way, the free knee `bend` a little and that foot set out
   and forward, elbows never straight, wrists and fingers curved. Straight parallel legs and level shoulders look like a doll.
 - Shoulders are not balls stuck on: start the arm well inside the chest, FUSE it with the torso, or cover the joint with a sleeve or a pauldron.
@@ -62,13 +63,16 @@ painting, finishing, judging. Name things so that one name with a star means a g
   0.7 for a fringe, 0.7 to 0.8 for sides and back.
 - The temple, in front of the ear, is where skin or the cap's edge shows: let the fringe's outermost lock on each side fan out to the ear, and lay a lock of its own over that, from under the
   fringe down past the jaw. A layer that starts lower than the crown looks like a lid: all of them start at the parting.
-- After the pose: hair hangs. Where the head leans, `bend` each large lock back by the same angle, so that it falls straight down; then `clear` the hair `of` the sleeves and the jacket, and a skirt
-  or coat of the thighs. A lock that cuts through a sleeve looks like a torn sleeve.
+- After the pose: hair hangs. Where the head leans, `bend` each large lock back by the same angle, so that it falls straight down. Back hair and
+  sides go behind the shoulders again with `move`, from the "right"; then `clear` the locks in front `of` the sleeves and the jacket (not the back hair: what is in a shoulder would come out in front of it), and a
+  skirt or coat of the thighs. A lock that cuts through a sleeve looks like a torn sleeve.
 - Hands carry the pose. Say where they look, not how they turn: `at` the wrist, `to` where it goes, `toward` for the elbow, `fingers` and `palm`, then `hands`. A hand on the hip has its `fingers`
-  forward past the belly and its `palm` on the body, the wrist a palm's depth `nearer` than the hip, and is looked at from the side too, or its fingers sink in. Locks in front end above the chest, or they hide what is worn there.
+  forward past the belly and its `palm` on the body, the wrist a palm's depth `nearer` than the hip, and is looked at from the side too, or its fingers sink in. Locks in front frame what is worn on the chest and leave it free.
 - A bent elbow or knee is round as rubber until its bone shows: seen from the side it bends to, `move` its outer corner out by a third of the limb's width, `width` twice the limb, `through`.
 - Long hair hangs behind the arms: from the "right", `move` what reaches the shoulders back by a hand's breadth, or it cuts through them when the figure is posed.
 - Large, middle and small locks about 60 : 30 : 10. A row of equal spikes is the commonest mistake, single threads the next.
+- What makes it look designed is few great locks over those layers, each with `draw` LOCK and a quarter to a third of the head wide: two sweeps of the fringe from the parting past the outer corner of each eye, a smaller one
+  between the eyes; one over each ear; and in front on each side one long lock in a slow wave, full to the chest, with a short one along the cheek beside it. No eye is covered, no ear bare from the side.
 - The outline of the hair is what one sees. Look at it as SILHOUETTE.
 - Colour: one `gradient` over `"Hair*"`, a second hue toward the tips; then `finish` HAIR, which gives it its line and its ring of light.
 - One lock by hand is `draw` with section LOCK, wide in its upper third and pointed (`width` [30, 44, 26, 3]), its path an S or C and never straight.
@@ -128,11 +132,12 @@ The order that works, each step looked at in LIT before the next:
 7. `coat` it with a tuft of five or six blades, drawn as `poly` from close by: `tilt` 0.93, `toward` UP, `turn` 180, `vary` 0.35, `tips` a light yellow-green (or the blades vanish in the ground
    they take their colour from), 8,000 to 10,000 on each side of the path and as many again near by, none on the path, `drifts` 0.6 so that
    it is not mown. Ivy the same way: single leaves, `toward` DOWN along a few `path`s that branch, not all over a wall. Longer clumps at the foot of stones and knolls. Flowers in drifts of one colour each (`scatter` along a `path`), not evenly.
-8. Trees in groups of three to seven at different sizes: on ledges (`where` FLAT), behind the landmark, at the far shore, one large at the picture's edge. Boulders in the shallows and along the shore, `sink` a little;
+8. Trees in groups of three to seven at different sizes: on ledges (`where` FLAT), behind the landmark, at the far shore, one large at the picture's edge. Boulders (`form`, then `rock` with `size` as wide as they are: one mass, not a heap) in the shallows and along the shore, `sink` a little;
    those on the near bank as high as a person's hip or more, or the grass before them hides them all.
    `paint` `where` UP with green on the rocks: grass on ledges ties them to the land.
 9. Lead the eye: a path that ends at the shore wants to go on, as slabs or a jetty through the water to the landmark's steps, in pairs of posts that get smaller, a few of them broken or gone.
-10. Shadows of clouds (`light` with `clouds`) part a wide green, but the near ground and the figure stand in sun: try three or four `cloud_seed`, and look.
+10. Shadows of clouds (`light` with `clouds`) part a wide green, but the near ground and the figure stand in sun: `sunlit` keeps the landmark and the way to it bright, `shaded` lays the near ground's edge and the far
+    cliff in shadow: the eye goes to the brightest warm place. Then `cloud_seed` for the rest.
 11. A figure on a knoll near by, for scale, about a sixth of the picture high.
 
 What makes it look poor: one green everywhere; even waves and rows; a straight path; a landmark as small as a tree; the same tree many times; blurred ground at one's feet.

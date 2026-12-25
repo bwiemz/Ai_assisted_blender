@@ -101,7 +101,8 @@ which it goes over into what is round it; `rough` 0 to 1; `smooth` false keeps c
 
 ## rock
 Hew a `form` or `block` that has about the right outline into rock: blocks that lie in layers, with flat sides, ledges, worn beds and broken corners; what could not stand is left out. `on` one name or several; `size` 60 pixels, how large
-the middle blocks are: a cliff four to six of them high also gets gullies from its top to its foot, blocks twice as large on the buttresses between them and small ones in them, and keeps the outline you drew; `ledges` 0 tall columns to 1 low slabs; `strata` 0 to 1, how much hard and soft beds run on through all blocks at one height, as in a real cliff; `rough` 0 to 1, how uneven; `faces` in all; `seed`. Then `finish` ROCK, then `paint` with `where` UP for grass on its ledges.
+the middle blocks are: a cliff four to six of them high also gets gullies from its top to its foot, blocks three times as large on the buttresses between them and small ones in them, and keeps the outline you drew; with `size` about as wide as the thing
+itself it is one boulder: a few broad sides, shoulders aslant, `ledges` where pieces are gone; `ledges` 0 tall columns to 1 low slabs; `strata` 0 to 1, how much hard and soft beds run on through all blocks at one height, as in a real cliff; `rough` 0 to 1, how uneven; `faces` in all; `seed`. Then `finish` ROCK, then `paint` with `where` UP for grass on its ledges.
 
 ## water
 Fill a hollow of a ground with water. `at` a pixel of its shore, not of its bottom; `rise` metres higher or lower than the ground is there (-0.5 leaves a bank); `colour` where it is shallow,
@@ -158,7 +159,8 @@ A cloud painted on the sky, billow on billow, lit from where the scene's light s
 ## light
 The light of the scene, in the pictures of mode LIT, in the file and in a render. `side` 35 degrees round from behind you to the right (below 0 to the left) and `height` 45 up, or `at` the pixel of the sky where the sun
 stands; `colour`; `strength` 1; `shade` what is left of a colour in the shade; `haze` metres at which air has taken half of a colour (a valley 400 to 1000; 0 none), `haze_colour` (left out: the sky's); `glow` 0.25;
-`vivid` 0 to 1, stronger colours in the end; `clouds` 0 to 1, how much of the land lies in the shadow of clouds (0.35 parts a wide green; in LIT pictures only), `cloud_size` 60 metres, `cloud_seed` where; `off` true. What is left out stays as it was.
+`vivid` 0 to 1, stronger colours in the end; `clouds` 0 to 1, how much of the land lies in the shadow of clouds (0.35 parts a wide green; in LIT pictures only), `cloud_size` 60 metres, `cloud_seed` where; `sunlit` and `shaded`, lists of `[x, y]` or `[x, y, wide]` in
+pixels: there the clouds part, or one stands before the sun, whatever the seed (`[]` for none); `off` true. What is left out stays as it was.
 
 ## gradient
 A run of colours over all of a thing, or an `area` of it. `from`, `to` pixels; `colours` two or more, or `[share, colour]` pairs; `round` true runs
@@ -182,7 +184,7 @@ Pose a figure that has a skeleton; what it wears is tied to the skin under it an
 hips and `to` the pixel it goes to, `nearer` pixels as well; `toward` a pixel the elbow or knee of that limb points at; for a hand `fingers` a pixel they point at and `palm` one it faces, each
 `[x, y]` or `[x, y, nearer]` seen from the wrist (a hand on the hip: `fingers` past the belly, `palm` on the body, `hands` RELAXED); `turn` parts by their motions, such as `{"forearm_l": ["flex", 40], "head": [["twist", 15], ["tilt", 5]]}`;
 `hands` OPEN, RELAXED, GRACEFUL, SPREAD, FIST, GRIP, POINT or PEACE, or `{"L": ..., "R": ...}`; `wear` names to tie, where it does not find them; `rest` true first puts it back as it was built; `on`.
-It tells where the joints are in the picture. What is posed can still be touched up as it is seen: `move`, `bend`, `outline`, `clear` and `sculpt` work where the picture shows it, on both sides with `mirror`.
+It tells where the joints are in the picture: a hand's or a foot's can be given as `at` even where a sleeve hides it. What is posed can still be touched up as it is seen: `move`, `bend`, `outline`, `clear` and `sculpt` work where the picture shows it, on both sides with `mirror`.
 
 ## place
 Move, turn and size things. `on` one name or several; `to` a pixel its middle goes to (or what is at `from` does), staying as far off as it was; `rest` true

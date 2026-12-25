@@ -23,7 +23,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
-from .._numbers import number, whole
+from .._numbers import number, shown, whole
 from ._eyes import place_at
 from ._lit import KEY, Light, light_from, light_of
 from ._sky import painted_sky, sky_towards
@@ -50,10 +50,30 @@ def _from_side(work: Work, side: float, height: float) -> Floats:
     return math.cos(h) * (math.cos(a) * back + math.sin(a) * right) + math.sin(h) * np.array((0.0, 0.0, 1.0))
 
 
+def _spots(work: Work, value: object, arg: str, size: float) -> tuple[tuple[float, float, float, float], ...]:
+    """Places in the picture that are to lie in the sun or in the shade, as places in the world and how far round each."""
+    entries = cast("list[object]", list(cast(Any, value))) if isinstance(value, (list, tuple)) else None
+    if entries is None or not all(isinstance(entry, (list, tuple)) for entry in entries):
+        raise ValueError(f"{arg} must be a list of places in the picture, each [x, y] or [x, y, how wide in pixels], not {shown(value)}")
+    out: list[tuple[float, float, float, float]] = []
+    for k, entry in enumerate(cast("list[list[object]]", entries)):
+        name = f"{arg}[{k}]"
+        pixel = point_arg(entry[:2] if len(entry) == 3 else entry, name)
+        place = work.places(pixel[None], None)[0][0]
+        if not np.isfinite(place).all():
+            raise ValueError(f"{name}: nothing but sky is at [{pixel[0]:g}, {pixel[1]:g}]; give a pixel on the land or on what stands there")
+        wide = size
+        if len(entry) == 3:
+            wide = number(entry[2], name, low=1.0) * work.view.pixel_size(float(work.view.project(place[None])[1][0]))
+        x, y, z = (round(float(v), 4) for v in place)
+        out.append((x, y, z, max(round(0.5 * wide, 4), 1e-4)))
+    return tuple(out)
+
+
 def light(work: Work, *, side: float | None = None, height: float | None = None, at: object = None, colour: object = None,
           strength: float | None = None, shade: object = None, haze: float | None = None, haze_colour: object = None,
           glow: float | None = None, vivid: float | None = None, clouds: float | None = None, cloud_size: float | None = None,
-          cloud_seed: int | None = None, off: bool = False) -> dict[str, Any]:
+          cloud_seed: int | None = None, sunlit: object = None, shaded: object = None, off: bool = False) -> dict[str, Any]:
     """The light of the scene: what is left out stays as it was."""
     scene = bpy.context.scene
     assert scene is not None
@@ -95,6 +115,9 @@ def light(work: Work, *, side: float | None = None, height: float | None = None,
         given["cloud_size"] = number(cloud_size, "cloud_size", low=0.01, high=1e6)
     if cloud_seed is not None:
         given["cloud_seed"] = whole(cloud_seed, "cloud_seed", low=0, high=10**6)
+    for arg, value in (("sunlit", sunlit), ("shaded", shaded)):
+        if value is not None:
+            given[arg] = _spots(work, value, arg, given.get("cloud_size", before.cloud_size))
     now = dataclasses.replace(before, **given)
     _put(work, scene, now)
     if now.haze is not None and not work.view.perspective:

@@ -38,6 +38,7 @@ from .._links import components
 from .._numbers import number, shown, whole
 from ..schema import suggest
 from ..uv import texel_density
+from ._eyes import own_faces
 from ._layout import laid_flat, lay_out
 from ._picture import JUMP, Paints, base_socket, blurred, encoded, goes_on, paints_of
 from ._pixels import PAINTED, read_part, write_part
@@ -628,7 +629,7 @@ def _hollow(positions: Floats, normals: Floats, edges: npt.NDArray[np.int32]) ->
 
 
 def _surface(obj: bpy.types.Object, uv_maps: set[str], *, hollow: bool) -> _Surface:
-    """Read an object with its modifiers."""
+    """Read an object with its modifiers, but without its toon outline: that lies in the same UVs, turned inside out."""
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
     mesh = cast(bpy.types.Mesh, evaluated.data)
 
@@ -645,11 +646,13 @@ def _surface(obj: bpy.types.Object, uv_maps: set[str], *, hollow: bool) -> _Surf
     world = local @ matrix[:3, :3].T + matrix[:3, 3]
     turned = read(mesh.corner_normals, "vector", np.float32, 3).astype(np.float64) @ np.linalg.pinv(matrix[:3, :3])
     turned /= np.maximum(np.linalg.norm(turned, axis=1, keepdims=True), 1e-12)
+    tris, loops = read(mesh.loop_triangles, "vertices", np.int32, 3), read(mesh.loop_triangles, "loops", np.int32, 3)
     faces = read(mesh.loop_triangles, "polygon_index", np.int32, 1)
+    own = own_faces(mesh, tris)
+    tris, loops, faces = tris[own], loops[own], faces[own]
     slots = read(mesh.polygons, "material_index", np.int32, 1)[faces]
     uvs = {name: read(mesh.uv_layers[name].uv, "vector", np.float32, 2) for name in uv_maps}
-    return _Surface(world, turned, read(mesh.loop_triangles, "vertices", np.int32, 3),
-                    read(mesh.loop_triangles, "loops", np.int32, 3), slots, uvs, bent)
+    return _Surface(world, turned, tris, loops, slots, uvs, bent)
 
 
 def _widened(depths: Floats) -> Floats:
@@ -1148,6 +1151,17 @@ def _smallest(work: Work, points: Floats, obj: bpy.types.Object | None) -> float
     return work.view.pixel_size(FAR) if obj is None else work.view.pixel_size(work.depth_near(points[:: max(len(points) // 16, 1)], obj))
 
 
+def _is_away(work: Work, obj: bpy.types.Object, cover: Cover) -> bool:
+    """Whether a thing shows where it is to be painted, but nowhere there within the cover's ``facing``."""
+    rows, columns = np.nonzero(work.parts_of(obj))
+    here = cover.at(np.column_stack([columns, rows]) + 0.5) > 1.0 / 512.0
+    if cover.facing is None or not here.any():
+        return False
+    _part, _face, places, normals = work.sight.at(rows[here], columns[here])
+    to_eye = work.view.eye - places if work.view.perspective else np.broadcast_to(-work.view.direction, places.shape)
+    return bool((np.einsum("nk,nk->n", normals, to_eye) <= cover.facing[0] * np.linalg.norm(to_eye, axis=1)).all())
+
+
 def _paint(work: Work, obj: bpy.types.Object | None, cover: Cover | None, ink: Ink, *, axes: str, through: bool, into: str, texture: int | None,
            radius: float) -> dict[str, Any]:
     if obj is None:
@@ -1159,12 +1173,12 @@ def _paint(work: Work, obj: bpy.types.Object | None, cover: Cover | None, ink: I
     size = radius * _density(work, obj, slots[0]) if ink.blend == "BLUR" and slots[0].image is not None else 1.0
     changed = _lay_on(work, obj, cover, ink, slots, through=through, radius=size, axes=axes)
     if not changed:
+        if cover is not None and cover.facing is not None and _is_away(work, obj, cover):
+            raise Missed(f"nothing of {obj.name!r} was painted: all of it there is turned away from you further than 'facing'; give more degrees, or a view that faces it")
         if slots[0].image is not None and _is_torn(obj):
             raise ValueError(f"nothing of {obj.name!r} was painted: its UV map lies over itself or has no room for some faces; "
                              "the step {'do': 'surface', 'op': 'UNWRAP'} lays it out anew and keeps its paint")
-        raise Missed(f"nothing of {obj.name!r} was painted: it does not show there"
-                         + ("" if ink.where is None else f", or nothing there is {ink.where.lower()}")
-                         + ("" if cover is None or cover.facing is None else ", or all of it is turned away further than 'facing'"))
+        raise Missed(f"nothing of {obj.name!r} was painted: it does not show there" + ("" if ink.where is None else f", or nothing there is {ink.where.lower()}"))
     work.touch(obj, moved=False)
     into_ = slots[0].attribute if slots[0].image is None else slots[0].image.name
     return {"on": obj.name, "into": into_, "texels" if slots[0].image is not None else "vertices": changed}

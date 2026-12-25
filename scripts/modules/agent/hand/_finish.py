@@ -35,9 +35,8 @@ from .._links import components
 from .._nearest import Surface
 from .._numbers import number, shown
 from ..schema import suggest
-from ..snapshot import SKIP_ATTRIBUTE
 from ._cel import LINE, look_again, one_picture
-from ._eyes import things, visible
+from ._eyes import own_faces, things, visible
 from ._paint import bleed, in_pieces, noise_at, used_elsewhere
 from ._picture import encoded, paints_of
 from ._pixels import PAINTED, read_part, write_part
@@ -155,12 +154,7 @@ def _solid(obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph) -> Surface | N
         if mesh is None or not len(mesh.polygons):
             return None
         own = Surface.of(mesh)
-        skip = cast(Any, mesh.attributes.get(SKIP_ATTRIBUTE))
-        if skip is None or skip.domain != 'FACE':
-            return own
-        values = np.empty(len(mesh.polygons), dtype=np.bool_)
-        skip.data.foreach_get("value", values)
-        return Surface(own.positions, own.triangles[~values[own.faces]])
+        return Surface(own.positions, own.triangles[own_faces(mesh, own.triangles)])
     finally:
         evaluated.to_mesh_clear()
 
@@ -296,13 +290,39 @@ def _eased(x: Any) -> Any:
     return x * x * (3.0 - 2.0 * x)
 
 
-def _gleam(colours: Floats, normals: Floats, middle: Floats, span: Floats, places: Floats) -> Floats:
-    """A polished metal, as it is painted: hard bands of dark, own colour and white, by which way the surface turns."""
+def _by_piece(laid: _Laid) -> tuple[Floats, Floats]:
+    """
+    For each texel of a thing that is several pieces in one, as the rings and stars of a costume are once joined: how high it lies
+    on its own piece, aslant, about -0.5 to 0.5; and how much it lies in a large flat face of it, 0 to 1.
+    """
+    mesh = cast(bpy.types.Mesh, laid.obj.data)
+    ends, verts = np.empty(2 * len(mesh.edges), dtype=np.int32), np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.edges.foreach_get("vertices", cast(Any, ends))
+    mesh.loops.foreach_get("vertex_index", cast(Any, verts))
+    _labels, piece = np.unique(components(len(mesh.vertices), ends.reshape(-1, 2).astype(np.int64)), return_inverse=True)
+    raw, _covers = _agent.uv_rasterize(mesh, laid.uv_map, piece[verts].astype(np.float32)[:, None], 1, laid.size, laid.size, padding=1)
+    own = np.rint(np.frombuffer(raw, dtype=np.float32)[laid.texels]).astype(np.int64)
+    count = int(piece.max()) + 1
+    way = (np.round(8.0 * laid.normals).astype(np.int64) + 8) @ np.array((1, 17, 289))
+    _keys, alike, many = np.unique(own * 17 ** 3 + way, return_inverse=True, return_counts=True)
+    share = many[alike] / np.maximum(np.bincount(own, minlength=count), 1)[own]
+    low, high = np.full((count, 3), np.inf), np.full((count, 3), -np.inf)
+    places = _corners_of(laid.obj, mesh)[0]
+    np.minimum.at(low, piece[verts], places)
+    np.maximum.at(high, piece[verts], places)
+    size = np.maximum((high - low).max(axis=1), 1e-6)
+    rise = ((laid.places - 0.5 * (low + high)[own]) @ np.array((0.45, -0.2, 0.9))) / size[own]
+    return rise, _eased(np.clip((share - 0.05) / 0.07, 0.0, 1.0))
+
+
+def _gleam(colours: Floats, normals: Floats, rise: Floats, flatness: Floats) -> Floats:
+    """A polished metal, as it is painted: hard bands of dark, own colour and white, by which way the surface turns, and aslant
+    over what is flat, which would be one dull colour otherwise."""
     flat = np.hypot(normals[:, 0], normals[:, 1])
     turned = np.arctan2(normals[:, 0], -normals[:, 1])  # 0 to the front
     along = 0.5 + 0.34 * normals[:, 2] + 0.3 * flat * np.sin(2.0 * turned + 0.9) + 0.06 * np.sin(5.0 * turned)
-    size = max(float(span.max()), 1e-6)
-    along += 0.12 * ((places - middle) @ np.array((0.35, 0.0, 0.9))) / size  # flat faces show a run as well
+    along += 0.12 * rise
+    along += flatness * (np.clip(0.5 + 0.95 * rise + 0.08 * normals[:, 2], 0.05, 0.9) - along)
     value = np.interp(np.clip(along, 0.0, 1.0), _BANDS[:, 0], _BANDS[:, 1])[:, None]
     own = np.minimum(value, 1.0)
     # The dark of gold is brown, of silver blue: its own colour, deeper.
@@ -690,6 +710,7 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
         width = min(width, max(0.16 * thick, 0.75 * _texel(laid)))
 
     # A lock has its own light on its ridge, whichever way it is shaded.
+    rise, flatness = _by_piece(laid) if look.metal > 0.0 else (np.zeros(0), np.zeros(0))
     plain = laid.normals if head[2] is None else _laid(laid.obj, laid.uv_map, size, plain=True).normals
 
     def colour(piece: slice) -> None:
@@ -697,7 +718,7 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
         was = linear(new[texels, :3].astype(np.float64) / scale)
         out = was
         if look.metal > 0.0:
-            out = _gleam(out, normals, middle, span, places)
+            out = _gleam(out, normals, rise[piece], flatness[piece])
         elif name == "GEM":
             out = _jewel(out, middle, span, places)
         elif name == "ROCK":

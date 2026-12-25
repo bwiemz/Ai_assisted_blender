@@ -144,6 +144,32 @@ class Lit(Case):
         _ = self.do({"do": "light", "clouds": 0}, view=view)
         np.testing.assert_allclose(self.seen(view).mean(axis=-1), clear, atol=1e-3)
 
+    def test_the_shadows_of_clouds_lie_where_they_are_wanted(self) -> None:
+        _ = plane(size=10.0)
+        view = self.canvas(view="top", across=8.0)
+        _ = self.do({"do": "light", "side": -40, "height": 45}, view=view)
+        clear = self.seen(view).mean(axis=-1)
+        sunny, shady = [[100, 100, 100], [300, 300, 60]], [[300, 100, 100], [100, 300, 60]]
+
+        def shadow() -> Any:
+            return self.seen(view).mean(axis=-1) < clear - 0.05
+
+        for seed in range(3):
+            _ = self.do({"do": "light", "clouds": 0.5, "cloud_size": 3, "cloud_seed": seed, "sunlit": sunny, "shaded": shady}, view=view)
+            dark = shadow()
+            for spots, wanted in ((sunny, 0.0), (shady, 1.0)):
+                for x, y, wide in spots:
+                    r = round(0.35 * wide)
+                    self.assertEqual(float(dark[y - r:y + r, x - r:x + r].mean()), wanted, (seed, x, y))
+        _ = self.do({"do": "light", "clouds": 0}, view=view)  # one cloud alone, where it was asked for
+        dark = shadow()
+        self.assertTrue(dark[100, 300] and dark[300, 100])
+        self.assertLess(float(dark.mean()), 0.35)
+        _ = self.do({"do": "light", "sunlit": [], "shaded": []}, view=view)
+        self.assertFalse(shadow().any())
+        with self.assertRaisesRegex(ValueError, "sunlit must be a list of places"):
+            _ = self.do({"do": "light", "sunlit": [100, 100]}, view=view)
+
     def test_a_coarse_form_is_not_torn_by_its_own_shadow(self) -> None:
         """Its flat faces lie in the shadow of one another; the round form they stand for does not."""
         from agent._eye import see
@@ -367,6 +393,32 @@ class Ground(Case):
         big = long.min(axis=1) > 0.2
         rates = drawn[big] / long[big]
         self.assertLess(float(np.percentile(rates.max(axis=1) / np.maximum(rates.min(axis=1), 1e-9), 95)), 3.0)
+
+    def test_a_boulder_is_one_mass(self) -> None:
+        """With blocks asked for as large as itself, a stone has a few broad sides, however low it is, and is no heap of small ones."""
+        low = [[50, 250], [62, 220], [130, 196], [250, 190], [340, 212], [360, 250]]
+        for seed in range(1, 4):
+            with self.subTest(seed=seed):
+                empty()
+                _ = self.do({"do": "form", "outline": low, "thick": 230, "smooth": False, "name": "Stone", "colour": "#c6b9a2"}, view=self.canvas(across=4.0))
+                stone: Any = bpy.data.objects["Stone"]
+                was = np.array(stone.dimensions[:])
+                _ = self.do({"do": "rock", "on": "Stone", "size": 200, "seed": seed}, view=self.canvas(across=4.0))
+                self.assertLess(float(np.abs(np.array(stone.dimensions[:]) / was - 1.0).max()), 0.3)
+                mesh = stone.data
+                met = np.empty(len(mesh.loops), dtype=np.int32)
+                mesh.loops.foreach_get("edge_index", met)
+                self.assertEqual(int((np.bincount(met, minlength=len(mesh.edges)) < 2).sum()), 0)  # closed
+                ways, sizes = np.empty(3 * len(mesh.polygons)), np.empty(len(mesh.polygons))
+                mesh.polygons.foreach_get("normal", ways)
+                mesh.polygons.foreach_get("area", sizes)
+                ways, whole, broad = ways.reshape(-1, 3), float(sizes.sum()), 0.0
+                for _side in range(16):  # the broadest sides, one after the other
+                    alike = ways @ ways.T > math.cos(math.radians(8.0))
+                    best = int((alike @ sizes).argmax())
+                    broad += float(sizes[alike[best]].sum()) / whole
+                    sizes[alike[best]] = 0.0
+                self.assertGreater(broad, 0.85)
 
     def test_a_small_stone_has_room_for_its_paint(self) -> None:
         """Of few faces, it is laid out plane by plane like a cliff: unfolded, one piece of it could take up the whole picture."""
@@ -629,6 +681,17 @@ class Finished(Case):
             found[kind] = float(np.percentile(self.seen(view)[120:280, 120:280].min(axis=-1), 99.5))
             _ = self.do({"do": "remove", "on": kind}, view=view)
         self.assertGreater(found["METAL"], found["CLOTH"] + 0.15, found)
+
+    def test_a_flat_metal_face_has_dark_and_light(self) -> None:
+        """Each piece has its own run from dark to light, however far off the others of the same mesh are."""
+        view = self.canvas()
+        plates: list[dict[str, Any]] = [{"do": "form", "profile": "FLAT", "outline": [[x, 140], [x + 90, 140], [x + 90, 260], [x, 260]], "thick": 14, "name": name,
+                                         "colour": "#d8a040"} for name, x in (("Left", 40), ("Right", 270))]
+        _ = self.do(*plates, {"do": "merge", "op": "JOIN", "on": "Left", "with": ["Right"]}, {"do": "finish", "on": "Left", "kind": "METAL"}, view=view)
+        seen = self.seen(view, mode="FLAT").mean(axis=-1)
+        for x in (40, 270):
+            face = seen[160:240, x + 20:x + 70]
+            self.assertGreater(float(np.median(face[:15]) - np.median(face[-15:])), 0.12)
 
     def test_a_thin_metal_rim_keeps_its_colour(self) -> None:
         """The light on its two edges does not meet in its middle."""
@@ -1101,6 +1164,19 @@ class Posed(unittest.TestCase):
                     self.assertGreater(float(faces @ level) / float(np.linalg.norm(faces) * np.linalg.norm(level)), 0.95)
         with self.assertRaisesRegex(ValueError, "not on a hand"):
             _ = self.do({"do": "pose", "at": joints["knee_l"], "fingers": [10, 10], "on": name})
+
+    def test_a_joint_is_held_through_what_covers_it(self) -> None:
+        """Where a step told that a hand or a foot is, the next one can take hold of it, though a wide sleeve lies over it."""
+        name = self.figure.name
+        joints = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": name})["steps"][0]["joints"]
+        for part, way in (("hand_l", (20, -60)), ("foot_r", (-12, -20))):
+            with self.subTest(part=part):
+                x, y = joints[part]
+                _ = self.do({"do": "add", "kind": "BOX", "at": [x, y], "size": 60, "nearer": 60, "name": "Cover"})
+                goal = [x + way[0], y + way[1]]
+                there = self.do({"do": "pose", "at": [x, y], "to": goal, "on": name})["steps"][0]["joints"][part]
+                np.testing.assert_allclose(there, goal, atol=4)
+                _ = hand.undo(2)
 
     def test_a_posed_thing_is_moved_where_it_is_seen(self) -> None:
         """What hangs on a raised arm lies far from where it was made; a touch to it belongs where the picture shows it."""

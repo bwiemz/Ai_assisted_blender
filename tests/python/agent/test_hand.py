@@ -803,9 +803,28 @@ class Painting(Case):
         row = shown(hand.look(view=view, mode="FLAT", grid=False))[200, :, 1]
         self.assertLess(float(row[200 + 50]), 0.05)  # 30 degrees round
         self.assertGreater(float(row[200 + 82]), 0.7)  # 55 degrees
+        with self.assertRaisesRegex(ValueError, "turned away from you further than 'facing'"):
+            _ = self.do({"do": "paint", "path": [[293, 190], [293, 210]], "width": 5, "colour": "#ff0000", "facing": 50}, view=view)
         for wrong in ({"all": True}, {"path": [[200, 200]], "through": True}):
             with self.assertRaisesRegex(ValueError, "facing"):
                 _ = self.do({"do": "paint", "colour": "#ff0000", "facing": 60, **wrong}, view=view)
+
+    def test_the_ink_line_is_no_part_of_the_surface(self) -> None:
+        """An outline is a copy of a thing turned inside out: paint does not land on it, nothing grows on it, and copies come without it."""
+        obj = ball()
+        view = self.canvas()
+        plain = self.do({"do": "paint", "area": [[150, 150], [250, 150], [250, 250], [150, 250]], "colour": "#ff0000", "facing": 60}, view=view)["steps"][0]
+        _ = hand.undo()
+        _ = self.do({"do": "toon", "on": obj.name}, view=view)
+        inked = self.do({"do": "paint", "area": [[150, 150], [250, 150], [250, 250], [150, 250]], "colour": "#ff0000", "facing": 60}, view=view)["steps"][0]
+        self.assertEqual(inked["texels"], plain["texels"])
+        _ = self.do({"do": "add", "kind": "BALL", "at": [40, 40], "size": 8, "cells": 2, "name": "Bead"}, {"do": "toon", "on": "Bead"}, view=view)
+        bead: Any = bpy.data.objects["Bead"].data
+        told = self.do({"do": "coat", "what": "Bead", "on": obj.name, "count": 200, "size": 0.05, "name": "Beads"}, view=view)["steps"][0]
+        self.assertEqual(told["faces"], len(bead.polygons) * told["copies"])
+        beads: Any = bpy.data.objects["Beads"]
+        far = np.linalg.norm(np.array([v.co[:] for v in beads.data.vertices]) + np.array(beads.location[:]), axis=1)
+        self.assertGreater(float(far.min()), 0.98)
 
     def test_paint_drawn_out_is_told_of(self) -> None:
         """A fill of ground seen at a slant streaks from above: the answer says so. One of a ball seen from the front does not."""

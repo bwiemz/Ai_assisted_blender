@@ -13,6 +13,8 @@ they are of three sizes: gullies run down it, great blocks stand on the buttress
 then has some blocks stand in beds, one farther out than the next, and takes pieces from their corners: what is large needs small
 forms beside its great ones, or it looks like a pebble. All of a rock's faces are then parts of planes, its corners lie where
 those meet, and the mesh is given as few faces as that needs.
+
+A boulder is no small cliff: hewn into blocks it is a heap. Asked for blocks as large as itself, it is one mass within a few planes.
 """
 
 from __future__ import annotations
@@ -42,7 +44,7 @@ from ._work import HEWN, LAID_OUT, Work
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
 
-_GREAT, _SMALL = np.array((2.1, 2.1, 2.3)), np.array((0.5, 0.5, 0.45))  # how large the greatest and the least blocks are, in blocks
+_GREAT, _SMALL = np.array((3.2, 3.0, 3.3)), np.array((0.5, 0.5, 0.45))  # how large the greatest and the least blocks are, in blocks
 _HOLD = 0.45  # of what is under a block has to carry it
 _MOST = 260_000  # faces, before it is given fewer
 _AT_ONCE = 15_000  # places, on each processor
@@ -71,16 +73,19 @@ def rock(work: Work, *, on: object, size: float = 60, rough: float = 0.5, ledges
         before = cast(bpy.types.Mesh, mesh.copy()) if is_pictured(mesh) else None
         try:
             box = np.ptp(work.world(obj, mesh), axis=0)
-            slab = min(slab, 0.5 * float(box.min()))  # a boulder is no smaller than what it is made of
+            wide_, one = float(np.median(box)), slab > 0.45 * float(np.median(box))
+            slab = min(slab, 0.5 * wide_ if one else 0.5 * float(box.min()))  # a rock is no smaller than what it is made of
             area = 2.0 * float(np.sum(box * box[[1, 2, 0]]))
-            fine = max(slab / 17.0, math.sqrt(area / _MOST))
+            fine = float(box.max()) / 170.0 if one else max(slab / 17.0, math.sqrt(area / _MOST))
             _sculpt.remesh(obj, max(2.5 * fine, 0.3 * slab))  # one skin, whatever it was put together from
             mesh = cast(bpy.types.Mesh, obj.data)
             mesh.calc_loop_triangles()
             own = np.empty(3 * len(mesh.loop_triangles), dtype=np.int32)
             mesh.loop_triangles.foreach_get("vertices", cast(Any, own))
             form = Surface(work.world(obj, mesh), own)
-            places, quads = _without_crumbs(*_hewn(form, slab, fine, much, steps, common, np.random.default_rng(chance + 31 * index)), 0.02 * slab ** 3)
+            noise = np.random.default_rng(chance + 31 * index)
+            hewn = _boulder(form, fine, much, steps, noise) if one else _hewn(form, slab, fine, much, steps, common, noise)
+            places, quads = _without_crumbs(*hewn, 0.02 * slab ** 3)
             take_over(work, mesh, _meshed(obj, places, quads))
             many = max(200, min(40_000, round(90.0 * area / slab ** 2))) if faces is None else whole(faces, "faces", low=20, high=200_000)
             if len(cast(bpy.types.Mesh, obj.data).polygons) * 2 > many:
@@ -333,7 +338,7 @@ def _weathered(piled: list[tuple[_Blocks, float]], low: Floats, high: Floats, ma
     return _Broken(piles, pieces if gone.any() else None, 0.3 * slab, level, feet)
 
 
-def _skin(values: npt.NDArray[np.float32], low: Floats, step: float, blocks: _Broken) -> tuple[Floats, Ints]:
+def _skin(values: npt.NDArray[np.float32], low: Floats, step: float, blocks: _Broken | _Masses) -> tuple[Floats, Ints]:
     """The surface where a grid of values goes through 0, as quads; each corner is where the planes that pass its cell meet,
     so that edges are sharp."""
     inside = values > 0.0
@@ -531,6 +536,94 @@ def _hewn(form: Surface, slab: float, step: float, much: float, steps: float, co
     values[here] = broken.inside(low + fine * step, [far[here] > -3.5 * step for far in known])[0]
     values[[0, -1]] = values[:, [0, -1]] = values[:, :, [0, -1]] = -1.0
     return _skin(values, low, step, broken)
+
+
+@dataclass(frozen=True)
+class _Masses:
+    """A boulder: one or a few great pieces that lie in one another, each within planes, with corners gone that planes bound as well."""
+
+    bodies: list[tuple[Floats, Floats]]  # of each, which way its planes face, and how far out they are
+    gone: list[tuple[Floats, Floats]]  # what is beyond all of a corner's planes is not there
+
+    def inside(self, places: Floats) -> tuple[npt.NDArray[np.float32], Floats]:
+        """How far within the boulder places are, in metres, and which way that grows."""
+        out, way = np.full(len(places), -np.inf), np.zeros((len(places), 3))
+        for faces, far in self.bodies:
+            depth = far - places @ faces.T
+            nearest = depth.argmin(axis=1)
+            least = depth[np.arange(len(places)), nearest]
+            more = least > out
+            out[more], way[more] = least[more], -faces[nearest[more]]
+        for faces, far in self.gone:
+            depth = far - places @ faces.T
+            nearest = depth.argmax(axis=1)
+            most = depth[np.arange(len(places)), nearest]
+            less = most < out
+            out[less], way[less] = most[less], -faces[nearest[less]]
+        return out.astype(np.float32), way
+
+
+def _facing(round_: Floats, up: Floats) -> Floats:
+    """Ways so many radians round and so many up."""
+    return np.column_stack([np.cos(round_) * np.cos(up), np.sin(round_) * np.cos(up), np.sin(up)])
+
+
+def _boulder(form: Surface, step: float, much: float, steps: float, noise: np.random.Generator) -> tuple[Floats, Ints]:
+    """A form as one boulder: a few broad sides, shoulders aslant, a flat top that leans, a foot that draws in, and ledges where
+    pieces are gone. A long one is two or three of them that lie in one another, for one alone would be a loaf."""
+    low, high = form.positions.min(axis=0), form.positions.max(axis=0)
+    span = high - low
+    along = 0 if span[0] >= span[1] else 1
+    aspect = float(span[along] / span[1 - along])
+    count = 1 + int(aspect > 1.35) + int(aspect > 2.1)
+
+    def between(least: float, most: float, many: int) -> Floats:
+        return least + (most - least) * noise.random(many)
+
+    bodies: list[tuple[Floats, Floats]] = []
+    gone: list[tuple[Floats, Floats]] = []
+    for k in range(count):
+        points = form.positions
+        if count > 1:  # its own share of the length, and not as high as the greatest of them
+            wide = span[along] * (0.78 if count == 2 else 0.6)
+            start = low[along] + (span[along] - wide) * k / (count - 1)
+            points = points[(points[:, along] >= start) & (points[:, along] <= start + wide)]
+            if len(points) < 4:
+                continue
+        lower = 1.0 if k == count // 2 else float(noise.uniform(0.6, 0.85))
+        sides, shoulders, feet = 5 + round(2 * much), 4, 4
+        first = noise.random(3) * 2.0 * math.pi
+        rounds = [first[j] + (np.arange(many) + 0.75 * (noise.random(many) - 0.5)) * 2.0 * math.pi / many for j, many in enumerate((sides, shoulders, feet))]
+        faces = np.concatenate([_facing(between(0.0, 2.0 * math.pi, 2), between(1.2, 1.5, 2)), _facing(rounds[0], between(-0.08, 0.22, sides)),
+                                _facing(rounds[1], between(0.55, 0.95, shoulders)), _facing(rounds[2], between(-0.6, -0.35, feet)), np.array([(0.0, 0.0, -1.0)])])
+        centre = np.array((*(0.5 * (points.min(axis=0) + points.max(axis=0)))[:2], low[2]))
+        reach = ((points - centre) @ faces.T).max(axis=0)
+        taken = np.concatenate([between(0.0, 0.1, 2), between(0.0, 0.05 + 0.16 * much, sides), between(-0.02, 0.1 + 0.12 * much, shoulders), between(0.0, 0.1, feet), np.zeros(1)])
+        reach *= 1.0 - taken
+        reach[faces[:, 2] > 0.5] *= lower
+        body = faces, reach + faces @ centre
+        bodies.append(body)
+        # Ledges, one above the other: beyond a side a piece is gone all along it, down to a bed.
+        turned, many = float(noise.uniform(0.0, 2.0 * math.pi)), round((0.5 + 2.4 * steps) * (0.6 + 0.6 * noise.random()))
+        for ledge in range(many):
+            turned += float(noise.uniform(1.2, 2.6))
+            bound = np.concatenate([_facing(np.array([turned]), between(-0.02, 0.25, 1)), _facing(between(0.0, 2.0 * math.pi, 1), between(1.38, 1.54, 1))])
+            far = ((points - centre) @ bound.T).max(axis=0) * (float(noise.uniform(0.42, 0.78)), lower * (0.25 + 0.55 * (ledge + noise.random()) / many))
+            gone.append((bound, far + bound @ centre))
+    margin = np.full(3, 3.37 * step)  # no plane on the grid's own places, where in and out are one
+    low, high = low - margin, high + margin
+    dims = np.ceil((high - low) / step).astype(np.int64) + 1
+    rock_ = _Masses(bodies, gone)
+    values = np.empty(int(dims.prod()), dtype=np.float32)
+
+    def fill(piece: slice) -> None:
+        at = np.stack(np.unravel_index(np.arange(piece.start, min(piece.stop, len(values))), tuple(dims)), axis=-1)
+        values[piece] = rock_.inside(low + at * step)[0]
+
+    _ = in_pieces(len(values), fill, 4 * _AT_ONCE)
+    grid = values.reshape(tuple(dims))
+    grid[[0, -1]] = grid[:, [0, -1]] = grid[:, :, [0, -1]] = -1.0
+    return _skin(grid, low, step, rock_)
 
 
 def _is_in(form: Surface, spots: Floats) -> npt.NDArray[np.bool_]:
