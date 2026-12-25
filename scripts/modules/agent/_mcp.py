@@ -1113,21 +1113,21 @@ def _told_by_kind(report: Mapping[str, Any]) -> dict[str, Any]:
 
 def sync(action: str = "SEND", options: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """
-    ``agent.export.sync``: what changed in the scene written for Unreal, or what became of it there.
+    ``agent.export.sync``: what changed in the scene written for a game engine, or what became of it there.
 
     :param action: ``SEND``, ``PREVIEW`` (only say what would be sent) or ``STATUS``.
-    :param options: Where to and what, as ``send`` takes it; of these ``STATUS`` takes the folder.
+    :param options: Where to and what, as ``send`` takes it; of these ``STATUS`` takes the engine, folder and name.
     :return: What ``send`` or ``status`` says, of each kind the first names and how many there are.
     """
-    from .export import sync as unreal
+    from .export import sync as link
 
     _check_choice("action", action, ("SEND", "PREVIEW", "STATUS"))
     given = dict(options or {})
     if action == "STATUS":
-        result = dict(unreal.status(given.get("folder")))
-        result["unreal"] = _counted(result["unreal"], whole_lists=("problems", "advice"))
+        result = dict(link.status(given.get("folder"), engine=given.get("engine"), name=given.get("name")))
+        result["answer"] = _counted(result["answer"], whole_lists=("problems", "advice"))
         return _counted(result)
-    result = dict(unreal.send(**given, dry_run=action == "PREVIEW"))
+    result = dict(link.send(**given, dry_run=action == "PREVIEW"))
     for key in ("sent", "gone", "skipped"):
         result[key] = _counted({kind: names for kind, names in result[key].items() if names})
     return result

@@ -20,8 +20,8 @@ thunder, Break (``break_panel``) breaks things into pieces and has them come dow
 (``check_panel``) lists what is wrong with the models with a button to mend each, Materials
 (``materials_panel``) puts worn metal, mossy stone and the like on them with sliders, or makes one
 of a photo, the Recipes panel (``recipes_panel``) makes again what an agent made well, Send to
-Unreal (``sync_panel``) keeps a level there the same as the scene, and in the Show the AI panel
-(``pointing_panel``) the person draws on the model to say which part they mean. The Chat tab
+Game Engine (``sync_panel``) keeps a level in Unreal, Godot or Unity the same as the scene, and in
+the Show the AI panel (``pointing_panel``) the person draws on the model to say which part they mean. The Chat tab
 (``chat_panel``) talks to the person's own Claude Code, which works in this Blender through the
 bridge; what is said to it can be spoken (``voice_panel``).
 """

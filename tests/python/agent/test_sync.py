@@ -536,7 +536,7 @@ class UnrealTest(Case):
         for name in ("SM_Hut", "SM_Rock"):
             self.assertTrue(all(asset.saves for path, asset in self.editor.assets.items() if path.endswith(name)))
         self.assertEqual({actor.root_component.mobility for actor in self.editor.level.actors}, {"STATIC"})
-        self.assertEqual(sync.status(self.out)["unreal"]["revision"], 1)
+        self.assertEqual(sync.status(self.out)["answer"]["revision"], 1)
         self.editor.imports.clear()
         self.editor.level.reopen()
         report = self.took()
@@ -803,10 +803,10 @@ class UseTest(Case):
         self.assertTrue(_mcp.sync("SEND", given)["written"])
         self.assertEqual(_mcp.sync()["sent"], {})
         status = _mcp.sync("STATUS")
-        self.assertEqual((status["holds"]["models"], status["unreal"]), (32, {}))
+        self.assertEqual((status["holds"]["models"], status["answer"]), (32, {}))
         _ = (self.out / "unreal.json").write_text(json.dumps(
             {"revision": 1, "placed": [f"Post{n}" for n in range(32)], "problems": ["x"] * 25}))
-        unreal = _mcp.sync("STATUS", {"folder": str(self.out)})["unreal"]
+        unreal = _mcp.sync("STATUS", {"folder": str(self.out)})["answer"]
         self.assertEqual((len(unreal["placed"]), len(unreal["problems"])), (21, 25))
         with self.assertRaisesRegex(ValueError, "action"):
             _ = _mcp.sync("PUSH")
@@ -820,12 +820,12 @@ class UseTest(Case):
         from agent_bridge import sync_panel
 
         things, scene, ops = self.village(), bpy.context.scene, bpy.ops.agent_bridge
-        settings = scene.agent_unreal
+        settings = scene.agent_engine
         with self.assertRaisesRegex(RuntimeError, "which folder"):
             _ = ops.sync_send()
         self.assertIn("which folder", sync_panel._last[scene.name])
         self.assertIsNone(sync_panel._held(scene))
-        with self.assertRaisesRegex(RuntimeError, "Send the scene first"):
+        with self.assertRaisesRegex(RuntimeError, "Send the scene to Unreal first"):
             _ = ops.sync_copy()
         settings.folder, settings.name_there = str(self.out), "Harbour"
         self.assertEqual(ops.sync_send(dry_run=True), {'FINISHED'})
@@ -834,10 +834,10 @@ class UseTest(Case):
         self.assertEqual(ops.sync_send(), {'FINISHED'})
         self.assertEqual(sync_panel._told(sync_panel._last[scene.name]), "2 models, 2 materials, 2 cells")
         held = sync_panel._held(scene)
-        self.assertEqual((held["name"], held["unreal"]), ("Harbour", {}))
+        self.assertEqual((held["name"], held["answer"]), ("Harbour", {}))
         self.assertIs(sync_panel._held(scene), held)  # not read again for every redraw
         _ = (self.out / "unreal.json").write_text('{"revision": 1}')
-        self.assertEqual(sync_panel._held(scene)["unreal"], {"revision": 1})
+        self.assertEqual(sync_panel._held(scene)["answer"], {"revision": 1})
         self.assertEqual(ops.sync_copy(word="watch"), {'FINISHED'})
 
         # What a script sent with is what the panel shows, and sends with next.
@@ -863,12 +863,12 @@ class UseTest(Case):
         file, beside = str(self.folder / "harbour.blend"), self.folder / "harbour_unreal"
         _ = bpy.ops.wm.save_as_mainfile(filepath=file)
         self.assertFalse(beside.exists())  # not asked for
-        scene.agent_unreal.on_save = True
+        scene.agent_engine.on_save = True
         _ = bpy.ops.wm.save_as_mainfile(filepath=str(self.folder / "copy.blend"), copy=True)
         self.assertFalse(beside.exists())  # a copy is not this file
         _ = bpy.ops.wm.save_mainfile()
         self.assertEqual(json.loads((beside / "sync.json").read_text())["revision"], 1)
-        self.assertTrue(scene.agent_unreal.on_save)
+        self.assertTrue(scene.agent_engine.on_save)
         things["hut"].location.x += 1.0
         _ = bpy.ops.wm.save_mainfile()
         self.assertEqual(sync_panel._last[scene.name]["sent"]["cells"], ["0,0"])
@@ -899,6 +899,24 @@ class GatherTest(Case):
         self.assertGreater(len(meshes["object:Rail"].polygons), 6)
         np.testing.assert_allclose(seen.models[2].places[0], np.array(Matrix.Translation((3.0, 0.0, 0.0))))
         self.assertEqual([len(model.places) for model in seen.models], [1, 1, 1])  # the curve is listed twice
+
+    def test_snapshot_keeps_each_face_its_material(self) -> None:
+        hut = box("Hut", 1.0, "Wall")
+        hut.materials.append(bpy.data.materials.new("Roof"))
+        hut.polygons[5].material_index = 1
+        plain = put("Hut", hut, 0.0, 0.0, 0.0)
+        other = put("Hut.Red", hut, 3.0, 0.0, 0.0)  # with a material of its own on the walls
+        other.material_slots[0].link = 'OBJECT'
+        other.material_slots[0].material = bpy.data.materials.new("Red")
+        other.modifiers.new("Bevel", 'BEVEL')
+        bpy.context.view_layer.update()
+        meshes = _gathered.snapshot([model.sources[0] for model in _gathered.gather().models])
+        for obj, walls in ((plain, "Wall"), (other, "Red")):
+            mesh = next(each for source, each in meshes.items() if source in {"mesh:Hut", "object:Hut.Red"}
+                        and (source == "mesh:Hut") == (obj is plain))
+            self.assertEqual([slot.name for slot in mesh.materials], [walls, "Roof"])
+            used = {face.material_index for face in mesh.polygons}
+            self.assertEqual(used, {0, 1}, obj.name)
 
 
 if __name__ == "__main__":

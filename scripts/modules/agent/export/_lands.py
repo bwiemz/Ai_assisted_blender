@@ -23,7 +23,7 @@ import numpy.typing as npt
 
 from ._gathered import Land
 
-__all__ = ("COLOURS", "HEIGHTS", "span", "write_land")
+__all__ = ("COLOURS", "HEIGHTS", "colours_of", "span", "write_land")
 
 HEIGHTS = "heightmap.png"
 COLOURS = "colour.png"
@@ -77,6 +77,13 @@ def _colours(terrain: bpy.types.Object, size: tuple[int, int]) -> npt.NDArray[np
     grid = on_grid(mesh, int(field["width"]), int(field["height"]), float(field["cell_size"]), values.reshape(-1, 4))
     planes = [_resample(grid[:, :, channel].astype(np.float32), *size) for channel in range(3)]
     return np.clip(to_display(np.stack(planes, axis=2)), 0.0, 1.0).astype(np.float32)
+
+
+def colours_of(terrain: bpy.types.Object, most: int) -> npt.NDArray[np.float32] | None:
+    """The ground's colours as a picture of display values, south row first and at most ``most`` wide or high, that is
+    laid once over all of the landscape; None if it has none."""
+    field = terrain["agent_field"]
+    return _colours(terrain, (min(int(field["width"]), most), min(int(field["height"]), most)))
 
 
 def write_land(land: Land, folder: Path, before: Mapping[str, Any] | None) -> dict[str, Any]:

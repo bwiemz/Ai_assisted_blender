@@ -61,7 +61,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `sim` | Cloth, soft bodies, grains and strands cached per frame, and headless Mantaflow and Bullet bakes |
 | `vfx` | Vertex animation textures (VAT) and flipbook sprite sheets |
 | `mocap` | Characterisation, retargeting (BVH included), cleanup, take splicing, and physical checks on motion |
-| `export` | Pre-flight checks and fixes, LODs (keeping shape keys), collision and sockets, HLOD proxies, impostors and level layouts, and FBX/glTF exports for Unreal, Unity and Godot (with toon texture sets, ragdolls, springs and combat events), verified by reading them back and, for Unreal, by a round-trip through the editor; and `export.sync`, which keeps a level in Unreal the same as the scene (below, "Sending a scene to Unreal") |
+| `export` | Pre-flight checks and fixes, LODs (keeping shape keys), collision and sockets, HLOD proxies, impostors and level layouts, and FBX/glTF exports for Unreal, Unity and Godot (with toon texture sets, ragdolls, springs and combat events), verified by reading them back and, for Unreal, by a round-trip through the editor; and `export.sync`, which keeps a level in Unreal, Godot or Unity the same as the scene (below, "Sending a scene to a game engine") |
 | `usd` | Layered USD component assets, variants, override layers, composition checks, and Hydra Storm look-dev renders |
 | `dense` | Region edits on dense meshes without Edit mode, and masked bulk operations driven by expressions |
 | `scene_scale` | Scene audits, shared meshes and collection instances, a reversible display budget, and frozen rigs |
@@ -185,7 +185,7 @@ The MCP server adds these tools to the stock set:
   `agent_break_export` writes it for a game engine (see below)
 - `agent_checkup`: lists what is wrong with the models and mends it; `agent_material`: puts a finished material on
   things, makes one of a photo, or changes one (see below)
-- `agent_sync`: keeps a level in Unreal the same as the scene, sending only what changed (see below)
+- `agent_sync`: keeps a level in Unreal, Godot or Unity the same as the scene, sending only what changed (see below)
 - `agent_animal`: gives a four-legged model a skeleton, or makes a new animal, and has it walk or run (see below)
 - `agent_recipes`, `agent_recipe_save`, `agent_recipe_make`: what worked, kept and made again with other settings (see below)
 - `agent_scene_map`: the scene's things and its free places, listed and as a numbered plan (see below)
@@ -1094,35 +1094,57 @@ for found in report["findings"]:
 checkup.fix("SAFE")                         # or "HOLES", or one finding's id: "HOLES:Chair"
 ```
 
-### Sending a scene to Unreal
+### Sending a scene to a game engine
 
-*Send to Unreal*, in the same sidebar, keeps a level in Unreal the same as the scene. The first time it writes
-everything to a folder; after that only what changed. *Copy Command* gives the line to type in Unreal's Output Log with
-the level open, which takes what was sent. With *Watch*, typed once, Unreal takes every later send by itself, and with
-*Send When Saving* you only have to save.
+*Send to Game Engine*, in the same sidebar, keeps a level in Unreal, Godot or Unity the same as the scene: change
+something in Blender and see it change in the engine, without exporting again. Choose the engine and the folder and press
+the button. The first time it writes everything, after that only what changed. With *Send As I Work* it sends a moment
+after each change, until you close the file; with *Send When Saving*, whenever you save.
 
 - **What goes**: every mesh you see, once however often it stands there; where each of them is; armatures with their
-  meshes, as skeletal meshes; materials; and a landscape's ground, as an Unreal landscape. Lights, cameras, fog, hair
-  and particles do not, nor what is hidden in renders; the answer names what was left out.
-- **What a change costs**: moving a tree sends the 128 m square it is in, a new colour sends that material, sculpting a
-  rock sends the rock. In a 400 m landscape with a town (45 models, 8,060 things placed) the first send took 1.6 s, one
-  with nothing changed 0.4 s. Names stay as Unreal first got them when you rename something in Blender.
-- **World Partition**: each square is an actor of its own that Unreal streams in and out. Only the squares that changed
-  are loaded and saved.
+  meshes and actions; and materials. To Godot and Unity also lights and empties. Cameras, fog, hair and particles do not,
+  nor what is hidden in renders, nor keyframes of objects; the answer names what was left out.
+- **What a change costs**: moving a tree sends where it is, a new colour sends that material, sculpting a rock sends the
+  rock. A 400 m landscape with a village, 20,000 plants and 35 materials takes 4 s the first time and 0.8 s with nothing
+  changed. Names stay as the engine first got them when you rename something in Blender.
+- **Materials** go as colours, numbers and image files. Nodes that only Blender can draw (noise, wood, brick and the
+  like, so most of the materials made here) arrive as one colour, and the answer lists them under `approximate`: bake
+  the ones that matter (*Pictures for a Game...* in *Materials*, or `texture.bake.bake_channels`).
+
+**Godot (4.3 or later) and Unity (2021.3 or later).** The folder is your project's. The level goes to `blender/<name>` in it
+(Unity: `Assets/Blender/<name>`), as one file to drag into a scene: `<name>.blenderlevel`. Everything stands under its
+name in Blender there. The first time, a small link for the editor is put into the project (`addons/blender_link`, or
+`Assets/BlenderLink`; MIT licensed, so that it can stay in your game's repository). While the editor is open it takes in
+each send within a second or two.
+
+- **What you change where you use the level stays**: nodes you moved, added or gave a script in your scene, as with any
+  imported model. In Godot a material that you changed in its file stays too, and the panel names it. In Unity put a
+  material of your own on the thing instead: those of the level are Blender's.
+- **Lights** are as strong as Blender shows them where an engine's own units allow it. In Unity, take its *Directional Light*
+  out of the scene when Blender has a sun, or you have two. Area lights become wide spots (Godot 4.8 has them as they are),
+  and with Unity's HDRP how bright it looks depends on its exposure.
+- **Solid**: one can walk on the models and bump into them, or, where a model has collision of its own, into that. What one
+  object scattered in great numbers, such as grass, is not solid. In Godot it is drawn as one (`MultiMesh`); in Unity each
+  is a game object of its own.
+
+**Unreal.** The folder is any you like. *Copy Command* gives the line to type in Unreal's Output Log with the level open,
+which takes what was sent. With *Watch*, typed once, Unreal takes every later send by itself.
+
+- A landscape's ground becomes an Unreal landscape. Lights stay behind.
+- **World Partition**: things are put together in squares of 128 m, each an actor of its own that Unreal streams in and
+  out. Only the squares that changed are loaded and saved.
 - **What you do in Unreal stays.** What was moved, added to, deleted or given another material there is left so, and the
   panel names it, also when Blender has changed the same thing since. *Take Blender's Instead* gives the command that
   overwrites it. No asset is ever deleted; what the scene has no more is listed as `unused`.
-- **Materials** go as colours, numbers and image files. Nodes that only Blender can draw (noise, wood, brick and the
-  like, so most of the materials made here) arrive as one colour, and the answer lists them under `approximate`: bake
-  the ones that matter (`texture.bake.bake_channels`).
 
 ```python
 from agent.export import sync
 
-sync.send(folder="//unreal", name="Harbour")      # the first time; later just send()
+sync.send(engine="GODOT", folder="/games/harbour", name="Harbour")   # the first time; later just send()
+sync.send(engine="UNREAL", folder="//unreal", name="Harbour")
 sync.send(dry_run=True)["sent"]                   # what would go
-sync.send(options={"Hero": {"toon": True}})       # how one thing is exported, as export_asset takes it
-sync.status()["unreal"]                           # what Unreal took, kept and could not do
+sync.send(options={"Hero": {"lods": False}})      # how one thing is exported, as export_asset takes it
+sync.status()["answer"]                           # what the engine took, and could not do
 ```
 
 `tools/agent/unreal/sync.py` does the Unreal side without a window, for a build machine: `take(folder,
@@ -1471,6 +1493,9 @@ The tests use the checkout's `scripts/modules`, so a Python change needs no rein
 change needs `build.sh`, then `install.sh`. `mcp_smoke.py` and the tests bind private ports,
 never 9876 or 9877.
 
+`test_sync_project.py` also opens what it sends in Godot itself, if there is one: `AGENT_GODOT` names it, or it is on
+the `PATH`. `test_sync_unity.py` compiles the link to Unity with .NET's SDK, and is skipped without one.
+
 `run_tests.sh` runs one test file per four threads and per 6 GB of free memory at once;
 `BLENDER_AGENT_TEST_JOBS` sets another number. It is `run_tests.py`, which works on any system:
 `--only tools` runs the tools' own tests, `--shard 2/4` the second of four equal parts.
@@ -1604,8 +1629,9 @@ with them here yet.
 
 ## Known limits
 
-- **Sending to Unreal has not run in Unreal yet**: `export.sync`'s script was tried only against a stand-in for the
-  editor that knows the calls it makes and refuses the ones Unreal would.
+- **Sending to Unreal and Unity has not run in those engines yet**: what `export.sync` puts there was tried only against
+  stand-ins that know the calls it makes (Unity's also compiles against Unity 2021's own assemblies). Sending to Godot
+  was tried in Godot 4.3, 4.5 and 4.8.
 - **Guided retopology** does not match ZRemesher. It is QuadriFlow with loop guides and a
   density map: good quads, but edge flow follows the guides you give it.
 - **The layer stack is built from node groups.** Blender's Texture Layer System is unreleased.

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 """
-Keep a level in Unreal the same as the scene in the connected Blender (``agent.export.sync``).
+Keep a level in Unreal, Godot or Unity the same as the scene in the connected Blender (``agent.export.sync``).
 """
 
 __all__ = (
@@ -19,34 +19,41 @@ from blmcp.tools_helpers.agent_call import call_agent
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool(annotations=ToolAnnotations(title="Agent: Send to Unreal", destructiveHint=False))
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Send to Game Engine", destructiveHint=False))
     def agent_sync(
         action: Literal["SEND", "PREVIEW", "STATUS"] = "SEND",
+        engine: Literal["UNREAL", "GODOT", "UNITY"] | None = None,
         folder: str | None = None,
         name: str | None = None,
         collection: str | None = None,
         terrain: Literal["LANDSCAPE", "MESH"] | None = None,
+        solid: bool | None = None,
         cell_size: float | None = None,
         options: dict[str, dict[str, Any]] | None = None,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
         """
-        Keep a level in Unreal the same as the scene: writes only what changed since the last time to a folder, with a
-        script that brings the open level up to date. For a whole scene that is still being worked on; a single
-        finished asset is better exported by itself (``agent.export.export_asset``).
+        Keep a level in Unreal, Godot or Unity the same as the scene: writes only what changed since the last time, for
+        the engine to take up while it is open. For a whole scene that is still being worked on; a single finished
+        asset is better exported by itself (``agent.export.export_asset``).
 
-        ``action``: SEND writes; PREVIEW only says what SEND would; STATUS says what the folder holds and what Unreal
-        last made of it (``unreal``: its ``problems``, and what it ``kept`` because someone changed it there).
+        ``action``: SEND writes; PREVIEW only says what SEND would; STATUS says what was sent and what the engine last
+        made of it (``answer``: its ``problems``, and what Unreal ``kept`` because someone changed it there).
 
-        ``folder``: "//" at its start is beside the .blend file. ``name``: what the level is called in Unreal.
-        ``collection``: only what is in it; "" is all that is seen. ``terrain``: what a landscape's ground becomes.
-        ``cell_size``: metres. ``options``: how to export one thing, by the name of its mesh, object or armature, as
-        ``export_asset`` takes it. What is left out stays as it was the last time.
+        ``engine``: UNREAL the first time by default. ``folder``: for GODOT and UNITY the project's folder, for UNREAL
+        any; "//" at its start is beside the .blend file. ``name``: what the level is called in the engine.
+        ``collection``: only what is in it; "" is all that is seen. ``terrain``: what a landscape's ground becomes in
+        Unreal. ``solid``: whether one can bump into the models in Godot and Unity (by default yes). ``cell_size``:
+        metres. ``options``: how to export one thing, by the name of its mesh, object or armature, as ``export_asset``
+        takes it. ``overwrite``: also write the materials somebody changed in Godot (``kept``). What is left out stays
+        as it was the last time.
 
-        The person runs the answer's ``command`` in Unreal's Output Log with the level open; with " watch" after it,
-        Unreal takes every later SEND by itself. Tell them that the first time, and what ``failed`` and what is
-        ``approximate`` (materials whose nodes only Blender draws: Unreal gets one colour; bake those that matter).
+        Tell the person what ``next`` says (what to do in the engine the first time; for Unreal its ``command``, which
+        with " watch" after it takes every later SEND by itself), what ``failed`` and what is ``approximate``
+        (materials whose nodes only Blender draws: the engine gets one colour; bake those that matter).
         """
-        given: dict[str, Any] = {"folder": folder, "name": name, "collection": collection, "terrain": terrain,
-                                 "cell_size": cell_size, "options": options}
+        given: dict[str, Any] = {
+            "engine": engine, "folder": folder, "name": name, "collection": collection, "terrain": terrain,
+            "solid": solid, "cell_size": cell_size, "options": options, "overwrite": overwrite or None}
         return cast("dict[str, Any]", call_agent("sync", {
             "action": action, "options": {key: value for key, value in given.items() if value is not None}}))

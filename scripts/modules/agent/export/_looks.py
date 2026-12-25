@@ -14,6 +14,7 @@ colour the material shows in the viewport, and is named in ``approximate``.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Container
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -47,13 +48,14 @@ class Picture:
         settings: Any = self.image.colorspace_settings
         return settings is not None and not settings.is_data and not self.image.is_float
 
-    def contents(self, folder: Path) -> tuple[bytes, str]:
+    def contents(self, folder: Path, takes: Container[str] = _SUFFIXES) -> tuple[bytes, str]:
         """The image as a file an engine reads: its bytes and suffix. One that is painted on and not saved, or
-        that no file holds, or in a format Unreal does not take, is written to ``folder`` as a PNG or EXR first."""
+        that no file holds, or in a format the engine does not take (``takes``: those it does, by default Unreal's),
+        is written to ``folder`` as a PNG or EXR first."""
         image = self.image
         path = Path(bpy.path.abspath(image.filepath, library=image.library)) if image.filepath else None
         suffix = path.suffix.lower() if path is not None else ""
-        if not image.is_dirty and suffix in _SUFFIXES:
+        if not image.is_dirty and suffix in takes:
             if image.packed_file is not None:
                 return bytes(image.packed_file.data), suffix
             if path is not None and path.is_file():

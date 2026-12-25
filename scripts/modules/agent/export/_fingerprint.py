@@ -156,7 +156,8 @@ def _scale(obj: bpy.types.Object) -> list[float]:
 
 def _beside(obj: bpy.types.Object, armature: bpy.types.Object) -> list[float]:
     """Where ``obj`` is on its skeleton."""
-    return np.round(np.array(armature.matrix_world.inverted_safe() @ obj.matrix_world), 4).ravel().tolist()
+    # Plus 0: a nought may come out as -0.0, which prints otherwise.
+    return (np.round(np.array(armature.matrix_world.inverted_safe() @ obj.matrix_world), 4) + 0.0).ravel().tolist()
 
 
 def _marks(action: bpy.types.Action) -> tuple[object, ...]:
