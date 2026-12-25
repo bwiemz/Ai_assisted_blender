@@ -351,12 +351,15 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_loop_decide", "agent_loop_rebase", "agent_loop_take_regeneration",
                      "agent_loop_abandon", "agent_run", "agent_render", "agent_memory", "agent_contact",
                      "agent_generate_3d", "agent_generate_status", "agent_generate_load",
-                     "agent_generate_cancel", "agent_landscape", "agent_landscape_change", "agent_cave", "agent_create",
+                     "agent_generate_cancel", "agent_video_motion", "agent_video_motion_status",
+                     "agent_video_motion_load", "agent_video_motion_cancel",
+                     "agent_landscape", "agent_landscape_change", "agent_cave", "agent_create",
                      "agent_landscape_regenerate", "agent_landscape_lock", "agent_landscape_layer",
                      "agent_landscape_extend",
                      "agent_animal", "agent_film_strip", "agent_scene_map",
                      "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at",
-                     "agent_furnish", "agent_light", "agent_shots", "agent_take_shot", "agent_checkup", "agent_material"):
+                     "agent_furnish", "agent_light", "agent_weather", "agent_shots", "agent_take_shot", "agent_checkup",
+                     "agent_material"):
             checks.check(name in tools, f"tool {name} registered")
         # What OpenAI's clients take: Codex shortens larger schemas, and passes structured results on
         # without the pictures beside them.
@@ -415,6 +418,11 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
             "code": "import bpy\nresult = {'kept': 'RunPlane' in bpy.data.objects}"})))
         checks.check("half way" in text_of(broke) and json.loads(text_of(broke)).get("rolled_back") is True
                      and kept.get("kept") is True, f"a failed agent_run is rolled back (got {text_of(broke)[:400]})")
+        video = json_of(await session.call_tool("agent_video_motion_status", {}))
+        none = await session.call_tool("agent_video_motion_load", {"job": "20260101-000000-abcdef"})
+        checks.check("ready" in video and "jobs" in video and none.isError and "no tracked video" in text_of(none),
+                     f"agent_video_motion_status answers without a video (got {json.dumps(video)[:300]}, {text_of(none)[:200]})")
+
         land = json_of(await session.call_tool("agent_landscape", {
             "kind": "HILLS", "size": 200, "detail": "LOW", "biomes": ["MEADOW"], "rivers": 1, "lakes": 0, "waterfalls": 0,
             "density": 0.3, "name": "Smoke Land"}))
@@ -500,6 +508,15 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      and any(isinstance(c, ImageContent) for c in lit.content),
                      f"agent_light lights the shot that was taken (got {text_of(lit)[:300]})")
         cleared = json_of(await session.call_tool("agent_light", {"mood": "NONE"}))
+        kinds = json_of(await session.call_tool("agent_weather", {}))
+        rain = await session.call_tool("agent_weather", {"kind": "RAIN", "strength": 0.5, "settings": {"puddles": 1.0}})
+        poured = described(rain)
+        gale = json_of(await session.call_tool("agent_weather", {"wind": 20.0, "frame": 10, "picture": False}))
+        dry = json_of(await session.call_tool("agent_weather", {"kind": "NONE"}))
+        checks.check("STORM" in kinds.get("kinds", {}) and poured.get("settings", {}).get("puddles") == 1.0
+                     and any(isinstance(c, ImageContent) for c in rain.content) and gale.get("frame") == 10
+                     and dry.get("cleared") is True,
+                     f"agent_weather rains, blows and goes away (got {text_of(rain)[:300]}, {json.dumps(gale)[:200]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nfrom agent import building\nbuilding.floor_plan([(20, 0), (29, 0), (29, 7), (20, 7)], rooms=3, "
             "name='Smoke Plan')\nresult = {}")}))
@@ -767,7 +784,7 @@ def gone(pid: int, timeout: float) -> bool:
             return True
         if not WINDOWS:
             state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
-            if state.stdout.startswith("Z"):
+            if state.stdout.startswith(("Z", "X")):
                 return True
         time.sleep(0.2)
     return False

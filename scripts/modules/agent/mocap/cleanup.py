@@ -27,6 +27,7 @@ from .._numbers import finite, shown
 from .._result import returns
 from ._pose import (
     MAX_FRAMES,
+    Frame,
     Keys,
     Solver,
     action_slot,
@@ -42,7 +43,7 @@ from ._pose import (
     write_keys,
 )
 from ._pose import bones as armature_bones
-from .character import axes, canonical_frame, characterize
+from .character import Characterization, axes, canonical_frame, characterize
 
 __all__ = (
     "detect_contacts",
@@ -173,6 +174,8 @@ def foot_lock(
     contacts: Mapping[str, Sequence[tuple[int, int]]],
     *,
     blend: int = 3,
+    lower_hips: bool = False,
+    floor: float | None = None,
 ) -> dict[str, dict[str, Any]]:
     """
     Pin each foot where it is planted (``contacts``, as ``detect_contacts`` gives them, for foot
@@ -180,8 +183,13 @@ def foot_lock(
     leg, easing in and out over ``blend`` frames either side. The foot keeps its own rotation.
     Rewrites the thigh, calf and foot rotation keys of the legs it locks.
 
+    :param lower_hips: Lower the hips a little, evenly, around frames where a straight leg would
+        not reach its foot's place otherwise (keys the hips too).
+    :param floor: The floor's height (world Z). Planted feet then roll on it, from the heel to the
+        ball to the toes as they are turned, instead of being held by the ankle; and in no frame does a
+        sole or a toe go through it.
     :return: Per foot: ``ranges`` and ``slide_before`` / ``slide_after``, the furthest the ankle
-        strays from its pinned point during contact, in metres.
+        strays from its place during contact, in metres.
     :raises ValueError: For a bone that is not a characterised foot, or a range outside the action.
     """
     obj = armature(armature_obj, "armature_obj")
@@ -205,7 +213,8 @@ def foot_lock(
         return {}
     frames = sample(obj, action, range(start, end + 1))
     forward = axes(canonical_frame(obj, ch))[1]
-    # Each foot's goal and weight per frame: the nearest range's pinned point.
+    soles = {name: _Sole(obj, ch, name) for name in legs}
+    # Each foot's goal and weight per frame: its place in the nearest range.
     goals: dict[str, dict[int, tuple[Vector, float]]] = {}
     report: dict[str, dict[str, Any]] = {}
     for name, ranges in contacts.items():
@@ -214,8 +223,11 @@ def foot_lock(
         for first, last in ranges:
             points = [frames[f - start].world @ frames[f - start].matrices[name].to_translation()
                       for f in range(first, last + 1)]
-            pinned = sum(points, Vector()) / len(points)
-            before = max(before, *((p - pinned).length for p in points))
+            if floor is None:
+                places = [sum(points, Vector()) / len(points)] * len(points)
+            else:
+                places = soles[name].rolling(frames[first - start:last - start + 1], points, floor)
+            before = max(before, *((p - place).length for p, place in zip(points, places, strict=True)))
             for f in range(max(start, first - blend), min(end, last + blend) + 1):
                 if f < first:
                     weight = _smoothstep((f - (first - blend - 1)) / (blend + 1))
@@ -223,32 +235,49 @@ def foot_lock(
                     weight = _smoothstep(((last + blend + 1) - f) / (blend + 1))
                 else:
                     weight = 1.0
-                if weight > goal.get(f, (pinned, 0.0))[1]:
-                    goal[f] = (pinned, weight)
+                place = places[min(max(f, first), last) - first]
+                if weight > goal.get(f, (place, 0.0))[1]:
+                    goal[f] = (place, weight)
         goals[name] = goal
         report[name] = {"ranges": len(ranges), "slide_before": before, "slide_after": 0.0}
 
     solver = Solver(obj)
     bag = channelbag(action, action_slot(action, obj))
-    keys = Keys(obj, {bone: _rotation_mode(bag, obj, bone) for leg in legs.values() for bone in leg})
+    hips = ch.bone("hips") or ""
+    lowered = _lowered(frames, legs, goals, start, max(blend, 1)) if lower_hips and hips else [0.0] * len(frames)
+    moved = [hips] if any(lowered) else []
+    keys = Keys(obj, {bone: _rotation_mode(bag, obj, bone) for leg in [*legs.values(), moved] for bone in leg})
     after: dict[str, list[tuple[int, Vector]]] = {name: [] for name in legs}
     for index, frame in enumerate(frames):
         f = start + index
+        m = frame.matrices
         rotations: dict[str, Quaternion] = {}
+        heads: dict[str, Vector] = {}
+        down = Vector()
+        if lowered[index] > 0.0:
+            down = frame.world.inverted().to_3x3() @ Vector((0.0, 0.0, -lowered[index]))
+            rotations[hips], heads[hips] = m[hips].to_quaternion(), m[hips].to_translation() + down
         for name, (thigh, calf, foot) in legs.items():
             entry = goals[name].get(f)
-            if entry is None:
-                continue
-            pinned, weight = entry
-            m = frame.matrices
             ankle = m[foot].to_translation()
-            target = frame.world.inverted() @ (frame.world @ ankle).lerp(pinned, weight)
-            thigh_swing, calf_swing = two_bone_ik(m[thigh].to_translation(), m[calf].to_translation(), ankle,
-                                                  target, forward)
+            at = frame.world @ ankle
+            under = 0.0
+            if entry is not None:
+                at = at.lerp(*entry)
+            if floor is not None:
+                under = floor - at.z - soles[name].lowest(frame)
+                at.z += max(under, 0.0)
+            if entry is None and not heads and under <= 0.0:
+                continue
+            target = frame.world.inverted() @ at
+            thigh_swing, calf_swing = two_bone_ik(m[thigh].to_translation() + down, m[calf].to_translation() + down,
+                                                  ankle + down, target, forward)
             rotations[thigh] = thigh_swing @ m[thigh].to_quaternion()
             rotations[calf] = calf_swing @ thigh_swing @ m[calf].to_quaternion()
             rotations[foot] = m[foot].to_quaternion()
-        matrices, changed = solver.solve(frame.bases, rotations) if rotations else (frame.matrices, {})
+        matrices, changed = solver.solve(frame.bases, rotations, heads) if rotations else (frame.matrices, {})
+        for bone in moved:
+            keys.basis(bone, changed.get(bone) or frame.bases[bone], location=True)
         for name, leg in legs.items():
             for bone in leg:
                 keys.rotation(bone, (changed.get(bone) or frame.bases[bone]).to_quaternion())
@@ -257,10 +286,76 @@ def foot_lock(
     for name, ranges in contacts.items():
         positions = dict(after[name])
         for first, last in ranges:
-            pinned = goals[name][first][0]
             for f in range(first, last + 1):
-                report[name]["slide_after"] = max(report[name]["slide_after"], (positions[f] - pinned).length)
+                report[name]["slide_after"] = max(report[name]["slide_after"],
+                                                  (positions[f] - goals[name][f][0]).length)
     return report
+
+
+class _Sole:
+    """Where a foot's sole is: the floor under its heel, its ball and its toes' tips as the rig stands at rest."""
+
+    def __init__(self, obj: bpy.types.Object, ch: Characterization, foot: str) -> None:
+        up = axes(canonical_frame(obj, ch))[2]
+        bones = armature_bones(obj)
+        toe = ch.bone(f"toe_{'l' if ch.bone('foot_l') == foot else 'r'}")
+        heads = [bones[name].head_local for name in (foot, toe) if name]
+        # The rig stands on its soles: at its origin, or as low as its lowest joint if that is lower.
+        ground = min(0.0, *(head.dot(up) for head in heads))
+
+        def under(point: Vector) -> Vector:
+            return point - up * (point.dot(up) - ground)
+
+        self.foot: str = foot
+        self.points: list[tuple[str, Vector]] = [
+            (name, bones[name].matrix_local.inverted() @ under(point))
+            for name, point in ((foot, heads[0]), (foot, heads[-1]),
+                                *([(toe, heads[-1]), (toe, bones[toe].tail_local)] if toe else []))]
+
+    def _from_ankle(self, frame: Frame) -> npt.NDArray[np.float64]:
+        """The sole's points in ``frame``, measured from the ankle in the world (N, 3)."""
+        ankle = frame.world @ frame.matrices[self.foot].to_translation()
+        return np.array([(frame.world @ (frame.matrices[name] @ point) - ankle)[:] for name, point in self.points])
+
+    def lowest(self, frame: Frame) -> float:
+        """How high the lowest of the sole is in ``frame``, measured from the ankle (so below 0)."""
+        return float(self._from_ankle(frame)[:, 2].min())
+
+    def rolling(self, frames: Sequence[Frame], ankles: Sequence[Vector], floor: float) -> list[Vector]:
+        """
+        Where the ankle goes in each of ``frames`` when the foot, turned as it is there, rolls on the
+        floor without sliding; as near as can be to where the ``ankles`` are.
+        """
+        sole = np.stack([self._from_ankle(frame) for frame in frames])
+        low = sole[..., 2] - sole[..., 2].min(axis=1, keepdims=True)
+        # What touches the floor in both of two frames stays where it is between them.
+        share = np.exp(-np.maximum(low[:-1], low[1:]) / 0.005) + 1e-9
+        share /= share.sum(axis=1, keepdims=True)
+        moved = -((sole[1:, :, :2] - sole[:-1, :, :2]) * share[..., None]).sum(axis=1)
+        path = np.concatenate([np.zeros((1, 2)), np.cumsum(moved, axis=0)])
+        path += np.mean([ankle[:2] for ankle in ankles] - path, axis=0)
+        return [Vector((x, y, floor - z)) for (x, y), z in zip(path.tolist(), sole[..., 2].min(axis=1).tolist(), strict=True)]
+
+
+def _lowered(frames: Sequence[Frame], legs: Mapping[str, tuple[str, str, str]],
+             goals: Mapping[str, Mapping[int, tuple[Vector, float]]], start: int, reach: int) -> list[float]:
+    """Metres to lower the hips in each frame so the legs reach their goals, rising and falling over ``reach`` frames."""
+    need = np.zeros(len(frames))
+    for index, frame in enumerate(frames):
+        for name, (thigh, calf, foot) in legs.items():
+            entry = goals[name].get(start + index)
+            if entry is None:
+                continue
+            hip, knee, ankle = (frame.world @ frame.matrices[bone].to_translation() for bone in (thigh, calf, foot))
+            leg = 0.999 * ((knee - hip).length + (ankle - knee).length)
+            away = hip - ankle.lerp(*entry)
+            if away.length > leg:
+                need[index] = max(need[index], away.z - math.sqrt(max(leg * leg - away.x ** 2 - away.y ** 2, 0.0)))
+            need[index] = min(need[index], 0.12 * leg)
+    # The largest nearby, then its running mean: even, and nowhere less than needed.
+    for take in (np.max, np.mean):
+        need = take(np.lib.stride_tricks.sliding_window_view(np.pad(need, reach, mode="edge"), 2 * reach + 1), axis=1)
+    return [float(value) if value > 1e-6 else 0.0 for value in need]
 
 
 def _curves(action: bpy.types.Action, bones: Sequence[str] | None) -> list[Any]:

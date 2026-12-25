@@ -184,6 +184,7 @@ def clear(scene: bpy.types.Scene | None = None) -> dict[str, Any]:
         del scene[_BEFORE]
     if was:
         del scene[RECORD]
+    _weathered(scene)
     bpy.context.view_layer.update()  # which else still lists what was removed
     return {"cleared": was}
 
@@ -201,6 +202,14 @@ def current(scene: bpy.types.Scene | None = None) -> dict[str, Any] | None:
     if not isinstance(record, dict) or record.get("settings", {}).get("mood") not in MOODS:
         return None
     return cast("dict[str, Any]", record["settings"])
+
+
+def _weathered(scene: bpy.types.Scene) -> None:
+    """Have the scene's weather, if it has one, draw its clouds over the sky there is now."""
+    if "agent_weather" in scene:
+        from .weather import follow
+
+        follow(scene)
 
 
 def _scene() -> bpy.types.Scene:
@@ -544,6 +553,7 @@ def light(mood: str, *, subject: bpy.types.Object | str | Sequence[bpy.types.Obj
     scene[RECORD] = json.dumps({"exposure": last, "place": "INDOORS" if inside else "OUTDOORS",
                                 "settings": {"mood": mood, "subject": names, "direction": turn, "brightness": stops,
                                              "warmth": warm, "haze": air, "lamps": burn, "backdrop": backdrop}})
+    _weathered(scene)
     bpy.context.view_layer.update()
     return {"mood": mood, "place": "INDOORS" if inside else "OUTDOORS", "subject": about.objects[0].name,
             "exposure": round(float(scene.view_settings.exposure), 3), **made}
