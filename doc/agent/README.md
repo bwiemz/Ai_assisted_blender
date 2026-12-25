@@ -365,9 +365,11 @@ building it, with what each costs if wrong, are in
 
 Unreal work runs through `tools/agent/unreal/ue.py`, against an Unreal 5.9 build that it never
 writes to: every editor and build runs in a sandbox whose writes inside the engine vanish
-(bubblewrap), in a scratch project of its own. The engine's own Zen server must be running
-(the scripts never start one, so as not to replace a machine's shared one). These variables
-point the tooling at things:
+(bubblewrap), in a scratch project of its own. Where the kernel has no overlay file system (its
+module cannot be loaded until a restart, after an update of the system), the engine is read-only
+there instead, but for the folders it writes to: these are copies in memory. The engine's own Zen
+server must be running (the scripts never start one, so as not to replace a machine's shared one).
+These variables point the tooling at things:
 
 | Variable | Default | What |
 |---|---|---|
@@ -487,13 +489,17 @@ agent.generate.load(job)
 ```
 
 - **The picture**: one whole object, seen straight on or a little from above. Its background is
-  cut away by itself, or by the picture's own transparency.
+  cut away by itself, or by the picture's own transparency. The model of a picture taken from above
+  leans by about the angle the camera looked down: things (not a `CHARACTER`) are set upright by
+  their walls and floors, and a warning says by how much. `agent.ingest.upright` does it for any mesh.
 - **What it cannot see it guesses.** Pictures of more sides (`{"front": ..., "back": ...}`) leave
   less to guess. Another `seed` guesses otherwise.
 - **`finish`**: `RAW` is the dense triangles as made (up to 700,000, or 200,000 with `quality`
   `DRAFT`); `GAME_READY` rebuilds them with clean quads, UVs and textures by `agent.ingest`, and
   rigs a `CHARACTER`. The same picture and settings use the model made before, so finishing it
-  another way takes little time.
+  another way takes little time. When a step does not work out, the model is there as it was before
+  that step: the job is `DONE`, but its `failed_step` and its message say where it stopped, and
+  `warnings` why.
 - **Sharing the computer.** It waits for the graphics card while Unreal or the critic uses it, and
   its memory is capped at what is free less 6 GB (`BLENDER_AGENT_GENERATOR_MEMORY` sets another
   cap, in GB). `BLENDER_AGENT_GENERATOR_MODELS` names a folder of ComfyUI models to use, and add
@@ -1107,9 +1113,11 @@ after each change, until you close the file; with *Send When Saving*, whenever y
 - **What a change costs**: moving a tree sends where it is, a new colour sends that material, sculpting a rock sends the
   rock. A 400 m landscape with a village, 20,000 plants and 35 materials takes 4 s the first time and 0.8 s with nothing
   changed. Names stay as the engine first got them when you rename something in Blender.
-- **Materials** go as colours, numbers and image files. Nodes that only Blender can draw (noise, wood, brick and the
-  like, so most of the materials made here) arrive as one colour, and the answer lists them under `approximate`: bake
-  the ones that matter (*Pictures for a Game...* in *Materials*, or `texture.bake.bake_channels`).
+- **Materials** go as colours, numbers and image files, each in the slot it has in Blender. Leaves and the like stay cut
+  out by their picture, and an anime character's eyes and face keep their pictures, lit by the engine like the rest.
+  Nodes that only Blender can draw (noise, wood, brick and the like, so most of the materials made here) arrive as the
+  picture beneath them, else as one colour, and the answer lists them under `approximate`: bake the ones that matter
+  (*Pictures for a Game...* in *Materials*, or `texture.bake.bake_channels`).
 
 **Godot (4.3 or later) and Unity (2021.3 or later).** The folder is your project's. The level goes to `blender/<name>` in it
 (Unity: `Assets/Blender/<name>`), as one file to drag into a scene: `<name>.blenderlevel`. Everything stands under its
@@ -1200,7 +1208,8 @@ animal.gait(rig, "WALK", speed=0.8, in_place=False)  # going on over the ground
 
 - **The model** stands on its four feet, legs apart, in one object, any size and facing any way. Its feet, the
   slices of its legs, the line of its back and the way to its nose and its tail's tip give the joints; the kind
-  gives what a skin does not show. `rig(joints={"stifle_l": (x, y, z)})` puts one right.
+  gives what a skin does not show. A tail may stand up, reach back or hang, also to one side.
+  `rig(joints={"stifle_l": (x, y, z)})` puts one right.
 - **The skeleton** has 30 or so bones that move the skin, those of the belly and ribs among them, and controls: a box at
   each foot, a ring to lift its heel, balls the knees and elbows point to, and a box for the body, which moves
   while the feet stay. Turn the back's, neck's, head's, ears' and tail's bones themselves (*Pose It*).
@@ -1504,9 +1513,10 @@ the `PATH`. `test_sync_unity.py` compiles the link to Unity with .NET's SDK, and
 stubs that stand in for Blender, and fails on a new one. `typecheck.sh --writebaseline` lists
 today's.
 
-`build.sh` needs Blender's precompiled libraries for 5.4, in `~/BlenderAgent/lib/linux_x64` or
-`lib/linux_x64` (`make update` fetches them). 5.3's do not fit, and it stops when it finds them:
-`BLENDER_AGENT_ANY_LIBS=1` tries another version anyway.
+`build.sh` needs Blender's precompiled libraries for 5.4 (`make update` fetches them). It takes those
+at the commit this source names from where the last build had them, `~/BlenderAgent/lib-5.4/linux_x64`,
+`~/BlenderAgent/lib/linux_x64` or `lib/linux_x64`; `BLENDER_AGENT_LIB_DIR` names another place. 5.3's do
+not fit, and it stops when it finds only them: `BLENDER_AGENT_ANY_LIBS=1` tries another version anyway.
 
 Rendering in Cycles on the GPU needs kernels made from the same source as the build. When the
 stock build beside it has the same Cycles, `install.sh` copies its kernels. Otherwise `build.sh`
@@ -1710,17 +1720,23 @@ with them here yet.
   - `delight` fits one smooth lighting (second-order spherical harmonics and an ambient-occlusion
     term) and a constant per segment. Hard painted shadows and coloured light stay in the albedo.
     On the validated assets the fit explained 0.31–0.47 of the brightness variation.
-  - The rig is refused when long hair, a cape or a coat hangs beside the arms. Both validated
-    characters were refused: Lyra's hair beside her left arm was taken for it, and Kaelen's
-    one-shoulder cape widened his chest past where his arms join. The error says to give
-    `markers_from_mesh` the body mesh alone: delete the hair or cape from a copy to place the
-    markers.
+  - `retopo` gives surfaces that share an edge an edge each, as generated meshes have many of. Where
+    QuadriFlow still makes nothing of a mesh, in three tries, `retopo.simplify` makes it light in
+    triangles instead, and a warning says so.
+  - `rig` finds the joints by `markers_from_mesh`, which refuses a figure whose hair, cape or coat
+    hides where its arms and legs join. Then `rig.guess_markers` follows the arms and legs from
+    where they are free and takes the rest from a body's proportions; a warning names what it
+    guessed, so look at those joints. In tests with a long coat, a scarf and a pauldron on one
+    shoulder, most joints came out within 1 to 7 cm of where they were. It refuses arms that hang
+    against the body: give `markers_from_mesh` the body mesh alone, or the character with its arms
+    held away from it.
 - **Automatic seams** judge each candidate cut by unwrapping it, so they take a while on dense
   meshes: 4.5 seconds on 8k quads (111 before the Minimum Stretch solver was rewritten) and 17 on
   26k triangles, on 4 cores. Run larger ones as a job.
   On generated assets the layout uses 0.17–0.31 of the texture, and a dressed character's thin
-  cloth and hair can still overlap (16–21 % of Kaelen's and Lyra's faces when the seam search
-  ends; the result warns).
+  cloth and hair can still overlap when the search ends (16–21 % of Kaelen's and Lyra's faces; the
+  result warns). `lay_flat=True`, as `ingest` has it, parts those islands into patches that lie flat:
+  more islands, but every face has a place of its own for what is baked onto it.
 - **Matching a concept** compares silhouettes. A concept drawn on a gradient background with a
   floor shadow counts the shadow as figure: on both validated concepts the bottom bands came out
   worst. Front and back views are compared as drawn, never mirrored, so a model whose left and
