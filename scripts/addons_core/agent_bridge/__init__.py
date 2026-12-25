@@ -9,7 +9,8 @@ Forked from Blender Lab's MCP add-on. It listens on port 9877 (the stock add-on 
 the custom build and the stock Blender can both be connected at once, and it can roll a request
 back when the request asks for a checkpoint. Its Asset review panel (``labels_panel``) gives
 explicit verdicts on assets for BlenderAgent's label store; its Picture to 3D panel
-(``generate_panel``) makes models of pictures on this computer, one (``landscape_panel``) builds
+(``generate_panel``) makes models of pictures on this computer, Movement from a Video
+(``video_panel``) has a character move like somebody in a video, one (``landscape_panel``) builds
 landscapes, the Create panel (``create_panel``) makes towns, buildings, furnished rooms, characters
 and more, Light & Camera (``light_camera_panel``) lights the scene in a mood and suggests camera
 angles, Check & Fix (``check_panel``) lists what is wrong with the models with a button to mend
@@ -388,6 +389,7 @@ _classes = (
     *pointing_panel.classes,
     *recipes_panel.classes,
     *generate_panel.classes,
+    *video_panel.classes,
     *landscape_panel.classes,
 )
 
@@ -404,6 +406,7 @@ def register() -> None:
     pointing_panel.register()
     recipes_panel.register()
     generate_panel.register()
+    video_panel.register()
     landscape_panel.register()
     _cli_commands.append(bpy.utils.register_cli_command("agent_bridge", _cli_execute_handler))
 
@@ -435,6 +438,7 @@ def unregister() -> None:
     if bpy.app.timers.is_registered(execute_interactive.run):
         bpy.app.timers.unregister(execute_interactive.run)
     landscape_panel.unregister()
+    video_panel.unregister()
     generate_panel.unregister()
     recipes_panel.unregister()
     pointing_panel.unregister()

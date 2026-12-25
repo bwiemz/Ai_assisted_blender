@@ -40,6 +40,7 @@ from . import schema as _schema
 from . import skin as _skin
 from . import snapshot as _snapshot
 from . import style as _style
+from . import video_motion as _video_motion
 from ._numbers import whole
 
 __all__ = (
@@ -698,6 +699,33 @@ def generate_load(job: str, location: Sequence[float] | None = None) -> dict[str
 def generate_cancel(job: str) -> dict[str, Any]:
     """``agent.generate.cancel``: stop a generation."""
     return _generate.cancel(job)
+
+
+def video_motion_start(video: str, options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.video_motion.start``: begin following a person in a video, in the background."""
+    return dict(_video_motion.start(video, **options))
+
+
+def video_motion_status(job: str | None = None) -> dict[str, Any]:
+    """
+    ``agent.video_motion.status`` of ``job``.
+
+    :return: The status; without ``job``, {"ready", "reason", "download_mb"} as
+        ``agent.video_motion.ready`` gives them, and "jobs", the latest videos' statuses.
+    """
+    if job is None:
+        return {**_video_motion.ready(), "jobs": _video_motion.jobs()}
+    return dict(_video_motion.status(job))
+
+
+def video_motion_load(job: str, armature: str | None, options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.video_motion.load``: put the movement on a character, or on a stick figure."""
+    return dict(_video_motion.load(job, armature, **options))
+
+
+def video_motion_cancel(job: str) -> dict[str, Any]:
+    """``agent.video_motion.cancel``: stop following a video."""
+    return dict(_video_motion.cancel(job))
 
 
 def create(kind: str | None = None, object_name: str | None = None, settings: Mapping[str, Any] | None = None,

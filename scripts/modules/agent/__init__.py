@@ -60,6 +60,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``ingest``      image-to-3D meshes: import, clean, stand upright, symmetry
 - ``generate``    pictures to 3D models on this computer's graphics card, in the background
 - ``hand``        modelling, sculpting and painting by hand, at the pixels of a picture that is looked at and drawn on
+- ``video_motion`` the movement of somebody in a video, put on a character
 - ``hair``        anime hair: ribbons and clumps from guides, a check against the head, bone chains
 - ``motion``      keyframes from intent: pose assets, mirroring, blocking with anticipation and overshoot,
                   walk and run cycles, ready-made actions, follow-through on spring bones
@@ -212,6 +213,7 @@ if TYPE_CHECKING:
     from . import variants as variants
     from . import vehicle as vehicle
     from . import vfx as vfx
+    from . import video_motion as video_motion
     from . import water as water
     from . import wrangle as wrangle
 
@@ -249,6 +251,7 @@ SUBMODULES: tuple[str, ...] = (
     "pdg",
     "sim",
     "vfx",
+    "video_motion",
     "mocap",
     "export",
     "usd",

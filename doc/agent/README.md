@@ -72,6 +72,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `reference` | Concept turnarounds: split a sheet into its views, render the model's silhouettes, and score the match per view (IoU, proportions, width per height band) with a red/cyan overlay |
 | `ingest` | Meshes from image-to-3D services (Meshy, Tripo): imported as one object, cleaned, stood upright at a known height, mirrored to symmetry, split into parts by colour, retopologized with their colour baked across, painted-in lighting taken out, and on to rigging and skinning in one call |
 | `generate` | Pictures to textured 3D models on this computer's own graphics card, in the background (below, "Pictures to 3D") |
+| `video_motion` | The movement of somebody in a video put on any humanoid character, on this computer and without markers (below, "Movement from a video") |
 | `hair` | Anime hair from guide curves: ribbons or clumps with the attributes a toon shader and a hair rig read, a check against the head, a bone chain per strand, and shading data: angel-ring UVs and texture, tip alpha and shadow masks |
 | `motion` | Keyframe animation from intent: pose assets (blended, mirrored), blocking with eases, anticipation, overshoot and holds, walk and run cycles and ready-made actions for any humanoid rig, follow-through on spring bones, and combat moves (attacks with startup, active and recovery frames, cancel windows and events, combos, root motion, animating on twos, smears and weapon trails) |
 | `lipsync` | Words to phonemes (no network), viseme tracks from a text-to-speech timing alignment or straight from a WAV file, keyed onto ARKit or viseme shape keys with the sound, and the inside of the mouth |
@@ -151,6 +152,8 @@ The MCP server adds these tools to the stock set:
   `agent_loop_rebase` and `agent_loop_abandon`: the refinement loop (see below)
 - `agent_generate_3d`, `agent_generate_status`, `agent_generate_load` and `agent_generate_cancel`: pictures to
   3D models on this computer (see below)
+- `agent_video_motion`, `agent_video_motion_status`, `agent_video_motion_load` and `agent_video_motion_cancel`:
+  how somebody in a video moves, put on a character (see below)
 - `agent_landscape` (a whole landscape, of a kind or after a map), `agent_landscape_change` (its settings,
   season and hour), `agent_landscape_regenerate` (one part of it anew), `agent_landscape_lock` (what stays),
   `agent_landscape_layer` (the ground in layers), `agent_landscape_extend` (another beside it, without a seam)
@@ -476,6 +479,51 @@ agent.generate.load(job)
   to, instead of its own.
 - Each generation is a folder in `~/BlenderAgent/generated`, with the model as made (`model.glb`),
   as finished (`model.blend`) and its logs.
+
+### Movement from a video
+
+`agent.video_motion` has a character move like somebody in a video: a clip from a phone is enough, without
+markers, a suit or a paid service, and the video never leaves this computer.
+[MediaPipe](https://github.com/google-ai-edge/mediapipe) follows 33 points of the body, in a program of its
+own beside Blender; `agent.mocap.landmarks` works out how each part turned, where the feet stood and where the
+person went, and `agent.mocap` puts that on the character, whatever its bones are called.
+
+**Setting it up, once.** It needs no graphics card: a 64-bit computer with Linux, Windows or macOS (Apple
+processors), and about 170 MB to download (400 MB on the disk, in `~/BlenderAgent/tracker`). In the 3D
+view's sidebar, Agent tab, open *Movement from a Video* and press *Set Up*; or in a terminal, from the source
+tree:
+
+```bash
+python3 scripts/modules/agent_tracker setup
+```
+
+Either shows the licence (Apache 2.0) to agree to before anything is downloaded; an agent cannot agree for you.
+Every package and model is pinned and checked by its sha256. It stays at MediaPipe 0.10.33, the last that
+sends no usage figures. `status` says what is there and `remove` deletes it.
+
+**Using it.** In the panel, pick a video and press *Follow the Movement*. When it is done, which takes about
+twice as long as the video plays, the panel shows some of its frames with what was followed drawn on them: look
+whether it is the right person. Then pick the character (or its rig) and press *Put on the Character*, or
+*Make a Stick Figure* to see the movement alone. That takes a moment and can be done again with other
+settings, each time in place of the last; *Earlier Videos* lists what was followed before. An agent calls
+`agent_video_motion`, `agent_video_motion_status` and `agent_video_motion_load`. From Python:
+
+```python
+job = agent.video_motion.start("/path/dance.mp4", who="LEFT")["job"]
+agent.video_motion.status(job)["progress"]
+agent.video_motion.load(job, "Hero", smoothing=0.6)
+```
+
+- **What films well**: the whole body in the picture, feet too, not too small; the camera on a stand or a
+  shelf; good light; clothes that show the arms and legs. Side on or at an angle is better than straight on.
+- **Several people**: `who` says whom to follow, by their place where it starts; `start` and `end` cut out a part.
+- **Feet** that stand are held to the floor and roll over it from heel to toe (`lock_feet`).
+- **`path`**: `SCALED` goes where the person went, `IN_PLACE` stays on the spot (for games, and loops), `NONE` holds the hips.
+- **`moving_camera`** for a camera that was carried or turned, **`speed`** for slow motion, and **`lens`** when walks
+  to and from the camera come out too long or short.
+- **Its limits**: one camera sees depth poorly, so what goes across the picture comes out best, and a limb behind the
+  body is guessed. Fingers and faces are not followed. Very quick strokes may need a key or two mended:
+  `agent.filmstrip` shows where.
 
 ### Landscapes
 

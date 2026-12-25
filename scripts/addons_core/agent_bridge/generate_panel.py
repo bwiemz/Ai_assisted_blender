@@ -29,6 +29,8 @@ from typing import Any
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 
+from .panel_text import characters, lines, time_left
+
 _ENDED = ("DONE", "FAILED", "CANCELLED")
 #: Seconds the panel goes on what it last read from the disk, when no timer renews it.
 _FRESH = 3.0
@@ -338,26 +340,11 @@ class AGENT_BRIDGE_MT_generated(bpy.types.Menu):  # type: ignore[misc]
                                  icon='MESH_DATA').job = job["job"]
 
 
-def _lines(layout: bpy.types.UILayout, text: str, icon: str, width: int) -> None:
-    """``text`` as labels of about ``width`` characters: a label does not wrap by itself."""
-    import textwrap
-
-    column = layout.column(align=True)
-    for i, line in enumerate(textwrap.wrap(text, max(20, width))[:8]):
-        column.label(text=line, icon=icon if i == 0 else 'BLANK1')
-
-
-def _left(seconds: "int | None") -> str:
-    if seconds is None:
-        return ""
-    return f", about {round(seconds / 60)} min left" if seconds >= 90 else f", about {max(5, seconds)} s left"
-
-
 def _going(layout: bpy.types.UILayout, state: "dict[str, Any]", *, setup: bool) -> None:
     row = layout.row(align=True)
     row.progress(factor=float(state["progress"]), text=f"{float(state['progress']):.0%}")
     row.operator(AGENT_BRIDGE_OT_generate_cancel.bl_idname, text="", icon='X').setup = setup
-    layout.label(text=state["message"] + _left(state.get("seconds_left")))
+    layout.label(text=state["message"] + time_left(state.get("seconds_left")))
 
 
 class AGENT_BRIDGE_PT_generate(bpy.types.Panel):  # type: ignore[misc]
@@ -374,16 +361,16 @@ class AGENT_BRIDGE_PT_generate(bpy.types.Panel):  # type: ignore[misc]
     def draw(self, context: bpy.types.Context) -> None:
         _look()
         layout = self.layout
-        width = int(context.region.width / (7.0 * context.preferences.system.ui_scale))
+        width = characters(context)
         setup = _State.setup
         if setup is not None and setup["state"] not in _ENDED:
             layout.label(text="Setting up", icon='IMPORT')
             _going(layout, setup, setup=True)
             return
         if setup is not None and setup["state"] == "FAILED":
-            _lines(layout, str(setup["error"]), 'ERROR', width)
+            lines(layout, str(setup["error"]), 'ERROR', width)
         if _State.missing is not None:
-            _lines(layout, _State.missing[0].upper() + _State.missing[1:] + ".", 'INFO', width)
+            lines(layout, _State.missing[0].upper() + _State.missing[1:] + ".", 'INFO', width)
             if _State.possible:
                 layout.operator(AGENT_BRIDGE_OT_generate_setup.bl_idname, text="Set Up…", icon='IMPORT')
             return
@@ -397,7 +384,7 @@ class AGENT_BRIDGE_PT_generate(bpy.types.Panel):  # type: ignore[misc]
                     column.label(text=side.capitalize())
                     column.template_ID(given, side, open="image.open")
             else:
-                _lines(layout, "This needs one more model, 5.6 GB.", 'INFO', width)
+                lines(layout, "This needs one more model, 5.6 GB.", 'INFO', width)
                 layout.operator(AGENT_BRIDGE_OT_generate_setup.bl_idname, text="Get It…", icon='IMPORT').views = True
         options = layout.column()
         options.use_property_split = True
@@ -420,13 +407,13 @@ class AGENT_BRIDGE_PT_generate(bpy.types.Panel):  # type: ignore[misc]
     def _ended(self, job: "dict[str, Any]", width: int) -> None:
         layout = self.layout
         if job["state"] == "FAILED":
-            _lines(layout, str(job["error"]), 'ERROR', width)
+            lines(layout, str(job["error"]), 'ERROR', width)
         elif job["state"] == "DONE":
             layout.label(text=f"{job['name']}: {job['faces']:,} faces", icon='CHECKMARK')
             if job.get("added") != "here":
                 layout.operator(AGENT_BRIDGE_OT_generate_add.bl_idname, icon='ADD').job = job["job"]
         for warning in job["warnings"][:3]:
-            _lines(layout, warning, 'INFO', width)
+            lines(layout, warning, 'INFO', width)
 
 
 classes = (

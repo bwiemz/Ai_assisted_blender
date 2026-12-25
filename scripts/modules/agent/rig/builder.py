@@ -20,6 +20,7 @@ import itertools
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from typing import Any, cast
 
 import bpy
 from mathutils import Matrix, Vector
@@ -36,6 +37,7 @@ __all__ = (
     "add_chain",
     "assemble",
     "build_rig",
+    "controls",
     "derived_points",
 )
 
@@ -614,6 +616,69 @@ def _set_up_pose(obj: bpy.types.Object, spec: RigSpec, limbs: Sequence[LimbSpec]
         follow.name = "IK rotation"
         follow.target = obj
         follow.subtarget = limb.control
+
+
+@returns("limbs", "on", "keyed_by")
+def controls(armature: bpy.types.Object, on: bool = True) -> dict[str, Any]:
+    """
+    Hand the arms and legs to their IK controls, or take them off them. An action that turns the
+    limbs themselves (a walk, motion capture, a video's movement) takes them off its rig's controls
+    while it plays, and they stay off when it is taken away; this gives them back, each control
+    first put where its limb now is, so the pose stays as it is.
+
+    :param on: True to pose the limbs with the controls, False to pose the limbs' own bones.
+    :return: ``{"limbs", "on", "keyed_by"}``: how many limbs were switched, and the name of the
+        action now playing if it keys this itself (its keys win at the next frame), else None.
+    :raises TypeError: If ``armature`` is not an armature object, or ``on`` not True or False.
+    :raises ValueError: If it has no IK limbs.
+    """
+    if not isinstance(armature, bpy.types.Object) or not isinstance(armature.data, bpy.types.Armature):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        raise TypeError(f"{getattr(armature, 'name', armature)!r} is not an armature")
+    if not isinstance(cast(object, on), bool):
+        raise TypeError(f"on must be True or False, not {on!r}")
+    bpy.context.view_layer.update()
+    pose = armature.pose
+    assert pose is not None
+    limbs = [(bone, c) for bone in pose.bones for c in bone.constraints
+             if isinstance(c, bpy.types.KinematicConstraint) and c.target == armature and c.subtarget in pose.bones]
+    if not limbs:
+        raise ValueError(f"{armature.name!r} has no arms or legs held by IK controls")
+    # Every matrix is read before anything moves: a control can carry another limb's.
+    places: list[tuple[bpy.types.PoseBone, Matrix]] = []
+    held: list[bpy.types.Constraint] = []
+    for lower, ik in limbs:
+        control = pose.bones[ik.subtarget]
+        followers = [(b, c) for b in lower.children for c in b.constraints if c.type == 'COPY_ROTATION'
+                     and getattr(c, "target", None) == armature and getattr(c, "subtarget", "") == control.name]
+        held += [ik, *(c for _, c in followers)]
+        end = followers[0][0] if followers else None
+        matrix = end.matrix.copy() if end is not None else control.matrix.copy()
+        matrix.translation = lower.tail
+        places.append((control, matrix))
+        upper = lower.parent
+        if upper is None or ik.pole_target != armature or ik.pole_subtarget not in pose.bones:
+            continue
+        pole = pose.bones[ik.pole_subtarget]
+        line = (lower.tail - upper.head).normalized()
+        out = lower.head - upper.head
+        out = out - line * out.dot(line)
+        if out.length > 1e-4 * (upper.length + lower.length):  # a straight limb has no bend to aim at
+            matrix = pole.matrix.copy()
+            matrix.translation = lower.head + out.normalized() * (0.5 * (upper.length + lower.length))
+            places.append((pole, matrix))
+    if on:
+        for bone, matrix in sorted(places, key=lambda item: len(item[0].parent_recursive)):
+            bone.matrix = matrix
+            bpy.context.view_layer.update()
+    for constraint in held:
+        constraint.influence = 1.0 if on else 0.0
+    bpy.context.view_layer.update()
+    action = armature.animation_data.action if armature.animation_data is not None else None
+    keyed = action is not None and any(
+        curve.data_path.endswith("].influence") and curve.data_path.startswith("pose.bones[")
+        for layer in action.layers for strip in layer.strips
+        if isinstance(strip, bpy.types.ActionKeyframeStrip) for bag in strip.channelbags for curve in bag.fcurves)
+    return {"limbs": len(limbs), "on": on, "keyed_by": action.name if action is not None and keyed else None}
 
 
 def _resample(points: Sequence[Vector], segments: int) -> list[Vector]:
