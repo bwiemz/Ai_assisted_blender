@@ -59,6 +59,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``reference``   concept turnarounds: split a sheet into views, match the model's silhouettes
 - ``ingest``      image-to-3D meshes: import, clean, stand upright, symmetry
 - ``generate``    pictures to 3D models on this computer's graphics card, in the background
+- ``hand``        modelling, sculpting and painting by hand, at the pixels of a picture that is looked at and drawn on
 - ``hair``        anime hair: ribbons and clumps from guides, a check against the head, bone chains
 - ``hairstyle``   whole hairstyles of clumped, tapering locks: fringes, lengths, tails and buns from settings
 - ``motion``      keyframes from intent: pose assets, mirroring, blocking with anticipation and overshoot,
@@ -87,6 +88,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
                   the defect benchmark, and picking a learned gate's threshold
 - ``polish``      bounded polish operators on one part (proportions, lumps, creases, symmetry...), each
                   undone when it fails or breaks the mesh
+- ``evidence``    what can be measured of a part's quality without a critic: surface, silhouette, material
 - ``loop``        the refinement loop: checkpoint a part, critique it, apply the router's operators, keep a
                   step only when Gate 1 holds and a pairwise judgement prefers it, else roll back
 - ``hero``        the hero character's core: its CC0 base meshes (an MPFB2 body with build keys, a stylized
@@ -150,6 +152,7 @@ if TYPE_CHECKING:
     from . import defects as defects
     from . import dense as dense
     from . import dressing as dressing
+    from . import evidence as evidence
     from . import export as export
     from . import expressions as expressions
     from . import eyes as eyes
@@ -161,6 +164,7 @@ if TYPE_CHECKING:
     from . import generate as generate
     from . import hair as hair
     from . import hairstyle as hairstyle
+    from . import hand as hand
     from . import hardsurface as hardsurface
     from . import health as health
     from . import hero as hero
@@ -264,6 +268,7 @@ SUBMODULES: tuple[str, ...] = (
     "generate",
     "hair",
     "hairstyle",
+    "hand",
     "motion",
     "lipsync",
     "shapes",
@@ -295,6 +300,7 @@ SUBMODULES: tuple[str, ...] = (
     "critique",
     "defects",
     "polish",
+    "evidence",
     "loop",
     "hero",
     "regen",

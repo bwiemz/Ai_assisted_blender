@@ -109,8 +109,9 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `gate` | Gate 1, the hard checks per tier (T1 heroes, T2 set pieces, T3 filler) and kind: manifold, normals, scale, UV overlap, texel spread, size, triangles, the hero's topology, and the silhouette against a concept, per view and region |
 | `critique` | Gate 3: labelled rubric packets a vision critic answers, checked and recorded as advisory, and A/B judgements shown in both orders |
 | `defects` | Deliberate defects (lumpy, melted edges, proportion drift, inconsistent back, plastic) on one part, for measuring what each gate catches |
+| `evidence` | What can be measured of a part's quality without a critic: how uneven its surface is and where, its outline against a concept, a plastic-looking material; and how far a critic's answers and those measures bear each other out |
 | `polish` | Bounded operators that fix one part (shape, surface and topology, material), undone when they fail or touch another part, and the router from a critique's flaw to them |
-| `loop` | The refinement loop: critique a part, polish it, and keep the step only when Gate 1 holds and an A/B judgement in both orders prefers it |
+| `loop` | The refinement loop: critique a part, polish it with the repair that measures best of several, and keep the step only when Gate 1 holds and an A/B judgement in both orders prefers it |
 | `hero` | The hero character core: a CC0 base body with a stylised or an anime head, rigged and skinned, 2 to 10 heads tall, with 50-100 shape-key sliders, a fit to a concept or to points marked on it, dressing, and colours picked as for cel shading (below, "Characters") |
 | `regen` | Part regeneration: a concept crop for one paid image-to-3D call, and its result integrated in the part's place |
 
@@ -931,19 +932,67 @@ or Tripo tool call: a PreToolUse hook on `mcp__meshy__*` and `mcp__tripo__*`, in
 - **Updating it.** `install.sh` installs the gate once. After that, replacing it needs a
   terminal: `python3 tools/agent/spend/spend.py install`, from the source tree.
 
+### Working by hand
+
+Generators give what they were written for. For the rest, a model that can see can work as an artist
+does, with `agent.hand`: look, put a stroke where it belongs, look again. Over MCP these are
+`agent_hand_look`, `agent_hand_do`, `agent_hand_undo` and `agent_hand_guide`.
+
+```python
+front = agent.hand.look(view="front", at=(0, 0, 1.5), across=0.4)     # a picture with pixel numbers
+side = agent.hand.look(view="right", at=(0, 0, 1.5), across=0.4)
+agent.hand.do([                                                       # pixels of the front picture
+    {"do": "block", "outline": [[384, 150], [560, 330], [384, 620]], "side": [[300, 180], [540, 300], [330, 610]],
+     "side_view": side["view"], "mirror": "X", "name": "Head"},
+    {"do": "sculpt", "brush": "SMOOTH", "path": [[320, 400], [450, 400]], "width": 60, "on": "Head"},
+    {"do": "paint", "path": [[430, 372], [470, 360], [505, 376]], "width": [3, 12, 2], "colour": "#2a1c2e",
+     "mirror": "X", "on": "Head"},
+], view=front["view"])
+agent.hand.undo()                                                     # the whole call, exactly
+```
+
+- A view is kept under its name, so a pixel read off its picture means the same place in the next
+  call, whatever has been made since. `box` looks closer at a part, as a view of its own, and
+  `also=["right", "back"]` draws other sides small beside the picture.
+- `do` takes 27 kinds of step and answers with the new picture from the same view: draw, block in,
+  sculpt, `bend` a joint, cut and join faces, fit a `band` round a waist or a cuff, hang `cloth` in
+  folds, paint, paint the sky, place, scatter, and `coat` a form with leaves, feathers, scales or
+  shingles that take its shading and colours.
+  `agent.hand.verbs()` lists them, and `agent.hand.guide()` says how to go about it, with topics
+  such as `character`, `hair`, `face`, `creature`, `landscape`, `painting`, `finishing` and `judging`.
+- `"Hair*"` names a group: paint, move, or remove it as one, or look `without` it.
+- The mode `TOON` only shows how a thing would look; the step `toon` gives it that look in the file.
+- Sculpted and fused forms have far more faces than a game wants: the step `surface` takes them down
+  with `REDUCE` (triangles) or `QUADS` (even rows, for what bends), and the paint stays.
+- If a step fails, none of the call's steps stay.
+- `reference` lays a drawing or photo over the view and measures where the two outlines part.
+- Work that would be lost is refused, and the message says what to do instead: new faces on a mesh with shape
+  keys, or any change to what `agent.landscape` made and makes anew.
+
+The tools do not make the taste: how good the result is depends on the model, its patience and the
+reference it works from.
+
 ### The refinement loop
 
 The loop polishes one part (an `agent.parts` part) of an asset at a time:
 
 1. `agent_loop_begin` checkpoints the file, runs Gate 1, and returns the part's close-ups and a
    critique packet framed on it.
-2. Answer the packet, naming at most one flaw, and pass the answer to `agent_loop_step`. The
-   defect router picks one or two polish operators for the flaw and applies them, and Gate 1 runs
-   again. The step returns the before and after as a pair, shown in both orders.
+2. Answer the packet, naming at most one flaw, and pass the answer to `agent_loop_step`. For lumps,
+   melted edges and wrong proportions, several repairs are each tried alone and measured, and the
+   best that breaks no Gate 1 check is applied. For the other flaws, or when no repair measures
+   better, the defect router picks one or two polish operators. Gate 1 runs again, and the step
+   returns the before and after as a pair, shown in both orders.
 3. Judge both images and call `agent_loop_decide`. The step is kept only when no Gate 1 check
    regressed and both orders pick the after; otherwise the part goes back to how it was. Repeat
    until the critique names no flaw or the tries run out (3 to 5); the asset then goes to triage.
-4. When a step answers `regenerate`, local polish cannot fix the part. `agent.regen.request`
+4. When the critique names no flaw but the part measures badly, the step answers `look again` with
+   a second packet: the same part, larger, with close-ups of where it measures worst. Answer it to
+   the next `agent_loop_step`. If that names no flaw either, the loop ends `inconclusive`, not
+   `clean`, and the asset goes to triage. The step's `verdict` says of the surface, the silhouette
+   and the material apart whether each is `verified` (critic and measure agree), rests on the
+   critic alone, or is open.
+5. When a step answers `regenerate`, local polish cannot fix the part. `agent.regen.request`
    crops the concept to the part. Reserve the call with `agent_spend_reserve` (tier 1, the hero,
    the part and `loop`), make it, download the result and record it with `agent_spend_result`.
    Then take it in with `agent.regen.integrate`, and judge it with
@@ -1006,6 +1055,31 @@ build's defaults. To bring the stock settings across, copy `userpref.blend` from
 `~/.config/blender/5.4/config/` into `portable/config/`, then run `install.sh` again. It
 reapplies the agent settings (online access, Python auto-exec, the bridge) over the copied file.
 Add-ons and extensions installed into the stock config do not come across with it.
+
+### GPT, in Codex or the ChatGPT app
+
+The tools are plain MCP, so other models can use them too. Codex, its editor extension and the
+ChatGPT desktop app share one list of servers, `~/.codex/config.toml`. Add the server there:
+
+```toml
+[mcp_servers.blender-agent]
+command = "/home/you/BlenderAgent/install/mcp_server/.venv/bin/blender-agent-mcp"
+startup_timeout_sec = 30
+tool_timeout_sec = 600                    # the default, 60 s, cuts off landscapes, bakes and renders
+default_tools_approval_mode = "writes"    # ask before anything that changes the file
+
+[mcp_servers.blender-agent.tools.agent_hand_do]
+approval_mode = "approve"                 # but not for each stroke: agent_hand_undo takes them back
+```
+
+`codex mcp add blender-agent -- ~/BlenderAgent/install/mcp_server/.venv/bin/blender-agent-mcp` does
+the same without the settings. ChatGPT on the web reaches remote servers only, not this one.
+
+What the server does so that nothing is lost there: tools that answer with a picture give no
+structured result beside it (Codex would pass on that alone), names and schemas keep to OpenAI's
+limits (`mcp_smoke.py` checks both), and the instructions open with which tool is for what, in under
+512 characters. This was checked with Codex 0.180.0, which lists every tool; no GPT model has worked
+with them here yet.
 
 ## Known limits
 
@@ -1142,8 +1216,10 @@ Add-ons and extensions installed into the stock config do not come across with i
   encoders caught 11 % of seeded defects at no false rejects; the critic's rubric caught 55 %, an
   upper bound. The taste critic scores nothing until it has been trained on labelled assets.
   Nothing sees a `plastic` material change in the panels.
-- **The loop fixes little on its own.** On 20 seeded defects it fixed 11 % (proportion drift) with
-  no regressions. Lumps and melted edges were not fixed by the operators the router tried.
+- **What the loop fixes on real assets is not known.** On 18 seeded defects of building pieces made
+  here, with clear flat or evenly curved sides, it fixed 16 with no regressions. On 20 of game assets,
+  before it measured parts and rebuilt their sides, it had fixed 11 %; those were not run again. A
+  part without such sides (a tree, a face) has only the older operators.
 - **The hero's fit is a start, not a match.** On Lyra's concept the fitted base reached a front
   silhouette IoU of 0.41, and 0.51 once dressed.
 - **The toon master cost 710 pixel instructions when last measured in Unreal,** over every tier's

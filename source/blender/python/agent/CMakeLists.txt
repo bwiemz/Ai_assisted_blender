@@ -20,6 +20,7 @@ set(SRC
   agent_dense.cc
   agent_distance.cc
   agent_graph.cc
+  agent_image.cc
   agent_mesh_health.cc
   agent_mesh_maps.cc
   agent_nearest.cc
@@ -57,6 +58,7 @@ set(LIB
   PRIVATE bf::depsgraph
   PRIVATE bf::dna
   PRIVATE bf::geometry
+  PRIVATE bf::imbuf
   PRIVATE bf::intern::guardedalloc
   PRIVATE bf::windowmanager
   PRIVATE bf::dependencies::optional::python

@@ -26,12 +26,15 @@ import bmesh
 import bpy
 import numpy as np
 import validate_gap6_hero as vhero  # pyright: ignore[reportImplicitRelativeImport] (run beside it: test_bootstrap puts tools/agent on sys.path)
+from agent import critique as rubric
 from agent import gate, hero, image, loop, parts, regen
 
 WIN = {"ab": {"winner": "left"}, "ba": {"winner": "right"}}
 LOSE = {"ab": {"winner": "right"}, "ba": {"winner": "left"}}
 #: A loop pair's answer keeping the after (the before is A: on the left of AB, the right of BA).
 AFTER = {"ab": {"winner": "right"}, "ba": {"winner": "left"}}
+#: Each question's answer for a sound part (a waiting critique does not tell its critic).
+PASSING = {question.id: question.passing for question in rubric.RUBRIC}
 
 
 def head() -> bpy.types.Object:
@@ -92,8 +95,8 @@ def generated(path: Path) -> None:
 
 
 def critique(item: Mapping[str, Any], *flaw: tuple[str, str, int]) -> dict[str, Any]:
-    """An answer to a waiting critique: every question "yes", and the flaw given, if any."""
-    return {"answers": {q["id"]: "yes" for q in cast(list[dict[str, Any]], item["questions"])},
+    """An answer to a waiting critique: every question as for a sound part, and the flaw given, if any."""
+    return {"answers": {q["id"]: PASSING[q["id"]] for q in cast(list[dict[str, Any]], item["questions"])},
             "critique": [{"part": part, "defect": defect, "severity": severity} for part, defect, severity in flaw]}
 
 
@@ -262,7 +265,8 @@ class RunLoopTest(unittest.TestCase):
             if rolled_back:  # The file restored: every object is a new one, under its old name.
                 bpy.data.objects.remove(bpy.data.objects["Ball"])
                 _ = ball()
-            return {"reason": "no gain", "applied": [], "gates": {}, "regenerate": {"part": "dome"}, "done": False}
+            return {"reason": "no gain", "applied": [], "gates": {}, "regenerate": {"part": "dome"}, "done": False,
+                    "rivals": None, "packet": None, "verdict": None}
 
         def request(objs: Sequence[bpy.types.Object], _part: str, *_args: object, **_kwargs: object
                     ) -> dict[str, Any]:

@@ -454,10 +454,8 @@ def _image(image: bpy.types.Image, aspects: dict[str, bytes]) -> None:
     size: Any = image.size
     width, height = int(size[0]), int(size[1])
     aspects["image.size"] = _digest(width, height, image.channels)
-    if image.is_dirty:
-        pixels = np.empty(width * height * image.channels, dtype=np.float32)
-        image.pixels.foreach_get(pixels)
-        aspects["image.pixels"] = _digest(source, pixels)
+    if image.is_dirty and width and height:
+        aspects["image.pixels"] = _digest(source, _agent.image_hash(image))
     else:
         aspects["image.pixels"] = _digest(source)
 

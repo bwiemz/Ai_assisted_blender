@@ -2,16 +2,19 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""``agent.image.framing``: is an image framed for image-to-3D, before any paid call."""
+"""``agent.image``: is an image framed for image-to-3D, before any paid call; pixels read, written and hashed as stored."""
 
 import tempfile
 import unittest
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
+import _agent
+import bpy
 import numpy as np
 import numpy.typing as npt
 from agent import image
+from agent.texture._png import write_png
 
 
 def picture(size: int, box: tuple[int, int, int, int], *, alpha: bool = True,
@@ -82,3 +85,109 @@ class FramingTest(unittest.TestCase):
             self.framing(picture(1024, (300, 200, 724, 824)), min_size="big")
         with self.assertRaisesRegex(ValueError, "not a file"):
             image.framing("/nonexistent/input.png")
+
+
+class StoredTest(unittest.TestCase):
+    """Pixels as an image stores them, against what ``Image.pixels`` says."""
+
+    def made(self, *, is_float: bool, width: int = 37, height: int = 23) -> bpy.types.Image:
+        made = bpy.data.images.new("Stored", width, height, alpha=True, float_buffer=is_float)
+        self.addCleanup(bpy.data.images.remove, made)
+        values = np.random.default_rng(5).random(width * height * 4, dtype=np.float32)
+        made.pixels.foreach_set(values)  # pyright: ignore[reportArgumentType] (takes any buffer)
+        return made
+
+    @staticmethod
+    def said(source: bpy.types.Image) -> npt.NDArray[np.float32]:
+        pixels: Any = source.pixels
+        out = np.empty(len(pixels), dtype=np.float32)
+        pixels.foreach_get(out)
+        return out.reshape(source.size[1], source.size[0], 4)
+
+    def test_read(self) -> None:
+        for is_float in (False, True):
+            with self.subTest(is_float=is_float):
+                source = self.made(is_float=is_float)
+                data, channels, stored_float = _agent.image_read(source, 5, 3, 11, 7)
+                self.assertEqual((channels, stored_float), (4, is_float))
+                part = np.frombuffer(data, dtype=np.float32 if is_float else np.uint8).reshape(7, 11, 4)
+                levels = part if is_float else part * np.float32(1.0 / 255.0)
+                np.testing.assert_array_equal(levels, self.said(source)[3:10, 5:16])
+                np.testing.assert_array_equal(image.read(source, origin="BOTTOM"), self.said(source))
+                np.testing.assert_array_equal(image.read(source, origin="TOP"), self.said(source)[::-1])
+
+    def test_write(self) -> None:
+        for is_float in (False, True):
+            with self.subTest(is_float=is_float):
+                source = self.made(is_float=is_float)
+                wanted = self.said(source).copy()
+                ones = np.ones((4, 6, 4), dtype=np.float32) if is_float else np.full((4, 6, 4), 255, dtype=np.uint8)
+                _agent.image_write(source, 30, 18, 6, 4, ones)
+                wanted[18:22, 30:36] = 1.0
+                np.testing.assert_array_equal(self.said(source), wanted)
+                self.assertTrue(source.is_dirty)
+
+    def test_refuses(self) -> None:
+        source = self.made(is_float=False)
+        for x, y, width, height in ((-1, 0, 2, 2), (0, 0, 38, 2), (36, 0, 2, 2), (0, 22, 1, 2), (0, 0, 0, 1)):
+            with self.subTest(x=x, y=y, width=width, height=height), self.assertRaises(ValueError):
+                _agent.image_read(source, x, y, width, height)
+        with self.assertRaises(ValueError):
+            _agent.image_write(source, 0, 0, 2, 2, np.zeros(15, dtype=np.uint8))
+        with self.assertRaises((TypeError, ValueError)):
+            _agent.image_write(source, 0, 0, 2, 2, np.zeros(16, dtype=np.float32))
+        with self.assertRaises(TypeError):
+            _agent.image_read(bpy.context.scene, 0, 0, 1, 1)
+
+    def test_hash(self) -> None:
+        source = self.made(is_float=False)
+        first = _agent.image_hash(source)
+        self.assertEqual(first, _agent.image_hash(source))
+        self.assertEqual(first, _agent.image_hash(self.made(is_float=False)))
+        self.assertNotEqual(first, _agent.image_hash(self.made(is_float=False, width=23, height=37)))
+        old = np.frombuffer(_agent.image_read(source, 9, 9, 1, 1)[0], dtype=np.uint8)
+        _agent.image_write(source, 9, 9, 1, 1, old ^ 1)
+        self.assertNotEqual(first, _agent.image_hash(source))
+        _agent.image_write(source, 9, 9, 1, 1, old)
+        self.assertEqual(first, _agent.image_hash(source))
+
+
+class PngTest(unittest.TestCase):
+    """A PNG written in bands is the picture, whatever its size, channels, depth and content."""
+
+    def back(self, pixels: npt.NDArray[np.float32], bit_depth: int) -> npt.NDArray[np.float32]:
+        with tempfile.TemporaryDirectory() as folder:
+            return image.read(write_png(Path(folder) / "out.png", pixels, bit_depth=bit_depth), origin="BOTTOM")
+
+    def test_bands(self) -> None:
+        across, up = np.meshgrid(np.linspace(0.0, 1.0, 700, dtype=np.float32), np.linspace(0.0, 1.0, 1100, dtype=np.float32))
+        pictures = {
+            "smooth": np.stack([across, up, across * up], axis=-1),
+            "noise": np.random.default_rng(1).random((1100, 700, 3), dtype=np.float32),
+            "flat": np.full((1100, 700, 3), 0.25, dtype=np.float32),
+        }
+        for name, pixels in pictures.items():
+            for bit_depth, whole in ((8, 255), (16, 65535)):
+                with self.subTest(picture=name, bit_depth=bit_depth):
+                    found = self.back(pixels, bit_depth)
+                    self.assertEqual(found.shape, (1100, 700, 4))
+                    self.assertLessEqual(float(np.abs(found[..., :3] - pixels).max()), 0.5 / whole + 1e-6)
+
+    def test_channels(self) -> None:
+        for channels in (1, 3, 4):
+            for shape in ((1, 1), (1, 300), (300, 1), (65, 130)):
+                with self.subTest(channels=channels, shape=shape):
+                    pixels = np.random.default_rng(channels).random((*shape, channels), dtype=np.float32)
+                    if channels == 4:
+                        pixels[..., 3] = 1.0
+                    found = self.back(pixels, 8)[..., :min(channels, 3)]
+                    self.assertLessEqual(float(np.abs(found - pixels[..., :3]).max()), 0.5 / 255 + 1e-6)
+
+    def test_the_old_file_stays_when_it_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "out.png"
+            write_png(path, np.zeros((4, 4)))
+            before = path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "finite"):
+                write_png(path, np.array([[0.0, np.nan]]))
+            self.assertEqual(path.read_bytes(), before)

@@ -36,7 +36,7 @@ class PolishRouterTest(unittest.TestCase):
         (``none``) keeping its default."""
         for severity in (1, 2, 3):
             with self.subTest(severity=severity):
-                steps = router.route(flaw("lumpy", severity))
+                steps = router.route(flaw("lumpy", severity), tried=["refit_sides"])
                 self.assertEqual([step["op"] for step in steps], ["smooth_lumps", "recalc_weighted_normals"])
                 lumps = steps[0]["params"]
                 self.assertAlmostEqual(lumps["strength"], 0.5 + severity / 3 * 0.5)
@@ -45,10 +45,10 @@ class PolishRouterTest(unittest.TestCase):
                 self.assertEqual(lumps["curvature_max"], 1.0)
                 self.assertEqual(steps[0]["part"], "lid")
                 self.assertEqual(steps[0]["attempt"], "smooth_lumps")
-                creases = router.route(flaw("melted_edges", severity))[0]["params"]
+                creases = router.route(flaw("melted_edges", severity), tried=["recut_edges"])[0]["params"]
                 self.assertAlmostEqual(creases["angle"], 40.0 - severity / 3 * 20.0)
                 self.assertAlmostEqual(creases["pull"], severity / 3 * 0.5)
-        self.assertEqual(router.route(flaw("lumpy", 3))[0]["params"]["strength"], 1.0)
+        self.assertEqual(router.route(flaw("lumpy", 3), tried=["refit_sides"])[0]["params"]["strength"], 1.0)
         # Every step's parameters are ones its operator takes.
         for defect in critique.DEFECTS:
             for step in router.route(flaw(defect, 3)):
@@ -118,7 +118,7 @@ class PolishRouterTest(unittest.TestCase):
         self.assertEqual([s["op"] for s in router.route(flaw)], ["transfer_normal_cage", "recalc_weighted_normals"])
         self.assertEqual([s["op"] for s in router.route(flaw, keep_normals=True)], ["fix_normals"])
         lumpy = {"part": "face", "defect": "lumpy", "severity": 2}
-        self.assertEqual([s["op"] for s in router.route(lumpy, keep_normals=True)], ["smooth_lumps"])
+        self.assertEqual([s["op"] for s in router.route(lumpy, keep_normals=True)], ["refit_sides"])
         self.assertEqual(router.route(flaw, tried=["fix_normals"], keep_normals=True), [])
         self.assertIsNone(router.next_attempt(flaw, ["fix_normals"], keep_normals=True))
 
@@ -151,7 +151,33 @@ class PolishRouterTest(unittest.TestCase):
             flaw("proportion_drift"), tried=["adjust_proportion_lattice", "part_scale:+"])], ["part_scale:-"])
         self.assertEqual(router.route(flaw("melted_subpart"), tried=[router.REGENERATE]), [])
         self.assertEqual([s["op"] for s in router.route(flaw("lumpy"), tried=["recalc_weighted_normals"],
-                                                         keep_normals=True)], ["smooth_lumps"])
+                                                         keep_normals=True)], ["refit_sides"])
+
+    def test_rivals(self) -> None:
+        """Operators that do the same job are never applied together: ``route`` gives one of a
+        lumpy or melted part's rivals at a time, ``rivals`` all those untried, a variant an attempt
+        of its own; a defect without rivals has none."""
+        for defect, first in (("lumpy", "refit_sides"), ("melted_edges", "recut_edges")):
+            with self.subTest(defect=defect):
+                found = router.rivals(flaw(defect))
+                self.assertEqual({step["op"] for step in found}, set(router.RIVALS[defect]))
+                self.assertEqual([step["attempt"] for step in found if step["op"] == first],
+                                 [f"{first}:{variant}" for variant, _params in router.VARIANTS[first]])
+                self.assertEqual(len({str(sorted(step["params"].items())) for step in found}), len(found))
+                for step in found:
+                    for p in polish.OPERATORS[step["op"]].params:
+                        _ = p.check(step["params"][p.name])
+                tried: list[str] = []
+                while steps := router.route(flaw(defect), tried=tried):
+                    self.assertLessEqual(sum(step["op"] in router.RIVALS[defect] for step in steps), 1, steps)
+                    tried += [step["attempt"] for step in steps]
+                self.assertLessEqual({step["attempt"] for step in found}, set(tried))
+                self.assertEqual(router.rivals(flaw(defect), tried=tried), [])
+                self.assertNotIn(first, [step["op"] for step in router.rivals(flaw(defect), tried=[first])])
+        larger = [step["attempt"] for step in router.rivals(flaw("proportion_drift"), direction="larger")]
+        self.assertEqual(larger, ["adjust_proportion_lattice:+", "part_scale:+", "part_translate:+"])
+        self.assertEqual(router.rivals(flaw("plastic")), [])
+        self.assertEqual(router.rivals(flaw("inconsistent_back")), [])
 
     def test_route_reach(self) -> None:
         """At severity 3 clean_part_topology welds within 0.3 mm, fills holes of up to 16 sides and
@@ -185,7 +211,7 @@ class PolishRouterTest(unittest.TestCase):
         default 2 (D42); counts that move further round as before."""
         bevel = next(s for s in router.route(flaw("melted_edges", 1)) if s["op"] == "bevel_hard_edges")
         self.assertEqual(bevel["params"]["segments"], 3)
-        self.assertEqual(router.route(flaw("lumpy", 2))[0]["params"]["iterations"], 14)
+        self.assertEqual(router.route(flaw("lumpy", 2), tried=["refit_sides"])[0]["params"]["iterations"], 14)
 
     def test_unknown_defect_named(self) -> None:
         """An unknown defect, a severity other than 1 to 3, an unknown direction or a malformed
@@ -204,7 +230,7 @@ class PolishRouterTest(unittest.TestCase):
             _ = router.route(flaw("lumpy"), tried="smooth_lumps")
         with self.assertRaisesRegex(TypeError, "severity"):
             _ = router.route(flaw("lumpy", True))  # a bool is no severity
-        self.assertEqual(router.route({"part": "lid", "defect": "lumpy", "severity": 2.0})[0]["op"], "smooth_lumps")
+        self.assertEqual(router.route({"part": "lid", "defect": "lumpy", "severity": 2.0})[0]["op"], "refit_sides")
 
 
 if __name__ == "__main__":
