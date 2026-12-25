@@ -313,12 +313,12 @@ async def check_hand(session: ClientSession, checks: Checks) -> None:
     guide = text_of(await session.call_tool("agent_hand_guide", {"topic": "draw"}))
     checks.check("path" in guide and "LOCK" in guide, f"agent_hand_guide tells of one step (got {guide[:200]!r})")
     looked = await session.call_tool("agent_hand_look", {"view": "front", "at": [0, 0, 5], "across": 2, "size": 256})
-    seen = {} if looked.isError else json.loads(text_of(looked))
+    seen: dict[str, Any] = {} if looked.isError else json.loads(text_of(looked))
     checks.check(any(isinstance(c, ImageContent) for c in looked.content) and looked.structuredContent is None
                  and bool(seen.get("view")), f"agent_hand_look gives a picture and its view (got {text_of(looked)[:300]})")
     step = {"do": "add", "kind": "BALL", "at": [128, 128], "size": 100, "name": "HandBall"}
     done = await session.call_tool("agent_hand_do", {"view": seen.get("view"), "steps": [step], "also": ["right"]})
-    told = {} if done.isError else json.loads(text_of(done))
+    told: dict[str, Any] = {} if done.isError else json.loads(text_of(done))
     checks.check(any(isinstance(c, ImageContent) for c in done.content) and told.get("steps", [{}])[0].get("made") == "HandBall"
                  and len(told.get("also", [])) == 1, f"agent_hand_do adds a ball at a pixel and shows it from two sides (got {text_of(done)[:300]})")
     refused = await session.call_tool("agent_hand_do", {"view": seen.get("view"), "steps": [
@@ -852,7 +852,7 @@ async def wait_for_job(session: ClientSession, job_id: str, states: set[str], ti
 
 async def run_jobs(port: int, checks: Checks) -> None:
     """Long jobs in background Blender processes, next to a live (autostarted) bridge."""
-    with tempfile.TemporaryDirectory() as jobs_dir:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=WINDOWS) as jobs_dir:
         async with stdio_client(server_params(port, BLENDER_AGENT_JOBS_DIR=jobs_dir)) as (read, write), \
                 ClientSession(read, write) as session:
             _ = await session.initialize()
@@ -920,7 +920,7 @@ async def run_jobs(port: int, checks: Checks) -> None:
 
 async def run_jobs_queue(port: int, checks: Checks) -> None:
     """Review Focus 6: beyond BLENDER_AGENT_MAX_JOBS, jobs wait in order; no bridge, empty start."""
-    with tempfile.TemporaryDirectory() as jobs_dir:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=WINDOWS) as jobs_dir:
         params = server_params(port, BLENDER_AGENT_JOBS_DIR=jobs_dir, BLENDER_AGENT_MAX_JOBS="1",
                                BLENDER_AGENT_AUTOSTART="0")
         async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
@@ -1269,12 +1269,12 @@ def unit_documentation_search(checks: Checks) -> None:
             _ = page.write_text("Ops\n===\n\nJoin a mesh.\n", encoding="utf-8")
             os.utime(page, (1.0, 1.0))
             checks.check("api/bpy.ops.object.rst" in paths_of("mesh"), "a changed page is parsed again")
+            rst_parse_docs._PAGES.close()  # pyright: ignore[reportPrivateUsage]
             Path(folder, "pages.sqlite").unlink()
-            rst_parse_docs._PAGES.__init__()  # pyright: ignore[reportPrivateUsage]
             Path(folder, "pages.sqlite").mkdir()  # Cannot be opened.
             rst_parse_docs._PARAGRAPH_SECTION_CACHE.clear()  # pyright: ignore[reportPrivateUsage]
             checks.check(len(paths_of("mesh")) == 2, "searches work without the file")
-        rst_parse_docs._PAGES.__init__()  # pyright: ignore[reportPrivateUsage]
+        rst_parse_docs._PAGES.close()  # pyright: ignore[reportPrivateUsage]
 
 
 def run_units(checks: Checks) -> None:
@@ -1362,7 +1362,9 @@ def main() -> int:
             return 2
     port = free_port()
     print(f"bridge on port {port}")
-    with tempfile.TemporaryDirectory() as labels:
+    # (Windows can hold on to a file for a moment after the program that had it open is gone.)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=WINDOWS) as folder:
+        labels = str(Path(folder).resolve())  # a Mac's temporary folder is reached through a link
         bridge = start_bridge(port, labels)
         try:
             asyncio.run(run(port, checks, labels))

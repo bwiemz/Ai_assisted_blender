@@ -445,7 +445,7 @@ class Library:
         """The most characters a new asset's name can have: fewer on Windows, where a whole path is limited."""
         if os.name != "nt":
             return _LONGEST
-        return max(0, min(_LONGEST, _WINDOWS - len(str(self.root / "assets" / "..blend.12345678.blend"))))
+        return max(0, min(_LONGEST, _WINDOWS - len(str(self.root / "assets" / "..blend.12345678.blend@"))))
 
     def _index(self) -> dict[str, Any]:
         """The index, every entry checked (an error naming the index file for a damaged one)."""

@@ -628,11 +628,23 @@ class _Pages:
         self._path = ""
         self._db: sqlite3.Connection | None = None
 
+    def close(self) -> None:
+        """Let go of the file; the next search opens it again."""
+        with self._lock:
+            self._forget()
+
+    def _forget(self) -> None:
+        if self._db is not None:
+            self._db.close()
+        self._path, self._db = "", None
+
     def _open(self) -> sqlite3.Connection | None:
         path = os.path.join(data_dir(), "pages.sqlite")
         if path == self._path:
             return self._db
-        self._path, self._db = path, None
+        self._forget()
+        self._path = path
+        db: sqlite3.Connection | None = None
         try:
             db = sqlite3.connect(path, timeout=0.5, isolation_level=None, check_same_thread=False)
             db.execute("PRAGMA journal_mode=WAL")
@@ -644,7 +656,8 @@ class _Pages:
                        "paragraphs TEXT)")
             self._db = db
         except sqlite3.Error:
-            pass
+            if db is not None:
+                db.close()
         return self._db
 
     def get(self, key: tuple[str, float]) -> tuple[tuple[str, tuple[str, ...]], ...] | None:
