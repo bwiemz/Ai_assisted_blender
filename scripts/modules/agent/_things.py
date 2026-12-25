@@ -19,7 +19,6 @@ __all__ = ("GARMENT", "ON", "PIECE", "RECORD", "THINGS", "Setting", "Thing", "Va
 
 import json
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -143,6 +142,8 @@ _ANIMALS = ("DOG", "CAT", "HORSE", "COW", "DEER", "BEAR")
 _ROOMS = ("LIVING_ROOM", "BEDROOM", "KITCHEN", "DINING_ROOM", "BATHROOM", "STUDY", "TAVERN", "LIBRARY", "CLASSROOM",
           "SHOP", "HALL")
 _FURNISHINGS = ("MODERN", "CLASSIC", "RUSTIC", "INDUSTRIAL")
+_HAIRSTYLES = ("LOOSE", "SHORT", "PONYTAIL", "TWIN_TAILS", "BUN")  # hairstyle.STYLES
+_BANGS = ("FULL", "PARTED", "SWEPT", "NONE")  # hairstyle.BANGS
 _PIECES = ("CHAIR", "ARMCHAIR", "SOFA", "STOOL", "BAR_STOOL", "BENCH", "DESK_CHAIR", "TABLE", "ROUND_TABLE",
            "COFFEE_TABLE", "BEDSIDE_TABLE", "DESK", "BAR", "BED", "BOOKCASE", "WARDROBE", "DRESSER", "SIDEBOARD",
            "WALL_SHELF", "CHEST", "BARREL", "CRATE", "COUNTER", "WALL_CUPBOARD", "FRIDGE", "COOKER", "HOOD",
@@ -398,32 +399,11 @@ def _hide_outline(obj: bpy.types.Object) -> None:
 
 
 def _hair(values: Values, name: str, on: bpy.types.Object | None) -> bpy.types.Object:
-    import numpy as np
-
-    from ._outline import outline_off
-    from .create._hairstyle import locks
-    from .hair import strands
-    from .hero.base import _landmarks_of  # pyright: ignore[reportPrivateUsage]  (the one landmark reader)
-    from .hero.fit import _at_rest, _positions  # pyright: ignore[reportPrivateUsage]  (the pose it was built in)
+    from .hairstyle import build
 
     body = _path(on)
-    marks = _landmarks_of(body, ("crown", "chin", "ear_top_L", "ear_top_R", "eye_top_L"), "on")
     rig = body.parent
-    with ExitStack() as cleanup:
-        _ = outline_off(body, cleanup)
-        _at_rest(body, cleanup)
-        where = body.matrix_world.copy()
-        inverse = np.array(cast(Any, where.inverted()))
-        co = _positions(body) @ inverse[:3, :3].T + inverse[:3, 3]
-        mesh = cast(bpy.types.Mesh, body.data)
-        lines, radius = locks(co, [tuple(face.vertices) for face in mesh.polygons], marks, count=values["locks"],
-                              length=values["length"], fringe=values["fringe"], wave=values["wave"],
-                              spread=values["spread"], seed=values["seed"])
-        turn = np.array(cast(Any, where))
-        world = [(np.array(line) @ turn[:3, :3].T + turn[:3, 3]).tolist() for line in lines]
-        made = strands(world, kind="CLUMP", width=values["thickness"] * radius * 9.0 / values["locks"] ** 0.5,
-                       width_profile=(0.55, 1.0, 0.95, 0.7, 0.0), thickness=0.3, sides=6,
-                       segment_length=0.2 * radius, scalp=body, offset=0.001, seed=values["seed"], name=name)
+    made = build(body, name=name, **{key: value for key, value in values.items() if key != "colour"})
     if rig is not None and rig.type == 'ARMATURE' and "head" in cast(bpy.types.Armature, rig.data).bones:
         group = made.vertex_groups.new(name="head")
         group.add(list(range(len(cast(bpy.types.Mesh, made.data).vertices))), 1.0, 'REPLACE')
@@ -559,10 +539,21 @@ THINGS: dict[str, Thing] = {
         Setting("natural", "Natural Colours", True),
         Setting("colour", "Colour", (0.26, 0.13, 0.05), only={"natural": (False,)})), _animal, slow=True, fixed=True),
     "HAIR": Thing("Hair", "Goes on the selected character", 'CURVES', (
+        Setting("style", "Style", "LOOSE", choices=_HAIRSTYLES),
         Setting("length", "Length", 0.42, 0.12, 2.0, 1.2, metres=True, note="From the crown to the tips"),
-        Setting("fringe", "Fringe", 0.7, 0.0, 1.0, note="0 combs it aside"),
+        Setting("tie", "Tied", 0.6, 0.0, 1.0, only={"style": ("PONYTAIL", "TWIN_TAILS", "BUN")},
+                note="0 at the nape, 1 near the crown"),
+        Setting("bangs", "Fringe", "FULL", choices=_BANGS),
+        Setting("fringe", "Fringe Length", 0.7, 0.0, 1.0, only={"bangs": ("FULL", "PARTED", "SWEPT")},
+                note="1 hangs over the eyes"),
+        Setting("sides", "Side Locks", 0.5, 0.0, 1.0, only={"bangs": ("FULL", "PARTED", "SWEPT")},
+                note="In front of the ears; 0 leaves them out"),
+        Setting("ahoge", "Standing Lock", 0.0, 0.0, 1.0, note="At the crown"),
         Setting("wave", "Waves", 0.25, 0.0, 1.0),
+        Setting("curl", "Turned Tips", 0.0, -1.0, 1.0, note="Below 0 inward, above it outward"),
         Setting("spread", "Volume", 0.3, 0.0, 1.0),
+        Setting("clump", "Clumps", 0.7, 0.0, 1.0, note="How closely neighbouring locks meet at their tips"),
+        Setting("wisps", "Wisps", 0.4, 0.0, 1.0, note="Fine strands that stand off"),
         Setting("locks", "Locks", 90, 20, 600, 250),
         Setting("thickness", "Lock Width", 1.0, 0.3, 3.0),
         Setting("colour", "Colour", (0.18, 0.08, 0.04)), _SEED), _hair, _wear, needs="CHARACTER"),

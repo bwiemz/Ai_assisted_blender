@@ -13,7 +13,7 @@ lines along too.
 
 from __future__ import annotations
 
-__all__ = ("ROOTS", "SHARES", "follow")
+__all__ = ("ROOTS", "SHARES", "follow", "points")
 
 from typing import cast
 
@@ -42,6 +42,13 @@ def _positions(block: bpy.types.ShapeKey, count: int) -> Floats:
     return co.reshape(-1, 3)
 
 
+def points(mesh: bpy.types.Mesh) -> npt.NDArray[np.bool_] | None:
+    """Which of the mesh's points hang on its skin; None when none do."""
+    shares = _vectors(mesh, SHARES)
+    hung = None if shares is None else shares.sum(axis=1) > 0.5
+    return hung if hung is not None and hung.any() else None
+
+
 def follow(mesh: bpy.types.Mesh) -> int:
     """
     In every shape key of ``mesh``, move the points that hang on the skin as their places on it move.
@@ -51,23 +58,22 @@ def follow(mesh: bpy.types.Mesh) -> int:
     """
     roots, shares = _vectors(mesh, ROOTS), _vectors(mesh, SHARES)
     keys = mesh.shape_keys
-    if roots is None or shares is None or keys is None:
+    hung = points(mesh)
+    if roots is None or shares is None or keys is None or hung is None:
         return 0
-    points = np.flatnonzero(shares.sum(axis=1) > 0.5)
-    if not len(points):
-        return 0
+    where = np.flatnonzero(hung)
     count = len(mesh.vertices)
-    corners = np.rint(roots[points]).astype(np.int64)
+    corners = np.rint(roots[where]).astype(np.int64)
     if int(corners.max()) >= count:
         raise ValueError(f"the lines of {mesh.name!r} hang on vertices it no longer has: draw them anew "
                          "(agent.hero.drawn.lines)")
-    share = shares[points] / shares[points].sum(axis=1, keepdims=True)
+    share = shares[where] / shares[where].sum(axis=1, keepdims=True)
     rest = _positions(keys.reference_key, count)
     for block in keys.key_blocks:
         if block != keys.reference_key:
             co = _positions(block, count)
-            co[points] = rest[points] + ((co - rest)[corners] * share[:, :, None]).sum(axis=1)
+            co[where] = rest[where] + ((co - rest)[corners] * share[:, :, None]).sum(axis=1)
             block.data.foreach_set("co", co.astype(np.float32).ravel())
     keys.update_tag()
     mesh.update_tag()
-    return len(points)
+    return len(where)

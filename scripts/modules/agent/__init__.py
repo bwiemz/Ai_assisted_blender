@@ -256,6 +256,7 @@ SUBMODULES: tuple[str, ...] = (
     "ingest",
     "generate",
     "hair",
+    "hairstyle",
     "motion",
     "lipsync",
     "shapes",
