@@ -53,7 +53,11 @@ def strands_of(obj: bpy.types.Object) -> tuple[npt.NDArray[np.int64], list[str]]
 
 def rings(obj: bpy.types.Object, strand: int) -> Floats:
     """A lock's rings of six points, and its tip six times: (rings, 6, 3)."""
-    co = positions(obj)[strands_of(obj)[0] == strand]
+    return ringed(positions(obj)[strands_of(obj)[0] == strand])
+
+
+def ringed(co: Floats) -> Floats:
+    """``rings`` of a lock's own points."""
     found = np.concatenate((co[:-1].reshape(-1, 6, 3), np.repeat(co[-1:], 6, axis=0)[None]))
     closed = np.abs(found[-1, 0] - found[-2].mean(axis=0)).max().item() < 1e-4  # a blunt end, closed by a point
     return found[:-1] if closed else found
@@ -153,7 +157,7 @@ class HairstyleTest(unittest.TestCase):
         body = self.body()
         for style, length in (("LOOSE", 0.8), ("SHORT", 0.24), ("PONYTAIL", 0.7), ("TWIN_TAILS", 0.7)):
             made = hairstyle.build(body, style=style, length=length, wave=0.6, wisps=0.0)
-            kinds = strands_of(made)[1]
+            of_point, kinds = strands_of(made)
             for strand in range(1, len(kinds), 5):
                 found = rings(made, strand)
                 middle = found.mean(axis=1)
@@ -161,10 +165,17 @@ class HairstyleTest(unittest.TestCase):
                 ways /= np.linalg.norm(ways, axis=1)[:, None]
                 bend = np.degrees(np.arccos(np.clip((ways[1:] * ways[:-1]).sum(axis=1), -1.0, 1.0)))
                 self.assertLess(bend.max().item(), 50.0, (style, strand, kinds[strand]))
+            points = positions(made)
+            for strand in range(1, len(kinds)):
+                found = ringed(points[of_point == strand])
                 wide = np.linalg.norm(found[:, 0] - found[:, 3], axis=1)
                 if (wide[-1] < 1e-6).item():  # not combed into a tie
-                    last = wide[len(wide) * 2 // 3:]
-                    self.assertTrue((np.diff(last) < 0.001).all(), (style, strand, wide.round(4).tolist()))
+                    # By length, not by ring: how many rings a lock has differs from one computer to the next.
+                    way = np.cumsum(np.linalg.norm(np.diff(found.mean(axis=1), axis=0, prepend=found[:1].mean(axis=1)), axis=1))
+                    widest = int(wide.argmax())
+                    seen = (style, strand, kinds[strand], wide.round(4).tolist())
+                    self.assertLess(way[widest].item() / way[-1].item(), 0.8, seen)
+                    self.assertTrue((np.diff(wide[widest:]) < 0.001).all(), seen)
 
     def test_clumps_close_at_their_tips(self) -> None:
         body = self.body()
