@@ -46,8 +46,8 @@ from mathutils import Matrix
 from .._numbers import number, real, shown, whole
 from .._outline import outline_off
 from .._result import returns
-from ..gate import _concepts  # pyright: ignore[reportPrivateUsage]  # gate.check's concept, read as gate reads it
 from ..garment.layers import tucked_by
+from ..gate import _concepts  # pyright: ignore[reportPrivateUsage]  # gate.check's concept, read as gate reads it
 from ..parts import faces_of
 from ..parts import mask as _part_mask
 from ..reference import (  # the silhouette framing gate.check uses
