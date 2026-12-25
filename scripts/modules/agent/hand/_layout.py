@@ -94,8 +94,10 @@ def overlapping(mesh: bpy.types.Mesh, uv_map: str, charts: Ints) -> Ints:
 def lay_out(obj: bpy.types.Object, size: int) -> int:
     """Give an object's mesh a new UV map for a texture ``size`` pixels wide; how many pieces it has."""
     mesh = cast(bpy.types.Mesh, obj.data)
-    if len(mesh.polygons) <= _FEW:
-        return int(uv.unwrap(obj, seams="AUTO", texture_size=size)["islands"])
+    if len(mesh.polygons) <= _FEW and HEWN not in mesh:
+        told = uv.unwrap(obj, seams="AUTO", texture_size=size)
+        if float(told["utilization"]) >= _FILLED:
+            return int(told["islands"])
     edges, faces, normals, areas, lengths = _around(obj, mesh)
     if HEWN in mesh:  # its faces are planes: seen from its side, each lies as it is, which no unfolding does better
         charts = _charts(faces, normals, areas, lengths, rounds=0, least=3e-4)

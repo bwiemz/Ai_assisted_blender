@@ -155,6 +155,11 @@ def new_object(work: Work, build: Build, name: str, *, origin: Floats | None = N
     return obj
 
 
+def spans(values: Floats) -> bool:
+    """Whether something lies on both sides of the middle already, so that its other half is there."""
+    return bool(min(-values.min(), values.max()) > 0.15 * max(np.ptp(values), 1e-12))
+
+
 def told_of(work: Work, obj: bpy.types.Object) -> dict[str, Any]:
     mesh = cast(bpy.types.Mesh, obj.data)
     del work
@@ -594,6 +599,31 @@ def _blown(mask: npt.NDArray[np.bool_]) -> Floats:
     return np.sqrt(np.maximum(height, 0.0))
 
 
+def _apart(places: Floats, others: Floats) -> Floats:
+    """How far each place is from the nearest of some others."""
+    away = np.full(len(places), np.inf)
+    for part in np.array_split(np.arange(len(others)), max(1, len(others) * len(places) // 4_000_000)):
+        away = np.minimum(away, np.linalg.norm(places[:, None] - others[part][None], axis=2).min(axis=1))
+    return away
+
+
+def _beside(border: Floats, rows: Floats) -> Floats:
+    """Places in rows that run within a closed line, so far off it each; none where the line's other side is nearer than that."""
+    ahead = np.roll(border, -1, axis=0) - border
+    ahead /= np.maximum(np.linalg.norm(ahead, axis=1, keepdims=True), 1e-9)
+    across = np.column_stack([-ahead[:, 1], ahead[:, 0]])
+    ax, ay = border.T
+    if float((ax * np.roll(ay, -1) - np.roll(ax, -1) * ay).sum()) < 0.0:  # which way round it was drawn
+        across = -across
+    inward = across + np.roll(across, 1, axis=0)
+    inward /= np.maximum(0.5 * (inward ** 2).sum(axis=1, keepdims=True), 0.25)  # farther in at a corner, to be as far off both sides
+    out = [np.empty((0, 2))]
+    for row in rows:
+        places = border + row * inward
+        out.append(places[_apart(places, border) > 0.97 * row])
+    return np.concatenate(out)
+
+
 def form(work: Work, *, outline: object, thick: float | None = None, back: float = 1.0, profile: str = "ROUND", rim: float = 6,
          name: str = "Form", cell: float | None = None, depth: object = None, nearer: float = 0.0, smooth: bool = True,
          colour: object = None, mirror: object = None) -> dict[str, Any]:
@@ -622,16 +652,20 @@ def form(work: Work, *, outline: object, thick: float | None = None, back: float
     thickest = 2.0 * peak / scale  # that of a ball, for a round outline
     half = 0.5 * (thickest if thick is None and kind == "ROUND" else number(12 if thick is None else thick, "thick", low=0.0, high=1e5))
 
-    # The inside: a square grid, kept a little off the border.
+    # Along the border, rows that run beside it, closer to each other where the form turns faster; inside a square grid. A rim
+    # that is cut out of the grid alone is ragged.
+    soft = max(number(rim, "rim", low=0.0, high=1e4), 0.0) if kind == "FLAT" else 0.0
+    many = min(max(round(2.0 * soft / grid), 2), 4)
+    rows = soft * (1.0 - np.cos(np.linspace(0.0, 0.5 * math.pi, many + 1)[1:])) if kind == "FLAT" else grid * np.array((0.2, 0.7))
+    beside = _beside(border, rows[rows > 0.02 * grid])
+    beside = beside[cover.at(beside) > 0.5]
     gx, gy = np.arange(edge[:, 0].min(), edge[:, 0].max(), grid) + 0.5 * grid, np.arange(edge[:, 1].min(), edge[:, 1].max(), grid) + 0.5 * grid
     inner = np.array(np.meshgrid(gx, gy)).reshape(2, -1).T
     inner = inner[cover.at(inner) > 0.99]
     if len(inner):
-        away = np.full(len(inner), np.inf)
-        for part in np.array_split(np.arange(len(border)), max(1, len(border) * len(inner) // 4_000_000)):
-            away = np.minimum(away, np.linalg.norm(inner[:, None] - border[part][None], axis=2).min(axis=1))
-        inner = inner[away > 0.55 * grid]
-    flat = np.concatenate([border, inner])
+        away = _apart(inner, np.concatenate([border, beside]))
+        inner = inner[away > 0.6 * grid]
+    flat = np.concatenate([border, beside, inner])
     ring = [(k, (k + 1) % len(border)) for k in range(len(border))]
     spots_, _edges, faces, origin, _oe, _of = delaunay_2d_cdt([Vector(p) for p in flat.tolist()], ring, [], 1, 1e-5)
     found = np.array([spot[:] for spot in spots_], dtype=np.float64)
@@ -645,10 +679,7 @@ def form(work: Work, *, outline: object, thick: float | None = None, back: float
 
     high = between(found) / peak
     if kind == "FLAT":
-        gap = np.full(len(found), np.inf)
-        for part in np.array_split(np.arange(len(border)), max(1, len(border) * len(found) // 4_000_000)):
-            gap = np.minimum(gap, np.linalg.norm(found[:, None] - border[part][None], axis=2).min(axis=1))
-        share = np.clip(gap / max(number(rim, "rim", low=0.0, high=1e4), 1e-6), 0.0, 1.0)
+        share = np.clip(_apart(found, border) / max(soft, 1e-6), 0.0, 1.0)
         high = np.sqrt(np.clip(share * (2.0 - share), 0.0, 1.0))
     high = np.where(on_border, 0.0, high)
     if _doubled(found):
@@ -685,8 +716,7 @@ def form(work: Work, *, outline: object, thick: float | None = None, back: float
             u = 0.02 + 0.96 * np.array((k, k + 1)) / len(loop)
             build.face([front + b, front + a, int(other[a]), int(other[b])], [(u[1], 0.56), (u[0], 0.56), (u[0], 0.52), (u[1], 0.52)])
     axes = work.mirror if mirror is None else symmetry(mirror)
-    axes = "".join(axis for axis in axes if float(np.abs(middle[:, "XYZ".index(axis)]).min()) > 1e-3 * size * wide
-                   and (middle[:, "XYZ".index(axis)] > 0.0).all() == (middle[:, "XYZ".index(axis)][0] > 0.0))
+    axes = "".join(axis for axis in axes if not spans(middle[:, "XYZ".index(axis)]))
     obj = new_object(work, build, name, colour=colour, axes=axes)
     _quads(obj)
     if kind == "FLAT":

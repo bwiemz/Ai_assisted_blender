@@ -347,6 +347,26 @@ class Ground(Case):
         rates = drawn[big] / long[big]
         self.assertLess(float(np.percentile(rates.max(axis=1) / np.maximum(rates.min(axis=1), 1e-9), 95)), 3.0)
 
+    def test_a_small_stone_has_room_for_its_paint(self) -> None:
+        """Of few faces, it is laid out plane by plane like a cliff: unfolded, one piece of it could take up the whole picture."""
+        outline = [[50, 250], [64, 180], [130, 80], [200, 70], [250, 140], [290, 200], [300, 250]]
+        for seed in range(1, 6):
+            with self.subTest(seed=seed):
+                empty()
+                _ = self.do({"do": "form", "outline": outline, "thick": 210, "smooth": False, "name": "Stone", "colour": "#c6b9a2"},
+                            {"do": "rock", "on": "Stone", "size": 110, "ledges": 0.55, "rough": 0.5, "seed": seed},
+                            {"do": "finish", "on": "Stone", "kind": "ROCK"},
+                            {"do": "paint", "on": "Stone", "all": True, "where": "UP", "colour": "#8fb45c", "opacity": 0.55}, view=self.canvas(across=0.4))
+                mesh = bpy.data.objects["Stone"].data
+                triangles = self.triangles(mesh)
+                loops = np.empty(3 * len(triangles), dtype=np.int32)
+                triangles.foreach_get("loops", loops)
+                flat = np.empty(2 * len(mesh.loops), dtype=np.float32)
+                mesh.uv_layers.active.uv.foreach_get("vector", flat)
+                a, b, c = np.moveaxis(flat.reshape(-1, 2)[loops].reshape(-1, 3, 2), 1, 0)
+                room = 0.5 * np.abs(np.cross(b - a, c - a)).sum()
+                self.assertGreater(float(room), 0.15)
+
     def test_a_block_that_nothing_holds_is_taken_away(self) -> None:
         """On a thin block it falls, and what it held; on a wide one, or between others, it stays."""
         from agent.hand._rock import _held

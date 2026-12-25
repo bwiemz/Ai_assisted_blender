@@ -24,6 +24,7 @@ import numpy as np
 from agent import hand, image, uv
 from agent.hand import _eyes, _layout
 from agent.hand._work import history
+from mathutils import Vector
 
 SIZE = 400
 
@@ -320,6 +321,39 @@ class Forming(Case):
 
 
 class Making(Case):
+    def test_half_of_a_form_gets_its_other_half(self) -> None:
+        """Drawn up to the middle, or a little over it, as one draws the loop of a bow; one that lies across it is whole already."""
+        for start, sides in ((230, 2), (200, 2), (196, 2), (120, 1)):
+            for profile in ("ROUND", "FLAT"):
+                with self.subTest(start=start, profile=profile):
+                    outline = [[start, 190], [260, 150], [300, 170], [300, 240], [260, 260], [start, 210]]
+                    _ = self.do({"do": "form", "outline": outline, "profile": profile, "smooth": False, "name": "Loop", "mirror": "X"}, view=self.canvas())
+                    across = [corner[0] for corner in bpy.data.objects["Loop"].bound_box]
+                    low = min(across) + bpy.data.objects["Loop"].location.x
+                    self.assertAlmostEqual(low, -1.0 if sides == 2 else -0.8, delta=0.06)
+                    _ = hand.undo()
+
+    def test_the_rim_of_a_plate_is_even_all_round(self) -> None:
+        """A bevel that runs along the outline, not one that is cut out of a grid: it is what a shine shows."""
+        view = self.canvas()
+        turns = np.linspace(0.0, 2.0 * math.pi, 48, endpoint=False)
+        for width, height in ((120, 120), (150, 60)):
+            with self.subTest(width=width, height=height):
+                outline = np.column_stack([200 + width * np.cos(turns), 200 + height * np.sin(turns)])
+                _ = self.do({"do": "form", "outline": outline.tolist(), "thick": 20, "profile": "FLAT", "rim": 12, "name": "Plate"}, view=view)
+                plate = bpy.data.objects["Plate"]
+                pixel = 4.0 / SIZE
+                tilts = []
+                for turn in np.linspace(0.0, 2.0 * math.pi, 200, endpoint=False):
+                    inward = -np.array((math.cos(turn) / width, math.sin(turn) / height))
+                    at = np.array((width * math.cos(turn), height * math.sin(turn))) + 5.0 * inward / np.linalg.norm(inward)
+                    hit, _place, normal, _face = plate.ray_cast(plate.matrix_world.inverted() @ Vector((at[0] * pixel, -5.0, -at[1] * pixel)), Vector((0.0, 1.0, 0.0)))
+                    self.assertTrue(hit)
+                    tilts.append(math.degrees(math.acos(min(-normal.y, 1.0))))
+                self.assertGreater(float(np.median(tilts)), 15.0)
+                self.assertLess(float(np.std(tilts)), 5.0)
+                _ = hand.undo()
+
     def test_draw_follows_the_line(self) -> None:
         """A limb of 40 pixels, 0.4 m, along a vertical line of 200."""
         view = self.canvas()

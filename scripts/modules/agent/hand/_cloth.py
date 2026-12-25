@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-__all__ = ("band", "cloth", "evenly", "softened", "spans", "swept", "walked")
+__all__ = ("band", "cloth", "evenly", "softened", "swept", "walked")
 
 import math
 from collections.abc import Sequence
@@ -31,6 +31,7 @@ from ._make import (
     new_object,
     section_of,
     soften,
+    spans,
     told_of,
     with_nearer,
 )
@@ -273,11 +274,6 @@ def swept(build: Build, middle: Floats, off: Floats, closed: bool, part: tuple[i
     if not closed:
         build.fan([int(v) for v in table[0, :-1]][::-1], None, (0.02, 0.86, 0.1, 0.96))
         build.fan([int(v) for v in table[-1, :-1]], None, (0.12, 0.86, 0.2, 0.96))
-
-
-def spans(values: Floats) -> bool:
-    """Whether something lies on both sides of the middle already, so that its other half is there."""
-    return bool(min(-values.min(), values.max()) > 0.15 * max(np.ptp(values), 1e-12))
 
 
 # -- Hanging --------------------------------------------------------------------------------------
