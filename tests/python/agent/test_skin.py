@@ -136,7 +136,9 @@ class BindTest(unittest.TestCase):
         np.testing.assert_allclose(w[z < 0.01, 0], 1.0, atol=0.02)
         np.testing.assert_allclose(w[z > 1.99, 1], 1.0, atol=0.02)
         np.testing.assert_allclose(w[np.abs(z - 1.0) < 0.01, 0], 0.5, atol=0.15)
-        self.assertTrue(np.all(np.diff(w[np.argsort(z), 0][::24]) <= 1e-4), "lower's weight falls along the tube")
+        # Along each of the tube's 24 lines (a ring's vertices are equally high, and stay in their order).
+        lines = w[np.argsort(z.round(4), kind="stable"), 0].reshape(65, 24)
+        self.assertLessEqual(float(np.diff(lines, axis=0).max()), 1e-4, "lower's weight falls along the tube")
         # Armature modifier first, mesh parented to the armature, world placement kept.
         self.assertIsInstance(body.modifiers[0], bpy.types.ArmatureModifier)
         self.assertEqual([m.type for m in body.modifiers], ['ARMATURE', 'SUBSURF'])

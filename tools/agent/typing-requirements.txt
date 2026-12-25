@@ -1,0 +1,6 @@
+# What tools/agent/typecheck.sh checks with. The findings in typing-baseline.json are those of
+# these versions: write it anew (typecheck.sh --writebaseline) when one of them changes.
+basedpyright==1.40.3
+fake-bpy-module==20261222
+nodejs-wheel-binaries==24.19.0
+numpy==2.5.5

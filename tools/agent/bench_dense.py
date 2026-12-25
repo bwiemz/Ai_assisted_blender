@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agent_paths import BLENDER  # noqa: E402 # pyright: ignore[reportImplicitRelativeImport]
+from agent_paths import BLENDER  # pyright: ignore[reportImplicitRelativeImport]
 
 # ---------------------------------------------------------------------------------------------
 # Inside Blender

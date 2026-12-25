@@ -13,7 +13,8 @@ setup``. A setup that was stopped goes on where it was.
 
 from __future__ import annotations
 
-__all__ = ("COMFYUI_COMMIT", "check", "licences", "main", "model_files", "needed", "start", "state")
+__all__ = ("COMFYUI_COMMIT", "check", "licences", "main", "model_files", "needed", "start", "state",
+           "unsupported")
 
 import concurrent.futures
 import hashlib
@@ -83,8 +84,18 @@ def _in_place(entry: dict[str, Any]) -> bool:
     return _receipt().get("checked", {}).get(str(path)) == [entry["sha256"], found.st_size, found.st_mtime_ns]
 
 
+def unsupported() -> str | None:
+    """Why the generator cannot be set up on this system, in words; None where it can."""
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return "the picture-to-3D generator runs on 64-bit Linux only"
+    return None
+
+
 def check(kinds: Sequence[str] = ("single",)) -> str | None:
     """None when these kinds of request can be run, else what is missing, in words."""
+    reason = unsupported()
+    if reason is not None:
+        return reason
     receipt = _receipt()
     if not receipt:
         return "the picture-to-3D generator is not set up on this computer yet"
@@ -131,7 +142,11 @@ def start(kinds: Sequence[str] = ("single",), *, accept_licences: bool = False) 
 
     :param accept_licences: That the person has read and agreed to ``licences(kinds)``.
     :raises PermissionError: Without that.
+    :raises RuntimeError: On a system it does not run on (``unsupported``).
     """
+    reason = unsupported()
+    if reason is not None:
+        raise RuntimeError(reason)
     if not accept_licences:
         raise PermissionError("the setup needs the person's agreement to the models' licences, given in Blender's "
                               "Picture to 3D panel or in a terminal")
@@ -283,8 +298,9 @@ def main(folder: Path) -> int:
     worker = jobs.Worker(folder)
     kinds: list[str] = worker.options["kinds"]
     with worker.working():
-        if sys.platform != "linux" or platform.machine() != "x86_64":
-            raise RuntimeError("the picture-to-3D generator runs on 64-bit Linux only")
+        reason = unsupported()
+        if reason is not None:
+            raise RuntimeError(reason)
         need, free = needed(kinds)["disk"], shutil.disk_usage(places.home()).free
         if free < need:
             raise RuntimeError(f"not enough space on the disk: {need / 1e9:.0f} GB is needed in {places.home()} and "

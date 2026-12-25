@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import itertools
+import math
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -589,16 +590,21 @@ def _set_up_pose(obj: bpy.types.Object, spec: RigSpec, limbs: Sequence[LimbSpec]
         pose_bone.matrix_basis = Matrix.Identity(4)
 
     for twist in spec.twists:
-        c = pose.bones[twist.bone].constraints.new('COPY_ROTATION')
-        assert isinstance(c, bpy.types.CopyRotationConstraint)
+        c = pose.bones[twist.bone].constraints.new('TRANSFORM')
+        assert isinstance(c, bpy.types.TransformConstraint)
         c.name = "Twist"
         c.target = obj
         c.subtarget = twist.source
-        c.use_x = c.use_z = False
-        c.invert_y = twist.invert
-        c.euler_order = 'YXZ'  # twist about Y applied first: the Y angle is the twist
         c.owner_space = c.target_space = 'LOCAL'
-        c.influence = twist.influence
+        # The turn about Y that is left once the bone's swing is taken off. An Euler angle would do until the bone
+        # swings by 90 degrees (an arm held out to the front, a thigh sat on), where it jumps.
+        c.map_from = c.map_to = 'ROTATION'
+        c.from_rotation_mode = 'SWING_TWIST_Y'
+        c.map_to_y_from = 'Y'
+        c.from_min_y_rot, c.from_max_y_rot = -math.pi, math.pi
+        most = -math.pi * twist.influence if twist.invert else math.pi * twist.influence
+        c.to_min_y_rot, c.to_max_y_rot = -most, most
+        c.mix_mode_rot = 'REPLACE'
 
     for limb in limbs:
         ik = pose.bones[limb.lower].constraints.new('IK')

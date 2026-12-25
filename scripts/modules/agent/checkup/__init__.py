@@ -27,6 +27,7 @@ too thin to print, a scene in the wrong unit.
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -34,6 +35,7 @@ import bpy
 
 from .._checks import BUDGETS, CHECKS, LEVELS, USES, Check
 from .._numbers import number, shown, whole
+from .._outline import outline_off
 from .._result import returns
 from ..schema import suggest
 
@@ -44,6 +46,9 @@ IGNORED = "agent_checkup_ignored"
 _ENGINES = ("UE5", "UNITY", "GODOT")
 #: The most triangles a mesh is looked at closely with, and the most objects held against each other.
 _MOST, _TOGETHER = 4_000_000, 1500
+#: The landmarks of a face that lie on the rims of its mouth and eyes.
+_ON_THE_RIM = ("mouth_corner_L", "mouth_corner_R", "lip_top", "lip_bottom",
+               "eye_outer_L", "eye_outer_R", "eye_inner_L", "eye_inner_R")
 
 
 @dataclass
@@ -152,6 +157,14 @@ def _find(asked: _Asked, only: set[str] | None = None) -> tuple[list[_Finding], 
     All there is to say, the objects that were too large to look at closely, and what was left out as it is meant.
     ``only`` some checks are asked about: what takes long and has no part in them is left out.
     """
+    with ExitStack() as cleanup:  # a drawn outline is a second shell round the surface, not a fault in it
+        for obj in asked.objects:
+            _ = outline_off(obj, cleanup)
+        return _find_in(asked, only)
+
+
+def _find_in(asked: _Asked, only: set[str] | None) -> tuple[list[_Finding], list[str], list[str]]:
+    """:func:`_find` in the scene as it is evaluated."""
     from ._things import object_checks, scene_checks, together
 
     use, found, large = asked.use, [], []
@@ -208,6 +221,12 @@ def _rooms(asked: _Asked, findings: list[_Finding]) -> None:
     findings[:] = [finding for finding in findings if finding.count]
 
 
+def _openings(obj: bpy.types.Object) -> list[int]:
+    """The corners of a face's mouth and eyes, which are open so that they can move (``agent.retopo.templates``)."""
+    marks = getattr(obj.get("agent_landmarks"), "to_dict", dict)()
+    return [marks[name] for name in _ON_THE_RIM if isinstance(marks.get(name), int)]
+
+
 def _is_meant(asked: _Asked, finding: _Finding) -> bool:
     owner = bpy.data.objects.get(finding.object) if finding.object else asked.scene
     return owner is not None and finding.code in _ignored(owner)
@@ -221,9 +240,10 @@ def _closely(asked: _Asked, obj: bpy.types.Object, evaluated: bpy.types.Object, 
 
     own = obj.data
     assert isinstance(own, bpy.types.Mesh)
-    surface = Surface(mesh)
+    openings = _openings(obj)
+    surface = Surface(mesh, openings)
     made = [modifier.name for modifier in obj.modifiers if modifier.show_viewport]
-    base = Surface(own) if made and len(own.polygons) else None
+    base = Surface(own, openings) if made and len(own.polygons) else None
     findings: list[_Finding] = []
     for code, check in MESH_CHECKS.items():
         if asked.use not in CHECKS[code].levels:
@@ -389,7 +409,7 @@ def _mend(finding: _Finding, asked: _Asked) -> None:
         mesh = obj.data
         assert isinstance(mesh, bpy.types.Mesh)
         # Looked at anew: fixes before this one may have changed which faces it is.
-        data["found"] = MESH_CHECKS[code](Surface(mesh))
+        data["found"] = MESH_CHECKS[code](Surface(mesh, _openings(obj)))
         anew = _Finding(code, obj.name, data["found"].count, {**data["found"].data, "found": data["found"]})
         if code == "INSIDE_OUT":
             _rooms(asked, held := [anew])

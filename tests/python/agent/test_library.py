@@ -588,11 +588,13 @@ class LibraryMinorsTest(unittest.TestCase):
     def test_long_names_and_names_ending_in_a_space_or_dot_refused(self) -> None:
         shelf = library.Library(str(self.root))
         box = cube("Crate", (1.0, 1.0, 1.0))
-        for name in ("A" * 201, "Crate.", "Crate "):
+        most = shelf.longest
+        self.assertTrue(most == 200 or os.name == "nt", most)  # there a whole path has 259 characters at most
+        for name in ("A" * (most + 1), "Crate.", "Crate "):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "^name must"):
                 _ = shelf.add([box], name=name, kind="prop")
         self.assertEqual(listing(self.root), {})
-        self.assertEqual(shelf.add([box], name="A" * 200, kind="prop")["name"], "A" * 200)
+        self.assertEqual(shelf.add([box], name="A" * most, kind="prop")["name"], "A" * most)
 
     def test_catalog_dot_parts_and_control_characters_refused(self) -> None:
         shelf = library.Library(str(self.root))

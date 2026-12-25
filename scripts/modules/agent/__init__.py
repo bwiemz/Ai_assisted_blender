@@ -61,6 +61,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``generate``    pictures to 3D models on this computer's graphics card, in the background
 - ``hand``        modelling, sculpting and painting by hand, at the pixels of a picture that is looked at and drawn on
 - ``hair``        anime hair: ribbons and clumps from guides, a check against the head, bone chains
+- ``hairstyle``   whole hairstyles of clumped, tapering locks: fringes, lengths, tails and buns from settings
 - ``motion``      keyframes from intent: pose assets, mirroring, blocking with anticipation and overshoot,
                   walk and run cycles, ready-made actions, follow-through on spring bones
 - ``lipsync``     words to phonemes and visemes, tracks from TTS timings or a WAV, keyed shape keys,
@@ -136,14 +137,11 @@ if TYPE_CHECKING:
     # Add each submodule here when it is created.
     from . import anim_layers as anim_layers
     from . import animal as animal
-    from . import filmstrip as filmstrip
-    from . import scenemap as scenemap
-    from . import recipes as recipes
     from . import building as building
     from . import checkpoint as checkpoint
+    from . import checkup as checkup
     from . import cinematic as cinematic
     from . import city as city
-    from . import checkup as checkup
     from . import contact as contact
     from . import create as create
     from . import critique as critique
@@ -156,12 +154,14 @@ if TYPE_CHECKING:
     from . import expressions as expressions
     from . import eyes as eyes
     from . import face_sdf as face_sdf
+    from . import filmstrip as filmstrip
     from . import foliage as foliage
     from . import gameplay as gameplay
     from . import garment as garment
     from . import gate as gate
     from . import generate as generate
     from . import hair as hair
+    from . import hairstyle as hairstyle
     from . import hand as hand
     from . import hardsurface as hardsurface
     from . import health as health
@@ -169,16 +169,15 @@ if TYPE_CHECKING:
     from . import image as image
     from . import ingest as ingest
     from . import insert as insert
+    from . import interior as interior
     from . import job as job
     from . import kit as kit
     from . import landscape as landscape
-    from . import interior as interior
-    from . import lighting as lighting
-    from . import materials as materials
-    from . import shots as shots
     from . import library as library
+    from . import lighting as lighting
     from . import lipsync as lipsync
     from . import loop as loop
+    from . import materials as materials
     from . import memory as memory
     from . import mocap as mocap
     from . import modstack as modstack
@@ -188,6 +187,7 @@ if TYPE_CHECKING:
     from . import pdg as pdg
     from . import pointing as pointing
     from . import polish as polish
+    from . import recipes as recipes
     from . import reference as reference
     from . import regen as regen
     from . import render as render
@@ -195,10 +195,12 @@ if TYPE_CHECKING:
     from . import rig as rig
     from . import rocks as rocks
     from . import scene_scale as scene_scale
+    from . import scenemap as scenemap
     from . import schema as schema
     from . import script as script
     from . import sculpt as sculpt
     from . import shapes as shapes
+    from . import shots as shots
     from . import sim as sim
     from . import skin as skin
     from . import snapshot as snapshot
@@ -265,6 +267,7 @@ SUBMODULES: tuple[str, ...] = (
     "ingest",
     "generate",
     "hair",
+    "hairstyle",
     "hand",
     "motion",
     "lipsync",

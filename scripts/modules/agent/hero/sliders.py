@@ -26,7 +26,10 @@ Each entry of ``keys.json`` is ``{"name", "group", "region", "op", "vector", "pi
   - ``{"parts": [...], "radius": [inner, outer]}``: within ``outer`` of the parts' vertices;
   - ``{"between": [[from], [to]]}``: from the mean of landmarks ``from`` (weight 0) to that of
     ``to`` (weight 1), measured along the line between them; beyond ``to``, everything moves fully;
-  - any of them with ``"within": [parts]``: only the vertices of those parts.
+  - any of them with ``"within": [parts]``: only the vertices of those parts;
+  - either of the first two with ``"size": [landmark, landmark, metres]``: ``radius`` is for a
+    character those two landmarks are ``metres`` apart on, and grows and shrinks with that
+    distance (an anime head's eyes are larger than the base's).
 
 - ``op`` (with ``vector``), the move at weight 1 and value 1: ``translate`` by ``[x, y, z]`` metres,
   or ``{"along": [from, to], "length": metres}``; ``scale`` by factors ``[x, y, z]`` about
@@ -70,7 +73,8 @@ __all__ = (
 
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -81,14 +85,19 @@ import numpy as np
 import numpy.typing as npt
 from mathutils.kdtree import KDTree
 
+from .._hung import follow as _lines_follow
+from .._lids import join as _lids_join
 from .._numbers import number, shown
 from .._result import returns
 from ..checkpoint import transaction
+from ..eyes import follow as _eye_follows
+from ..eyes import of as _eyes_of
 from ..parts import mask as _part_mask
 from .base import (
     _landmarks_of,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one landmark reader)
     _mesh_object,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one mesh-object check)
 )
+from .proportions import as_made
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -109,7 +118,8 @@ SYMMETRIES: tuple[str, ...] = ("MIRROR", "PAIR", "NONE")
 FALLOFFS: tuple[str, ...] = ("SMOOTH", "LINEAR")
 
 _FIELDS = ("name", "group", "region", "op", "vector", "pivot", "falloff", "range", "symmetry")
-_REGION_FIELDS = {"landmarks": ("landmarks", "center", "radius", "within"), "parts": ("parts", "radius", "within"),
+_REGION_FIELDS = {"landmarks": ("landmarks", "center", "radius", "size", "within"),
+                  "parts": ("parts", "radius", "size", "within"),
                   "between": ("between", "within")}
 #: Furthest a vertex may be from its mirror twin, in metres for a BASE_HEIGHT base.
 _MIRROR_GAP = 1e-4
@@ -148,6 +158,7 @@ class _Entry:
         for field in ("landmarks", "between"):
             value = region.get(field, [])
             found += [n for names in value for n in names] if field == "between" else value
+        found += cast(list[str], region.get("size", []))[:2]
         if isinstance(self.vector, dict):
             found += cast(list[str], cast(dict[str, Any], self.vector)["along"])
         if isinstance(self.pivot, list):
@@ -191,6 +202,12 @@ def _check_region(region: object, where: str) -> dict[str, Any]:
         if not 0.0 <= inner < outer:
             raise ValueError(f"{where}: region radius must be [inner, outer] with 0 <= inner < outer, not "
                              f"{shown(found['radius'])}")
+        if "size" in found:
+            size = cast(list[object], found["size"])
+            if not isinstance(cast(object, size), list) or len(size) != 3:
+                raise ValueError(f"{where}: region size must be [landmark, landmark, metres], not {shown(size)}")
+            _ = _names(size[:2], f"{where}: region size", 2)
+            _ = number(size[2], f"{where}: region size", low=0.0, above=True)
     if found.get("center", "MEAN") != "MEAN":
         raise ValueError(f"{where}: region center must be MEAN, not {shown(found['center'])}")
     if "within" in found:
@@ -400,7 +417,11 @@ def _weights(entry: _Entry, body: _Body) -> Floats:
             centres = (body.point(names)[None, :] if region.get("center") == "MEAN"
                        else body.co[[body.marks[name] for name in names]])
             distance = np.linalg.norm(body.co[:, None, :] - centres[None, :, :], axis=2).min(axis=1)
-        inner, outer = (float(r) * body.scale for r in cast(list[float], region["radius"]))
+        unit = body.scale
+        if "size" in region:
+            first, second, usual = cast(tuple[str, str, float], tuple(cast(list[Any], region["size"])))
+            unit = float(np.linalg.norm(body.point([first]) - body.point([second]))) / usual
+        inner, outer = (float(r) * unit for r in cast(list[float], region["radius"]))
         ramp = np.clip((outer - distance) / (outer - inner), 0.0, 1.0)
     weights = ramp * ramp * (3.0 - 2.0 * ramp) if entry.falloff == "SMOOTH" else ramp
     if "within" in region:
@@ -480,13 +501,43 @@ def _limit(block: bpy.types.ShapeKey, low: float, high: float) -> None:
         block.slider_max = high
 
 
+def _make(obj: bpy.types.Object, mesh: bpy.types.Mesh, entries: Sequence[_Entry], marks: dict[str, int]) -> None:
+    """The library's keys on ``obj``, checked and as it was made."""
+    assert mesh.shape_keys is not None
+    basis = np.zeros(len(mesh.vertices) * 3)
+    mesh.shape_keys.reference_key.data.foreach_get("co", basis)
+    body = _Body(obj, basis.reshape(-1, 3), marks)
+    shapes = {name: body.co + delta for entry in entries if entry.op != "stored"
+              for name, delta in _deltas(entry, body).items()}
+    with transaction():
+        keys = mesh.shape_keys
+        for name, co in shapes.items():
+            block = keys.key_blocks.get(name)
+            if block is None:
+                block = obj.shape_key_add(name=name, from_mix=False)
+                block.value = 0.0  # A new key starts at 1 in this Blender.
+            block.relative_key = keys.reference_key
+            block.data.foreach_set("co", co.astype(np.float32).ravel())
+        for entry in entries:
+            for name in entry.keys:
+                _limit(keys.key_blocks[name], entry.low, entry.high)
+        mesh[_RECORD] = list(shapes)
+        _ = _lids_join(obj)
+        _ = _lines_follow(mesh)
+        for eye in _eyes_of(obj):
+            _ = _eye_follows(eye, obj, [name for entry in entries for name in entry.keys])
+        keys.update_tag()
+        mesh.update_tag()
+
+
 @returns("keys", "groups")
 def build(obj: bpy.types.Object) -> dict[str, Any]:
     """
     Make the library's keys on base character ``obj`` (:func:`agent.hero.base_character`), relative
     to its Basis, each with its range as its slider's; or remake the keys an earlier ``build``
     made, keeping their values. The base's stored keys (``build_*``) get their ranges. The topology
-    is unchanged.
+    is unchanged. On a character with other proportions than it was made with (``agent.hero.proportions``) they are as much
+    larger or smaller as what they shape. The lines of an anime face and its eyes (``agent.eyes``) move with the keys.
 
     :param obj: The hero's mesh object, with its landmarks (``agent_landmarks``), parts and stored
         keys, mirror-symmetric across x = 0.
@@ -512,26 +563,10 @@ def build(obj: bpy.types.Object) -> dict[str, Any]:
     if foreign:
         raise ValueError(f"obj: {obj.name!r} has shape keys {', '.join(foreign)} that sliders.build did not make; "
                          "rename or remove them")
-    basis = np.zeros(len(mesh.vertices) * 3)
-    mesh.shape_keys.reference_key.data.foreach_get("co", basis)
-    body = _Body(obj, basis.reshape(-1, 3), marks)
-    shapes = {name: body.co + delta for entry in entries if entry.op != "stored"
-              for name, delta in _deltas(entry, body).items()}
-    with transaction():
-        keys = mesh.shape_keys
-        for name, co in shapes.items():
-            block = keys.key_blocks.get(name)
-            if block is None:
-                block = obj.shape_key_add(name=name, from_mix=False)
-                block.value = 0.0  # A new key starts at 1 in this Blender.
-            block.relative_key = keys.reference_key
-            block.data.foreach_set("co", co.astype(np.float32).ravel())
-        for entry in entries:
-            for name in entry.keys:
-                _limit(keys.key_blocks[name], entry.low, entry.high)
-        mesh[_RECORD] = list(shapes)
-        keys.update_tag()
-        mesh.update_tag()
+    rigged = any(isinstance(modifier, bpy.types.ArmatureModifier) and modifier.object is not None
+                 for modifier in obj.modifiers)
+    with as_made(obj) if rigged else nullcontext():
+        _make(obj, mesh, entries, marks)
     groups: dict[str, list[str]] = {}
     for entry in entries:
         groups.setdefault(entry.group, []).extend(entry.keys)

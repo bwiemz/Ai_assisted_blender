@@ -13,7 +13,10 @@ __all__ = (
 )
 
 import argparse
+import os
 import signal
+import threading
+import time
 from types import FrameType
 
 from . import execute_blocking
@@ -22,6 +25,16 @@ from . import mcp_to_blender_server
 
 def _interrupt(_signum: int, _frame: FrameType | None) -> None:
     raise KeyboardInterrupt
+
+
+def _end_with(parent: int) -> None:
+    """Stop, as at a terminate signal, once this process's parent is another one than ``parent``."""
+    def watch() -> None:
+        while os.getppid() == parent:
+            time.sleep(1.0)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    threading.Thread(target=watch, name="agent bridge parent", daemon=True).start()
 
 
 def cli_execute(argv: list[str]) -> int:
@@ -47,6 +60,11 @@ def cli_execute(argv: list[str]) -> int:
         default=mcp_to_blender_server.DEFAULT_PORT,
         help="Port to listen on.",
     )
+    parser.add_argument(
+        "--parent",
+        type=int,
+        help="Stop when this process, which started the bridge, is gone (not on Windows).",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -61,10 +79,13 @@ def cli_execute(argv: list[str]) -> int:
     # process without `stop`, leaving the session token file behind. Turn both into
     # KeyboardInterrupt, which `execute_blocking.run` treats as a clean exit.
     previous = {sig: signal.signal(sig, _interrupt) for sig in (signal.SIGINT, signal.SIGTERM)}
+    if args.parent is not None:
+        _end_with(args.parent)
     try:
         execute_blocking.run()
     finally:
         mcp_to_blender_server.stop()
         for sig, handler in previous.items():
-            signal.signal(sig, handler)
+            # None stands for a handler of Blender's own, which Python cannot put back.
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)
     return 0

@@ -170,12 +170,12 @@ def _twist_bones(limb: bpy.types.Bone, segments: Mapping[str, Segment]) -> list[
 
 
 def _counters_parent(armature: bpy.types.Object, twist: str, limb: str) -> bool:
-    """Whether a twist bone counters its limb's twist (copies the limb's rotation, inverted, as
-    upper-arm and thigh twist bones do) rather than following a bone further down."""
+    """Whether a twist bone counters its limb's twist (turns by a share of the limb's rotation, inverted,
+    as upper-arm and thigh twist bones do) rather than following a bone further down."""
     pose = armature.pose
     if pose is None or twist not in pose.bones:
         return False
-    return any(isinstance(c, bpy.types.CopyRotationConstraint) and c.subtarget == limb
+    return any(isinstance(c, bpy.types.CopyRotationConstraint | bpy.types.TransformConstraint) and c.subtarget == limb
                for c in pose.bones[twist].constraints)
 
 

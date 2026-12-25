@@ -110,10 +110,12 @@ def _shape_expression(weights: Array, j: int) -> str:
 
 
 def _add_key(mesh_obj: bpy.types.Object, name: str) -> bpy.types.ShapeKey:
-    """Add a shape key without making it the active one (``sculpt.stroke`` paints the active key)."""
+    """Add a shape key, off, without making it the active one (``sculpt.stroke`` paints the active key)."""
     had_keys = _mesh(mesh_obj).shape_keys is not None
     active = mesh_obj.active_shape_key_index
     block = mesh_obj.shape_key_add(name=name, from_mix=False)
+    if had_keys:  # new ones are on, and would be part of what the next one is measured on
+        block.value = 0.0
     if had_keys:
         mesh_obj.active_shape_key_index = active
     return block
@@ -719,7 +721,7 @@ def export_pose_drivers(armature_obj: bpy.types.Object, filepath: str | Path) ->
                             "as (X, Y, Z, W)",
             "distance": "sum over driver bones of the angle between rotations (radians)",
             "kernel": "GAUSSIAN: exp(-(d/radius)^2); INVERSE_MULTIQUADRIC: 1/sqrt(1+(d/radius)^2)",
-            "weights": "curve j = sum over poses i of weights[i][j] * kernel(distance to pose i)",
+            "weights": "curve j = sum over poses i of weights[i][j] * kernel(distance to pose i), kept from 0 to 1",
         },
         "drivers": drivers,
     }

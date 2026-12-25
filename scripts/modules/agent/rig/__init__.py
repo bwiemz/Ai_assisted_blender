@@ -6,12 +6,22 @@
 Rigging: body markers and a UE5-mannequin rig builder, secondary bone chains (from curves or
 hair cards) with spring bones and collision capsules, ARKit-52 and anime face shapes and view-angle
 correctives for template heads,
-RBF pose-space correctives, and ragdolls, joint limits, cloth masks and retarget chains for game engines.
+RBF pose-space correctives, joints whose skin keeps its form when they bend (``joints``), and ragdolls, joint limits, cloth masks and retarget chains for game engines.
 """
 
 from __future__ import annotations
 
-from . import builder, chains, face_shapes, markers, physics, rbf, secondary, springbone
+from . import (
+    builder,
+    chains,
+    face_shapes,
+    joints,
+    markers,
+    physics,
+    rbf,
+    secondary,
+    springbone,
+)
 from .builder import (
     HUMANOID_UE,
     BoneSpec,
@@ -91,6 +101,7 @@ __all__ = (
     "face_shapes",
     "fit_capsules",
     "joint_limits",
+    "joints",
     "make_corrective",
     "markers",
     "markers_from_mesh",

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any
@@ -18,6 +19,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils.bvhtree import BVHTree
 
+from .._hung import points as drawn_points
 from .._links import components
 
 __all__ = ("MESH_CHECKS", "Found", "Surface")
@@ -57,8 +59,12 @@ class Found:
 class Surface:
     """A mesh as arrays, with what several checks ask worked out once."""
 
-    def __init__(self, mesh: bpy.types.Mesh) -> None:
+    def __init__(self, mesh: bpy.types.Mesh, openings: Iterable[int] = ()) -> None:
+        """
+        :param openings: Vertices on the rims of openings that are meant, however small: a face's mouth.
+        """
         self.mesh: bpy.types.Mesh = mesh
+        self.meant: Array = np.array(list(openings), dtype=np.int64)
         self.verts: int = len(mesh.vertices)
         self.co: Array = self._read(mesh.vertices, "co", 3, np.float32).astype(np.float64)
         self.edges: Array = self._read(mesh.edges, "vertices", 2, np.int32)
@@ -299,8 +305,11 @@ class Surface:
 
     def _holes(self) -> Array:
         """Which rims are holes."""
-        _, share, level = self.rims
-        return (share < _HOLE) & (level > 0.6)
+        rim, share, level = self.rims
+        chosen = (share < _HOLE) & (level > 0.6)
+        if len(self.meant) and len(rim):
+            chosen[rim[np.isin(self.corner_vert[self.open], self.meant)]] = False
+        return chosen
 
     def _of_rims(self, chosen: Array) -> Array:
         return np.unique(self.corner_edge[self.open[chosen[self.rims[0]]]])
@@ -323,6 +332,9 @@ class Surface:
 
     def inside_out(self) -> Found:
         some, shells = self.turned
+        hung = drawn_points(self.mesh)
+        if hung is not None:  # what is drawn on a face: a mouth's inside is there to be looked into
+            shells = [shell for shell in shells if not hung[self.corner_vert[self.start[shell[0]]]].all()]
         which = np.sort(np.concatenate([some, *(faces for faces, _, _, _ in shells)]))
         # An open one that looks inwards all over may be a room.
         return Found("INSIDE_OUT", len(which), "FACE", which,

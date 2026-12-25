@@ -101,7 +101,7 @@ class IngestPipelineTest(unittest.TestCase):
 
         health = result["health"]
         self.assertEqual(health["non_manifold_edges"], 0)
-        self.assertEqual(health["uv"]["overlapping_faces"], 0)
+        self.assertEqual(health["uv"]["overlapping_faces"], 0, result["steps"]["uv"]["result"])
         self.assertLess(result["steps"]["transfer"]["result"]["Hero_retopo"]["missed_texels"], 0.02)
         self.assertTrue(Path(result["snapshot"]["filepath"]).is_file())
 

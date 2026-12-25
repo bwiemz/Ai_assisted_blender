@@ -66,7 +66,7 @@ def ready() -> dict[str, Any]:
         be used too (a model of its own, 5.6 GB, that the setup offers).
     """
     missing = _setup.check()
-    if missing is not None:
+    if missing is not None and _setup.unsupported() is None:
         missing += (": the person can do that in the 3D view's sidebar, Agent tab, Picture to 3D panel, or with "
                     f"python3 {Path(_setup.__file__).parent} setup")
     return {"ready": missing is None, "reason": missing, "views": _setup.check(("views",)) is None,
@@ -179,6 +179,8 @@ def start(
     sources = _views(pictures)
     options["name"] = _name(name, next(iter(sources.values())))
     missing = _setup.check(("views",) if len(sources) > 1 else ("single",))
+    if missing is not None and _setup.unsupported() is not None:
+        raise RuntimeError(missing)
     if missing is not None:
         raise RuntimeError(f"{missing}: the person can do that in the 3D view's sidebar, Agent tab, Picture to 3D "
                            f"panel, or with python3 {Path(_setup.__file__).parent} setup --views")

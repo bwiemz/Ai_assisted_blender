@@ -1,0 +1,113 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# Every pull request, and every change of main: check the code, build Blender on Linux, Windows and
+# macOS, and run the agent's tests there. See "Automatic builds and tests" in doc/agent/README.md.
+name: Agent
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to a pull request stops the run of the older one; on main each is finished.
+concurrency:
+  group: agent-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Quick checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/agent-setup
+      - name: Style
+        run: tools/agent/lint.sh
+      - name: The MCP server's packages, for its types
+        run: uv sync --quiet --frozen --no-install-project --project tools/agent/mcp_server
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ env.BLENDER_AGENT_ROOT }}/install/mcp_server/.venv
+      - name: Types
+        run: tools/agent/typecheck.sh
+      - name: What the tools' tests need
+        run: uv pip install --quiet $(grep ^numpy== tools/agent/typing-requirements.txt)
+      - name: Tests of the tools
+        run: python tools/agent/run_tests.py --only tools
+        env:
+          AGENT_TEST_TITLE: Tools
+
+  linux:
+    name: Linux
+    uses: ./.github/workflows/agent_platform.yml
+    with:
+      name: Linux
+      runner: ubuntu-24.04
+      shards: "[1, 2, 3, 4]"
+
+  windows:
+    name: Windows
+    uses: ./.github/workflows/agent_platform.yml
+    with:
+      name: Windows
+      runner: windows-2022
+      shards: "[1, 2, 3, 4]"
+
+  macos:
+    name: macOS
+    uses: ./.github/workflows/agent_platform.yml
+    with:
+      name: macOS
+      runner: macos-26
+      shards: "[1, 2, 3]"
+
+  # One entry on the releases page, renewed by every change of main that passes everything above.
+  publish:
+    name: Publish the downloads
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [checks, linux, windows, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency: agent-publish
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: agent-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: BlenderAgent-*
+          path: downloads
+          merge-multiple: true
+      - name: Renew the release
+        working-directory: downloads
+        run: |
+          if [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "main has moved on: its own run publishes" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            cat BlenderAgent.md
+            printf '\nThis one is commit %s. Its checksums (SHA-256):\n\n```\n' "$GITHUB_SHA"
+            sha256sum BlenderAgent-*
+            printf '```\n'
+          } > "$RUNNER_TEMP/notes.md"
+          about=(--title "BlenderAgent, latest" --notes-file "$RUNNER_TEMP/notes.md" --prerelease)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" BlenderAgent-* --clobber
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=true > /dev/null
+            gh release edit "$TAG" "${about[@]}"
+          else
+            gh release create "$TAG" BlenderAgent-* --target "$GITHUB_SHA" "${about[@]}"
+          fi
+          echo "$GITHUB_SERVER_URL/$GH_REPO/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
