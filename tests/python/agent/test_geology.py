@@ -396,7 +396,8 @@ class TestInALandscape(Land):
         np.testing.assert_array_equal(points(data(obj.name)), rock)
         for name in growing():
             left = points(data(name))[:, :2] - made["at"][:2]
-            self.assertGreater(np.hypot(left[:, 0], left[:, 1]).min().item(), 2.0, f"{name} grows in the rock")
+            # A kind of which there were few may have none left.
+            self.assertFalse((np.hypot(left[:, 0], left[:, 1]) <= 2.0).any(), f"{name} grows in the rock")
         _ = landscape.layer("Hill", "RAISE", area, height=6.0)
         np.testing.assert_array_equal(points(data(land.name))[away < 3.0], before[away < 3.0])
 
