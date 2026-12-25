@@ -23,6 +23,8 @@ import bpy
 import bpy.utils.previews
 from bpy.props import BoolProperty, EnumProperty, StringProperty
 
+from .framing import bring_into_view
+
 #: The recipes' pictures, by file and time.
 _pictures: Any = None
 #: The items last given to Blender, which does not keep their strings alive itself.
@@ -177,6 +179,7 @@ class AGENT_BRIDGE_OT_recipe_make(bpy.types.Operator):  # type: ignore[misc]
             return {'CANCELLED'}
         if made["object"] is not None:
             _select(made["object"])
+            _ = bring_into_view(context, context.selected_objects)
         self.report({'INFO'}, f"Made {made['object'] or self.name} in {made['seconds']:.1f} s")
         return {'FINISHED'}
 

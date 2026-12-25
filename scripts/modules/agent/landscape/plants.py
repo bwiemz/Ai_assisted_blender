@@ -226,7 +226,9 @@ def _leaf_material(name: str, look: str) -> bpy.types.Material:
         image.pack()
         painted = nodes.add("ShaderNodeTexImage", {"Vector": uv}, image=image)
         color = painted.outputs["Color"]
-        shown = nodes.math('GREATER_THAN', painted.outputs["Alpha"], 0.5)
+        # As opaque as it is painted: seen from far, a pixel is many leaves and gaps, less than half of it
+        # leaf, and with a limit whole forests would be cut away.
+        shown = painted.outputs["Alpha"]
     else:
         height = nodes.add("ShaderNodeSeparateXYZ", {"Vector": uv}).outputs[1]
         color = nodes.mix(nodes.ramp(height, 0.0, 0.5), (*base, 1.0), (*tip, 1.0))

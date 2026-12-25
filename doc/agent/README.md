@@ -1,5 +1,8 @@
 # BlenderAgent: Blender 5.4 for agent-made game assets
 
+**New here?** [First steps](guide.md) shows the panels with pictures, from a first building to a finished scene. This page is
+the reference.
+
 BlenderAgent is a source build of Blender 5.4 alpha, installed apart from the stock Blender. It is for
 building anime game characters headlessly over MCP, and for checking them by measurement:
 modelling, retopology, rigging, skinning, spring bones, texturing and UVs. The second gap list
@@ -1240,6 +1243,9 @@ python3 tools/agent/ci.py fetch build scripts   # libraries, compile, install
 python3 tools/agent/run_tests.py                # the tests, on that install
 python3 tools/agent/ci.py package smoke         # the download, and a try of it
 ```
+
+`python3 tools/agent/guide_pictures.py` takes the pictures of the [first steps](guide.md) again, by going through them in a window;
+run it when a panel in them changed. `test_guide.py` tells when the guide names a button that is not there.
 
 They need [uv](https://docs.astral.sh/uv/), Git LFS, CMake, Ninja and a compiler: GCC 14 on Linux,
 Xcode on macOS, Visual Studio 2022 with its Clang on Windows. The build has no kernels for graphics
