@@ -18,6 +18,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import override
 from unittest import mock
 
 import ci
@@ -63,6 +64,44 @@ class Key(unittest.TestCase):
         with mock.patch.object(ci, "GENERATION", ci.GENERATION + 1):
             self.assertNotEqual(ci.key(), before)
         self.assertEqual(ci.key(), before)
+
+
+class Download(unittest.TestCase):
+    """What Blender's server does not give at once is asked for again, and not for ever."""
+
+    seen: Path = Path()
+    sleep: mock.MagicMock = mock.MagicMock()
+
+    @override
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.seen = Path(folder.name) / "seen"
+        self.sleep = self.enterContext(mock.patch.object(time, "sleep"))
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+
+    def tried(self) -> tuple[int, list[float]]:
+        """How often the command ran, and how long was waited in between."""
+        return len(self.seen.read_text(encoding="utf-8")), [call.args[0] for call in self.sleep.call_args_list]
+
+    def command(self, bad: int) -> tuple[str, str, str]:
+        """A command that fails the first ``bad`` times."""
+        return sys.executable, "-c", (
+            f"import pathlib; seen = pathlib.Path({str(self.seen)!r}); n = len(seen.read_text()) if seen.exists() else 0; "
+            f"seen.write_text('x' * (n + 1)); raise SystemExit(2 if n < {bad} else 0)")
+
+    def test_once_when_it_answers(self) -> None:
+        ci.download(*self.command(0))
+        self.assertEqual(self.tried(), (1, []))
+
+    def test_again_after_an_outage(self) -> None:
+        ci.download(*self.command(2))
+        self.assertEqual(self.tried(), (3, [*ci.WAITS[:2]]))
+
+    def test_not_for_ever(self) -> None:
+        with self.assertRaisesRegex(SystemExit, "exit code 2"):
+            ci.download(*self.command(99))
+        self.assertEqual(self.tried(), (len(ci.WAITS) + 1, [*ci.WAITS]))
 
 
 class Scripts(unittest.TestCase):

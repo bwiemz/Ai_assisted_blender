@@ -33,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Collection, Sequence
 from pathlib import Path
 
@@ -53,6 +54,8 @@ LIBRARIES = {"linux": "linux_x64", "win32": "windows_x64", "darwin": "macos_arm6
 #: Where the libraries go. Beside the build, not in the source: a checkout can be thrown away.
 LIB = Path(os.environ.get("BLENDER_AGENT_LIB_DIR") or ROOT / "lib" / LIBRARIES)
 SERVER = "https://projects.blender.org/blender"
+#: How long to wait before each new try when that does not answer, in seconds.
+WAITS = (15, 45, 120, 240)
 
 #: Raise it to throw away every stored build, when something outside this source made them wrong.
 GENERATION = 1
@@ -107,6 +110,21 @@ def run(*command: str | Path, cwd: Path | None = None, env: dict[str, str] | Non
         raise SystemExit(f"{command[0]} failed with exit code {done.returncode}")
 
 
+def download(*command: str | Path, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
+    """Run a command that gets something from Blender's server, again after a while when it fails: that is away for a
+    minute or two now and then. What came stays, so the next try goes on from there. :raises SystemExit: When it still
+    fails after the last wait."""
+    for wait in WAITS:
+        try:
+            run(*command, cwd=cwd, env=env)
+        except SystemExit as failure:
+            print(f"{failure}; once more in {wait} seconds", flush=True)
+            time.sleep(wait)
+        else:
+            return
+    run(*command, cwd=cwd, env=env)
+
+
 def git(*args: str, cwd: Path | None = None) -> str:
     """What a git command prints, in this source unless told where."""
     return subprocess.run(["git", *args], cwd=cwd or SOURCE, check=True, capture_output=True, text=True).stdout
@@ -125,7 +143,7 @@ def key() -> str:
 def pull(folder: Path, include: str, exclude: str = "", url: str = "") -> None:
     """Get the contents of the files Git LFS keeps for ``folder``, and not a second copy of them."""
     config = ["-c", f"lfs.url={url}"] if url else []
-    run("git", *config, "lfs", "pull", "--include", include, "--exclude", exclude, cwd=folder)
+    download("git", *config, "lfs", "pull", "--include", include, "--exclude", exclude, cwd=folder)
     store = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=folder).strip()) / "lfs" / "objects"
     # Twice the libraries does not fit on GitHub's machines. On your own computer, a store that was
     # there before may hold more than was fetched now, so it stays.
@@ -141,7 +159,7 @@ def fetch() -> None:
         LIB.mkdir(parents=True, exist_ok=True)
         run("git", "init", "--quiet", cwd=LIB)
         run("git", "remote", "add", "origin", f"{SERVER}/lib-{LIBRARIES}.git", cwd=LIB)
-    run("git", "fetch", "--quiet", "--depth", "1", "origin", wanted, cwd=LIB, env=here)
+    download("git", "fetch", "--quiet", "--depth", "1", "origin", wanted, cwd=LIB, env=here)
     run("git", "checkout", "--quiet", "--detach", wanted, cwd=LIB, env=here)
     pull(LIB, "*", SKIPPED_LIBRARIES)
     if sys.platform != "darwin":
