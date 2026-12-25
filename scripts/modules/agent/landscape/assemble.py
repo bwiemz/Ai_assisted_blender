@@ -516,7 +516,7 @@ def _take_place(old: bpy.types.Collection, home: bpy.types.Collection, name: str
 
 def style_named(name: object) -> str:
     """The name of a style of houses, as it is written where it is: in ``building.STYLES`` or ``agent.themes``."""
-    from ..themes import find, names
+    from .._styles import find, names
 
     found = find(name) if isinstance(name, str) else None
     if found is None:

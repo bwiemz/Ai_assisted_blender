@@ -5,8 +5,8 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
 """
-Buildings put together from pieces they share: ``modular`` builds one, ``kit`` lays all the pieces of
-a style side by side.
+Buildings put together from pieces they share: ``modular`` builds one, ``pieces`` lays all those of a
+style side by side. (``agent.kit`` has plain walls, floors and stairs, to put on a grid yourself.)
 
 A style's rules (``building.styles``) already cut a facade into storeys and those into bays. A piece
 is one storey tall and one bay wide, cut by the same rules, so any style there is, a place's too,
@@ -25,12 +25,12 @@ Outlines must have right angles, and are fitted to whole bays.
 Typical use::
 
     block = agent.building.modular([(0, 0), (12, 0), (12, 9), (0, 9)], floors=4, style="ART_DECO")
-    pieces = agent.building.kit("ART_DECO")
+    all_of_them = agent.building.pieces("ART_DECO")
 """
 
 from __future__ import annotations
 
-__all__ = ("MODULE_RECORD", "kit", "modular")
+__all__ = ("MODULE_RECORD", "modular", "pieces")
 
 import hashlib
 import json
@@ -75,8 +75,9 @@ _BAY = 3.0  # a bay's width in metres where the rules repeat none
 _PICKS = 8  # how many seeds a piece's choices are drawn with: what bounds how many pieces a style has
 _MULLIONS = 1.5  # metres between a glass front's mullions where its rule does not say (``facade``)
 _QUOIN = 0.3  # metres a course of quoins is tall, about: two make a pattern
+_LEAST = 1e-6  # metres: a storey any lower is none, as in ``evaluate``
 _ROW = "storey"  # the rule a storey starts as where the style's own is a terminal
-_APART = 1.0  # metres between the pieces of a kit
+_APART = 1.0  # metres between pieces laid side by side
 
 _Ends = tuple[float, float]
 
@@ -258,8 +259,9 @@ def _spaced(rules: Mapping[str, Any], bay: float) -> dict[str, Any]:
 
 def _name(cells: Sequence[Cell], storey: _Storey, style: str) -> str:
     """A piece's name: the style's, and the rule all of its bay came from (``ART_DECO shop_bay``)."""
-    paths = [cell.path.split("/")[:-1] for cell in cells if any(split in cell.path.split("/") for split in storey.splits)]
-    shared = [each[0] for each in zip(*paths, strict=False) if len(set(each)) == 1] if paths else []
+    paths = [cell.path.split("/")[:-1] for cell in cells]
+    paths = [path for path in paths if path[-1] not in storey.splits and any(split in path for split in storey.splits)]
+    shared = [each[0] for each in zip(*paths, strict=False) if len(set(each)) == 1]
     return f"{style} {(shared[-1] if shared else storey.rule).split('#')[0]}"
 
 
@@ -396,6 +398,8 @@ def _storeys(shop: _Workshop, count: int, storey: float, chance: random.Random) 
     tall = count * storey + cap_of(shop.chosen, shop.rules)
     made: list[_Storey] = []
     for part, index, size in slices(start, tall, shop.chosen.start):
+        if size < _LEAST:  # a building of one floor has none of the upper ones
+            continue
         rule = part.rules[index % len(part.rules)]
         if rule in TERMINALS:
             rule = f"{_ROW}{start.parts.index(part)}_{rule}"
@@ -573,8 +577,8 @@ def _roofed(shop: _Workshop, outline: Floats, kind: str, top: float, frame: Matr
     _ = shop.put(ends, named(prefix, "_gables"), at)
 
 
-def kit(style: str | Mapping[str, Any] = "VICTORIAN", *, floor_height: float | None = None, bay: float | None = None,
-        seed: int = 0, name: str = "Kit") -> bpy.types.Collection:
+def pieces(style: str | Mapping[str, Any] = "VICTORIAN", *, floor_height: float | None = None, bay: float | None = None,
+           seed: int = 0, name: str = "Pieces") -> bpy.types.Collection:
     """
     Lay a style's pieces side by side, a row to each sort of storey from the ground up: every piece
     ``modular`` uses inside a side, at its left end (``L``) and its right end (``R``), and what goes

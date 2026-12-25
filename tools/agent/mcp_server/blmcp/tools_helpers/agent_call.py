@@ -80,6 +80,7 @@ _FUNCTIONS = frozenset((
     "shots",
     "snapshot",
     "style_check",
+    "styles",
     "take_shot",
     "toon_snapshot",
 ))

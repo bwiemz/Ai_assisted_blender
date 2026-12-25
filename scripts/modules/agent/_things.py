@@ -20,39 +20,15 @@ __all__ = ("GARMENT", "ON", "PIECE", "RECORD", "THINGS", "Setting", "Thing", "Va
 import json
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, cast
 
 import bpy
+from mathutils import Matrix
 
-Value = bool | int | float | str | tuple[float, float, float]
+from ._settings import Setting, Value
+
 Values = Mapping[str, Any]
-
-
-@dataclass(frozen=True)
-class Setting:
-    """
-    One setting of a thing. Its kind is its default's: a switch, a whole number, a number, one of
-    ``choices``, or a colour (three numbers, linear).
-
-    :ivar low, high: The least and most a number may be.
-    :ivar reach: The slider's end, where ``high`` is far beyond the usual.
-    :ivar metres: It is a length.
-    :ivar only: Another setting -> the values of it this one matters for.
-    :ivar styles: Its choices go on with the person's own styles (``agent.themes``).
-    """
-
-    key: str
-    label: str
-    default: Value
-    low: float | None = None
-    high: float | None = None
-    reach: float | None = None
-    choices: tuple[str, ...] = ()
-    note: str = ""
-    metres: bool = False
-    only: Mapping[str, tuple[Value, ...]] = field(default_factory=dict[str, tuple[Value, ...]])
-    styles: bool = False
 
 
 @dataclass(frozen=True)
@@ -225,6 +201,7 @@ def _footprint(shape: str, x: float, y: float) -> list[tuple[float, float]]:
 
 def _building(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Object:
     from .building import mass
+    from .building._plan import mark_slots
     from .parts import join
 
     built = mass(_footprint(values["shape"], values["width"], values["depth"]), floors=values["floors"],
@@ -234,7 +211,31 @@ def _building(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.ty
     for obj in pieces:
         home.objects.link(obj)
     bpy.data.collections.remove(built)
-    return join(pieces, name=name)
+    joined = join(pieces, name=name)
+    mark_slots(cast(bpy.types.Mesh, joined.data))
+    return joined
+
+
+def _modular(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Collection:
+    from .building import MODULE_RECORD, modular
+
+    built = modular(_footprint(values["shape"], values["width"], values["depth"]), floors=values["floors"],
+                    bay=values["bay"] or None, style=values["style"], roof=values["roof"], seed=values["seed"], name=name)
+    roof = min(built.objects, key=lambda obj: obj.session_uid)
+    shared = cast(bpy.types.Mesh, roof.data)
+    mesh = cast(bpy.types.Mesh, shared.copy())  # it stands for the whole building: its own, on the ground
+    del mesh[MODULE_RECORD]
+    mesh.transform(roof.matrix_basis)
+    roof.data, roof.matrix_basis = mesh, Matrix()
+    if shared.users == 0:
+        bpy.data.meshes.remove(shared)
+    return built
+
+
+def _kit(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Collection:
+    from .building import pieces
+
+    return pieces(values["style"], bay=values["bay"] or None, seed=values["seed"], name=name)
 
 
 def _roof(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Object:
@@ -406,8 +407,13 @@ def _hair(values: Values, name: str, on: bpy.types.Object | None) -> bpy.types.O
     from ._outline import outline_off
     from .create._hairstyle import locks
     from .hair import strands
-    from .hero.base import _landmarks_of  # pyright: ignore[reportPrivateUsage]  (the one landmark reader)
-    from .hero.fit import _at_rest, _positions  # pyright: ignore[reportPrivateUsage]  (the pose it was built in)
+    from .hero.base import (
+        _landmarks_of,  # pyright: ignore[reportPrivateUsage]  (the one landmark reader)
+    )
+    from .hero.fit import (
+        _at_rest,  # pyright: ignore[reportPrivateUsage]  (the pose it was built in)
+        _positions,  # pyright: ignore[reportPrivateUsage]
+    )
 
     body = _path(on)
     marks = _landmarks_of(body, ("crown", "chin", "ear_top_L", "ear_top_R", "eye_top_L"), "on")
@@ -472,6 +478,19 @@ THINGS: dict[str, Thing] = {
         Setting("floors", "Floors", 3, 1, 100, 20),
         Setting("roof", "Roof", "HIP", choices=_ROOFS, note="A mansard needs a rectangle"), _SEED),
         _building),
+    "MODULAR_BUILDING": Thing("Modular Building", "A building of wall pieces it shares with the others: little memory, and "
+                              "changing one piece changes it everywhere", 'MOD_ARRAY', (
+        Setting("style", "Style", "VICTORIAN", choices=_STYLES, styles=True),
+        Setting("shape", "Shape", "RECTANGLE", choices=("RECTANGLE", "L", "T")),
+        Setting("width", "Width", 15.0, 6.0, 200.0, 60.0, metres=True, note="Fitted to whole bays"),
+        Setting("depth", "Depth", 9.0, 6.0, 200.0, 60.0, metres=True, note="Fitted to whole bays"),
+        Setting("floors", "Floors", 4, 1, 100, 20),
+        Setting("bay", "Bay Width", 0.0, 0.0, 12.0, 6.0, metres=True, note="How wide the pieces are; 0 is the style's own"),
+        Setting("roof", "Roof", "HIP", choices=_ROOFS, note="A mansard needs a rectangle"), _SEED), _modular),
+    "BUILDING_KIT": Thing("Building Kit", "The wall pieces of a style side by side, to change or to export", 'ASSET_MANAGER', (
+        Setting("style", "Style", "VICTORIAN", choices=_STYLES, styles=True),
+        Setting("bay", "Bay Width", 0.0, 0.0, 12.0, 6.0, metres=True, note="How wide the pieces are; 0 is the style's own"),
+        Setting("seed", "Seed", 0, 0, 1_000_000, 100, note="Picks among a style's colours, as for a building")), _kit),
     "ROOM": Thing("Furnished Room", "A kitchen, tavern, bedroom and more, with its furniture and lamps", 'HOME', (
         Setting("kind", "Room", "LIVING_ROOM", choices=_ROOMS),
         Setting("style", "Style", "AUTO", choices=("AUTO", *_FURNISHINGS), note="Automatic is what suits the room"),

@@ -2,17 +2,46 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""A setting's value checked against its table (``_things.Setting``): the same for things and for materials."""
+"""A setting of what the toolkit makes, and a value checked against it: the same for things and for materials."""
 
 from __future__ import annotations
 
-__all__ = ("checked",)
+__all__ = ("Setting", "Value", "checked")
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 
 from ._numbers import number, shown, whole
-from ._things import Setting, Value
+from ._styles import find, names
 from .schema import suggest
+
+Value = bool | int | float | str | tuple[float, float, float]
+
+
+@dataclass(frozen=True)
+class Setting:
+    """
+    One setting of a thing. Its kind is its default's: a switch, a whole number, a number, one of
+    ``choices``, or a colour (three numbers, linear).
+
+    :ivar low, high: The least and most a number may be.
+    :ivar reach: The slider's end, where ``high`` is far beyond the usual.
+    :ivar metres: It is a length.
+    :ivar only: Another setting -> the values of it this one matters for.
+    :ivar styles: Its choices go on with the person's own styles (``agent.themes``).
+    """
+
+    key: str
+    label: str
+    default: Value
+    low: float | None = None
+    high: float | None = None
+    reach: float | None = None
+    choices: tuple[str, ...] = ()
+    note: str = ""
+    metres: bool = False
+    only: Mapping[str, tuple[Value, ...]] = field(default_factory=dict[str, tuple[Value, ...]])
+    styles: bool = False
 
 
 def checked(kind: str, setting: Setting, value: object) -> Value:
@@ -32,8 +61,6 @@ def checked(kind: str, setting: Setting, value: object) -> Value:
     if isinstance(default, str):
         choices: Sequence[str] = setting.choices
         if setting.styles and isinstance(value, str) and value not in choices:
-            from .themes import find, names
-
             own = find(value)
             if own is not None:
                 return str(own["name"])

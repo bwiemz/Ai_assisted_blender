@@ -34,7 +34,10 @@ from ..building.styles import resolve
 from ..parts import assign, check_name, stamp
 from ..shapes.architecture import railing as make_railing
 from ..shapes.core import choice, flag, frames, name_arg, path_points, sweep_rows
-from ..terrain import Heightfield, _bilinear  # pyright: ignore[reportPrivateUsage]  # the terrain's own sampler
+from ..terrain import (
+    Heightfield,
+    _bilinear,  # pyright: ignore[reportPrivateUsage]  # the terrain's own sampler
+)
 from ._near import following, length_of, lengths_of
 from .layout import faced_blocks, inner_sides
 from .roads import Road, RoadGraph, checked

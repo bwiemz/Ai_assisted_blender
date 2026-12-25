@@ -18,12 +18,14 @@ import bpy
 
 from .._numbers import shown
 from .._result import returns
+from .._styles import STYLES, THEMES, find
 from .._things import read, thing_of
 from ..building._plan import PLAIN, SLOT_COLOURS, encoded, slots_of
 from ..building.mass import BUILDING_RECORD
-from ..building.styles import COLOURED, STYLES, merged
+from ..building.styles import COLOURED, merged
 from ..city.town import TOWN_RECORD
 from ..landscape._make import LANDSCAPE
+from .library import LAND, TOWN, save
 
 _Thing = bpy.types.Object | bpy.types.Collection
 
@@ -50,13 +52,14 @@ def _hex(colour: Sequence[float]) -> str:
 def _look(material: bpy.types.Material) -> object | None:
     """A material as a style writes it; None when it can only be a colour or a kept material and is neither."""
     from .. import materials
+    from .._materials import all_settings
 
     if materials.is_made(material):
         record = json.loads(str(material[materials.RECORD]))
         kind = str(record["kind"])
         if kind == "PHOTO":
             return None
-        plain = {setting.key: setting.default for setting in materials.all_settings(kind)}
+        plain = {setting.key: setting.default for setting in all_settings(kind)}
         now = materials.settings(material)
         changed: dict[str, Any] = {}
         for key, value in now.items():
@@ -110,14 +113,14 @@ def _pieces(thing: _Thing) -> list[bpy.types.Object]:
 
 def _of_record(record: Mapping[str, Any], style: dict[str, Any], notes: list[str]) -> str | None:
     """What ``agent.create`` made a town, a building or a home from, put in ``style``; the style it was made in."""
-    from . import _TOWN  # pyright: ignore[reportPrivateUsage]
-
     kind, given = record["kind"], cast("dict[str, Any]", record["settings"])
     if kind == "TOWN":
         style["floors"] = sorted((given["floors_least"], given["floors_most"]))
-        style["town"] = {key: given[key] for key in _TOWN if key in given}
+        style["town"] = {key: given[key] for key in TOWN if key in given}
         return str(given["style"])
-    if kind == "BUILDING":
+    if kind == "BUILDING_KIT":
+        return str(given["style"])
+    if kind in ("BUILDING", "MODULAR_BUILDING"):
         style["floors"] = [given["floors"], given["floors"]]
         style["roofs"] = [given["roof"]]
         return str(given["style"])
@@ -131,8 +134,6 @@ def _of_record(record: Mapping[str, Any], style: dict[str, Any], notes: list[str
 
 def _read(thing: _Thing, style: dict[str, Any], notes: list[str]) -> str | None:
     """What one thing says of a style, put in ``style``; the name of the one its houses were made in."""
-    from . import _LAND  # pyright: ignore[reportPrivateUsage]
-
     if isinstance(thing, bpy.types.Object):
         root = thing_of(thing)
         record = None if root is None else read(root)
@@ -147,13 +148,16 @@ def _read(thing: _Thing, style: dict[str, Any], notes: list[str]) -> str | None:
         from ..landscape import settings_of
 
         told = settings_of(thing)
-        style["land"] = {key: told[key] for key in _LAND if told.get(key) is not None}
+        style["land"] = {key: told[key] for key in LAND if told.get(key) is not None}
         return str(told["house_style"]) if told.get("villages") else None
     if BUILDING_RECORD in thing:
         told = json.loads(str(thing[BUILDING_RECORD]))
         style["floors"], style["roofs"] = [told["floors"], told["floors"]], [told["roof"]]
         return str(told["style"])
     if TOWN_RECORD in thing:
+        root = next((obj for obj in thing.objects if (record := read(obj)) is not None and record["kind"] == "TOWN"), None)
+        if root is not None:  # ``agent.create``'s, which knows more
+            return _read(root, style, notes)
         styles = json.loads(str(thing[TOWN_RECORD])).get("styles", [])
         return str(styles[0]) if len(styles) == 1 else "MIXED" if styles else None
     raise ValueError(f"things: the collection {thing.name!r} is no town, building or landscape made here")
@@ -176,8 +180,6 @@ def capture(things: bpy.types.Object | bpy.types.Collection | str | Iterable[bpy
     :raises ValueError: For things no style can be told from (a town in MIXED styles among them), or what ``save``
         refuses.
     """
-    from . import THEMES, find, save
-
     chosen = _things(things)
     notes: list[str] = []
     style: dict[str, Any] = {"name": name, "about": about}

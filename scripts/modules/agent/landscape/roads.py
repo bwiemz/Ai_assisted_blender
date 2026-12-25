@@ -753,9 +753,9 @@ def _snowy(mesh: bpy.types.Mesh) -> None:
 
 def _cottages(villages: Sequence[Village], style: str, seed: int, name: str) -> dict[tuple[float, float], list[bpy.types.Mesh]]:
     """A few different houses of every size there are places for."""
+    from .._styles import find
     from ..building.styles import STYLES, resolve
     from ..city.town import _house
-    from ..themes import find
 
     # Villages in the buildings' own styles have had gabled roofs, on one floor or two, from the start.
     roofs = ("GABLE",) if style in STYLES else resolve(style).roofs or ("GABLE",)
@@ -785,8 +785,8 @@ def build(ways: Ways, hf: Heightfield, collection: bpy.types.Collection, *, name
     :param warmth: Each cell's mean temperature (``biomes.Cover.temperature``), for its snow; by default 10
         degrees.
     """
+    from .._styles import carry
     from ..city import bridge
-    from ..themes import carry
 
     made: list[bpy.types.Object] = []
     middle = 0.5 * np.array((hf.width - 1, hf.height - 1))

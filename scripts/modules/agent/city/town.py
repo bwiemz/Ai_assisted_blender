@@ -32,8 +32,8 @@ from mathutils import Matrix
 
 from .._numbers import number, shown, whole
 from ..building import STYLES, mass
-from ..building.styles import Look, resolve
 from ..building._plan import look_material, mark_slots, materials
+from ..building.styles import Look, resolve
 from ..parts import join, stamp
 from ..schema import suggest
 from ..shapes.core import flag

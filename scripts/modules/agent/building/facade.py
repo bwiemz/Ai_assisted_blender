@@ -38,7 +38,11 @@ from ..schema import suggest
 from ..shapes import arch, railing
 from ..shapes.core import Grid, Layout, add_grid, name_arg
 from ._plan import SLOTS, TEXEL_DENSITY, TEXTURE_SIZE, mark_slots, slot_materials
-from .grammar import Cell, _given_args, evaluate  # pyright: ignore[reportPrivateUsage] (the package's own rules)
+from .grammar import (
+    Cell,
+    _given_args,  # pyright: ignore[reportPrivateUsage]  (the package's own rules)
+    evaluate,
+)
 from .styles import resolve
 
 #: The face attribute holding each face's cell: its index in ``obj["agent_facade"]["cells"]``.

@@ -55,8 +55,7 @@ from .._materials import (
 )
 from .._numbers import number, shown, whole
 from .._result import returns
-from .._settings import checked
-from .._things import Value
+from .._settings import Value, checked
 from ..landscape._make import Nodes, all_or_nothing
 from ..schema import suggest
 from ._kinds import SWITCHES, kind_group

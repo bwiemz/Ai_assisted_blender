@@ -16,7 +16,8 @@ import json
 import math
 import zlib
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, cast
+from dataclasses import dataclass
+from typing import Any, cast
 
 import bmesh
 import bpy
@@ -26,9 +27,6 @@ from mathutils import Vector
 
 from .._uvproject import world_align
 from ..shapes.core import points, unrepeated
-
-if TYPE_CHECKING:
-    from .styles import Look
 
 Floats = npt.NDArray[np.float64]
 Colour = tuple[float, float, float, float]
@@ -164,6 +162,23 @@ def inset(corners: Floats, d: float) -> Floats:
     return moved
 
 
+@dataclass(frozen=True)
+class Look:
+    """
+    What a surface looks like: a plain colour, or a material of ``agent.materials``.
+
+    :ivar colour: Linear red, green and blue; None for a material.
+    :ivar glow: How brightly it shines in its colour, 0 for not at all.
+    :ivar material: A name in ``agent.materials.READY`` or ``KINDS``.
+    :ivar settings: The settings to give the material, as (name, value).
+    """
+
+    colour: tuple[float, float, float] | None = None
+    glow: float = 0.0
+    material: str = ""
+    settings: tuple[tuple[str, Any], ...] = ()
+
+
 def slot_materials(created: list[bpy.types.Material], looks: Mapping[str, Look] | None = None
                    ) -> list[bpy.types.Material]:
     """The facades' materials in ``SLOTS`` order: ``AgentFacade_<slot>``, or one of a style's ``looks`` (``look_material``),
@@ -186,7 +201,7 @@ def look_material(slot: str, look: Look | None, created: list[bpy.types.Material
         made = bpy.data.materials.get(name) is None
         found = materials([(name, (*look.colour, 1.0))], created)[0]
         if made and look.glow > 0.0:
-            shader = next(node for node in found.node_tree.nodes if node.bl_idname == "ShaderNodeBsdfPrincipled")
+            shader = _shader(found)
             shader.inputs["Emission Color"].default_value = (*look.colour, 1.0)
             shader.inputs["Emission Strength"].default_value = look.glow
         return found
@@ -206,18 +221,28 @@ def encoded(value: float) -> float:
     return 12.92 * value if value <= 0.0031308 else 1.055 * value ** (1.0 / 2.4) - 0.055
 
 
-def mark_slots(mesh: bpy.types.Mesh) -> None:
-    """Note what each of a building's materials is on (a slot, or the ``roof``), told by the names they were just given: for
-    when others are put in their place."""
+def _slots_by_name(mesh: bpy.types.Mesh) -> list[str]:
     begins = {**{slot: f"AgentFacade_{slot}" for slot in SLOTS}, **{slot: name for slot, (name, _colour) in PLAIN.items()}}
-    mesh[_SLOTS_HELD] = json.dumps([next((slot for slot, begin in begins.items() if material is not None
-                                          and material.name.startswith(begin)), "") for material in mesh.materials])
+    return [next((slot for slot, begin in begins.items() if material is not None and material.name.startswith(begin)), "")
+            for material in mesh.materials]
+
+
+def mark_slots(mesh: bpy.types.Mesh) -> None:
+    """Note what each of a building's materials is on (a slot, or one of ``PLAIN``), told by the names they were just
+    given: for when others are put in their place."""
+    mesh[_SLOTS_HELD] = json.dumps(_slots_by_name(mesh))
 
 
 def slots_of(mesh: bpy.types.Mesh) -> list[str]:
-    """What each of a building's materials is on, as ``mark_slots`` noted it; empty for another mesh."""
+    """What each of a building's materials is on, as ``mark_slots`` noted it, else by their names; ``""`` for others."""
     held = mesh.get(_SLOTS_HELD)
-    return cast("list[str]", json.loads(held)) if isinstance(held, str) else []
+    return cast("list[str]", json.loads(held)) if isinstance(held, str) else _slots_by_name(mesh)
+
+
+def _shader(material: bpy.types.Material) -> Any:  # its sockets' values are not in the stubs
+    """A new material's shader."""
+    tree = cast(bpy.types.NodeTree, material.node_tree)
+    return next(node for node in tree.nodes if node.bl_idname == "ShaderNodeBsdfPrincipled")
 
 
 def materials(specs: Sequence[tuple[str, Colour]], created: list[bpy.types.Material]) -> list[bpy.types.Material]:
@@ -229,8 +254,8 @@ def materials(specs: Sequence[tuple[str, Colour]], created: list[bpy.types.Mater
         if material is None:
             material = bpy.data.materials.new(name)
             created.append(material)
-            material.diffuse_color = colour  # pyright: ignore[reportAttributeAccessIssue]  # stub types it as a fixed-size array
-            shader = next(node for node in material.node_tree.nodes if node.bl_idname == "ShaderNodeBsdfPrincipled")
+            material.diffuse_color = colour
+            shader = _shader(material)
             shader.inputs["Base Color"].default_value = colour
             shader.inputs["Roughness"].default_value = 0.12 if "_glass" in name else 0.8
         found.append(material)

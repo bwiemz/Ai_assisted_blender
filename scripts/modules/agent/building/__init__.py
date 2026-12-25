@@ -5,7 +5,7 @@
 """
 Buildings: facades from a split grammar (``evaluate``, rules as JSON-able dicts), built as mesh by
 ``facade`` in a style from ``STYLES`` or one of your own; whole buildings on a footprint
-(``mass``), or ones put together from pieces they share (``modular``, ``kit``), with interior
+(``mass``), or ones put together from pieces they share (``modular``, ``pieces``), with interior
 cards behind their windows (``interior_cards``); floor plans of rooms and doors (``floor_plan``).
 
 Typical use::
@@ -41,7 +41,7 @@ from .interior import (
     interior_cards,
 )
 from .mass import BUILDING_RECORD, ROOF_KINDS, mass
-from .modules import MODULE_RECORD, kit, modular
+from .modules import MODULE_RECORD, modular, pieces
 from .styles import CORNERS, STYLES
 
 __all__ = (
@@ -71,7 +71,7 @@ __all__ = (
     "facade",
     "floor_plan",
     "interior_cards",
-    "kit",
     "mass",
     "modular",
+    "pieces",
 )

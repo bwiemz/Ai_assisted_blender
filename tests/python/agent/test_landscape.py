@@ -37,6 +37,7 @@ from agent.landscape import (
     sky,
 )
 from agent.terrain import Heightfield
+from agent.themes import THEMES
 
 
 @cache
@@ -584,7 +585,7 @@ class PanelTest(Clean):
         self.assertEqual({name for name, _, _ in panel._CLIMATES}, set(biomes.CLIMATES))
         self.assertEqual({name for name, _, _ in panel._BIOMES}, set(biomes.BIOMES))
         self.assertEqual({name for name, _, _ in panel._DETAIL}, set(assemble.DETAIL))
-        self.assertEqual({name for name, _, _ in panel._HOUSES}, set(STYLES))
+        self.assertEqual({name for name, _, _ in panel._HOUSES}, {*STYLES, *THEMES})
         self.assertEqual((panel._RECORD, panel._SUN), (_make.LANDSCAPE, sky.RECORD))
         given = bpy.context.scene.agent_landscape
         given.kind, given.size, given.detail, given.density, given.caves = "HILLS", 200.0, "LOW", 0.3, 0

@@ -84,18 +84,19 @@ def _of_style(kind: str, thing: Thing, given: Mapping[str, object] | None) -> di
     if setting is None or not isinstance(given, Mapping) or setting.key not in given:
         return {}
     style = checked(kind, setting, given[setting.key])
-    from .. import themes
+    from .._styles import find
+    from ..themes.library import settings as said_of
 
-    if themes.find(str(style)) is None:  # MIXED
+    if find(str(style)) is None:  # MIXED
         return {}
     known = {each.key: each for each in thing.settings}
-    return {key: checked(kind, known[key], value) for key, value in themes.settings(str(style), kind).items()}
+    return {key: checked(kind, known[key], value) for key, value in said_of(str(style), kind).items()}
 
 
 def _choices(setting: Setting) -> list[str]:
     if not setting.styles:
         return list(setting.choices)
-    from ..themes import names
+    from .._styles import names
 
     return [*setting.choices, *(name for name in names() if name not in setting.choices)]
 
@@ -220,7 +221,7 @@ def _remember(root: bpy.types.Object, kind: str, values: Mapping[str, Value], on
     if on is not None:
         root[ON] = on
     if "style" in values and any(setting.styles for setting in THINGS[kind].settings):
-        from ..themes import carry
+        from .._styles import carry
 
         carry(str(values["style"]))
 
