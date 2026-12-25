@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-# Build and test on one system, for agent.yml.
+# Build and test on one system, for agent.yml and agent_upstream.yml.
 #
 # Compiling Blender from nothing takes hours, so what was compiled is kept. The install is kept under a
 # name that changes only when something compiled does (tools/agent/ci.py key): other changes, which most
@@ -24,6 +24,14 @@ on:
         description: The numbers of the parts the tests are run in, as JSON.
         type: string
         required: true
+      source:
+        description: What another job of the run kept the source as, to take instead of the commit's own.
+        type: string
+        default: ""
+    outputs:
+      key:
+        description: The name of what was compiled (tools/agent/ci.py key).
+        value: ${{ jobs.build.outputs.key }}
 
 permissions:
   contents: read
@@ -37,6 +45,8 @@ jobs:
     name: Build
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 355
+    outputs:
+      key: ${{ steps.setup.outputs.key }}
     steps:
       - name: Keep files as they are
         run: |
@@ -45,6 +55,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/agent-source
+        if: inputs.source != ''
+        with:
+          artifact: ${{ inputs.source }}
       - uses: ./.github/actions/agent-setup
         id: setup
       - name: Find an install of the same compiled source
@@ -148,6 +162,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/agent-source
+        if: inputs.source != ''
+        with:
+          artifact: ${{ inputs.source }}
       - uses: ./.github/actions/agent-setup
         id: setup
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -184,6 +202,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/agent-source
+        if: inputs.source != ''
+        with:
+          artifact: ${{ inputs.source }}
       - uses: ./.github/actions/agent-setup
         id: setup
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

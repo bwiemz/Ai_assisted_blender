@@ -1246,6 +1246,30 @@ Xcode on macOS, Visual Studio 2022 with its Clang on Windows. The build has no k
 cards but Apple's, because those need each maker's own toolkit; `build.sh` makes them for the card
 it finds.
 
+### The newest Blender
+
+This source is a changed copy of Blender, which goes on changing. Every Monday GitHub merges Blender's newest commit into
+`main`, away from every branch, then builds that on Linux, runs all the tests and tries its download
+(`.github/workflows/agent_upstream.yml`). **One issue says how it stands.** It is opened when something does not work,
+renewed every week and closed when all works again:
+
+- **It cannot be merged by itself**: the first of Blender's commits that cannot, the files changed there and here, and
+  which changes of ours those are. The commit before it is built and tested all the same.
+- **It does not build, or tests fail**: which ones, without those that fail on `main` too, and what Blender changed since
+  the last time it worked.
+
+One of the tests, `test_blender_api.py`, looks through all of the toolkit's code for the operators, their settings,
+types, nodes, sockets, modifiers and constraints it names, and tells each that a Blender does not have with its places,
+also where no other test comes.
+
+GitHub does not start a schedule in a fork by itself: open *Actions*, *Agent with the newest Blender* and press *Enable
+workflow* once. *Run workflow* there runs it at any time, also with an older commit of Blender, to find the one that broke
+something. The first part works on your own computer too, in seconds and without touching your files:
+
+```sh
+python3 tools/agent/upstream.py look        # what is new in Blender, and whether it can be merged
+```
+
 ## Switching to BlenderAgent
 
 Until you switch, nothing changes for the stock setup. Switching takes two steps. Each one can be

@@ -641,16 +641,17 @@ class ToonAntiAliasTest(unittest.TestCase):
         bpy.ops.object.shade_smooth()
         _ = agent.toon.setup(obj)
 
-        def best(aa: int) -> float:
-            _ = agent.snapshot.view_pixels([obj], "three_quarter", "TOON", size=256, aa=aa)  # warm
-            took: list[float] = []
-            for _try in range(3):
-                started = time.perf_counter()
-                _ = agent.snapshot.view_pixels([obj], "three_quarter", "TOON", size=256, aa=aa)
-                took.append(time.perf_counter() - started)
-            return min(took)
+        def took(aa: int) -> float:
+            started = time.perf_counter()
+            _ = agent.snapshot.view_pixels([obj], "three_quarter", "TOON", size=256, aa=aa)
+            return time.perf_counter() - started
 
-        one, two = best(1), best(2)
+        _ = took(1), took(2)  # warm
+        one = two = math.inf
+        for _try in range(12):  # the best of each, turn about: another program may take the computer for a while
+            one, two = min(one, took(1)), min(two, took(2))
+            if _try >= 2 and two <= 4.5 * one:
+                break
         self.assertLessEqual(two, 4.5 * one, f"aa=1 {one:.3f} s, aa=2 {two:.3f} s")
 
     def test_toon_aa_keeps_outline_weight(self) -> None:
