@@ -180,4 +180,7 @@ What makes it look poor: one green everywhere; even waves and rows; a straight p
 - SILHOUETTE from four sides: interesting and readable without the inside?
 - CLAY with `light` from the side: lumps, dents, faceting?
 - FLAT: do light, middle and dark make three clear groups?
+- Is it better than before? Keep the last picture and lay both side by side. Ask someone who has not made it which one is better, part by part (pose, arms, hair, face, lines), and ask twice with the
+  order turned round: the one seen second tends to win, so only what holds in both orders counts. That tells more than a mark out of ten, which differs by a whole one between two judges of
+  one picture. Keep what won, and put back what was better before.
 - Then `agent.health.report`, `agent_render` with real light, and `agent.contact` for things that float. Say plainly what is still not right.

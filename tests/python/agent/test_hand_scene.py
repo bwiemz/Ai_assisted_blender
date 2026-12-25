@@ -766,6 +766,26 @@ class Finished(Case):
         self.assertGreater(float(lined.any(axis=1).mean()), 0.9)
         self.assertEqual(len(np.unique(sight.part[130:270, 180:220][lined])), 1)
 
+    def test_locks_part_softly_within_a_head_of_hair(self) -> None:
+        """Its outline is drawn whole; a lock that lies before another one of the same hair has half a line, and a trim a whole one."""
+        dark = {}
+        for name, kind in (("Hair", "HAIR"), ("Cloth", "CLOTH")):
+            empty()
+            view = self.canvas()
+            _ = self.do({"do": "draw", "section": "LOCK", "path": [[200, 60], [200, 340]], "width": 160, "name": name, "colour": "#c0b0e0"},
+                        {"do": "draw", "section": "LOCK", "path": [[200, 60], [200, 340]], "width": 60, "nearer": 60, "name": "Over", "colour": "#c0b0e0"},
+                        {"do": "merge", "op": "JOIN", "on": name, "with": ["Over"]}, view=view)
+            if kind == "CLOTH":
+                del bpy.data.objects[name]["agent_hand_lock"]
+            rows = []
+            for width in ({"width": 0}, {"width": 0.02}):  # without a line, and with it
+                _ = self.do({"do": "finish", "on": name, "kind": kind, "corners": 0, "edges": 0, **width}, view=view)
+                rows.append(self.seen(view)[196:204].mean(axis=(0, 2)))
+            dark[name] = [float((rows[0] - rows[1])[part].max()) for part in (slice(100, 140), slice(155, 185))]
+        self.assertGreater(dark["Hair"][0], 0.8 * dark["Cloth"][0], dark)
+        self.assertLess(dark["Hair"][1], 0.7 * dark["Cloth"][1], dark)
+        self.assertGreater(dark["Hair"][1], 0.02, dark)
+
     def test_no_crumbs_of_ink(self) -> None:
         """A dot where a fold just covers itself is no line; as short a one that parts two things is."""
         from agent.hand._picture import _crumbs

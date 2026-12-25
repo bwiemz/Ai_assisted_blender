@@ -573,6 +573,17 @@ def _inside_faces(sight: Sight, covered: Bools) -> Bools | None:
     return out
 
 
+def _borders(part: npt.NDArray[np.int32]) -> Bools:
+    """Which pixels lie beside one of another thing, or of none."""
+    out = np.zeros(part.shape, dtype=np.bool_)
+    for axis in (0, 1):
+        both, these = np.moveaxis(out, axis, 0), np.moveaxis(part, axis, 0)
+        other = these[1:] != these[:-1]
+        both[1:] |= other
+        both[:-1] |= other
+    return out
+
+
 def edge_lines(sight: Sight, top: Picture, covered: Bools, places: Floats, facing: Floats, ink: Floats, widths: Sequence[float]) -> None:
     """Draw round things and pieces of them, in place: ``ink`` and ``widths`` (metres, 0 for no line) of each part."""
     part = sight.part[covered]
@@ -587,8 +598,11 @@ def edge_lines(sight: Sight, top: Picture, covered: Bools, places: Floats, facin
     if step is not None:  # a strand that lies on its lock has no line of its own, one that stands off it has
         lies = np.zeros(ends.shape, dtype=np.bool_)
         lies[covered] = hair[part]
-        ends &= ~lies | (step > 0.0025)
+        ends &= ~lies | (step > 0.002)
+        # Its outline is whole; within it the locks part softly, the less the closer one lies on the next, or a head of hair is a heap of shards.
+        within = lies & ~_borders(sight.part)
         strong[lies] = np.clip(step[lies] / 0.012, 0.35, 1.0)
+        strong[within] = np.clip((step[within] - 0.002) / 0.018, 0.0, 0.5)
         if still is not None:  # a line round each eye would make it stare: a face has only those that are painted, and its outline
             ends &= ~still | lies | (step > 0.012)
     crowd = blurred(ends.astype(np.float32), max(3, max(ends.shape) // 160))[ends]
