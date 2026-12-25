@@ -229,14 +229,27 @@ def _hollows(sight: Sight, covered: Bools) -> Floats:
     return np.where(covered, np.clip(0.2 * soft, 0.0, 1.0), 0.0)
 
 
-def _edges(sight: Sight, covered: Bools, pixel: float) -> Bools:
-    """Where one thing ends in front of another."""
+def _edges(sight: Sight, covered: Bools, places: Floats, normals: Floats) -> Bools:
+    """Where one thing ends in front of another; ``places`` and ``normals`` are those of the covered pixels."""
     ids = sight.part
     depth = np.where(covered, sight.depth, 1e30)
+    view = sight.view
+    pixel = depth * view.pixel_size(1.0) if view.perspective else np.full(depth.shape, view.pixel_size(1.0))
+    index = np.full(ids.shape, -1, dtype=np.int64)
+    index[covered] = np.arange(len(places))
     found = np.zeros(ids.shape, dtype=np.bool_)
     for axis in (0, 1):
         a, b = np.moveaxis(ids, axis, 0), np.moveaxis(depth, axis, 0)
-        jump = (a[1:] != a[:-1]) | (np.abs(b[1:] - b[:-1]) > 14.0 * pixel)
+        c, k = np.moveaxis(pixel, axis, 0), np.moveaxis(index, axis, 0)
+        fine = np.minimum(c[1:], c[:-1])
+        jump = (a[1:] != a[:-1]) | (np.abs(b[1:] - b[:-1]) > 14.0 * fine)
+        # Nothing ends where one lies flat on the other, or where a flat thing is seen at a slant.
+        both = np.nonzero(jump & (k[1:] >= 0) & (k[:-1] >= 0))
+        one, other = k[1:][both], k[:-1][both]
+        step = places[one] - places[other]
+        gap = np.maximum(np.abs(np.einsum("nk,nk->n", step, normals[one])), np.abs(np.einsum("nk,nk->n", step, normals[other])))
+        flat = (np.einsum("nk,nk->n", normals[one], normals[other]) > 0.9) & (gap < 3.0 * fine[both])
+        jump[both] = ~flat
         nearer = b[1:] < b[:-1]
         out = np.moveaxis(found, axis, 0)
         out[1:] |= jump & nearer
@@ -261,8 +274,7 @@ def draw(sight: Sight, mode: str, *, wire: bool, light: Sequence[float] | None =
     if not covered.any():
         return top
     rows, columns = np.nonzero(covered)
-    part, face, _places, normals = sight.at(rows, columns)
-    pixel = view.pixel_size(float(np.median(sight.depth[covered])))
+    part, face, places, normals = sight.at(rows, columns)
     turn = view.view_to_world[:3, :3]
     facing = np.where(np.einsum("nk,k->n", normals, turn[:, 2])[:, None] < -0.2, -normals, normals)
     if mode == "SILHOUETTE":
@@ -283,7 +295,7 @@ def draw(sight: Sight, mode: str, *, wire: bool, light: Sequence[float] | None =
         colours = colours * np.clip(shade, 0.0, 1.15)[:, None]
     top[rows, columns, :3] = np.clip(colours, 0.0, 1.0)
     if mode != "FLAT":
-        ends = _edges(sight, covered, pixel)
+        ends = _edges(sight, covered, places, facing)
         crowd = blurred(ends.astype(np.float32), max(3, max(ends.shape) // 160))[ends]
         top[ends, :3] *= 0.4 + 0.6 * np.clip(4.0 * crowd - 0.8, 0.0, 1.0)[:, None]  # fine things, such as grass, would go black
     if wire:

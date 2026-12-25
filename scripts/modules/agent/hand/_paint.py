@@ -275,8 +275,9 @@ def _slots(work: Work, obj: bpy.types.Object, into: str, size: int) -> list[_Slo
             raise ValueError(f"{obj.name!r} has {len(mesh.polygons):,} faces and no UVs: use 'into': 'VERTICES'")
         _ = _uv.unwrap(obj, seams="AUTO", texture_size=size)
         work.note(f"{obj.name!r} had no UVs: it was unwrapped by itself for a {size} pixel texture")
-    elif not any(pictured) and mesh.get(LAID_OUT, len(mesh.polygons)) != len(mesh.polygons) <= _MOST_UNWRAPPED and _is_torn(obj):
-        # A form made here was cut since, and nothing is painted by its UVs yet: they may as well be new.
+    elif not any(pictured) and mesh.get(LAID_OUT, len(mesh.polygons)) != len(mesh.polygons) <= _MOST_UNWRAPPED and (
+            mesh[LAID_OUT] == 0 or _is_torn(obj)):
+        # A form made here that was never laid out, or was cut since, and nothing is painted by its UVs yet: they may as well be new.
         _ = _uv.unwrap(obj, seams="AUTO", texture_size=size)
         mesh = cast(bpy.types.Mesh, obj.data)
         mesh[LAID_OUT] = len(mesh.polygons)

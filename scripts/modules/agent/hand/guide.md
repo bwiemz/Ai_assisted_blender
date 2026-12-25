@@ -59,8 +59,9 @@ landscape, painting, judging.
 ## props
 - Overstate: thicker, more tapered, more curved than the real thing. Then bevel every edge (`edges` BEVEL with `sharp`), wide on large
   pieces; no edge in such a game is a knife's.
-- Large, middle, small, as with hair. Rock and stone are flat facets with crisp edges and rounded corners, not noise: cut them with
-  `slice` and SCRAPE, then paint light edges and dark cracks.
+- Large, middle, small, as with hair. Rock and stone are flat facets with crisp edges and rounded corners, not noise: cut a
+  coarse BALL (`cells` 3) with ten or so `slice` from five sides, `surface` FLAT, BEVEL the sharp edges, then paint it dark, the faces that look UP light,
+  and moss in `dabs` on top. No two rocks of a group from the same side.
 - Nothing floats and nothing only touches: push things a little into what they stand on.
 
 ## landscape
@@ -73,6 +74,12 @@ landscape, painting, judging.
 - Ground first (`ridge` far, middle and near, each with its own skyline: long slopes, one main peak, lower ones beside it, never even
   waves), then cliffs (`draw`, `form`, `slice`), then trees and rocks (`scatter` in uneven groups: a big one, two middle, several small;
   leave clear ground between groups), then paths, then paint (`paint` with `where` UP for grass and snow, SIDE for rock).
+- Far mountains are painted, not sculpted: SMOOTH their lumps away, then a `gradient` from pale blue-green at the foot to violet-blue on top; on each
+  flank away from the sun one large `area` of a darker blue with a toothed edge along the ridge; five to ten narrow ribs that run down and end in a point,
+  dark on one side and a few pale on the other; snow as an `area` whose lower edge hangs in long teeth, white in the sun and pale violet in the shade. All
+  with `smooth` false: curves melt a mountain. Last a pale haze at the foot, `opacity` 0.6 with a wide `softness`.
+- One picture over a whole valley is blurred at your feet. Where one stands or walks, lay a piece of its own: `faces` COVER with the path or clearing as
+  `area` and `by` 0.6, then paint that: two darker wheel tracks, a light middle, a few `dabs` for stones, a ragged green edge, and small rocks along it.
 - Trees are a few clear balls of leaf on a visible trunk, dark below and light on top, not a cloud of noise. Join five to eight balls of three sizes, `gradient`
   over all of them at once from dark blue-green at the bottom to yellow-green on top, draw one spray of five to seven leaves with `poly`, and `coat` the crown
   with 500 to 900 of it. Then JOIN crown, leaves and trunk. Make two or three kinds, and shrubs: one tree repeated shows at once.

@@ -158,6 +158,19 @@ class Looking(Case):
         self.assertEqual(state(), before)
 
 
+    def test_lines_are_where_things_end(self) -> None:
+        """A sheet that lies on the ground has no line round it; one held over it has."""
+        ground = plane()
+        for height, lines in ((0.01, False), (0.4, True)):
+            bpy.ops.mesh.primitive_plane_add(size=1.0, location=(0, 0, height))
+            sheet = bpy.context.object
+            sheet.data.materials.append(ground.data.materials[0] if len(ground.data.materials) else None)
+            seen = shown(hand.look(view="az0el35", at=(0, 0, 0), across=3.0, size=SIZE, grid=False))[..., 0]
+            middle = seen[SIZE // 2 - 60:SIZE // 2 + 60, SIZE // 2 - 90:SIZE // 2 + 90]
+            self.assertEqual(bool(middle.min() < 0.8 * np.median(middle)), lines, height)
+            _ = bpy.data.objects.remove(sheet)
+
+
 class Reference(Case):
     def picture(self, radius: float, folder: str) -> str:
         """A dark disc on white, in the middle."""
@@ -438,6 +451,27 @@ class Faces(Case):
         self.assertLess(float(np.abs(places(middle)[:, 2]).max()), 0.5)
         _ = hand.undo()
         np.testing.assert_array_equal(places(obj), before)
+
+    def test_cover_ends_where_it_is_drawn(self) -> None:
+        """A sheet over coarse faces has the drawn outline, here a circle, on both sides, and a texture of its own to itself."""
+        _ = plane()
+        view = hand.look(view="top", at=(0, 0, 0), across=4.0, size=SIZE)["view"]
+        turn = np.linspace(0.0, 2.0 * np.pi, 40, endpoint=False)
+        ring = np.column_stack([290 + 50 * np.cos(turn), 200 + 50 * np.sin(turn)])
+        _ = self.do({"do": "faces", "op": "COVER", "area": ring.tolist(), "by": 2, "on": "Ground", "name": "Sheet", "colour": "#808080",
+                     "mirror": "X"}, view=view)
+        obj = bpy.data.objects["Sheet"]
+        places = np.array([obj.matrix_world @ vertex.co for vertex in obj.data.vertices])
+        away = np.hypot(np.abs(places[:, 0]) - 0.9, places[:, 1])
+        self.assertLess(float(away.max()), 0.502)
+        counts = np.bincount([loop.edge_index for loop in obj.data.loops])
+        rim = np.array([key for k in np.flatnonzero(counts == 1).tolist() for key in obj.data.edges[k].vertices[:]], dtype=np.int64)
+        self.assertGreater(float(away[rim].min()), 0.495)
+        self.assertAlmostEqual(sum(polygon.area for polygon in obj.data.polygons), 2 * np.pi * 0.25, delta=0.02)
+        _ = self.do({"do": "paint", "all": True, "colour": "#ff0000", "on": "Sheet"}, view=view)
+        spots = np.empty(2 * len(obj.data.loops), dtype=np.float32)
+        obj.data.uv_layers[0].uv.foreach_get("vector", spots)
+        self.assertGreater(float(np.ptp(spots.reshape(-1, 2), axis=0).max()), 0.8)
 
     def test_a_tiny_edge_does_not_take_the_bevel_away(self) -> None:
         view = hand.look(view="front", at=(0, 0, 0), across=4.0, size=SIZE)["view"]

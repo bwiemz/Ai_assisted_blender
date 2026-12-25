@@ -37,7 +37,7 @@ Ints = npt.NDArray[np.int64]
 Bools = npt.NDArray[np.bool_]
 
 _KEPT = ".hand_kept"
-#: The property of a mesh made here: how many faces its own UVs were laid out for.
+#: The property of a mesh made here: how many faces its own UVs were laid out for; 0 for none yet, -1 for not all of them.
 LAID_OUT = "agent_hand_faces"
 _REACH = 14  # pixels: a point this near a thing's edge is meant to be on it
 

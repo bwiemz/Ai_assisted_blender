@@ -271,6 +271,10 @@ def faces(work: Work, *, op: str, at: object = None, area: object = None, path: 
         chosen = np.ones(len(mesh.polygons), dtype=np.bool_)
     else:
         chosen = _grown(mesh, _chosen_faces(work, obj, at, area, path, width, through=bool(through)), whole(grow, "grow", low=-50, high=50), group)
+    neat = None  # a new sheet ends where the outline is drawn, not where the faces under it do
+    if kind == "COVER" and area is not None and not everything and group is None and not grow:
+        neat = path_arg(area, "area", least=3)
+        chosen |= _touched(work, obj, neat, through=bool(through))
     if not chosen.any():
         raise ValueError(f"no face of {obj.name!r} is chosen there")
     axes = work.mirror if mirror is None else symmetry(mirror)
@@ -292,7 +296,7 @@ def faces(work: Work, *, op: str, at: object = None, area: object = None, path: 
         result["made"] = _separated(work, obj, picked, name)
         return result
     if kind == "COVER":
-        result["made"] = _cover(work, obj, picked, 4.0 * pixel if reach is None else reach, name, colour)
+        result["made"] = _cover(work, obj, picked, 4.0 if by is None else number(by, "by", low=-1e5, high=1e5), name, colour, neat, axes)
         return result
 
     way: Any = None
@@ -421,8 +425,8 @@ def _coloured(work: Work, obj: bpy.types.Object, picked: Sequence[int], colour: 
     return name
 
 
-def _of_faces(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: str, lift: float = 0.0) -> bpy.types.Object:
-    """An object of its own with a copy of some faces, moved outwards by ``lift``."""
+def _of_faces(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: str, lifts: Floats | None = None) -> bpy.types.Object:
+    """An object of its own with a copy of some faces, each vertex moved outwards by its lift."""
     made = cast(bpy.types.Mesh, cast(bpy.types.Mesh, obj.data).copy())
     made.name = name
     new = bpy.data.objects.new(name, made)
@@ -432,9 +436,9 @@ def _of_faces(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: st
     graph = bmesh.new()
     try:
         graph.from_mesh(made)
-        if lift:
+        if lifts is not None:
             # Square to each face, by as much as its corners need: folds and ends keep their distance.
-            steps = [vert.normal * (lift * min(vert.calc_shell_factor(), 2.0)) for vert in graph.verts]
+            steps = [vert.normal * (lift * min(vert.calc_shell_factor(), 2.0)) for vert, lift in zip(graph.verts, lifts.tolist(), strict=True)]
             for vert, step in zip(graph.verts, steps, strict=True):
                 vert.co += step
         _ = bmesh.ops.delete(graph, geom=cast(Any, [face for face in graph.faces if face.index not in keep]), context='FACES')
@@ -449,13 +453,113 @@ def _of_faces(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: st
     return work.made(new)
 
 
-def _cover(work: Work, obj: bpy.types.Object, picked: Sequence[int], lift: float, name: str | None, colour: object) -> str:
-    """Lay a new sheet over faces, ``lift`` off them, such as a sleeve over an arm; what is below stays."""
-    new = _of_faces(work, obj, picked, name or f"{obj.name} cover", lift)
+def _touched(work: Work, obj: bpy.types.Object, line: Floats, *, through: bool) -> Bools:
+    """The faces that have any part inside an outline, those that show there or all."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    world = work.world(obj, mesh)
+    spots, depths = work.view.project(world)
+    within = inside(np.nan_to_num(spots, nan=-1e9), cast(Any, line))
+    if not through:
+        within &= shows_at(work, obj, spots, depths, 0.01 * float(np.ptp(world, axis=0).max()))
+    corners = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", cast(Any, corners))
+    starts = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_start", cast(Any, starts))
+    out = np.logical_or.reduceat(within[corners], starts)
+    if not through:  # and those larger than the outline, which have no corner in it
+        rows, columns = np.nonzero(work.parts_of(obj))
+        under = inside(cast(Any, np.column_stack([columns + 0.5, rows + 0.5])), cast(Any, line))
+        out = _own(work, rows[under], columns[under], out) if under.any() else out
+    return out
+
+
+def _cut_to(work: Work, obj: bpy.types.Object, line: Floats, axes: str) -> None:
+    """Trim a sheet to an outline in the picture, straight through; ``axes``: and to its mirrored counterpart."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
+    back = np.linalg.inv(matrix)
+    far = float(np.nanmedian(work.view.project(work.world(obj, mesh))[1]))
+    near_, far_ = work.on_plane(line, far), work.on_plane(line, 1.5 * far)
+    fine = 0.15 * _pixel(work, obj)
+    sides = flips(axes)
+
+    def seen(places: Any, sign: Floats) -> Floats:
+        local = np.array(places, dtype=np.float64).reshape(-1, 3) * sign
+        return np.nan_to_num(work.view.project(local @ matrix[:3, :3].T + matrix[:3, 3])[0], nan=-1e9)
+
+    def laid(found: Sequence[Any], sign: Floats) -> tuple[Floats, npt.NDArray[np.int64]]:
+        """Where faces' corners are in the picture, one face after the other, and where each starts."""
+        count = np.array([len(face.verts) for face in found], dtype=np.int64)
+        return seen([vert.co[:] for face in found for vert in face.verts], sign), np.cumsum(count) - count
+
+    graph = bmesh.new()
+    try:
+        graph.from_mesh(mesh)
+        for sign in sides:
+            # Only faces the outline runs over are cut, each along the whole of the lines that cross it.
+            border = list(graph.faces)
+            spots, starts = laid(border, sign)
+            low, high = np.minimum.reduceat(spots, starts), np.maximum.reduceat(spots, starts)
+            ends = np.roll(line, 1, axis=0)
+            least, most = np.minimum(line, ends), np.maximum(line, ends)
+            over = ((most[None] >= low[:, None]) & (least[None] <= high[:, None])).all(axis=2).any(axis=1)
+            border = [border[k] for k in np.flatnonzero(over).tolist()]
+            fresh = True
+            for k in range(len(line)):
+                if not border:
+                    break
+                if fresh:
+                    spots, starts = laid(border, sign)
+                    low, high = np.minimum.reduceat(spots, starts), np.maximum.reduceat(spots, starts)
+                    fresh = False
+                a, b = line[k - 1], line[k]
+                off = (spots - a) @ np.array((b[1] - a[1], a[0] - b[0]))
+                cut = (high >= least[k]).all(axis=1) & (low <= most[k]).all(axis=1)
+                cut &= (np.minimum.reduceat(off, starts) < 0.0) & (np.maximum.reduceat(off, starts) > 0.0)
+                crossed = [border[n] for n in np.flatnonzero(cut).tolist()]
+                if not crossed:
+                    continue
+                normal = np.cross(near_[k] - near_[k - 1], far_[k - 1] - near_[k - 1])
+                place = (back[:3, :3] @ near_[k - 1] + back[:3, 3]) * sign
+                turned = (matrix[:3, :3].T @ normal) * sign
+                around: list[Any] = [*{vert for face in crossed for vert in face.verts}, *{edge for face in crossed for edge in face.edges}, *crossed]
+                made = bmesh.ops.bisect_plane(graph, geom=around, dist=0.0, plane_co=place.tolist(),
+                                              plane_no=(turned / np.linalg.norm(turned)).tolist())["geom"]
+                border = list({*border, *(entry for entry in made if isinstance(entry, bmesh.types.BMFace))})
+                fresh = True
+        middles = [face.calc_center_median()[:] for face in graph.faces]
+        kept = np.zeros(len(middles), dtype=np.bool_)
+        for sign in sides:
+            kept |= inside(seen(middles, sign), cast(Any, line))
+        if not kept.any():
+            raise ValueError("area: nothing is left inside that outline")
+        _ = bmesh.ops.delete(graph, geom=cast(Any, [face for face, stays in zip(graph.faces, kept.tolist(), strict=True) if not stays]), context='FACES')
+        rim = [vert for vert in graph.verts if vert.is_boundary]
+        _ = bmesh.ops.remove_doubles(graph, verts=rim, dist=fine)
+        graph.normal_update()
+        graph.to_mesh(mesh)
+    finally:
+        graph.free()
+    mesh.update()
+    work.touch(obj)
+
+
+def _cover(work: Work, obj: bpy.types.Object, picked: Sequence[int], lift: float, name: str | None, colour: object,
+           neat: Floats | None, axes: str) -> str:
+    """Lay a new sheet over faces, ``lift`` pixels off them, such as a sleeve over an arm; what is below stays."""
+    view, mesh = work.view, cast(bpy.types.Mesh, obj.data)
+    scale = float(np.cbrt(abs(obj.matrix_world.to_3x3().determinant())))
+    # As many pixels near and far.
+    depths = view.project(work.world(obj, mesh))[1] if view.perspective else np.ones(len(mesh.vertices))
+    known = np.where(np.isfinite(depths) & (depths > 0.0), depths, 0.0)
+    new = _of_faces(work, obj, picked, name or f"{obj.name} cover", known * view.pixel_size(1.0) * lift / max(scale, 1e-12))
+    if neat is not None:
+        _cut_to(work, new, neat, axes)
     if colour is not None:
         mesh = cast(bpy.types.Mesh, new.data)
         mesh.materials.clear()
         mesh.materials.append(new_material(work, new.name, check_colour(colour)))
+        mesh[LAID_OUT] = 0  # its share of the picture under it is too small: it is laid out anew when painted
     return new.name
 
 
@@ -756,7 +860,7 @@ def merge(work: Work, *, op: str, on: str, with_: object, cell: float | None = N
             graph.to_mesh(mesh)
             if LAID_OUT in mesh:  # still laid out by hand's own rules when all that joined it is
                 whole_ = all(part.get(LAID_OUT) == len(part.polygons) for part in parts) and mesh[LAID_OUT] == own
-                mesh[LAID_OUT] = len(mesh.polygons) if whole_ else 0
+                mesh[LAID_OUT] = len(mesh.polygons) if whole_ else -1
                 if not all(LAID_OUT in part for part in parts):
                     del mesh[LAID_OUT]
         finally:
