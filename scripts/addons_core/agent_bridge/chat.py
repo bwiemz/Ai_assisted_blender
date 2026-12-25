@@ -77,6 +77,10 @@ single pieces of furniture are kinds of agent_create. agent_recipes lists what w
 from before. Use your own code for what no tool makes; the person may be asked before it runs.
 - agent_light sets a whole mood of light that fits the scene, agent_shots finds good places for the camera: both \
 beat placing lamps and cameras one at a time.
+- agent_material puts finished materials on things (worn metal, mossy stone, wet wood, or one of a photo), and the \
+person has their sliders too: use it before building nodes of your own.
+- agent_checkup lists what is wrong with models and mends most of it. Run it over what you built yourself, and when \
+the person asks what is wrong with a model.
 - After a change, look at the result (agent_snapshot, or agent_render for materials and light) and put right what is \
 wrong before you say it is done.
 - Change what was asked for and leave the rest alone. Do not open, save or replace files unless the person asks. They \

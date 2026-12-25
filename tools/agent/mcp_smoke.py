@@ -299,7 +299,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_generate_cancel", "agent_landscape", "agent_landscape_change", "agent_cave", "agent_create",
                      "agent_animal", "agent_film_strip", "agent_scene_map",
                      "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at",
-                     "agent_furnish", "agent_light", "agent_shots", "agent_take_shot"):
+                     "agent_furnish", "agent_light", "agent_shots", "agent_take_shot", "agent_checkup", "agent_material"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -383,6 +383,27 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      f"agent_create makes a rock and changes it (got {json.dumps(rock)[:300]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nbpy.data.objects.remove(bpy.data.objects['Smoke Rock'])\nresult = {}")}))
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bmesh\nimport bpy\nbm = bmesh.new()\nbmesh.ops.create_icosphere(bm, subdivisions=3, radius=0.5)\n"
+            "bm.faces.ensure_lookup_table()\nbmesh.ops.delete(bm, geom=[bm.faces[0]], context='FACES_ONLY')\n"
+            "mesh = bpy.data.meshes.new('Holed Ball')\nbm.to_mesh(mesh)\nbm.free()\n"
+            "ball = bpy.data.objects.new('Holed Ball', mesh)\nball.location = (0, 6, 0.5)\n"
+            "bpy.context.scene.collection.objects.link(ball)\nresult = {}")}))
+        faults = json_of(await session.call_tool("agent_checkup", {"objects": ["Holed Ball"]}))
+        mended = json_of(await session.call_tool("agent_checkup", {"objects": ["Holed Ball"], "fix": ["HOLES"]}))
+        checks.check([item["code"] for item in faults.get("findings", []) if item["code"] == "HOLES"] == ["HOLES"]
+                     and "HOLES" not in [item["code"] for item in mended.get("findings", [])],
+                     f"agent_checkup finds a hole and closes it (got {json.dumps(faults)[:300]}, {json.dumps(mended)[:300]})")
+        looks = json_of(await session.call_tool("agent_material", {}))
+        stone = json_of(await session.call_tool("agent_material", {
+            "kind": "MOSSY_STONE", "settings": {"cracks": 0.2}, "objects": ["Holed Ball"]}))
+        wet = json_of(await session.call_tool("agent_material", {
+            "material": stone.get("material"), "settings": {"wet": 0.5}}))
+        checks.check("WORN_PAINT" in looks.get("ready", {}) and stone.get("objects") == ["Holed Ball"]
+                     and wet.get("settings", {}).get("wet") == 0.5 and wet["settings"]["cracks"] == 0.2,
+                     f"agent_material makes a mossy stone and wets it (got {json.dumps(wet)[:300]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nbpy.data.objects.remove(bpy.data.objects['Holed Ball'])\nresult = {}")}))
         moods = json_of(await session.call_tool("agent_light", {}))
         checks.check("HORROR" in moods.get("moods", {}) and moods.get("current") is None,
                      f"agent_light lists the moods (got {json.dumps(moods)[:200]})")

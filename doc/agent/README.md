@@ -93,6 +93,8 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `interior` | Furnished rooms and homes: eleven kinds of room, 64 pieces of furniture in four styles that stand as people place them, and the rooms of a floor plan furnished (below, "Furnished rooms") |
 | `lighting` | Twelve moods, from golden hour to horror and product shot, fitted to the subject, the room and the camera, and taken away again without a trace (below, "Light and camera") |
 | `shots` | Camera angles found for whatever the scene is about, as thumbnails to choose from (below, "Light and camera") |
+| `checkup` | Everything that is wrong with the models in plain words, from holes and faces inside out to floating objects and a wrong scale, each with its fix (below, "Check and fix") |
+| `materials` | Finished materials with settings to change: worn paint, rusty iron, mossy stone, wet wood, bricks, cloth and more, weathered as you like, or one made of a photo (below, "Materials") |
 | `recipes` | Sequences of steps that worked, kept under a name to be made again with other settings (below, "Recipes") |
 | `scenemap` | Where everything is, which places on floors, tables and shelves are free, and where a thing fits (below, "What is where, and what fits") |
 | `filmstrip` | An animation in one picture, many frames over a floor that stays still, and measured: sliding feet, joints that jump or shake, a broken loop (below, "Checking an animation") |
@@ -155,6 +157,8 @@ The MCP server adds these tools to the stock set:
   `agent_create`; see below)
 - `agent_light`: lights the scene in a mood; `agent_shots`: camera angles for it on one sheet, and `agent_take_shot`
   takes one (see below)
+- `agent_checkup`: lists what is wrong with the models and mends it; `agent_material`: puts a finished material on
+  things, makes one of a photo, or changes one (see below)
 - `agent_animal`: gives a four-legged model a skeleton, or makes a new animal, and has it walk or run (see below)
 - `agent_recipes`, `agent_recipe_save`, `agent_recipe_make`: what worked, kept and made again with other settings (see below)
 - `agent_scene_map`: the scene's things and its free places, listed and as a numbered plan (see below)
@@ -609,6 +613,63 @@ lighting.clear()
 
 The exposure indoors is measured with a very small Cycles render, up to two seconds the first time. EEVEE shows less of
 the light that walls throw back, so a room lit by its window alone is darker in it.
+
+### Check and fix
+
+*Check & Fix*, in the same sidebar, looks over the whole scene or what is selected and lists what is wrong with it,
+worst first, in plain words. The button under each mends it (*Fill Them*, *Turn Them Round* ...), the arrow beside it
+takes you there with the faces selected, and the cross says that it is meant to be so. *Fix All* mends everything whose fix cannot take away something you meant; what may be meant (a
+floating object, a stray part, an open edge) has its own button and waits for you.
+
+- **It finds** holes, faces inside out or there twice, hidden walls, unjoined edges, loose points, stray bits, smeared
+  or faceted shading, missing pictures and UV maps, scales that are uneven, mirrored or not applied, models a hundred
+  times too large or small, copies in the same place, flickering and floating objects, origins far away, too many
+  triangles, and scenes without a camera or a light.
+- **Say what it is for**: *Pictures*, *A Game* (what the engine's importer would trip over, with your limit of
+  triangles) or *3D Printing* (one closed solid, with walls thick enough for your printer).
+- **It judges what you see**, modifiers included, and says when a fault comes from a modifier and cannot be mended in
+  the mesh. Nothing is changed until you press a button, and Undo takes a fix back.
+
+```python
+from agent import checkup
+
+report = checkup.look()                     # or look(["Chair"], use="GAME", budget=20_000)
+for found in report["findings"]:
+    print(found["object"], found["title"], found["fix"])
+checkup.fix("SAFE")                         # or "HOLES", or one finding's id: "HOLES:Chair"
+```
+
+### Materials
+
+*Materials*, in the same sidebar, shows 39 finished materials as pictures. Pick one and press *Put on Selected*; in Edit
+Mode it goes on the selected faces. Then change it with sliders: its colours, how worn, tarnished, cracked or
+polished it is, and under *Weather* the dirt, dust, moss, water and snow on it.
+
+![Twelve materials: six ready ones, and one brick wall in six kinds of weather](img/materials.png)
+
+- **No UV map and no pictures are needed.** The patterns are worked out in space, in metres, so a brick is as large on
+  a chimney as on a town hall. Metal and stone fit themselves to the size of what they go on, wood runs along
+  its longest side, snow and dust lie on top, dirt gathers in the corners and paint chips at the edges.
+- **From a photo**: *From a Photo...* makes a material of any picture of a surface. The light on it is evened
+  out, its edges are cut so that it repeats without a seam, and light and dark become relief. Say how wide the piece
+  is in life. It works best with a photo taken straight on, in the shade; a wall taken from the side can be
+  straightened by its four corners (`corners`, through Python or an agent).
+- **One material, many objects**: a change shows on all of them. *On 5* beside its name gives what is selected its own.
+- **For a game**, *Pictures for a Game...* bakes what it looks like to colour, roughness, metal and normal pictures,
+  as engines cannot read Blender's patterns. The glow of lava and what is seen through glass are not in them.
+- What costs render time (worn edges, moss, dirt) costs nothing while its slider is at 0. The first look in EEVEE waits
+  for Blender to compile the material, once for each.
+
+```python
+from agent import materials
+
+made = materials.make("MOSSY_STONE", {"moss": 0.4, "wet": 0.3}, on="Statue")
+materials.change(made["material"], {"snow": 0.5})
+materials.make("WORN_PAINT", on=door, faces=[4, 5])
+materials.from_photo("wall.jpg", width=2.5, on="House", corners=[(0.1, 0.2), (0.9, 0.1), (0.9, 0.95), (0.1, 0.8)])
+materials.to_pictures("Statue", out_dir="textures", size=2048)
+materials.describe("STONE")                 # its settings; without a name, all there are
+```
 
 ### Animals
 
