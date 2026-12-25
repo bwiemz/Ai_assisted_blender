@@ -63,10 +63,11 @@ def put(name: str, mesh: bpy.types.Mesh, *at: float) -> bpy.types.Object:
     return obj
 
 
-def files(folder: Path) -> dict[str, tuple[int, int]]:
-    """Every file with when it was written and how long it is."""
-    return {path.relative_to(folder).as_posix(): (path.stat().st_mtime_ns, path.stat().st_size)
-            for path in folder.rglob("*") if path.is_file()}
+def files(folder: Path) -> dict[str, tuple[int, int, int]]:
+    """Every file with when it was written, how long it is, and its number: one written anew is another file. Windows'
+    clock moves in steps that two sends can fall into one of."""
+    found = {path.relative_to(folder).as_posix(): path.stat() for path in folder.rglob("*") if path.is_file()}
+    return {name: (stat.st_mtime_ns, stat.st_size, stat.st_ino) for name, stat in found.items()}
 
 
 def corners(fbx: Path) -> tuple[list[float], list[float]]:
