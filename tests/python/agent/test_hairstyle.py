@@ -154,7 +154,7 @@ class HairstyleTest(unittest.TestCase):
         for style, length in (("LOOSE", 0.8), ("SHORT", 0.24), ("PONYTAIL", 0.7), ("TWIN_TAILS", 0.7)):
             made = hairstyle.build(body, style=style, length=length, wave=0.6, wisps=0.0)
             kinds = strands_of(made)[1]
-            for strand in range(1, len(kinds), 5):
+            for strand in range(1, len(kinds)):
                 found = rings(made, strand)
                 middle = found.mean(axis=1)
                 ways = np.diff(middle, axis=0)
@@ -163,8 +163,10 @@ class HairstyleTest(unittest.TestCase):
                 self.assertLess(bend.max().item(), 50.0, (style, strand, kinds[strand]))
                 wide = np.linalg.norm(found[:, 0] - found[:, 3], axis=1)
                 if (wide[-1] < 1e-6).item():  # not combed into a tie
-                    last = wide[len(wide) * 2 // 3:]
-                    self.assertTrue((np.diff(last) < 0.001).all(), (style, strand, wide.round(4).tolist()))
+                    # A short lock of a fringe may fan out most of its way; from its widest on it only narrows.
+                    widest = int(np.argmax(wide > 0.999 * wide.max()))
+                    self.assertLess(widest, 0.85 * len(wide), (style, strand, wide.round(4).tolist()))
+                    self.assertLess(np.diff(wide[widest:]).max().item(), 1e-4, (style, strand, wide.round(4).tolist()))
 
     def test_clumps_close_at_their_tips(self) -> None:
         body = self.body()
