@@ -37,6 +37,7 @@ MESH_MAPS: tuple[str, ...] = (
 )
 _GREY = frozenset(("AO", "THICKNESS", "CURVATURE", "HEIGHT", "MISSED"))
 _MAX_SIZE = 16384
+_SAMPLED_ROWS = 128  # how many rows of texels texel_samples works out at once
 _MAX_SAMPLES = 4096
 
 Array = npt.NDArray[np.float64]
@@ -380,12 +381,17 @@ def texel_samples(obj: bpy.types.Object, *, size: int, uv_map: str | None = None
         co = world_positions(mesh, matrix)
     # POSITION is the point within the world bounding box of the vertices, 0..1 per axis.
     low, high = co.min(axis=0), co.max(axis=0)
-    encoded = np.frombuffer(result["POSITION"], dtype=np.float32).reshape(texels, texels, 4)
+    encoded = np.frombuffer(result.pop("POSITION"), dtype=np.float32).reshape(texels, texels, 4)
     mask = encoded[..., 3] > 0.0
-    position = low + encoded[..., :3].astype(np.float64) * (high - low)
-    normal = np.frombuffer(result["WORLD_NORMAL"], dtype=np.float32).reshape(texels, texels, 4)[..., :3] * 2.0 - 1.0
-    normal = normal.astype(np.float64)
-    normal /= np.maximum(np.linalg.norm(normal, axis=2), 1e-12)[..., None]
-    position[~mask] = 0.0
-    normal[~mask] = 0.0
+    position = np.zeros((texels, texels, 3))
+    for start in range(0, texels, _SAMPLED_ROWS):  # some rows at a time, only the covered texels, for memory
+        rows = np.s_[start:start + _SAMPLED_ROWS]
+        position[rows][mask[rows]] = low + encoded[rows][mask[rows]][:, :3].astype(np.float64) * (high - low)
+    del encoded  # its 16 bytes a texel are not needed while the normals are made
+    encoded = np.frombuffer(result.pop("WORLD_NORMAL"), dtype=np.float32).reshape(texels, texels, 4)
+    normal = np.zeros((texels, texels, 3))
+    for start in range(0, texels, _SAMPLED_ROWS):
+        rows = np.s_[start:start + _SAMPLED_ROWS]
+        way = (encoded[rows][mask[rows]][:, :3] * 2.0 - 1.0).astype(np.float64)
+        normal[rows][mask[rows]] = way / np.maximum(np.linalg.norm(way, axis=1), 1e-12)[:, None]
     return {"position": position, "normal": normal, "mask": mask}
