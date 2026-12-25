@@ -65,6 +65,7 @@ _ROWS, _COLUMNS = 34, 72  # the skull's measured directions, down from the crown
 _DEEPEST = math.radians(150.0)  # how far down from the crown it is measured
 _OVER = 22  # points of a line where it lies on the skull
 _LINE = 40  # points of a whole line while it is shaped
+_CREASE = math.cos(math.radians(38.0))  # more than a lock is sampled to bend at a point is a dent
 _STEP = 0.012  # metres between the points of a falling line, on a head of the usual size
 _FACE = 60.0  # degrees either side of the nose: the fringe
 _PART = 26.0  # degrees off the nose: where a swept fringe is parted
@@ -227,6 +228,18 @@ class _Head:
             _at, normal, _face, _distance = self.tree.ray_cast(Vector(point), down, 0.30 * self.scale)
             found[k] = normal is not None and normal.z > 0.45
         return found
+
+
+def _uncreased(line: Floats) -> Floats:
+    """A lock's middle without its dents, where one point was pushed out of the body and the next was not: they settle
+    between their neighbours."""
+    for _ in range(40):
+        ways = _unit(np.diff(line, axis=0))
+        sharp = np.flatnonzero((ways[1:] * ways[:-1]).sum(axis=1) < _CREASE) + 1
+        if len(sharp) == 0:
+            break
+        line[sharp] = 0.4 * line[sharp] + 0.3 * (line[sharp - 1] + line[sharp + 1])
+    return line
 
 
 def _widened(raw: Floats, cells: int) -> Floats:
@@ -722,7 +735,7 @@ def _cleared(lock: _Lock, head: _Head) -> None:
     share = _along(lock.points)
     free = _ease(share / (0.06 * head.scale))
     moved = head.clear(lock.points, (reach + 0.001 * head.scale) * free)[0]
-    lock.points = lock.points + free[:, None] * (moved - lock.points)
+    lock.points = _uncreased(lock.points + free[:, None] * (moved - lock.points))
 
 
 def _cap(build: _Builder, head: _Head, strand: int, *, short: float) -> int:
