@@ -142,11 +142,13 @@ taking away something you meant. Say above what the scene is for: *Pictures*, *A
 ## Into a game
 
 Blender's own *File > Export* writes FBX and glTF files, which every game engine reads. Engines cannot read Blender's
-patterns, so first bake each material to pictures: *Pictures for a Game...* in the panel *Materials*.
+patterns, so first bake each material to pictures: *Pictures for a Game...* in the panel *Materials*. For Godot and Unity
+the panel below does that for you.
 
 **A whole scene, kept the same:** open *Send to Game Engine*, choose Unreal, Godot or Unity and a folder (for Godot and Unity your
 project's), and press the button. The panel says what to do in the engine the first time. After that only what changed is sent,
-by itself while you work if you tick *Send As I Work*, and what you did with it in the engine stays.
+by itself while you work if you tick *Send As I Work*, and what you did with it in the engine stays. Wood, stone and cloth
+arrive in one colour first, and get their patterns a little later: the bar in the panel shows how far that is.
 See [how that works](README.md#sending-a-scene-to-a-game-engine).
 
 For Unreal Engine, Unity and Godot there is more: names, levels of detail, collision, light maps and scripts that put it together

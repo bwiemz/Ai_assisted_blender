@@ -21,14 +21,14 @@ from typing import Any, cast
 
 import bpy
 
-__all__ = ("PLAIN", "Look", "Picture", "is_volume", "look", "stamp")
+from ._surface import Fed, Numbers, Surface, Value, feeds, principled, read
+
+__all__ = ("PLAIN", "Look", "Picture", "is_volume", "look", "repeats", "stamp")
 
 #: The viewport colour of a material nobody gave one.
 _UNSET = (0.8, 0.8, 0.8)
 #: Image files Unreal imports as they are.
 _SUFFIXES = (".png", ".jpg", ".jpeg", ".tga", ".bmp", ".exr", ".hdr", ".psd")
-#: How much of the light glass keeps, of what is behind it.
-_GLASS = 0.75
 _CHANNELS = ("Red", "Green", "Blue")
 
 
@@ -90,36 +90,26 @@ class Look:
     pictures: dict[str, Picture] = field(default_factory=dict[str, Picture])
     #: The inputs of the material that only Blender can draw as they are.
     approximate: list[str] = field(default_factory=list[str])
+    #: What all that was read from; None when only the viewport tells.
+    surface: Surface | None = field(default=None, repr=False, compare=False)
 
 
 #: What faces without a material look like.
 PLAIN = Look()
 
 
-def _source(socket: Any) -> tuple[Any, Any] | None:
-    """The node and output feeding ``socket``, through reroutes."""
-    while socket.is_linked and socket.links:
-        link = socket.links[0]
-        if link.is_muted:
-            return None
-        if link.from_node.bl_idname != "NodeReroute":
-            return link.from_node, link.from_socket
-        socket = link.from_node.inputs[0]
-    return None
-
-
-def _repeats(node: Any) -> tuple[float, float] | None:
+def repeats(node: Any) -> tuple[float, float] | None:
     """How often an Image Texture node repeats its image over the mesh's UV map; None when it is laid some other
     way (by position, projected, or by nodes)."""
     if node.projection != 'FLAT':
         return None
-    found = _source(node.inputs["Vector"])
+    found = feeds(node.inputs["Vector"])
     if found is None or found[0].bl_idname == "ShaderNodeUVMap" or found[1].name == "UV":
         return 1.0, 1.0
     if found[0].bl_idname != "ShaderNodeMapping" or found[0].vector_type != 'POINT':
         return None
     mapping = found[0]
-    before = _source(mapping.inputs["Vector"])
+    before = feeds(mapping.inputs["Vector"])
     if before is None or not (before[0].bl_idname == "ShaderNodeUVMap" or before[1].name == "UV"):
         return None
     if any(mapping.inputs[name].is_linked for name in ("Location", "Rotation", "Scale")):
@@ -132,13 +122,13 @@ def _repeats(node: Any) -> tuple[float, float] | None:
 
 def _picture(socket: Any) -> Picture | None:
     """The image feeding ``socket``: straight, through one channel of Separate Color, or through a Normal Map."""
-    found = _source(socket)
+    found = feeds(socket)
     if found is None:
         return None
     node, output = found
     if node.bl_idname == "ShaderNodeTexImage" and node.image is not None and node.image.source in ('FILE', 'GENERATED'):
-        repeats = _repeats(node)
-        return None if repeats is None else Picture(node.image, 3 if output.name == "Alpha" else None, repeats)
+        laid = repeats(node)
+        return None if laid is None else Picture(node.image, 3 if output.name == "Alpha" else None, laid)
     if node.bl_idname == "ShaderNodeSeparateColor" and node.mode == 'RGB' and output.name in _CHANNELS:
         inner = _picture(node.inputs[0])
         if inner is not None and inner.channel is None:
@@ -173,11 +163,13 @@ def look(material: bpy.types.Material | None) -> Look:
     seen = (float(shown[0]), float(shown[1]), float(shown[2]))
     made = Look(color=seen, roughness=float(material.roughness), metallic=float(material.metallic),
                 culled=bool(material.use_backface_culling), opacity=float(shown[3]))
-    shader = _principled(material)
-    if shader is None:  # a shader of its own: what the viewport shows is all there is to go by
+    made.surface = read(material)
+    if made.surface is None and (shader := _principled(material)) is not None:
+        made.surface = principled(shader)
+    if made.surface is None:  # a shader of its own: what the viewport shows is all there is to go by
         made.approximate.append("Surface")
     else:
-        _take(made, shader, seen, float(shown[3]))
+        _take(made, made.surface, seen, float(shown[3]))
     if made.opacity < 0.999:
         made.blend = "TRANSLUCENT"
     if "opacity" in made.pictures:
@@ -185,44 +177,55 @@ def look(material: bpy.types.Material | None) -> Look:
     return made
 
 
-def _take(made: Look, shader: Any, seen: tuple[float, float, float], through: float) -> None:
-    """The inputs of the Principled BSDF ``shader`` into ``made``; ``seen`` and ``through``: the material's colour and
-    opacity in the viewport."""
-    def value(name: str, what: str) -> Any:
-        """The input's own value, or None when something feeds it (an image: noted; nodes: named approximate)."""
-        socket = shader.inputs[name]
-        if _source(socket) is None:
-            return socket.default_value
-        picture = _picture(socket)
+def _usual(value: Value) -> Numbers | None:
+    """What an input says beside what is fed into it."""
+    if not isinstance(value, Fed):
+        return None
+    held: Any = getattr(value.socket, "default_value", None)
+    return None if held is None else tuple(float(each) for each in held[:3]) if hasattr(held, "__len__") else (float(held),)
+
+
+def _take(made: Look, surface: Surface, seen: tuple[float, float, float], through: float) -> None:
+    """``surface`` into ``made``; ``seen`` and ``through``: the material's colour and opacity in the viewport."""
+    if surface.guessed:
+        made.approximate.append("Surface")
+
+    def numbers(value: Value, name: str, what: str) -> Numbers | None:
+        """A channel's numbers, or None when something feeds it (an image: noted; nodes: ``name`` approximate)."""
+        if isinstance(value, tuple):
+            return value
+        picture = _picture(value.socket) if isinstance(value, Fed) else None
         if picture is None:
             made.approximate.append(name)
         else:
             made.pictures[what] = picture
         return None
 
-    color = value("Base Color", "color")
+    color = numbers(surface.color, "Base Color", "color")
     if color is not None:
-        made.color = (float(color[0]), float(color[1]), float(color[2]))
+        made.color = (color[0], color[1], color[2])
     elif "color" in made.pictures:
         made.color = (1.0, 1.0, 1.0)
     elif all(abs(a - b) < 1e-4 for a, b in zip(seen, _UNSET, strict=True)):  # never given one: the nodes' own fallback
-        fallback = shader.inputs["Base Color"].default_value
-        made.color = (float(fallback[0]), float(fallback[1]), float(fallback[2]))
-    for name, what in (("Roughness", "roughness"), ("Metallic", "metallic")):
-        number = value(name, what)
-        setattr(made, what, float(number) if number is not None else 1.0 if what in made.pictures
-                else float(shader.inputs[name].default_value))
-    opacity = value("Alpha", "opacity")
-    made.opacity = float(opacity) if opacity is not None else 1.0 if "opacity" in made.pictures else through
-    glass = shader.inputs["Transmission Weight"].default_value
-    made.opacity *= 1.0 - _GLASS * float(glass)
-    strength = float(shader.inputs["Emission Strength"].default_value)
-    given = value("Emission Color", "emission") if strength > 0.0 else None
-    if given is not None:
-        made.emission = (float(given[0]) * strength, float(given[1]) * strength, float(given[2]) * strength)
-    elif "emission" in made.pictures:
-        made.emission = (strength, strength, strength)
-    _ = value("Normal", "normal")
+        fallback = _usual(surface.color) or seen
+        made.color = (fallback[0], fallback[1], fallback[2]) if len(fallback) == 3 else seen
+    for value, name, what in ((surface.roughness, "Roughness", "roughness"), (surface.metallic, "Metallic", "metallic")):
+        number = numbers(value, name, what)
+        setattr(made, what, number[0] if number is not None else 1.0 if what in made.pictures
+                else (_usual(value) or (getattr(made, what),))[0])
+    opacity = numbers(surface.opacity, "Alpha", "opacity")
+    made.opacity = opacity[0] if opacity is not None else 1.0 if "opacity" in made.pictures else through
+    strength = surface.strength[0] if isinstance(surface.strength, tuple) else (_usual(surface.strength) or (1.0,))[0]
+    if strength > 0.0 or not isinstance(surface.strength, tuple):
+        given = numbers(surface.glow, "Emission Color", "emission")
+        if not isinstance(surface.strength, tuple):
+            made.approximate.append("Emission Strength")
+        if given is not None:
+            made.emission = (given[0] * strength, given[1] * strength, given[2] * strength)
+        elif "emission" in made.pictures:
+            made.emission = (strength, strength, strength)
+    if surface.normal is not None:
+        _ = numbers(surface.normal, "Normal", "normal")
 
 
 def stamp(contents: bytes) -> str:

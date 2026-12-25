@@ -19,8 +19,10 @@ engine takes that up while it is open::
 
 **Godot and Unity** (``_project``): ``folder`` is the project's. The level goes to a folder of it as one thing to drag
 into a scene, where everything stands under its name in Blender, with lights and empties, and what one object scattered
-together. The first time, a small link for the editor is put into the project, which has it take in each ``send`` while
-it is open. What somebody changes or adds where they use the level is theirs and stays, as with any imported model.
+together. Materials that only Blender can draw are drawn onto pictures (``_drawn``): ``detail`` says how finely, and with
+``patience`` it is done in steps. The first time, a small link for the editor is put into the project, which has it take
+in each ``send`` while it is open. What somebody changes or adds where they use the level is theirs and stays, as with
+any imported model.
 
 **Unreal** (this module): ``folder`` is any folder, and the script written there brings an open level up to date: in the
 Output Log, ``py "<folder>/sync_Harbour.py"``, or with ``watch`` after it, once: Unreal then takes each ``send`` by
@@ -464,13 +466,14 @@ def _engine(given: object) -> str:
 
 
 @returns("engine", "name", "folder", "script", "command", "revision", "changed", "written", "sent", "unchanged", "gone",
-         "renamed", "approximate", "kept", "failed", "skipped", "next",
+         "renamed", "approximate", "drawn", "waiting", "kept", "failed", "skipped", "next",
          nested={"sent": _TOLD, "unchanged": _TOLD, "gone": _TOLD, "renamed": ("*",), "approximate": ("*",),
                  "kept": ("*",), "failed": ("*",), "skipped": ("*",)})
 def send(collection: bpy.types.Collection | str | None = None, *, engine: str | None = None,
          folder: str | os.PathLike[str] | None = None, name: str | None = None, cell_size: float | None = None,
          terrain: str | None = None, solid: bool | None = None, options: Mapping[str, Mapping[str, Any]] | None = None,
-         overwrite: bool = False, dry_run: bool = False) -> dict[str, Any]:
+         overwrite: bool = False, dry_run: bool = False, detail: str | None = None,
+         patience: float | None = None) -> dict[str, Any]:
     """
     Write what changed in the scene since the last time to ``folder``, for the engine to take up (see the module).
     What is not given is as it was the last time; the scene remembers it, for each engine by itself.
@@ -499,11 +502,18 @@ def send(collection: bpy.types.Collection | str | None = None, *, engine: str | 
     :param overwrite: Godot only: write also the materials somebody changed there (``kept``). Unreal has a word for
         that after the command; in Unity the materials are Blender's.
     :param dry_run: Only say what would be sent.
+    :param detail: Godot and Unity only: how finely materials that only Blender can draw (noise, wood grain, wear along edges) are drawn onto
+        pictures for the engine: ``LOW``, ``NORMAL`` (by default: 256 pixels per metre, up to 2048 wide) or ``HIGH``
+        (512, up to 4096). A model's are drawn again only when something that shows on them changes. ``NONE``: not at
+        all; the engine gets one colour, as in the viewport.
+    :param patience: The most seconds to spend on that now, one model at least. What is left is in ``waiting``, looks as
+        it did or in one colour meanwhile, and is drawn when this is called again. By default, as long as it takes.
     :return: ``sent``, ``unchanged`` (how many) and ``gone``, each by kind: ``models``, ``figures``, ``materials``,
         ``pictures``, and Unreal's ``lands`` and ``cells`` or the others' ``things`` (what stands in the level, by its
         name); ``renamed`` (what it was called: what it is called now; the engine keeps its name); ``approximate``
-        (materials with nodes only Blender can draw, and the inputs those feed: the engine gets their viewport
-        colour); ``kept`` (materials left as somebody changed them in Godot); ``failed`` (what could not be exported,
+        (materials with nodes only Blender can draw that are not drawn onto pictures, and the inputs those feed: the
+        engine gets their viewport colour); ``drawn`` (the models and materials pictures were drawn of now) and
+        ``waiting`` (those still to be); ``kept`` (materials left as somebody changed them in Godot); ``failed`` (what could not be exported,
         and why); ``skipped`` (why: which objects); ``changed`` and ``written`` (whether anything was, and whether
         files were); ``command``, to run in Unreal; ``next``: what the person has to do in the engine, "" when it
         follows by itself.
@@ -513,16 +523,20 @@ def send(collection: bpy.types.Collection | str | None = None, *, engine: str | 
     for what, value in (("dry_run", dry_run), ("overwrite", overwrite)):
         if not isinstance(cast(object, value), bool):  # MCP callers send any JSON type
             raise TypeError(f"{what} must be true or false, not {shown(value)}")
+    if patience is not None:
+        patience = number(patience, "patience", low=0.0)
     engine = _engine(engine)
     if bpy.context.mode != 'OBJECT':
         raise ValueError("leave Edit, Sculpt or Paint mode first: what is changed there is not in the scene yet")
     _unit_settings(bpy.context.scene)
     if engine != "UNREAL":
         return send_to_project(engine, overwrite=overwrite, dry_run=dry_run, collection=collection, folder=folder,
-                             name=name, cell_size=cell_size, terrain=terrain, solid=solid, options=options)
-    if solid is not None or overwrite:
-        raise ValueError(f"{'overwrite' if overwrite else 'solid'} is not for Unreal"
-                         + (': write "overwrite" after the command there' if overwrite else ""))
+                               name=name, cell_size=cell_size, terrain=terrain, solid=solid, options=options,
+                               detail=detail, patience=patience)
+    for what, given in (("overwrite", overwrite), ("solid", solid is not None), ("detail", detail is not None)):
+        if given:
+            raise ValueError(f"{what} is not for Unreal"
+                             + (': write "overwrite" after the command there' if overwrite else ""))
     plan = _planned(_setting(folder, name, collection, cell_size, terrain, options))
     gone = {kind: sorted(each for each in plan.before[kind] if each not in plan.state[kind]) for kind in _KINDS}
     changed = any(plan.todo.values()) or any(gone.values()) or _otherwise(plan)
@@ -541,7 +555,7 @@ def send(collection: bpy.types.Collection | str | None = None, *, engine: str | 
         "gone": gone, "renamed": plan.renamed,
         "approximate": {plan.materials[each].name: entry["approximate"]
                         for each, entry in plan.state["materials"].items() if entry["approximate"]},
-        "kept": {}, "failed": plan.failed, "skipped": plan.skipped,
+        "drawn": [], "waiting": [], "kept": {}, "failed": plan.failed, "skipped": plan.skipped,
         "next": _next(command),
     }
 
@@ -556,7 +570,7 @@ def _otherwise(plan: _Plan) -> bool:
     return said(plan.before) != said(plan.state)
 
 
-@returns("engine", "name", "folder", "script", "command", "revision", "holds", "unused", "answer", "next",
+@returns("engine", "name", "folder", "script", "command", "revision", "holds", "unused", "waiting", "answer", "next",
          nested={"holds": _TOLD, "answer": ("*",)})
 def status(folder: str | os.PathLike[str] | None = None, *, engine: str | None = None,
            name: str | None = None) -> dict[str, Any]:
@@ -566,7 +580,8 @@ def status(folder: str | os.PathLike[str] | None = None, *, engine: str | None =
     :param folder: Unreal's sync folder, or the Godot or Unity project. By default, where the scene is sent to.
     :param engine: By default, the one the scene was last sent to.
     :param name: Godot and Unity: which level of the project, by default the scene's.
-    :return: ``holds`` (how many of each kind), ``unused`` (assets the scene has no more; they stay in Unreal) and
+    :return: ``holds`` (how many of each kind), ``unused`` (assets the scene has no more; they stay in Unreal),
+        ``waiting`` (what of materials is still to be drawn onto pictures: ``send`` again) and
         ``answer``: what the engine's side last wrote, {} before it ran: the ``revision`` it took and its ``problems``;
         of Unreal also the ``level``, what it ``imported``, ``placed``, ``updated`` and ``removed``, what it ``kept``
         because it was changed there, and ``advice``; of the others the ``editor``'s version. ``next``: what the person
@@ -593,7 +608,7 @@ def status(folder: str | os.PathLike[str] | None = None, *, engine: str | None =
     return {"engine": engine, "name": state["name"], "folder": str(path), "script": str(script),
             "command": f'py "{script}"', "revision": state["revision"],
             "holds": {kind: len(state[kind]) for kind in _KINDS},
-            "unused": sorted(entry["asset"] for entry in state["unused"].values()),
+            "unused": sorted(entry["asset"] for entry in state["unused"].values()), "waiting": [],
             "answer": said if isinstance(said, dict) else {}, "next": _next(f'py "{script}"')}
 
 

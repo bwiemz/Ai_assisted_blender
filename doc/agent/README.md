@@ -1107,8 +1107,13 @@ after each change, until you close the file; with *Send When Saving*, whenever y
 - **What a change costs**: moving a tree sends where it is, a new colour sends that material, sculpting a rock sends the
   rock. A 400 m landscape with a village, 20,000 plants and 35 materials takes 4 s the first time and 0.8 s with nothing
   changed. Names stay as the engine first got them when you rename something in Blender.
-- **Materials** go as colours, numbers and image files. Nodes that only Blender can draw (noise, wood, brick and the
-  like, so most of the materials made here) arrive as one colour, and the answer lists them under `approximate`: bake
+- **Materials** go as colours, numbers and image files. Those only Blender can draw (noise, wood, brick, wear along
+  edges, so most of the materials made here) are drawn onto pictures for Godot and Unity, model by model: colour, bumps,
+  how rough and how metallic, glow, and what is cut out. That takes seconds for a model, once; it is done again only when
+  something that shows on it changes. The models go first, in one colour, and the pictures follow while you go on
+  working. *Materials* in the panel says how fine they are: 256 pixels per metre up to 2048 wide, half or twice that, or
+  none. A model's own UV map is used where its faces lie on it apart; if not, the copy that is sent gets another. Your
+  scene is not touched. To Unreal such materials go as one colour, and the answer lists them under `approximate`: bake
   the ones that matter (*Pictures for a Game...* in *Materials*, or `texture.bake.bake_channels`).
 
 **Godot (4.3 or later) and Unity (2021.3 or later).** The folder is your project's. The level goes to `blender/<name>` in it
@@ -1144,6 +1149,7 @@ sync.send(engine="GODOT", folder="/games/harbour", name="Harbour")   # the first
 sync.send(engine="UNREAL", folder="//unreal", name="Harbour")
 sync.send(dry_run=True)["sent"]                   # what would go
 sync.send(options={"Hero": {"lods": False}})      # how one thing is exported, as export_asset takes it
+sync.send(detail="HIGH", patience=30)["waiting"]  # finer pictures of materials, for 30 s; call again for the rest
 sync.status()["answer"]                           # what the engine took, and could not do
 ```
 
