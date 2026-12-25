@@ -724,7 +724,7 @@ weather.clear()
 
 The number of drops does not grow with the scene, and a town takes three seconds or so to fit. Fog renders slowest, the
 rest hardly slower than the scene itself. Things that move, and leaves, do not keep the rain off; materials linked from
-another file stay dry and are named.
+another file stay dry and are named, and characters that are drawn rather than lit keep the look they were drawn with.
 
 ### Characters
 

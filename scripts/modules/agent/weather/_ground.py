@@ -30,6 +30,8 @@ __all__ = ("PLAIN", "bare", "ground_group", "ripple_group", "soak", "soaked", "u
 _NODE, _RUFFLE = "Agent Weather", "Agent Weather Ripples"
 #: Marks the plain material that is put on what has none.
 PLAIN = "agent_weather_plain"
+#: Shaders that light does not fall on.
+_ONLY_LIGHT = {"ShaderNodeEmission", "ShaderNodeBsdfTransparent", "ShaderNodeHoldout", "ShaderNodeBackground"}
 #: Words in the names of materials: water, what water does not stand on, and leaves, on which snow clings.
 _WATER = {"water", "sea", "ocean", "lake", "river", "pond"}
 _SOFT = {"grass", "lawn", "moss", "meadow", "yard", "garden", "soil", "earth", "dirt", "ground", "land", "sand", "mud", "hay",
@@ -239,6 +241,28 @@ def _shader(node: Any) -> Any:
     return None
 
 
+def _scatters(node: Any) -> bool:
+    """
+    Whether light falls on what a node's shader comes from. Not on a lamp, on nothing at all, or on a character that is
+    drawn rather than lit (``agent.toon``): a look like that is all light, and its outline is a dark skin around it
+    that snow and water would mirror.
+    """
+    waiting, seen = [node], set()
+    while waiting:
+        node = waiting.pop()
+        if node is None or node in seen:
+            continue
+        seen.add(node)
+        inner = getattr(node, "node_tree", None)
+        if inner is not None:
+            waiting += [out for out in inner.nodes if out.bl_idname == "NodeGroupOutput"]
+        above = [socket for socket in node.inputs if socket.type == 'SHADER']
+        waiting += [link.from_node for socket in above for link in socket.links]
+        if inner is None and not above and node.bl_idname not in {*_ONLY_LIGHT, "NodeGroupInput", "NodeGroupOutput"}:
+            return True
+    return False
+
+
 def _wears(tree: Any, into: Any, group: bpy.types.ShaderNodeTree, words: set[str], cut_out: bool = False) -> bool:
     """Put the group in front of a shader socket; not where there is only light or air."""
     if not into.is_linked:
@@ -248,7 +272,7 @@ def _wears(tree: Any, into: Any, group: bpy.types.ShaderNodeTree, words: set[str
     if link.from_node.name.startswith(_NODE):
         link.from_node.node_tree = group
         return True
-    if kind in {"ShaderNodeEmission", "ShaderNodeBsdfTransparent", "ShaderNodeHoldout", "ShaderNodeBackground"}:
+    if not _scatters(link.from_node):
         return False
     if kind == "ShaderNodeMixShader":
         # A picture cut out by mixing with nothing: the something is what gets wet.

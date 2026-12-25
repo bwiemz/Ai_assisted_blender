@@ -23,7 +23,7 @@ import addon_utils
 import bpy
 import numpy as np
 import numpy.typing as npt
-from agent import _mcp, image, interior, lighting, weather
+from agent import _mcp, image, interior, lighting, toon, weather
 from agent._weathers import KINDS, SETTINGS, values_of
 from agent.landscape import sky
 from mathutils import Vector
@@ -241,6 +241,25 @@ class GroundTest(Clean):
         firm = {name: (worn[name].inputs["Firm"].default_value, worn[name].inputs["Leafy"].default_value)
                 for name in ("Paving", "Lawn_Grass", "OakLeaves")}
         self.assertEqual(firm, {"Paving": (1.0, 0.0), "Lawn_Grass": (0.0, 0.0), "OakLeaves": (0.0, 1.0)})
+
+    def test_what_is_drawn_stays_as_drawn(self) -> None:
+        drawn = box("Hero", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), material("Coat"))
+        _ = toon.setup(drawn)
+        # A look of one's own in a group gets wet like any other.
+        kept = material("Grouped")
+        tree = kept.node_tree
+        group = bpy.data.node_groups.new("Look", 'ShaderNodeTree')
+        group.interface.new_socket("Shader", in_out='OUTPUT', socket_type='NodeSocketShader')
+        _ = group.links.new(group.nodes.new("ShaderNodeBsdfDiffuse").outputs[0], group.nodes.new("NodeGroupOutput").inputs[0])
+        tree.nodes.clear()
+        inside = tree.nodes.new("ShaderNodeGroup")
+        inside.node_tree = group
+        _ = tree.links.new(inside.outputs[0], tree.nodes.new("ShaderNodeOutputMaterial").inputs[0])
+        _ = box("Block", (3.0, 0.0, 0.0), (4.0, 1.0, 1.0), kept)
+        self.assertEqual(weather.make("SNOW")["materials"], 1)
+        self.assertIn("Agent Weather", tree.nodes)
+        for look in drawn.data.materials:
+            self.assertNotIn("Agent Weather", look.node_tree.nodes)
 
     def test_what_has_no_material(self) -> None:
         bare = box("Bare", (-5.0, -5.0, -0.2), (5.0, 5.0, 0.0))
