@@ -276,7 +276,8 @@ def together(objects: Sequence[bpy.types.Object]) -> Iterator[tuple[bpy.types.Ob
     twice = list(_twice(objects))
     yield from twice
     copies = {obj.name for obj, _ in twice}
-    solid = [obj for obj in objects if obj.type == 'MESH' and obj.name not in copies]
+    solid = [obj for obj, faces in contact.triangle_counts([obj for obj in objects if obj.type == 'MESH']).items()
+             if faces and obj.name not in copies]
     if not solid:
         return
     lowest = extent(solid)[0].z

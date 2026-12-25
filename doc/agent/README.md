@@ -1,5 +1,8 @@
 # BlenderAgent: Blender 5.4 for agent-made game assets
 
+**New here?** [First steps](guide.md) shows the panels with pictures, from a first building to a finished scene. This page is
+the reference.
+
 BlenderAgent is a source build of Blender 5.4 alpha, installed apart from the stock Blender. It is for
 building anime game characters headlessly over MCP, and for checking them by measurement:
 modelling, retopology, rigging, skinning, spring bones, texturing and UVs. The second gap list
@@ -58,7 +61,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `sim` | Cloth, soft bodies, grains and strands cached per frame, and headless Mantaflow and Bullet bakes |
 | `vfx` | Vertex animation textures (VAT) and flipbook sprite sheets |
 | `mocap` | Characterisation, retargeting (BVH included), cleanup, take splicing, and physical checks on motion |
-| `export` | Pre-flight checks and fixes, LODs (keeping shape keys), collision and sockets, HLOD proxies, impostors and level layouts, and FBX/glTF exports for Unreal, Unity and Godot (with toon texture sets, ragdolls, springs and combat events), verified by reading them back and, for Unreal, by a round-trip through the editor |
+| `export` | Pre-flight checks and fixes, LODs (keeping shape keys), collision and sockets, HLOD proxies, impostors and level layouts, and FBX/glTF exports for Unreal, Unity and Godot (with toon texture sets, ragdolls, springs and combat events), verified by reading them back and, for Unreal, by a round-trip through the editor; and `export.sync`, which keeps a level in Unreal the same as the scene (below, "Sending a scene to Unreal") |
 | `usd` | Layered USD component assets, variants, override layers, composition checks, and Hydra Storm look-dev renders |
 | `dense` | Region edits on dense meshes without Edit mode, and masked bulk operations driven by expressions |
 | `scene_scale` | Scene audits, shared meshes and collection instances, a reversible display budget, and frozen rigs |
@@ -83,25 +86,28 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `eyes` | Anime eyes: an eye texture (iris, pupil, limbal ring, lid shadow, highlights), eye surfaces that close a head's eye holes, gaze, and highlight cards |
 | `expressions` | Expressions drawn as textures: eye expression cells in an atlas the toon material shows one at a time, and overlays a shape key brings on (blush, gloom lines, a sweat drop, an anger mark, tears) |
 | `kit` | Modular building kits made to one grid: walls, openings, floors, stairs and pillars with their pivots and world-aligned UVs, checked against the grid and assembled cell by cell |
-| `building` | Facades from a split grammar in a style (VICTORIAN, MODERN, EAST_ASIAN, GOTHIC, INDUSTRIAL, COTTAGE or your own), whole buildings on a footprint with interior cards behind their windows, and floor plans of rooms and doors |
-| `city` | Road networks (a grid, rings and spokes, or organic streets grown over the terrain), blocks and lots, terrain levelled for the roads, road, sidewalk and marking meshes, street furniture, bridges and railways, and a building on every lot |
+| `building` | Facades from a split grammar in a style (VICTORIAN, MODERN, EAST_ASIAN, GOTHIC, INDUSTRIAL, COTTAGE, a place's from `themes`, or your own), whole buildings on a footprint with interior cards behind their windows, buildings put together from wall pieces they share, and floor plans of rooms and doors |
+| `themes` | Styles for whole places: how houses are built and coloured, how the streets run and the land it all stands in. Nine are ready-made; your own are written out, or taken from what you made, and shared as files (below, "Styles of places") |
+| `city` | Road networks (a grid, rings and spokes, or organic streets grown over the terrain), blocks and lots, terrain levelled for the roads, road, sidewalk and marking meshes, street furniture, bridges and railways, a building on every lot, and districts that suit where they lie, each made anew by itself (below, "A town's districts") |
 | `dressing` | Set dressing: where props can go (table tops, along walls, corners, walls at hand height, ceilings), props placed there by rules without overlaps, and moss, dirt, wet and snow masks |
 | `decals` | Decal pictures (grime, cracks, puddles, posters, graffiti), decals projected onto a mesh, and decals scattered by rules (convex edges, wall bases, walls, ground) |
 | `cinematic` | Cutscenes: shots framed on a head by shot size with a camera move, a timeline of shots, dialogue keyed on heads, and their export as OpenTimelineIO and as an Unreal Level Sequence |
 | `variants` | Character variants on one skeleton for crowds: outfit parts by slot, recoloured materials, body morphs, generated combinations, LOD chains that keep shape keys, and crowd VAT textures |
-| `create` | A town, building, roof, stairs, arch, plant, rock, railing, bridge, railway, pipe, character, animal, hair or clothes from a few settings, and changed in place later: what the Create panel makes (below, "The Create panel") |
+| `create` | A town, building, roof, stairs, arch, plant, rock, rock formation, railing, bridge, railway, pipe, character, animal, hair or clothes from a few settings, and changed in place later: what the Create panel makes (below, "The Create panel") |
 | `pointing` | What the person at Blender means by "this": what they selected, their viewpoint, and what they circled or drew an arrow to (below, "Showing the AI what you mean") |
 | `animal` | Four-legged animals: a dog, cat, horse, cow, deer or bear to start from, a skeleton with controls for any model of one, and gaits that suit its size (below, "Animals") |
 | `interior` | Furnished rooms and homes: eleven kinds of room, 64 pieces of furniture in four styles that stand as people place them, and the rooms of a floor plan furnished (below, "Furnished rooms") |
 | `lighting` | Twelve moods, from golden hour to horror and product shot, fitted to the subject, the room and the camera, and taken away again without a trace (below, "Light and camera") |
 | `shots` | Camera angles found for whatever the scene is about, as thumbnails to choose from (below, "Light and camera") |
+| `composition` | Whether a view of a landscape, a town or a room is a good picture: its faults and what helps, a better frame from the same place, and what one sees walking along a path (below, "Is it a good picture?") |
 | `checkup` | Everything that is wrong with the models in plain words, from holes and faces inside out to floating objects and a wrong scale, each with its fix (below, "Check and fix") |
 | `weather` | Rain, thunderstorms, snow, blizzards and fog over any scene, with wet or white ground, all of it to be keyframed, and taken away again without a trace (below, "Weather") |
 | `materials` | Finished materials with settings to change: worn paint, rusty iron, mossy stone, wet wood, bricks, cloth and more, weathered as you like, or one made of a photo (below, "Materials") |
 | `recipes` | Sequences of steps that worked, kept under a name to be made again with other settings (below, "Recipes") |
 | `scenemap` | Where everything is, which places on floors, tables and shelves are free, and where a thing fits (below, "What is where, and what fits") |
 | `filmstrip` | An animation in one picture, many frames over a floor that stays still, and measured: sliding feet, joints that jump or shake, a broken loop (below, "Checking an animation") |
-| `landscape` | Whole landscapes in a call: mountains to islands with rivers, waterfalls, lakes, caves, the biomes of a climate with their plants, roads and villages, after a painted map if you like, through the seasons and hours, and their files for an engine (below, "Landscapes") |
+| `landscape` | Whole landscapes in a call: mountains to islands with rivers, waterfalls, lakes, caves, the biomes of a climate with their plants, roads, villages and footpaths, after a painted map if you like, through the seasons and hours, and their files for an engine (below, "Landscapes") |
+| `geology` | Rock formations: natural arches, hoodoos, buttes, basalt columns, sea stacks and more, by themselves or where a landscape would have them (below, "Rock formations") |
 | `rocks` | Faceted stylized rocks: chiselled hulls with soft normals and box-mapped UVs |
 | `water` | Rivers on a terrain heightfield: the course along its flow, a water surface that never rises downstream, and flow and shoreline-foam maps |
 | `gameplay` | Gameplay metadata for a level: ledges, climbable surfaces, grapple points and vaults, tags, written for an engine in its axes and units |
@@ -158,16 +164,25 @@ The MCP server adds these tools to the stock set:
   how somebody in a video moves, put on a character (see below)
 - `agent_landscape` (a whole landscape, of a kind or after a map), `agent_landscape_change` (its settings,
   season and hour), `agent_landscape_regenerate` (one part of it anew), `agent_landscape_lock` (what stays),
-  `agent_landscape_layer` (the ground in layers), `agent_landscape_extend` (another beside it, without a seam)
-  and `agent_cave` (see below)
+  `agent_landscape_layer` (the ground in layers), `agent_landscape_extend` (another beside it, without a seam),
+  `agent_landscape_survey` (what grows on it, looked over and put right), `agent_landscape_path` (footpaths),
+  `agent_landscape_walk` (where a character can walk) and `agent_cave` (see below)
+- `agent_landmark`: puts a castle, temple, lighthouse and more where it stands best in a landscape, and `agent_ruin` lets
+  any building fall into ruin (see below)
+- `agent_formation`: puts arches, hoodoos, sea stacks and other rock formations in a landscape, where they would be found (see
+  below)
 - `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
+- `agent_town_district`: lists the districts of a town, makes one anew, or locks one (see below)
 - `agent_furnish`: furnishes the rooms of a floor plan (a whole room or home, or one piece of furniture, is made with
   `agent_create`; see below)
 - `agent_light`: lights the scene in a mood; `agent_shots`: camera angles for it on one sheet, and `agent_take_shot`
   takes one (see below)
 - `agent_weather`: makes it rain, storm, snow or fog over the scene, or changes its weather at a frame (see below)
+- `agent_composition`: what is wrong with the view of a landscape, a town or a room, with a sheet to judge it by eye, and
+  a better frame; `agent_walk`: what one sees along a path (see below)
 - `agent_checkup`: lists what is wrong with the models and mends it; `agent_material`: puts a finished material on
   things, makes one of a photo, or changes one (see below)
+- `agent_sync`: keeps a level in Unreal the same as the scene, sending only what changed (see below)
 - `agent_animal`: gives a four-legged model a skeleton, or makes a new animal, and has it walk or run (see below)
 - `agent_recipes`, `agent_recipe_save`, `agent_recipe_make`: what worked, kept and made again with other settings (see below)
 - `agent_scene_map`: the scene's things and its free places, listed and as a numbered plan (see below)
@@ -553,7 +568,22 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
   painting and build again. What is left unpainted is gentle country.
 - **Roads and villages.** `villages`, `houses` and `roads` lay out villages on level ground near water,
   roads between them and out to the edges, with beds cut into the slopes and bridges over the rivers;
-  `house_style` is any of `building.STYLES`.
+  `house_style` is any of `building.STYLES`, or a style of a place ("Styles of places", below).
+- **Footpaths.** `landscape.path()` (`agent_landscape_path`) leads paths to the places worth going to: summits, lakes,
+  waterfalls, caves, and whatever you put on the land yourself. They go as feet would: from the nearest road or path,
+  round what is steep, slantwise up the slopes, one joining another where that is shorter; up stone steps where it cannot
+  be helped, over stepping stones where the water is shallow and a footbridge where it is not. A signpost stands where
+  one leaves a road, a cairn on each summit. `path("Summit 1")`, `path("Old Tower", start="EAST")` or
+  `path(along=curve)` lay the one you mean, `steepest=0.2` makes them wind more, and `build(paths=4)` lays them with
+  the land. A path takes a little ground with it, tints it and clears the plants on it; `remove_path` puts all of that
+  back, ground and colours to the last bit unless you changed them there since. Locked areas are left alone.
+  `places()` lists the places by name. In the panel: *Footpaths*.
+- **Where one can walk.** `landscape.walk()` (`agent_landscape_walk`) says which of the places a character can get to on
+  foot, how far it is and how long it takes, which stretches are cut off, by steep ground or by water, and which are
+  traps: one can slide in and not get out. `walk("Village 1", "Summit 1")` finds the way between two. Give it your
+  game's `slope` (degrees) and `wade` (metres of water). `show=True` colours the ground by it: green can be got to,
+  orange is cut off, pink is a trap, brown is too steep, blue too deep. It looks at the ground, the waters, the
+  houses, and what paths and roads have built; rocks, trees and things of your own do not stand in its way.
 - **Changing it.** `landscape.change(villages=2)` (`agent_landscape_change`) builds it again with the
   rest as it was; what you added to its collection stays, and ground you sculpted or layered, areas you
   locked and parts made anew are not undone unless you say so. In the panel, *Take Settings of ...* brings a
@@ -568,7 +598,7 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
   lake is made. In the panel: *One Part of It*, round the 3D cursor or an object.
 - **The ground in layers.** `landscape.layer("Crater", "LOWER", {"at": (60, 80), "radius": 45}, height=12)`
   (`agent_landscape_layer`) lays a hollow over the ground there is; `MOUNTAINS`, `HILLS`, `PLAINS`, `PLATEAU`,
-  `RAISE`, `SMOOTH` and `TERRACES` lay other things. `change_layer("Crater", on=False)` turns it off, `strength=0.5`
+  `RAISE`, `LEVEL`, `SMOOTH` and `TERRACES` lay other things. `change_layer("Crater", on=False)` turns it off, `strength=0.5`
   lays half of it, `remove_layer` takes it away, or with `keep=True` makes it part of the ground. With all of
   them off, the ground and its colours are what they were, to the last bit. `landscape.layer("Mine")` lays an
   empty one: what you sculpt then goes into it. Plants follow the ground; waters, caves, roads, houses and locked
@@ -596,6 +626,22 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
   the hills. `biomes=[...]` names them instead, sharing the land evenly, the fantastic ones among
   them: `AUTUMN`, `BLOSSOM`, `MUSHROOM`, `CRYSTAL`, `VOLCANIC`, `BADLANDS`. `regions` puts a biome where
   a painted grid says, and `table` takes biomes of your own (`landscape.Biome`, `landscape.Plant`).
+- **What grows minds its place.** With `ecology` (0 to 1, and 1 unless you say otherwise), two biomes on your map that
+  never meet in nature get between them what grows between them: steppe and scrub round a desert, tundra and pines round
+  the snow, and green along a river through dry land. Old trees stand within a wood and young ones along its border and
+  in its gaps; they are shorter towards the cold, on windy crests and where it is dry. Ferns grow in their shade, grass
+  and flowers in the light, bushes on the border, reeds in the shallows, and boulders lie below the crags. `transition`
+  says how many metres one biome takes to go over into the next, 0 for a cut edge; without it, that follows the climate.
+  In the panel: *Ecology* and *Transitions*, and under *What Grows on It* the button that plants a landscape there is
+  anew by them, on its ground as it is; from Python `landscape.regenerate("PLANTS", ecology=1)`. A landscape from before
+  this stays as it was until you do. With only `biomes=[...]` of yours there is no other to lie between two of them.
+
+  ![The same painted map, without ecology on the left and with it on the right](img/biome_ecology.png)
+
+- **Looked over.** `landscape.survey()` (`agent_landscape_survey`, *Look the Plants Over*) says how much of the land each
+  biome holds, where two meet that do not in nature, how much stands under trees, and which plants stand where they
+  cannot: in the air after you sculpted, in the water, on a cliff, on a road, or in a climate they do not live in.
+  `fix=True` puts those in the air back on the ground and takes the others away; the ground itself it never touches.
 - **What it makes** is in a collection of its own: the terrain, one vertex to a cell, with its colours
   in the `ground_colour` attribute; rivers and lakes in one mesh with depth, flow and foam; a sheet
   and spray for each fall; a sea; the caves; and one object of instances for each kind of plant, whose
@@ -610,11 +656,89 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
   `landscape.read` gives a terrain's heightfield back after it was sculpted, and
   `landscape.remove` takes a landscape away.
 
+![A footpath, a footbridge, steps, and a land coloured by where one can walk](img/footpaths.png)
+
+### Landmarks and ruins
+
+`agent.landmarks` makes what one finds one's way by: `WATCHTOWER`, `CASTLE`, `TEMPLE`, `CHAPEL`, `STONE_CIRCLE`,
+`AQUEDUCT`, `OBELISK`, `LIGHTHOUSE`, `WINDMILL`, `TORII`, `PAGODA`, `GATE` and `PYRAMID`, whole or in ruins, and lets any
+other building fall into ruin.
+
+![A castle and a lighthouse placed in a landscape, a temple and a town house in ruins](img/landmarks.png)
+
+```python
+from agent import landmarks
+
+landmarks.place("CASTLE", ruin=0.5, overgrown=0.5)          # where it stands best in the landscape
+landmarks.sites("LIGHTHOUSE", 3)["sites"]                   # the best places, and how much of the land sees each
+landmarks.ruin("Landscape House.002", 0.6, overgrown=0.4)   # a village's house
+landmarks.ruin("Landscape House.002", 0, overgrown=0)       # and whole again
+```
+
+- **Where.** Each kind has places it likes: a castle, a watchtower, a temple, a windmill or a pagoda stands on a height, a
+  lighthouse or a torii by the water, a gate or an obelisk at a road, and the rest in the open. Of the places level
+  enough, and free of water, roads, houses and what you locked, `place` takes the one that most of the land sees, away from
+  the landmarks there are; or give `at`. It levels the ground in a layer of its own (`<name> Ground`, among the *Ground
+  Layers*), and takes away the plants in its way. Make the land or its plants anew later, and the ground under it stays
+  and nothing grows in it but its own ivy and bushes.
+- **Ruins.** `ruin` is how much has come down, 0 to 1: first the roof, then the walls in courses of stone, high here and low
+  there. Nothing is left hanging in the air. The stones lie in heaps where they fell, `overgrown` lays moss on the walls and
+  ivy, grass, bushes and at last young birches over all of it. The mesh stays closed solids, so it can be exported and cut
+  as any other.
+- **Any building**: `landmarks.ruin` works on what the building tools make, houses of a town or a village too, and on a mesh
+  of your own of closed solids. The whole building is kept in the file: another amount starts from it, and 0 brings it back.
+- In the panels: *Landscape > Landmarks* places one; *Create* makes one at the 3D cursor and has *Ruin* and *Overgrown* among
+  the settings of a landmark and a building; *Create > Ruins* does it to the building you select. An agent calls
+  `agent_landmark` and `agent_ruin`.
+- **To delete** one with its rubble and plants, right-click it in the Outliner and choose *Delete Hierarchy*: with **X**
+  alone they stay behind.
+- **For a game** each is an object with its rubble, ivy and plants as children; levels of detail and collisions come from
+  `agent.export` as for any other. A landmark has up to some 10,000 faces, and its
+  rubble up to 14,000.
+
+### Rock formations
+
+`agent.geology` makes the rocks that a land is known by: `ARCH`, `HOODOOS`, `BUTTE`, `MESA`, `PINNACLES` (limestone towers),
+`COLUMNS` (basalt), `STACK` (in the sea), `TOR`, `HOGBACK` (beds tilted on end) and `MUSHROOM_ROCK`.
+
+![An arch and hoodoos in a canyon, basalt columns on a shore, limestone towers in a jungle](img/formations.png)
+
+```python
+from agent import geology
+
+geology.fill(count=8, seed=2)["formations"]      # what the landscape would have, where it would have it
+geology.place("STACK")                           # one, at its best place
+geology.sites("ARCH", 3)["sites"]                # the best places for a kind, and why
+geology.make("COLUMNS", at=(30, 0, 0), size=1.5) # one by itself, without a landscape
+```
+
+- **As the weather makes them.** Each is worked out of a block of rock in beds: the soft beds wear back and the hard ones
+  stand out, all over it at the same heights, joints open, blocks break off at the edges and lie at the foot. `weathered`, 0 to
+  1, is how far that has gone. Each is one mesh of closed solids, and a `seed` always gives the same one.
+- **Where.** `fill` chooses by the climate, the shape of the land and its sea: arches, hoodoos, buttes and mushroom rocks where
+  it is dry, limestone towers where it is hot and wet, stacks off a coast, columns by a volcano or the sea, tors and hogbacks
+  elsewhere. Arches stand along crests, hoodoos on slopes, buttes in the open, tors on heights; none on a road, a house or
+  what you locked. Say `kinds` to choose from others, or give `place` an `at`.
+- **In the land.** The ground is not changed: the rock goes down into it as it lies, on a steep slope too, and takes its colour
+  at the foot. It is of the land's own rock (basalt columns are always basalt), or of any `stone` in `STONES`. The plants in its
+  way go; grass, ferns and bushes grow on its ledges as the climate has it (`grown`), and snow lies on it where the ground is
+  under snow. The snow of a season falls on it as on the land.
+- **After.** Its settings change in the Create panel, or with `create.change`, and it keeps following the ground. After you moved
+  one or made it larger, *Fit to the Ground* (`geology.settle`) fits it to where it stands and takes the plants out of its way.
+  What is made anew in the landscape round it, and layers you lay, leave the ground under it alone, and nothing is planted
+  or built in it. To delete one with what grows on it, right-click it in the Outliner and choose *Delete Hierarchy*: with
+  **X** alone its plants stay behind.
+- In the panels: *Landscape > Rock Formations* puts several or one in the land, *Create > Rock Formation* makes one at the 3D
+  cursor. An agent calls `agent_formation`.
+- **For a game** they are dense: some 10,000 faces for basalt columns, 20,000 to 67,000 for the others. `detail` below 1
+  makes them lighter, and levels of detail and collisions come from `agent.export` as for any other mesh.
+
 ### The Create panel
 
-In the 3D view's sidebar, Agent tab, *Create* makes a furnished room or home, a town, building, roof, stairs, arch, plant,
-rock, railing, bridge, railway, pipe, rigged character, hair or clothes at the 3D cursor (*Add >
-Agent* has the same). Select what it made and the panel below, *Change ...*, has its settings:
+In the 3D view's sidebar, Agent tab, *Create* makes a furnished room or home, a town, building, building of shared
+pieces or the pieces alone, landmark, roof, stairs, arch, plant, rock, rock formation, railing, bridge, railway, pipe, rigged
+character, hair or clothes at the 3D cursor (*Add > Agent* has the same). Select what it made and the panel below,
+*Change ...*, has its settings:
 
 - Quick things change as you drag a slider. What takes longer than about half a second (a town, a
   character, clothes) waits for *Update*, and *Discard* drops the change.
@@ -623,7 +747,7 @@ Agent* has the same). Select what it made and the panel below, *Change ...*, has
 - Railings, bridges, railways and pipes follow a curve: the selected one, or a new one to bend. Bend
   it and press *Update*. Hair and clothes go on the selected character.
 - A town is one thing: move its ground and all of it moves, and a house that you moved or
-  replaced stays yours.
+  replaced stays yours. Its *Districts* can be made anew one by one (next section).
 
 An agent uses the same through `agent_create`, and Python through `agent.create`:
 
@@ -634,6 +758,104 @@ agent.create.change(house["object"], {"floors": 5})
 
 `agent.create.describe()` lists every kind's settings with their ranges and choices. Either of you can
 change what the other made.
+
+### Styles of places
+
+A style says what a place is like: its houses' facades, colours and roofs, how its streets run and what grows
+along them, and the land around. The same name goes everywhere: the *Style* of a town or building in the Create
+panel, the *Houses* of a landscape, and `style=` in `agent.building` and `agent.city`. Ready-made are
+`MEDITERRANEAN`, `TIMBER_FRAMED`, `DESERT_TOWN`, `NEON_CITY`, `NORDIC`, `BRICK_TERRACE`, `OLD_JAPAN`, `ART_DECO`
+and `DARK_GOTHIC`, beside the six facade styles of `building.STYLES`.
+
+```python
+agent.create.make("TOWN", {"style": "MEDITERRANEAN"})   # with its crooked streets, trees and heights
+agent.landscape.build(**agent.themes.settings("MEDITERRANEAN", "LANDSCAPE"), size=800)
+```
+
+- **What you set comes first.** A style fills in only the settings you do not give. In the panel, choosing one
+  moves the others to it; those you changed yourself stay. Beside a landscape's *Houses*, the globe takes the
+  land that goes with the style.
+- **Your own, from what you made.** Make a town, a building or a landscape, colour it as you like, put materials on
+  it, select it and press *Save Its Style* under *My Styles* (`agent.themes.capture`). A town in mixed styles has
+  none to take.
+- **Your own, written out**, best on top of another, which gives what you leave out:
+
+  ```python
+  agent.themes.save({"name": "Ash Town", "based_on": "TIMBER_FRAMED", "floors": [1, 2],
+                     "colours": {"wall": ["#5B5754", "#6B6460"], "roof": "#2B2624"},
+                     "town": {"tree": "DEAD_TREE"}, "land": {"kind": "VOLCANO", "biomes": ["VOLCANIC"]}})
+  ```
+
+  `colours` may have `wall`, `trim`, `glass`, `frame`, `sign`, `roof`, `street`, `pavement` and `yard`: a colour,
+  several that houses pick from, a material's name (`"OLD_BRICKS"`), or `{"colour": "#FF2D7E", "glow": 5}`. New
+  facades have `start` and `rules` (`agent.building.evaluate`). It is tried before it is kept: what cannot be built
+  is an error, and `too_narrow` lists the widths of house it does not suit.
+- **Sharing.** Each is a JSON file in a folder of your Blender's data (`themes.folder()`; `AGENT_STYLES` in the
+  environment names another, such as one a team shares). *Write to a File* and *Add From a File* pass one on, whole.
+  A .blend file carries the styles of yours that were used in it, so it can be changed on a computer without them.
+- An agent does all of this but removing with `agent_styles`.
+
+**Buildings of shared pieces.** `agent.building.modular` (*Modular Building* in the panel) puts a building together
+from wall pieces one bay wide and one storey high, cut by the style's own rules, with corner pieces and a roof:
+
+```python
+block = agent.building.modular([(0, 0), (12, 0), (12, 9), (0, 9)], floors=4, style="ART_DECO")
+```
+
+Equal pieces are one mesh in all buildings of the file: 15 styles took 11 to 24 meshes for 98 to 217 pieces. So a
+street of them costs an engine little, and a piece you change by hand changes in every building, and in those made
+later. `building.pieces("ART_DECO")` (*Building Kit*) lays the pieces side by side to work on. The outline needs right
+angles, and is fitted to whole bays, so a side can come out up to half a bay longer or shorter. `agent.kit` is
+something else: plain walls, floors and stairs to put on a grid yourself.
+
+### A town's districts
+
+By itself a town is one kind of street throughout. With *Districts* (`districts=`) it has a market in the middle with a
+church or town hall by it, shops round them, homes further out, a park, villas on one side, works on the other and
+farms at its rim: a *Market Town*. A *Village* is smaller things with more fields, a *City* has towers in its middle, a
+*Factory Town* more works. Works never stand beside villas or the hall; every seed lays the districts out otherwise.
+
+![A market town, the same town with two of its districts made anew, its market, and its fields](img/districts.png)
+
+| Kind | What stands there |
+| --- | --- |
+| `MARKET` | An open square: stalls, benches, a fountain, trees round it |
+| `CIVIC` | One large hall with a tower, free on a paved square |
+| `SHOPS` | Tall narrow houses wall to wall, a shop in each |
+| `TOWERS` | Modern towers of 8 to 16 floors, free on paving |
+| `HOMES` | The town's own houses, their gardens fenced behind them |
+| `VILLAS` | Houses standing free in hedged gardens |
+| `PARK` | Lawns, paths, benches and trees round a pond, a fountain or a bandstand |
+| `WORKS` | Large sheds in walled yards with chimneys, tanks and crates |
+| `FARMS` | A farmhouse and a barn among fenced fields |
+
+Each is made anew by itself, and nothing else in the town changes, neither what you moved nor what you added. In the
+panel, *Change Town > Districts* has a row for each: its name selects all of it, then come another one of its kind,
+*Change District* (its kind, style and floors), and the lock for one you are pleased with. An agent has
+`agent_town_district`, and Python:
+
+```python
+from agent import city
+
+town = city.town((420, 340), districts="MARKET_TOWN", seed=6)
+[(d["name"], d["houses"]) for d in city.districts(town)]    # Market, Civic, Shops, Works, Farms, Villas, ...
+city.renew("Villas", "WORKS", town=town)                    # another kind of place on the same land
+city.renew("Shops", style="GOTHIC", floors=(2, 3))          # the same kind with other houses
+city.lock_district("Market")                                # not made anew until unlocked
+
+# The shares of the blocks yourself, homes having the rest, and districts where you say.
+city.town((500, 420), districts={"MARKET": 0.03, "PARK": 0.15}, places=[{"what": "WORKS", "at": (180, 90), "radius": 60}])
+```
+
+- A town of 250 houses takes about 6 seconds here, on four cores, and one district 0.1 to 4: building the houses'
+  models is what takes time (*Different Houses*, `variety`).
+- Other town settings (its lamps, trees or style) keep the districts that you changed or locked. Other streets,
+  other districts or another seed have other blocks: it says so then, and asks before it drops them.
+- What a district holds is in a collection of its own, and every object in it has its name in `agent_district`.
+- In a place's style ("Styles of places", above) the shops, homes, villas, farms and the hall are all built in it, and its
+  squares are paved as its pavements are. The works stay works, and so do the towers unless the style has some of its own
+  (`NEON_CITY`, `ART_DECO`). *Change District* and `renew(style=...)` take any style, yours as well.
+- The villages of a landscape have no districts; they stay as *Landscapes* above has them.
 
 ### Furnished rooms
 
@@ -726,6 +948,50 @@ The number of drops does not grow with the scene, and a town takes three seconds
 rest hardly slower than the scene itself. Things that move, and leaves, do not keep the rain off; materials linked from
 another file stay dry and are named, and characters that are drawn rather than lit keep the look they were drawn with.
 
+### Is it a good picture?
+
+*Light & Camera > Is It a Good Picture?* looks through the scene's camera at a landscape, a town or a room, says what is wrong
+with the picture in plain words, the worst first, and what helps.
+
+![A canyon seen from a camera that was turned away, with three faults, and the frame that was found from the same place](img/composition.png)
+
+- **Judge the View** renders the view small and measures it. *The camera*: a tilted horizon, next to nothing to see, the end
+  of the ground, something in the way. *The light*: burnt out, too dark, no lights and darks, things that melt into what is
+  behind them. *Where things lie*: nothing that draws the eye, or something at the edge that draws it out; a line through
+  the middle; all on one side; even bands; an empty near ground. Set to *Selected*, the selected things are what the
+  picture is of, and it also says whether they are hidden, cut off, too small, faint or outshone. One thing by itself before a
+  backdrop is judged as a picture of that thing, not of a place.
+- **Show the Sheet** opens the picture beside its lights and darks, what draws the eye, and what is near and far. An agent
+  gets the same sheet, to judge by eye what no number tells.
+- **Better Frame** turns the camera a little, levels it and brings the lens closer where that leaves less wrong, and leaves
+  it alone where nothing is gained. It stays where it stands: for other places there is *Suggest Shots*. A camera that is
+  animated or follows a constraint is not touched.
+- **Walk Along** a curve or a road tells what somebody on foot gets to see: where nothing new comes into sight for more than
+  90 m, where they are shut in, where a view opens, and where a landmark shows for the first time or is out of sight for
+  long. The button beside each takes the 3D view there.
+
+```python
+from agent import composition
+
+found = composition.evaluate(subject="Castle", sheet="/tmp/picture.png")
+[(fault["what"], fault["says"], fault["fix"]) for fault in found["faults"]]
+composition.reframe(subject="Castle")                  # apply=False only tells what it would come to
+composition.walk("Road", watch="Castle", pictures="/tmp/way.png")["stretches"]
+```
+
+**What the score is.** 100 less the points of each fault: it is about faults that can be measured, and a picture without
+any is not yet a beautiful one. It has not been compared with what people like. How it was checked: 14 views of seven
+scenes (mountains, hills, a volcano, islands, a canyon, a town, a tavern) were each spoiled in up to six ways: tilted, turned to
+the sky, lifted off the ground, blocked, burnt out, darkened. All 80 were given the right fault, and none of 42 unspoiled
+views one of these that it did not have. Those scenes also served to set the limits, so expect a little less of others: of the
+three that were added last, 34 of 36 were right at first, before the rule for dark pictures was changed. *Better Frame* was
+tried on 18 views of six of the scenes. It left them all alone as they were; turned away and tilted, it found for each a frame
+that a fresh render scored 18 to 52 points higher. A higher score is not always the better picture: one of those frames hid the
+end of the ground, but cut the tops off the trees.
+
+In a window it renders with the scene's own engine. Without one, or without a graphics card, it uses Cycles, as EEVEE takes
+minutes there: about 8 seconds for a view of a landscape, 15 for a better frame.
+
 ### Characters
 
 *Create > Character*, *Hair* and *Clothes* make a whole dressed anime figure. In Python there is more to set:
@@ -764,8 +1030,9 @@ hero.looks.shade(body, skin=(0.93, 0.68, 0.56))  # what suits each surface's col
 
 *Check & Fix*, in the same sidebar, looks over the whole scene or what is selected and lists what is wrong with it,
 worst first, in plain words. The button under each mends it (*Fill Them*, *Turn Them Round* ...), the arrow beside it
-takes you there with the faces selected, and the cross says that it is meant to be so. *Fix All* mends everything whose fix cannot take away something you meant; what may be meant (a
-floating object, a stray part, an open edge) has its own button and waits for you.
+takes you there with the faces selected, and the cross says that it is meant to be so. *Fix All* mends everything whose
+fix cannot take away something you meant; what may be meant (a floating object, a stray part, an open edge) has its own
+button and waits for you.
 
 - **It finds** holes, faces inside out or there twice, hidden walls, unjoined edges, loose points, stray bits, smeared
   or faceted shading, missing pictures and UV maps, scales that are uneven, mirrored or not applied, models a hundred
@@ -784,6 +1051,40 @@ for found in report["findings"]:
     print(found["object"], found["title"], found["fix"])
 checkup.fix("SAFE")                         # or "HOLES", or one finding's id: "HOLES:Chair"
 ```
+
+### Sending a scene to Unreal
+
+*Send to Unreal*, in the same sidebar, keeps a level in Unreal the same as the scene. The first time it writes
+everything to a folder; after that only what changed. *Copy Command* gives the line to type in Unreal's Output Log with
+the level open, which takes what was sent. With *Watch*, typed once, Unreal takes every later send by itself, and with
+*Send When Saving* you only have to save.
+
+- **What goes**: every mesh you see, once however often it stands there; where each of them is; armatures with their
+  meshes, as skeletal meshes; materials; and a landscape's ground, as an Unreal landscape. Lights, cameras, fog, hair
+  and particles do not, nor what is hidden in renders; the answer names what was left out.
+- **What a change costs**: moving a tree sends the 128 m square it is in, a new colour sends that material, sculpting a
+  rock sends the rock. In a 400 m landscape with a town (45 models, 8,060 things placed) the first send took 1.6 s, one
+  with nothing changed 0.4 s. Names stay as Unreal first got them when you rename something in Blender.
+- **World Partition**: each square is an actor of its own that Unreal streams in and out. Only the squares that changed
+  are loaded and saved.
+- **What you do in Unreal stays.** What was moved, added to, deleted or given another material there is left so, and the
+  panel names it, also when Blender has changed the same thing since. *Take Blender's Instead* gives the command that
+  overwrites it. No asset is ever deleted; what the scene has no more is listed as `unused`.
+- **Materials** go as colours, numbers and image files. Nodes that only Blender can draw (noise, wood, brick and the
+  like, so most of the materials made here) arrive as one colour, and the answer lists them under `approximate`: bake
+  the ones that matter (`texture.bake.bake_channels`).
+
+```python
+from agent.export import sync
+
+sync.send(folder="//unreal", name="Harbour")      # the first time; later just send()
+sync.send(dry_run=True)["sent"]                   # what would go
+sync.send(options={"Hero": {"toon": True}})       # how one thing is exported, as export_asset takes it
+sync.status()["unreal"]                           # what Unreal took, kept and could not do
+```
+
+`tools/agent/unreal/sync.py` does the Unreal side without a window, for a build machine: `take(folder,
+"/Game/Maps/Harbour")`.
 
 ### Materials
 
@@ -1170,10 +1471,37 @@ python3 tools/agent/run_tests.py                # the tests, on that install
 python3 tools/agent/ci.py package smoke         # the download, and a try of it
 ```
 
+`python3 tools/agent/guide_pictures.py` takes the pictures of the [first steps](guide.md) again, by going through them
+in a window; run it when a panel in them changed. `test_guide.py` tells when the guide names a button that is not there.
+
 They need [uv](https://docs.astral.sh/uv/), Git LFS, CMake, Ninja and a compiler: GCC 14 on Linux,
 Xcode on macOS, Visual Studio 2022 with its Clang on Windows. The build has no kernels for graphics
 cards but Apple's, because those need each maker's own toolkit; `build.sh` makes them for the card
 it finds.
+
+### The newest Blender
+
+This source is a changed copy of Blender, which goes on changing. Every Monday GitHub merges Blender's newest commit into
+`main`, away from every branch, then builds that on Linux, runs all the tests and tries its download
+(`.github/workflows/agent_upstream.yml`). **One issue says how it stands.** It is opened when something does not work,
+renewed every week and closed when all works again:
+
+- **It cannot be merged by itself**: the first of Blender's commits that cannot, the files changed there and here, and
+  which changes of ours those are. The commit before it is built and tested all the same.
+- **It does not build, or tests fail**: which ones, without those that fail on `main` too, and what Blender changed since
+  the last time it worked.
+
+One of the tests, `test_blender_api.py`, looks through all of the toolkit's code for the operators, their settings,
+types, nodes, sockets, modifiers and constraints it names, and tells each that a Blender does not have with its places,
+also where no other test comes.
+
+GitHub does not start a schedule in a fork by itself: open *Actions*, *Agent with the newest Blender* and press *Enable
+workflow* once. *Run workflow* there runs it at any time, also with an older commit of Blender, to find the one that broke
+something. The first part works on your own computer too, in seconds and without touching your files:
+
+```sh
+python3 tools/agent/upstream.py look        # what is new in Blender, and whether it can be merged
+```
 
 ## Switching to BlenderAgent
 
@@ -1223,6 +1551,8 @@ with them here yet.
 
 ## Known limits
 
+- **Sending to Unreal has not run in Unreal yet**: `export.sync`'s script was tried only against a stand-in for the
+  editor that knows the calls it makes and refuses the ones Unreal would.
 - **Guided retopology** does not match ZRemesher. It is QuadriFlow with loop guides and a
   density map: good quads, but edge flow follows the guides you give it.
 - **The layer stack is built from node groups.** Blender's Texture Layer System is unreleased.

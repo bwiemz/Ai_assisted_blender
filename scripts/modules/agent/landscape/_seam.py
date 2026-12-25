@@ -29,6 +29,7 @@ from ..parts import stamp
 from ..terrain import Heightfield, _fbm, _smoothstep
 from ._make import LANDSCAPE, on_grid
 from ._own import owned
+from ._rules import laws
 from ._there import _field, _Land, _terrain, biomes_there, looks_of, read_land, standing
 from ._tiles import OPPOSITE, SIDES, Frame, all_joined, frame_of, joined, strip
 from .biomes import BIOMES, Biome, Cover, cover
@@ -100,9 +101,8 @@ def _biomes_of(land: _Land) -> dict[str, F32]:
     settings = json.loads(land.home[LANDSCAPE].get("settings", "{}"))
     if not settings or "table" in land.home[LANDSCAPE].get("missing", ()):
         return {}
-    climate, first = settings["climate"], int(settings["seed"])
-    return cover(land.hf, land.waters, climate=climate if isinstance(climate, str) else (float(climate[0]), float(climate[1])),
-                 biomes=settings["biomes"], regions=biomes_there(land, first, None) or None,
+    first = int(settings["seed"])
+    return cover(land.hf, land.waters, **laws(settings), regions=biomes_there(land, first, None) or None,
                  worn=standing(land, [], first).worn, seed=first).weights
 
 
@@ -552,7 +552,7 @@ class Seams:
             shift = np.array(there.frame.place) - np.array(self.frame.place)
             inward = -np.array(SIDES[side], dtype=np.float64)
             edge = 0.5 * float(np.abs(inward) @ np.array(self.frame.extent))
-            for road in there.land.roads.values():
+            for road in [each for each in there.land.roads.values() if not each.foot]:
                 for course in (road.course, road.course[::-1]):
                     if len(course) < 3:
                         continue

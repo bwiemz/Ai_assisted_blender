@@ -24,7 +24,7 @@ import json
 import math
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 import bpy
@@ -32,6 +32,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix
 
+from .._fallen import with_ruins
 from .._links import by_label, components
 from .._numbers import number, shown, whole
 from .._result import returns
@@ -48,7 +49,8 @@ from ..terrain import (
     generate,
 )
 from ._make import LANDSCAPE, all_or_nothing, keep
-from ._own import ANEW, LAYERS, LOCKS, kept_list, meant
+from ._own import ANEW, LAYERS, LOCKS, PATH_OF, kept_list, meant
+from ._rules import laws
 from ._stack import Stack
 from ._there import (
     _away,
@@ -367,10 +369,12 @@ class _Growth:
 
 
 def _replant(land: _Land, hf: Heightfield, free: Mask, cleared: Mask, regrown: Mask, planted: Sequence[Planting],
-             table: Mapping[str, Biome], owed: F32 | None, name: str, seed: int) -> _Growth:
+             table: Mapping[str, Biome], owed: F32 | None, name: str, seed: int,
+             off: Mapping[bpy.types.Object, Mask] | None = None) -> _Growth:
     """
     Take the plants off the ``cleared`` cells and put those of ``planted`` that stand on ``regrown`` ones there, clear of
-    those that stay, which rise and sink with the ground. ``owed``: how far it has risen since they last did.
+    those that stay, which rise and sink with the ground. ``owed``: how far it has risen since they last did. ``off``: which
+    points of the plants' objects go as well.
     """
     out = _Growth()
     rises = (hf.data - land.hf.data).astype(np.float32)
@@ -379,6 +383,8 @@ def _replant(land: _Land, hf: Heightfield, free: Mask, cleared: Mask, regrown: M
         for each in biome.plants:
             rooms[each.kind] = max(rooms.get(each.kind, 0.0), 0.5 * each.spacing)
     gone = {obj: cleared[land.cells(points)] for obj, points in land.plants.items()}
+    for obj, more_ in (off or {}).items():
+        gone[obj] = gone[obj] | more_
     kinds = {obj: str(obj[PLANTED]["kind"]) for obj in land.plants}
     # Only what stands near can be in the way.
     about = _near(regrown, max(2.0, 12.0 / hf.cell_size)) > 0.0 if regrown.any() else regrown
@@ -451,7 +457,7 @@ def _clusters(houses: Sequence[House], lying: Sequence[Road]) -> list[tuple[Floa
     for group in by_label(components(len(at), np.argwhere(np.triu(near, 1)).astype(np.int64).reshape(-1, 2))):
         middle = at[group].mean(axis=0)
         reach = float(np.linalg.norm(at[group] - middle, axis=1).max()) + 12.0
-        spots = np.concatenate([road.course[:, :2] for road in lying]) if lying else np.empty((0, 2))
+        spots = np.concatenate([np.empty((0, 2)), *(road.course[:, :2] for road in lying if not road.foot)])
         gaps = np.linalg.norm(spots - middle, axis=1)
         if len(gaps) and gaps.min() < 0.5 * reach:
             middle = spots[int(np.argmin(gaps))]
@@ -468,8 +474,8 @@ def _leaving(land: _Land, free: Mask) -> list[bpy.types.Object]:
     going = [obj for obj, house in land.houses.items() if within(np.array([house.at]))]
     if not going:
         return []
-    lanes = {obj: road.course for obj, road in land.roads.items() if within(road.course)}
-    over = [obj for obj, points in land.bridges.items() if within(points) and any(
+    lanes = {obj: road.course for obj, road in land.roads.items() if not road.foot and within(road.course)}
+    over = [obj for obj, points in land.bridges.items() if PATH_OF not in obj and within(points) and any(
         float(np.linalg.norm(course[:, :2] - points[:, :2].mean(axis=0), axis=1).min()) < 6.0 for course in lanes.values())]
     return [*going, *lanes, *over]
 
@@ -637,6 +643,8 @@ def regenerate(
     erosion: float | None = None,
     crags: float | None = None,
     density: float | None = None,
+    transition: float | str | None = None,
+    ecology: float | None = None,
     houses: int | None = None,
     house_style: str | None = None,
     regions: Mapping[str, npt.ArrayLike] | None = None,
@@ -661,8 +669,9 @@ def regenerate(
         old, metres; by default a third of the way to the middle.
     :param relief: How far MOUNTAINS, HILLS or a PLATEAU rise above the land round them, metres; by default what suits
         the size of the area.
-    :param erosion, crags, density, houses, house_style: As ``build`` has them; by default what the landscape was built
-        with.
+    :param erosion, crags, density, transition, ecology, houses, house_style: As ``build`` has them; by default what the
+        landscape was built with. With another ``transition`` (CLIMATE: as wide as the climate changes) or ``ecology`` the
+        area gets new colours as well; without an ``area`` the landscape has them from then on.
     :param regions, table: What it was built with, if it was: the landscape does not keep them.
     :return: What was done: the share of the land the ``area`` holds without what is locked, the ``highest`` point in
         it, how far the ground ``moved`` at most (metres), its ``biomes``, the ``plants`` ``removed`` and ``planted`` (by
@@ -684,6 +693,10 @@ def regenerate(
     worn = number(settings["erosion"] if erosion is None else erosion, "erosion", low=0.0, high=3.0)
     broken = number(settings["crags"] if crags is None else crags, "crags", low=0.0, high=3.0)
     thick = number(settings["density"] if density is None else density, "density", low=0.0, high=10.0)
+    if transition is not None:
+        settings["transition"] = None if transition == "CLIMATE" else number(transition, "transition", low=0.0, high=10_000.0)
+    if ecology is not None:
+        settings["ecology"] = number(ecology, "ecology", low=0.0, high=1.0)
     many = None if houses is None else whole(houses, "houses", low=0, high=200)
     style = style_named(settings["house_style"] if house_style is None else house_style)
     before = made_anew(home)
@@ -726,20 +739,19 @@ def regenerate(
     ways = there
     if wish.villages:
         hf, ways = _resettled(land, hf, free, ease, there, going, wish.village, many, int(settings["houses"]), start, notes)
+        ways = replace(ways, clear=ways.clear | land.rooted | land.built)
 
     # What lies and grows on it.
     found = biomes_there(land, first, regions)
     if wish.biome is not None:
         _overlay(found, wish.biome, _wood(free, ease, start))
-    climate = settings["climate"]
 
     def covered(ground: Heightfield, loose: F32 | None) -> Cover:
-        return cover(ground, waters, climate=climate if isinstance(climate, str) else (float(climate[0]), float(climate[1])),
-                     biomes=settings["biomes"], regions=found or None, table=table, talus=loose, worn=ways.worn, seed=first)
+        return cover(ground, waters, **laws(settings), regions=found or None, table=table, talus=loose, worn=ways.worn, seed=first)
 
     laid = covered(hf, talus)
     share = np.zeros(free.shape, np.float32)
-    if wish.ground or wish.biome is not None:
+    if wish.ground or wish.biome is not None or transition is not None or ecology is not None:
         share = _smoothstep(0.0, 1.0, _away(~free, ease) / np.float32(ease))
     if wish.villages:
         trodden = were.clear | ways.clear | (were.worn > 0.0) | (ways.worn > 0.0) | (np.abs(hf.data - old.data) > 0.05)
@@ -763,7 +775,7 @@ def regenerate(
     regrown = free if wish.plants else free & were.clear & ~ways.clear
     cleared = free if wish.plants else free & (were.clear != ways.clear)
     planted = plant(hf, laid, waters, density=thick, keep_clear=ways.clear | mouths(land) | ~regrown,
-                    most=int(settings["most_plants"]), seed=start) if regrown.any() else []
+                    most=int(settings["most_plants"]), ecology=float(settings.get("ecology", 0.0)), seed=start) if regrown.any() else []
 
     with all_or_nothing():
         name = str(home[LANDSCAPE].get("name", home.name))
@@ -779,10 +791,12 @@ def regenerate(
         _set_under(stack, under)
     for obj, others in growth.meshes.items():
         _swap(obj, others)
-    _drop(going)
+    _drop(with_ruins(going))
     keep(home, *added, *growth.added)
     if not by_hand:
         home[LANDSCAPE]["shape"] = shape_of(terrain)
+    if area is None and (transition is not None or ecology is not None):
+        home[LANDSCAPE]["settings"] = json.dumps(settings)
     names = [what] if isinstance(what, str) else [str(each) for each in what]
     home[ANEW] = json.dumps([*before, {"what": names, "seed": start, "shapes": shapes, "locked": closed, "edge": ease, "biome": wish.biome}])
     drop_unused()
@@ -810,7 +824,8 @@ def _staying(land: _Land, free: Mask, going: Sequence[bpy.types.Object], locked:
         return bool(free[land.cells(points)].any())
 
     found = {"water": bool((free & (land.waters.kind > 0)).any()), "caves": bool((free & mouths(land)).any()),
-             "roads": any(any_in(road.course) for obj, road in land.roads.items() if obj not in going),
+             "roads": any(any_in(road.course) for obj, road in land.roads.items() if not road.foot and obj not in going),
+             "paths": any(any_in(road.course) for road in land.roads.values() if road.foot),
              "houses": any(any_in(np.array([house.at])) for obj, house in land.houses.items() if obj not in going),
              "locked areas": locked}
     return [name for name, there in found.items() if there]

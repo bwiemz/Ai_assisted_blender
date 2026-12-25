@@ -316,17 +316,24 @@ class PlantsTest(Clean):
         gaps = np.linalg.norm(near[:, None] - near[None], axis=2) + 1e9 * np.eye(len(near))
         self.assertGreater(float(gaps.min()), 1.0)
 
+    def dry(self, made: dict[str, Any]) -> None:
+        """Most of the area is desert, and round it and along its lake lies what grows between a desert and a wood."""
+        found = made["biomes"]
+        self.assertGreater(found["DESERT"], 0.45)
+        self.assertGreater(sum(found.get(name, 0.0) for name in ("DESERT", "SHRUBLAND", "SAVANNA", "GRASSLAND")), 0.8)
+
     def test_another_biome_and_it_is_remembered(self) -> None:
         home = build("HILLS", density=1.0)
         before = State(home)
         made = landscape.regenerate("DESERT", AREA)
-        self.assertGreater(made["biomes"]["DESERT"], 0.6)
+        self.dry(made)
         self.assertGreater(made["plants"]["planted"].get("CACTUS", 0), 0)
         after = State(home)
         self.same_outside(before, after, AREA)
         np.testing.assert_array_equal(before.ground[:, :3], after.ground[:, :3])
-        self.assertGreater(landscape.regenerate("PLANTS", AREA)["biomes"]["DESERT"], 0.6)
-        self.assertGreater(landscape.regenerate("LAND", AREA)["biomes"]["DESERT"], 0.6)
+        self.dry(landscape.regenerate("PLANTS", AREA))
+        self.dry(landscape.regenerate("LAND", AREA))
+        self.assertGreater(landscape.regenerate("PLANTS", AREA, ecology=0.0)["biomes"]["DESERT"], 0.6)
         self.assertLess(landscape.regenerate("FOREST", AREA)["biomes"].get("DESERT", 0.0), 0.2)
 
     def test_after_a_map(self) -> None:

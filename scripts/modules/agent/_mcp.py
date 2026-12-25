@@ -49,6 +49,7 @@ __all__ = (
     "build_node_tree",
     "checkpoint",
     "checkup",
+    "composition",
     "contact",
     "create",
     "critique_packet",
@@ -57,6 +58,7 @@ __all__ = (
     "encoder_panels",
     "film_strip",
     "find_space",
+    "formation",
     "furnish",
     "generate_cancel",
     "generate_load",
@@ -67,13 +69,17 @@ __all__ = (
     "hand_look",
     "hand_undo",
     "image_framing",
+    "landmark",
     "landscape_build",
     "landscape_cave",
     "landscape_change",
     "landscape_extend",
     "landscape_layer",
     "landscape_lock",
+    "landscape_path",
     "landscape_regenerate",
+    "landscape_survey",
+    "landscape_walk",
     "library_search",
     "light",
     "look",
@@ -98,10 +104,15 @@ __all__ = (
     "render",
     "resolve_object",
     "rna_schema",
+    "ruin",
     "scene_map",
     "shots",
     "snapshot",
+    "styles",
+    "sync",
     "take_shot",
+    "town_district",
+    "walk",
 )
 
 #: Largest contact sheet returned to a client, in pixels (keeps MCP messages small).
@@ -751,6 +762,45 @@ def create(kind: str | None = None, object_name: str | None = None, settings: Ma
     return dict(things.make(kind, settings, at=at, on=base, name=name))
 
 
+def styles(name: str | None = None, style: Mapping[str, Any] | None = None, things: Sequence[str] | None = None,
+           about: str | None = None, where: str = "FOLDER", replace: bool = False) -> dict[str, Any]:
+    """``agent.themes``: list the styles, tell of the one called ``name``, or keep one, written out or from ``things``."""
+    from . import themes  # here, as most sessions never ask
+
+    if style is not None and things is not None:
+        raise ValueError("give one of style and things: what to keep, or what to take it from")
+    if style is not None:
+        return dict(themes.save(style, name, about=about, where=where, replace=replace))
+    if things is not None:
+        if name is None:
+            raise ValueError("name: say what to call the style")
+        return dict(themes.capture([resolve_object(thing) if thing not in bpy.data.collections else thing for thing in things],
+                                   name, about=about or "", where=where, replace=replace))
+    return dict(themes.describe(name))
+
+
+def town_district(town: str | None = None, district: str | None = None, options: Mapping[str, Any] | None = None,
+                  lock: bool | None = None) -> dict[str, Any]:
+    """``agent.city.renew``: make a town's district anew, or lock it; ``districts``, and ``made`` (the one, or None)."""
+    from . import city  # here, as most sessions never ask
+    from .city._remaking import home_of
+
+    home, _record = home_of(town)
+    given = {key: value for key, value in (options or {}).items() if value is not None}
+    ask = {key for key in given if key != "force"}
+    made: dict[str, Any] | None = None
+    if district is None:
+        if ask or lock is not None:
+            raise ValueError("district: say which one to make anew or to lock")
+    elif lock is not None:
+        if ask:
+            raise ValueError("lock: lock a district once it is made; leave out what to make of it")
+        _ = city.lock_district(district, lock, town=home)
+    else:
+        made = dict(city.renew(district, town=home, **given))
+    return {"districts": [dict(each) for each in city.districts(home)], "made": made}
+
+
 def material(kind: str | None = None, settings: Mapping[str, Any] | None = None, objects: Sequence[str] | None = None,
              material: str | None = None, photo: str | None = None, width: float = 1.0,
              corners: Sequence[Sequence[float]] | None = None, slot: int | None = None, faces: Sequence[int] | None = None,
@@ -838,6 +888,13 @@ def landscape_lock(area: Any, area_name: str | None, unlock: str | bool, name: s
     return {"locked": landscape.locks(name)}
 
 
+def landscape_survey(fix: bool, name: str | None) -> dict[str, Any]:
+    """``agent.landscape.survey``: what lies and grows on a landscape, looked over, and put right if asked."""
+    from . import landscape
+
+    return dict(landscape.survey(name, fix=fix))
+
+
 def landscape_layer(layer: str | None, what: str | None, area: Any, shape: Mapping[str, Any], changes: Mapping[str, Any],
                     remove: str | None, name: str | None) -> dict[str, Any]:
     """
@@ -868,6 +925,43 @@ def landscape_layer(layer: str | None, what: str | None, area: Any, shape: Mappi
             raise ValueError("give the name of the layer to change")
         return {"layers": there}
     return dict(landscape.change_layer(layer, landscape=name, **changes))
+
+
+def landscape_path(to: Any, along: Any, remove: str | bool, name: str | None,
+                   options: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    ``agent.landscape.path``, ``remove_path``, ``places`` and ``paths``: lay footpaths over a landscape, or take them away.
+    With nothing to do: the ``places`` worth a path, and the ``paths`` there are.
+
+    :param remove: The object's name of a path to take away, or True for all of them.
+    :param options: ``path``'s others; a ``count`` of 0 lays none.
+    """
+    from . import landscape
+
+    told: dict[str, Any] = {}
+    if remove:
+        if to is not None or along is not None or options:
+            raise ValueError("remove takes a path away: lay another in a call of its own")
+        told = dict(landscape.remove_path(None if remove is True else remove, landscape=name))
+    elif to is not None or along is not None or options.get("count", 1) != 0:
+        return dict(landscape.path(to, along=along, landscape=name, **options))
+    return {**told, "places": landscape.places(name)["places"], "paths": landscape.paths(name)}
+
+
+#: How many places of a route are told.
+_ROUTE_POINTS = 40
+
+
+def landscape_walk(start: Any, to: Any, name: str | None, options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.landscape.walk``: where a character can walk on a landscape, a long route thinned."""
+    from . import landscape
+
+    told = dict(landscape.walk(start, to, landscape=name, **options))
+    route = told["route"]
+    if route is not None and len(route["points"]) > _ROUTE_POINTS:
+        points = route["points"]
+        route["points"] = [points[round(k * (len(points) - 1) / (_ROUTE_POINTS - 1))] for k in range(_ROUTE_POINTS)]
+    return told
 
 
 def animal(kind: str | None, options: Mapping[str, Any], moving: Mapping[str, Any]) -> dict[str, Any]:
@@ -976,6 +1070,8 @@ def furnish(plan: str, options: Mapping[str, Any]) -> dict[str, Any]:
 
 #: How many findings of one kind are named.
 _CHECKUP_IDS = 12
+#: How many names of a kind ``sync`` tells.
+_SYNC_NAMES = 20
 
 
 def checkup(which: str | Sequence[str] | None = None, ignore: Sequence[str] = (),
@@ -1011,6 +1107,35 @@ def _told_by_kind(report: Mapping[str, Any]) -> dict[str, Any]:
         else:
             kind["more"] += 1
     return {**report, "findings": list(kinds.values())}
+
+
+def sync(action: str = "SEND", options: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """
+    ``agent.export.sync``: what changed in the scene written for Unreal, or what became of it there.
+
+    :param action: ``SEND``, ``PREVIEW`` (only say what would be sent) or ``STATUS``.
+    :param options: Where to and what, as ``send`` takes it; of these ``STATUS`` takes the folder.
+    :return: What ``send`` or ``status`` says, of each kind the first names and how many there are.
+    """
+    from .export import sync as unreal
+
+    _check_choice("action", action, ("SEND", "PREVIEW", "STATUS"))
+    given = dict(options or {})
+    if action == "STATUS":
+        result = dict(unreal.status(given.get("folder")))
+        result["unreal"] = _counted(result["unreal"], whole_lists=("problems", "advice"))
+        return _counted(result)
+    result = dict(unreal.send(**given, dry_run=action == "PREVIEW"))
+    for key in ("sent", "gone", "skipped"):
+        result[key] = _counted({kind: names for kind, names in result[key].items() if names})
+    return result
+
+
+def _counted(said: Mapping[str, Any], whole_lists: Sequence[str] = ()) -> dict[str, Any]:
+    """``said`` with each long list of names in it cut to its first ones, and how many more there are."""
+    return {key: [*value[:_SYNC_NAMES], f"and {len(value) - _SYNC_NAMES} more"]
+            if isinstance(value, list) and len(value) > _SYNC_NAMES and key not in whole_lists else value
+            for key, value in said.items()}
 
 
 def light(mood: str | None = None, options: Mapping[str, Any] | None = None, picture: bool = True,
@@ -1107,6 +1232,43 @@ def shots(options: Mapping[str, Any] | None = None, picture: bool = True) -> dic
     return {**kept, "png_base64": drawn}
 
 
+def composition(camera: str | None = None, subject: str | Sequence[str] | None = None, reframe: bool = False,
+                picture: bool = True) -> dict[str, Any]:
+    """
+    ``agent.composition.evaluate``, its sheet as ``png_base64``; with ``reframe`` the camera is turned to a better frame
+    first (``agent.composition.reframe``), and what that did is under ``reframed``.
+    """
+    from . import composition as judge
+
+    turned: dict[str, Any] = {}
+    if reframe:
+        turned = {"reframed": dict(judge.reframe(camera, subject=subject))}
+        del turned["reframed"]["faults"]  # those of the picture that is taken now are told
+    if not picture:
+        found = dict(judge.evaluate(camera, subject=subject))
+        del found["sheet"]
+        return {**turned, **found}
+    kept: dict[str, Any] = {}
+    drawn = _drawn("agent_composition_", lambda path: kept.update(judge.evaluate(camera, subject=subject, sheet=path)))
+    del kept["sheet"]
+    return {**turned, **kept, "png_base64": drawn}
+
+
+def walk(path: str | Sequence[Sequence[float]], options: Mapping[str, Any] | None = None,
+         picture: bool = False) -> dict[str, Any]:
+    """``agent.composition.walk``: what one sees along a path, with ``picture`` views on the way as ``png_base64``."""
+    from . import composition as judge
+
+    if not picture:
+        found = dict(judge.walk(path, **(options or {})))
+        del found["pictures"]
+        return found
+    kept: dict[str, Any] = {}
+    drawn = _drawn("agent_walk_", lambda to: kept.update(judge.walk(path, pictures=to, **(options or {}))))
+    del kept["pictures"]
+    return {**kept, "png_base64": drawn}
+
+
 def take_shot(shot: int | str = 1, new: bool = False, name: str | None = None) -> dict[str, Any]:
     """``agent.shots.take``: the scene's camera at a suggested shot."""
     from . import shots as angles
@@ -1155,6 +1317,45 @@ def recipe_make(name: str | None = None, object_name: str | None = None, setting
         return dict(_recipes.change(resolve_object(object_name), settings, force=force))
     assert name is not None
     return dict(_recipes.make(name, settings, at=at, turned=turned))
+
+
+def landmark(kind: str, at: Sequence[float] | None = None, turn: float | None = None, size: float = 1.0, ruin: float = 0.0,
+             overgrown: float = 0.0, seed: int = 0, only_sites: int | None = None, landscape: str | None = None,
+             name: str | None = None) -> dict[str, Any]:
+    """``agent.landmarks.place``, or with ``only_sites`` that many of ``agent.landmarks.sites``."""
+    from . import landmarks
+
+    if only_sites is not None:
+        return dict(landmarks.sites(kind, only_sites, size=size, landscape=landscape))
+    return dict(landmarks.place(kind, landscape, at=at, turn=turn, size=size, ruin=ruin, overgrown=overgrown, seed=seed, name=name))
+
+
+def ruin(object_name: str, amount: float = 0.5, overgrown: float = 0.4, seed: int | None = None,
+         force: bool = False) -> dict[str, Any]:
+    """``agent.landmarks.ruin``."""
+    from . import landmarks
+
+    return dict(landmarks.ruin(resolve_object(object_name), amount, overgrown=overgrown, seed=seed, force=force))
+
+
+def formation(kind: str | None = None, at: Sequence[float] | None = None, turn: float | None = None, size: float = 1.0,
+              stone: str | None = None, weathered: float = 0.5, grown: float | None = None, seed: int = 0, count: int = 6,
+              kinds: Sequence[str] | None = None, only_sites: int | None = None, settle: str | None = None,
+              landscape: str | None = None, name: str | None = None) -> dict[str, Any]:
+    """``agent.geology.place`` with a kind, ``fill`` without one, ``sites`` with ``only_sites``, ``settle`` with an object's
+    name in ``settle``."""
+    from . import geology
+
+    if settle is not None:
+        return dict(geology.settle(resolve_object(settle)))
+    if kind is None:
+        if at is not None or only_sites is not None or name is not None:
+            raise ValueError("at, only_sites and name are for one kind: give kind")
+        return dict(geology.fill(landscape, count, kinds=kinds, size=size, weathered=weathered, grown=grown, seed=seed))
+    if only_sites is not None:
+        return dict(geology.sites(kind, only_sites, size=size, landscape=landscape))
+    return dict(geology.place(kind, landscape, at=at, turn=turn, size=size, stone=stone, weathered=weathered, grown=grown,
+                              seed=seed, name=name))
 
 
 def landscape_cave(under: str | None, options: Mapping[str, Any]) -> dict[str, Any]:

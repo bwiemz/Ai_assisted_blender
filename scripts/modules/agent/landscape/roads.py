@@ -51,6 +51,7 @@ Mask = npt.NDArray[np.bool_]
 
 _STEEPEST = 0.11  # a road's slope, where the land lets it
 _BATTER = 0.62  # the slope of cuttings and banks beside it
+_WORN_BANK = 0.95  # and beside a footpath
 _CLEARANCE = 1.5  # metres from the water up to a bridge
 _PLOT = 1.2  # metres kept level round a house
 _LANE = 0.62  # a village lane's width beside its road's
@@ -65,12 +66,14 @@ class Road:
     :ivar width: Metres.
     :ivar bridges: The first and last point of each stretch that stands on a bridge.
     :ivar into: Half the width of the road it meets at its start and at its end, 0 where it meets none.
+    :ivar foot: It is a footpath (``paths``): roads do not run into it, nor villages grow along it.
     """
 
     course: Floats
     width: float
     bridges: tuple[tuple[int, int], ...] = ()
     into: tuple[float, float] = (0.0, 0.0)
+    foot: bool = False
 
     @property
     def length(self) -> float:
@@ -134,6 +137,7 @@ class _Layer:
         self.shape: tuple[int, int] = (hf.height, hf.width)
         self.middle: Floats = 0.5 * np.array((hf.width - 1, hf.height - 1), dtype=np.float64)
         self.away: Floats = np.full(self.shape, np.inf)  # metres past the edge of the nearest road or yard
+        self.bare: Floats = np.full(self.shape, np.inf)  # the same, for what is trodden bare: less about a footpath
         wet = np.zeros(self.shape, dtype=np.bool_) if waters is None else waters.kind > 0
         self.wet: Mask = wet
         self.shore: Mask = _near(wet, 2.5) > 0.0 if wet.any() else wet.copy()  # not to be moved: it holds the water
@@ -148,18 +152,25 @@ class _Layer:
         at = np.clip(self.cells(points), 0.0, 2.0 * self.middle)
         return _bilinear(self.ground, at[:, 0], at[:, 1])
 
-    def _shape(self, block: tuple[slice, slice], out: Floats, level: Floats | float, cut: bool) -> None:
+    def _shape(self, block: tuple[slice, slice], out: Floats, level: Floats | float, cut: bool, foot: bool = False) -> None:
         """Move the ground of a block to ``level`` where ``out`` (metres past the edge) is under 0, and bank it
         from there; without ``cut`` only mark it as taken."""
         if cut:
             ground = self.ground[block]
-            batter = np.maximum(out, 0.0) * _BATTER
+            batter = np.maximum(out, 0.0) * (_WORN_BANK if foot else _BATTER)
             moved = np.clip(ground, level - batter, level + batter)
+            if foot:  # it makes no cuttings: what is steep beside it stays so
+                moved = ground + (moved - ground) * (1.0 - _smoothstep(0.0, 1.0, out / (2.5 * self.cell + 1.0)))
             self.ground[block] = np.where(self.shore[block], ground, moved).astype(np.float32)
-        self.away[block] = np.minimum(self.away[block], out)
+        self._take(block, out, foot)
 
-    def road(self, course: Floats, half: float, skip: Mask, *, cut: bool = True) -> None:
-        """Cut and fill along a course, but for the pieces that ``skip``; without ``cut`` only mark the ground it takes."""
+    def _take(self, block: tuple[slice, slice], out: Floats, foot: bool = False) -> None:
+        self.away[block] = np.minimum(self.away[block], out)
+        self.bare[block] = np.minimum(self.bare[block], out + (1.0 if foot else 0.0))
+
+    def road(self, course: Floats, half: float, skip: Mask, *, cut: bool = True, foot: bool = False) -> None:
+        """Cut and fill along a course, but for the pieces that ``skip``; without ``cut`` only mark the ground it takes.
+        ``foot``: it is trodden, not built: no more of the ground gives way than has to."""
         spread = np.abs(self.height(course) - course[:, 2]) / _BATTER
         level: Floats = np.zeros(self.shape)
         out: Floats = np.full(self.shape, np.inf)
@@ -189,8 +200,9 @@ class _Layer:
             block = np.s_[rows.min():rows.max() + 1, columns.min():columns.max() + 1]
             known = np.where(np.isfinite(out[block]), out[block], 1e9)
             # A little under the road's own surface, and level a cell past its edge, so no triangle cuts through it.
-            self._shape(block, known - 1.1 * self.cell, level[block] - 0.05, cut)
-            self.away[block] = np.minimum(self.away[block], known)
+            # A footpath lies on the ground as it is then, and a little worn in.
+            self._shape(block, known - (0.3 if foot else 1.1) * self.cell, level[block] - (0.08 if foot else 0.05), cut, foot)
+            self._take(block, known, foot)
 
     def yard(self, house: House) -> tuple[tuple[slice, slice], Floats]:
         """The cells about a house, and how far each is past its walls."""
@@ -208,7 +220,7 @@ class _Layer:
     def house(self, house: House, *, cut: bool = True) -> None:
         block, out = self.yard(house)
         self._shape(block, out - _PLOT - self.cell, house.at[2] - 0.05, cut)
-        self.away[block] = np.minimum(self.away[block], out - _PLOT)
+        self._take(block, out - _PLOT)
 
 
 class _Net:
@@ -558,9 +570,11 @@ def settle(
     shut = None if closed is None else np.asarray(closed, dtype=np.bool_)
     if shut is not None and shut.any():
         layer.rim |= _near(shut, 6.0) > 0.0
-    laid = () if there is None else there.roads
-    for road in laid:
-        layer.road(road.course, 0.5 * road.width + 0.3, np.zeros(len(road.course), dtype=np.bool_), cut=False)
+    lying = () if there is None else there.roads
+    for road in lying:
+        layer.road(road.course, 0.5 * road.width + (0.1 if road.foot else 0.3), np.zeros(len(road.course), dtype=np.bool_),
+                   cut=False, foot=road.foot)
+    laid = [road for road in lying if not road.foot]
     for village in () if there is None else there.villages:
         for house in village.houses:
             layer.house(house, cut=False)
@@ -654,7 +668,7 @@ def _ways(roads: Sequence[Road], villages: Sequence[Village], layer: _Layer, see
     """What was laid, with where it and what was there before leave the ground clear and worn."""
     if not np.isfinite(layer.away).any():
         return Ways(tuple(roads), tuple(villages), np.zeros(layer.shape, dtype=np.bool_), np.zeros(layer.shape, dtype=np.float32))
-    worn = 1.0 - _smoothstep(0.0, 2.2, np.where(np.isfinite(layer.away), layer.away, 1e9)
+    worn = 1.0 - _smoothstep(0.0, 2.2, np.where(np.isfinite(layer.bare), layer.bare, 1e9)
                              + 1.6 * (_fbm(max(layer.shape), max(8, max(layer.shape) // 8), 3, seed + 941)
                                       [:layer.shape[0], :layer.shape[1]] - 0.5))
     worn[layer.wet] = 0.0
@@ -753,15 +767,21 @@ def _snowy(mesh: bpy.types.Mesh) -> None:
 
 def _cottages(villages: Sequence[Village], style: str, seed: int, name: str) -> dict[tuple[float, float], list[bpy.types.Mesh]]:
     """A few different houses of every size there are places for."""
+    from .._styles import find
+    from ..building.styles import STYLES, resolve
     from ..city.town import _house
 
+    # Villages in the buildings' own styles have had gabled roofs, on one floor or two, from the start.
+    roofs = ("GABLE",) if style in STYLES else resolve(style).roofs or ("GABLE",)
+    least, most = (1, 2) if style in STYLES else (find(style) or {}).get("floors", (1, 2))
     chance = random.Random(seed)
     counts = Counter((house.wide, house.deep) for village in villages for house in village.houses)
     made: dict[tuple[float, float], list[bpy.types.Mesh]] = {}
     for size, places in sorted(counts.items()):
         made[size] = []
         for k in range(1 if places < 4 else 2):
-            mesh = _house((round(size[0]), round(size[1])), 1 + (k + (size[0] > 10.0)) % 2, style, "GABLE",
+            floors = min(most, least + (k + (size[0] > 10.0)) % 2)
+            mesh = _house((round(size[0]), round(size[1])), floors, style, roofs[len(made[size]) % len(roofs)],
                           chance.randrange(2**31), f"{name} House")
             _snowy(mesh)
             made[size].append(mesh)
@@ -775,10 +795,11 @@ def build(ways: Ways, hf: Heightfield, collection: bpy.types.Collection, *, name
     Bridge`` for each bridge, and ``<name> House`` for each house, which share a few meshes.
 
     :param hf: The field ``settle`` returned with them.
-    :param style: The houses' style, a name in ``building.STYLES``.
+    :param style: The houses' style, a name in ``building.STYLES`` or of a place's style (``agent.themes``).
     :param warmth: Each cell's mean temperature (``biomes.Cover.temperature``), for its snow; by default 10
         degrees.
     """
+    from .._styles import carry
     from ..city import bridge
 
     made: list[bpy.types.Object] = []
@@ -809,6 +830,8 @@ def build(ways: Ways, hf: Heightfield, collection: bpy.types.Collection, *, name
             collection.objects.link(deck)
             made.append(deck)
     models = _cottages(ways.villages, style, seed, name)
+    if models:
+        carry(style)
     chance = random.Random(seed + 1)
     for village in ways.villages:
         for house in village.houses:

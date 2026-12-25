@@ -34,6 +34,7 @@ from ..schema import suggest
 from ..terrain import Heightfield, _smoothstep, terrace
 from ._make import LANDSCAPE
 from ._own import LAYERS, kept_list, meant
+from ._rules import laws
 from ._stack import Stack, follow
 from ._there import (
     _away,
@@ -75,8 +76,8 @@ Mask = npt.NDArray[np.bool_]
 Which = str | bpy.types.Collection | bpy.types.Object | None
 
 #: What a layer can be: a shape of land laid over what is there, or the ground there raised, lowered, smoothed or cut
-#: into terraces.
-KINDS = (*_SHAPES, "RAISE", "LOWER", "SMOOTH", "TERRACES")
+#: into terraces, or made level.
+KINDS = (*_SHAPES, "RAISE", "LOWER", "SMOOTH", "TERRACES", "LEVEL")
 #: The most a layer is laid at, times itself.
 _STRONGEST = 3.0
 
@@ -113,11 +114,12 @@ def layer(
 
     :param name: What to call it; by default after what it is.
     :param what: One of ``KINDS``: MOUNTAINS, HILLS, PLAINS or PLATEAU (that kind of land there, on the lie of the land
-        round it), RAISE, LOWER, SMOOTH or TERRACES. By default an empty layer, active: what you sculpt goes into it.
+        round it), RAISE, LOWER, SMOOTH, TERRACES or LEVEL. By default an empty layer, active: what you sculpt goes into it.
     :param area: Where, as ``regions.regenerate`` takes it; by default where the layer of that name was, or else the
         whole land. What is locked is left out.
-    :param height: How far MOUNTAINS, HILLS and a PLATEAU rise, how far to RAISE or LOWER, or how high each of the
-        TERRACES is, metres; by default what suits the size of the area.
+    :param height: How far MOUNTAINS, HILLS and a PLATEAU rise, how far to RAISE or LOWER, how high each of the
+        TERRACES is, or where LEVEL ground lies, metres; by default what suits the size of the area, and for LEVEL the mean
+        height there.
     :param strength: How much of it to lay, 0 to 3 times.
     :param edge: How far in from the edge of the area, and from the waters, roads and houses in it, it is eased in, metres;
         by default a third of the way to the middle.
@@ -276,7 +278,8 @@ def _shape(land: _Land, kind: str, shapes: Sequence[Mapping[str, Any]], height: 
                          "anything of: places are metres from the land's middle")
     if height is not None and kind == "SMOOTH":
         raise ValueError("SMOOTH takes no height: strength says how much of it is laid")
-    high = None if height is None else number(height, "height", low=0.0, above=True, high=5000.0)
+    lies = kind == "LEVEL"
+    high = None if height is None else number(height, "height", low=-5000.0 if lies else 0.0, above=not lies, high=5000.0)
     inside = _inside(free)
     deep = float(inside.max())
     ease = max(3, round(0.35 * deep)) if edge is None else max(1, round(number(edge, "edge", low=0.0) / cell))
@@ -296,6 +299,9 @@ def _shape(land: _Land, kind: str, shapes: Sequence[Mapping[str, Any]], height: 
     elif kind == "SMOOTH":
         reach = max(1, round(0.12 * deep))
         moved = mean_about(mean_about(old.data, reach), reach) - old.data
+    elif kind == "LEVEL":
+        usual = free & ~held if (free & ~held).any() else free
+        moved = (float(old.data[usual].mean()) if high is None else high) - old.data
     else:
         low, top = float(old.data[free].min()), float(old.data[free].max())
         steps = max(2, min(1024, 5 if high is None else round((top - low) / high)))
@@ -338,10 +344,8 @@ def _looks(stack: Stack, land: _Land, hf: Heightfield, looks: Mapping[str, F32],
         return {}
     settings = _built_with(land.home, land.terrain, {})
     first = int(settings["seed"])
-    climate = settings["climate"]
     found = biomes_there(land, first, None)
-    laid = cover(hf, land.waters, climate=climate if isinstance(climate, str) else (float(climate[0]), float(climate[1])),
-                 biomes=settings["biomes"], regions=found or None, worn=standing(land, [], first).worn, seed=first)
+    laid = cover(hf, land.waters, **laws(settings), regions=found or None, worn=standing(land, [], first).worn, seed=first)
     return _mixed(looks, laid, land.cells(_places(stack)), share)
 
 

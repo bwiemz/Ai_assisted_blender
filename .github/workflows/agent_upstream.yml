@@ -1,0 +1,111 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# Every week: merge the newest Blender into this source, away from every branch, then build and test
+# it. One issue says how it stands, open only while something does not work. See "The newest Blender" in
+# doc/agent/README.md.
+name: Agent with the newest Blender
+
+on:
+  schedule:
+    - cron: "23 2 * * 1"  # Mondays, UTC
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: A branch or commit of Blender, to find where something broke (no issue is written then)
+        type: string
+        default: main
+  # A change of this check itself is tried before it is merged, and no issue is written then either.
+  pull_request:
+    paths:
+      - .github/workflows/agent_upstream.yml
+      - .github/actions/agent-source/**
+      - tools/agent/upstream.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-upstream-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  look:
+    name: Merge
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      test: ${{ steps.look.outputs.test }}
+    steps:
+      # All of the history and none of the old files: Git gets those it needs for the merge.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: tools/agent
+          persist-credentials: false
+      - id: look
+        run: python3 tools/agent/upstream.py look --commit "$COMMIT" --to "$RUNNER_TEMP/found" | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          COMMIT: ${{ inputs.commit || 'main' }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upstream-source
+          path: ${{ runner.temp }}/found
+          retention-days: 14
+          if-no-files-found: error
+
+  linux:
+    name: Linux
+    needs: look
+    if: needs.look.outputs.test == 'true'
+    uses: ./.github/workflows/agent_platform.yml
+    with:
+      name: Linux
+      runner: ubuntu-24.04
+      shards: "[1, 2, 3, 4]"
+      source: upstream-source
+
+  tell:
+    name: Tell
+    needs: [look, linux]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: write  # to read this run's jobs, and to throw away what it kept
+      checks: read
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: tools/agent
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.look.result == 'success'
+        with:
+          name: upstream-source
+          path: ${{ runner.temp }}/found
+      - id: tell
+        run: python3 tools/agent/upstream.py tell --from "$RUNNER_TEMP/found" $ONLY_SAY
+        env:
+          ONLY_SAY: ${{ (github.event_name == 'pull_request' || (inputs.commit || 'main') != 'main') && '--only-say' || '' }}
+      # The next run says what Blender changed since this one.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.tell.outputs.works == 'true'
+        with:
+          name: upstream-works
+          path: ${{ runner.temp }}/found/found.json
+          retention-days: 90
+      - if: ${{ !cancelled() && needs.linux.outputs.key != '' }}
+        run: python3 tools/agent/upstream.py tidy "$KEY"
+        env:
+          KEY: ${{ needs.linux.outputs.key }}

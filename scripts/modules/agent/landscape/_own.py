@@ -23,12 +23,16 @@ import bpy
 
 from ._make import LANDSCAPE, PARTS, parts
 
-__all__ = ("ANEW", "LAYERS", "LOCKS", "MAPS", "bare", "deleted", "holders", "kept_list", "landscapes", "meant", "move_out", "owned", "replaced",
+__all__ = ("ANEW", "LAYERS", "LOCKS", "MAPS", "PATH", "PATHS", "PATH_OF", "bare", "deleted", "holders", "kept_list",
+           "landscapes", "meant", "move_out", "owned", "replaced",
            "terrain_of")
 
 #: The properties of a landscape's collection that hold its locked areas, what was made anew in it (``regions``), and
 #: its ground's layers (``layering``).
 LOCKS, ANEW, LAYERS = "agent_locks", "agent_regions", "agent_layers"
+#: The property of a landscape's collection that says paths were laid or taken away since it was built (``footpaths``); of a
+#: footpath, that says how it runs; and of what stands on it, that refers to it.
+PATHS, PATH, PATH_OF = "agent_paths", "agent_path", "agent_path_of"
 #: The properties that hold the images of the map it was painted from.
 MAPS = ("agent_map_land", "agent_map_cover")
 

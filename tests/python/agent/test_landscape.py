@@ -37,6 +37,7 @@ from agent.landscape import (
     sky,
 )
 from agent.terrain import Heightfield
+from agent.themes import THEMES
 
 
 @cache
@@ -227,6 +228,20 @@ class PlantsTest(Clean):
                     self.assertLess(abs(float(co[2::3].min())), 0.35 * entry.tall)
                     self.assertTrue(all(slot is not None for slot in mesh.materials))
                 self.assertIs(plants.models(kind), home, "made once")
+
+    def test_leaves_are_there_from_far_away(self) -> None:
+        """
+        From far, a renderer sees the leaves' picture made small: every pixel is leaves and gaps, and mostly gaps. With a
+        limit at half, all of the wood would be cut away; as opaque as it is painted, as much is seen as there is.
+        """
+        models: list[Any] = list(plants.models("PINE").all_objects)
+        picture = next(node for obj in models for material in obj.data.materials for node in material.node_tree.nodes
+                       if node.bl_idname == "ShaderNodeTexImage")
+        pixels = np.empty(len(picture.image.pixels), dtype=np.float32)
+        picture.image.pixels.foreach_get(pixels)
+        self.assertLess(pixels[3::4].mean(), 0.5)  # what the limit would be held against
+        used = [link.to_node.bl_idname for link in picture.outputs["Alpha"].links]
+        self.assertEqual(used, ["ShaderNodeMixShader"])
 
     def test_trees_have_bare_models_once_a_month_needs_them(self) -> None:
         oak, pine = plants.models("OAK"), plants.models("PINE")
@@ -586,7 +601,7 @@ class PanelTest(Clean):
         self.assertEqual({name for name, _, _ in panel._CLIMATES}, set(biomes.CLIMATES))
         self.assertEqual({name for name, _, _ in panel._BIOMES}, set(biomes.BIOMES))
         self.assertEqual({name for name, _, _ in panel._DETAIL}, set(assemble.DETAIL))
-        self.assertEqual({name for name, _, _ in panel._HOUSES}, set(STYLES))
+        self.assertEqual({name for name, _, _ in panel._HOUSES}, {*STYLES, *THEMES})
         self.assertEqual((panel._RECORD, panel._SUN), (_make.LANDSCAPE, sky.RECORD))
         given = bpy.context.scene.agent_landscape
         given.kind, given.size, given.detail, given.density, given.caves = "HILLS", 200.0, "LOW", 0.3, 0

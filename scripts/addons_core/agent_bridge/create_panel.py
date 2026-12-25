@@ -32,8 +32,14 @@ from bpy.props import (
     FloatVectorProperty,
     IntProperty,
     PointerProperty,
+    StringProperty,
 )
 
+from .framing import bring_into_view
+from .styles_panel import Styles
+
+#: The first steps, with pictures.
+_GUIDE = "https://github.com/bwiemz/Ai_assisted_blender/blob/main/doc/agent/guide.md"
 #: Settings asked for but not made yet, on the thing, as JSON.
 _DRAFT = "agent_create_draft"
 #: A thing that took longer than this to make waits for Update, in seconds.
@@ -108,10 +114,38 @@ def _ask(obj: bpy.types.Object, setting: Setting, value: Any) -> None:
         _update(obj)
 
 
-def _property(setting: Setting, *, of_thing: bool) -> Any:
+def _follow(group: Any, kind: str) -> None:
+    """Give a kind's other settings what its new style says of them, and take back what the last one said."""
+    from agent import themes
+
+    usual = {setting.key: setting.default for setting in THINGS[kind].settings}
+    for key, value in json.loads(group.of_style or "{}").items():
+        if getattr(group, key) == value:  # you have not changed it since
+            setattr(group, key, usual[key])
+    said = {} if group.style == "MIXED" else {key: value for key, value in themes.settings(group.style, kind).items()
+                                              if key != "style"}
+    for key, value in said.items():
+        setattr(group, key, value)
+    group.of_style = json.dumps({key: getattr(group, key) for key in said})
+
+
+def _style_property(kind: str, setting: Setting, options: dict[str, Any], *, of_thing: bool) -> Any:
+    """The property of a setting that takes a style: its choices go on with your own."""
+    styles = Styles([(name, _title(name), "") for name in setting.choices])
+    if of_thing:
+        options["get"] = lambda self: styles.number(_held(self.id_data, setting))
+        options["set"] = lambda self, value: _ask(self.id_data, setting, styles.name(value))
+    else:
+        options["update"] = lambda self, _context: _follow(self, kind)
+    return EnumProperty(items=styles.items(), default=styles.number(str(setting.default)), **options)
+
+
+def _property(kind: str, setting: Setting, *, of_thing: bool) -> Any:
     """The Blender property of a setting: stored in its group, or read from and made on the thing."""
     default: Any = setting.default
     options: dict[str, Any] = {"name": setting.label, "description": setting.note}
+    if setting.styles:
+        return _style_property(kind, setting, options, of_thing=of_thing)
     choices = [(name, _title(name), "") for name in setting.choices]
     if of_thing:
         options["get"] = lambda self: _held(self.id_data, setting)
@@ -141,7 +175,8 @@ def _group(kind: str, thing: Thing, *, of_thing: bool) -> type:
     """The property group with a thing's settings."""
     name = f"AGENT_BRIDGE_PG_{'made' if of_thing else 'create'}_{kind.lower()}"
     return type(name, (bpy.types.PropertyGroup,), {"__annotations__": {
-        setting.key: _property(setting, of_thing=of_thing) for setting in thing.settings}})
+        "of_style": StringProperty(options={'HIDDEN'}),  # what its style said of the other settings, as JSON
+        **{setting.key: _property(kind, setting, of_thing=of_thing) for setting in thing.settings}}})
 
 
 def _all(name: str, groups: dict[str, type], extra: dict[str, Any]) -> type:
@@ -201,18 +236,15 @@ def _select(context: bpy.types.Context, objects: Sequence[bpy.types.Object]) -> 
     context.view_layer.objects.active = objects[0]
 
 
-def _show(context: bpy.types.Context, obj: bpy.types.Object, *, framed: bool = False) -> None:
-    """Select a thing alone; with ``framed``, bring a town into view."""
+def _show(context: bpy.types.Context, obj: bpy.types.Object, *, framed: bool = False, alone: bool = False) -> None:
+    """Select a thing alone; with ``framed``, bring it into view when it is not, or in any case the first in a scene."""
     space = context.space_data
     record = read(obj) or {}
-    if framed and record.get("kind") == "TOWN" and isinstance(space, bpy.types.SpaceView3D):
-        size = max(record["settings"]["length"], record["settings"]["depth"])
-        space.clip_end = max(space.clip_end, 6.0 * size)
+    if framed:
         from agent import create
 
-        _select(context, [piece for piece in create.pieces_of(obj) if piece.visible_get()])
-        if context.region is not None and bpy.ops.view3d.view_selected.poll():
-            bpy.ops.view3d.view_selected()
+        pieces = [piece for piece in create.pieces_of(obj) if piece.visible_get()]
+        _ = bring_into_view(context, pieces, always=alone)
     if framed and record.get("settings", {}).get("see_in") and isinstance(space, bpy.types.SpaceView3D):
         space.shading.show_backface_culling = True  # or its near walls hide what is in it
     _select(context, [obj])
@@ -252,6 +284,7 @@ class AGENT_BRIDGE_OT_create(bpy.types.Operator):  # type: ignore[misc]
         if thing.needs == "CHARACTER" and base is None:
             self.report({'ERROR'}, f"{thing.label} goes on a character: make one, or select it")
             return {'CANCELLED'}
+        alone = not any(obj.type == 'MESH' and obj.visible_get() for obj in context.view_layer.objects)
         context.window.cursor_set('WAIT')
         try:
             made = create.make(self.kind, given, on=base)
@@ -261,7 +294,7 @@ class AGENT_BRIDGE_OT_create(bpy.types.Operator):  # type: ignore[misc]
             return {'CANCELLED'}
         finally:
             bpy.context.window.cursor_set('DEFAULT')
-        _show(bpy.context, bpy.data.objects[made["object"]], framed=True)
+        _show(bpy.context, bpy.data.objects[made["object"]], framed=True, alone=alone)
         self.report({'INFO'}, f"Made {made['object']} in {made['seconds']:.1f} s")
         return {'FINISHED'}
 
@@ -383,11 +416,15 @@ def _draw_settings(layout: bpy.types.UILayout, group: Any, thing: Thing, *, of_t
 class AGENT_BRIDGE_PT_create(bpy.types.Panel):  # type: ignore[misc]
     """Things to make, and the button that makes them"""
 
+    bl_idname = "AGENT_BRIDGE_PT_create"
     bl_label = "Create"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = "Agent"
     bl_order = 0
+
+    def draw_header_preset(self, _context: bpy.types.Context) -> None:
+        self.layout.operator("wm.url_open", text="", icon='HELP', emboss=False).url = _GUIDE
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout

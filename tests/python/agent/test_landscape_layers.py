@@ -135,6 +135,21 @@ class LayerTest(Clean):
         self.assertAlmostEqual(told[0]["highest"], 20.0, places=2)
         self.assertAlmostEqual(told[1]["lowest"], -5.0, places=2)
 
+    def test_level_ground(self) -> None:
+        home = build()
+        was = self.look(home)
+        near = np.hypot(was[0][:, 0] + 60.0, was[0][:, 1] - 50.0) < 15.0
+        for height in (None, 12.5, -3.0):
+            _ = landscape.layer("Yard", "LEVEL", {"at": (-60.0, 50.0), "radius": 40.0}, height=height, edge=20.0)
+            here = places(ground(home))[near, 2]
+            self.assertLess(float(np.ptp(here)), 1e-3)
+            if height is not None:
+                self.assertAlmostEqual(float(here.mean()), height, places=3)
+            else:
+                self.assertAlmostEqual(float(here.mean()), float(was[0][near, 2].mean()), delta=3.0)
+        _ = landscape.remove_layer("Yard")
+        self.assert_as(home, was)
+
     def test_the_same_layer_another_way(self) -> None:
         home = build()
         _ = landscape.layer("Peak", "MOUNTAINS", AREA, height=40.0)

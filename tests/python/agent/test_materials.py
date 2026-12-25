@@ -123,6 +123,16 @@ class TestTable(Case):
                 self.assertTrue(all(link.is_valid and not link.is_muted for link in tree.links))
         self.assertLessEqual(len(bpy.data.node_groups), len(materials.KINDS) + 8)  # one for each kind, and shared
 
+    def test_every_one_takes_every_layer(self) -> None:
+        for kind in materials.KINDS:
+            if kind == "PHOTO":
+                continue
+            for layer in ("dirt", "dust", "moss", "wet", "snow"):  # one after the other: each is wired by itself
+                with self.subTest(kind=kind, layer=layer):
+                    made = materials.make(kind, {layer: 0.4})
+                    self.assertIn(layer, linked(made["material"]))
+                    bpy.data.materials.remove(bpy.data.materials[made["material"]])
+
 
 class TestSettings(Case):
     def test_change(self) -> None:

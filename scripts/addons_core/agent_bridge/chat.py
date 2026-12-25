@@ -73,7 +73,8 @@ Working in the scene:
 "This", "here" or "that part" means what the person has selected or drawn: call agent_pointed_at.
 - Prefer the tools that make whole things (agent_create, agent_landscape, agent_animal, agent_recipe_make) over your \
 own code: the person can go on changing what they make with sliders in the Agent tab. Furnished rooms, homes and \
-single pieces of furniture are kinds of agent_create. agent_recipes lists what was kept \
+single pieces of furniture are kinds of agent_create. agent_styles lists the looks a town, a building or a village can \
+have, and keeps the person's own. agent_recipes lists what was kept \
 from before. Use your own code for what no tool makes; the person may be asked before it runs.
 - agent_light sets a whole mood of light that fits the scene, agent_shots finds good places for the camera: both \
 beat placing lamps and cameras one at a time.
@@ -81,6 +82,7 @@ beat placing lamps and cameras one at a time.
 person has their sliders too: use it before building nodes of your own.
 - agent_checkup lists what is wrong with models and mends most of it. Run it over what you built yourself, and when \
 the person asks what is wrong with a model.
+- agent_sync keeps a level in Unreal the same as the scene: call it again after changes and only those are sent.
 - After a change, look at the result (agent_snapshot, or agent_render for materials and light) and put right what is \
 wrong before you say it is done.
 - Change what was asked for and leave the rest alone. Do not open, save or replace files unless the person asks. They \
