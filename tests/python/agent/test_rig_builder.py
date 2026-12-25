@@ -200,6 +200,47 @@ class MarkersTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "hair"):
             _ = rig.markers_from_mesh(obj)
 
+    def test_dressed_figures(self) -> None:
+        """A long coat hides the crotch and the armpits; what it leaves free still tells where the arms and legs are."""
+        body = humanoid()
+        self.assertEqual(rig.guess_markers(body), {"markers": rig.markers_from_mesh(body), "guessed": {}})
+        for arm in (30.0, 45.0, 75.0):
+            with self.subTest(arm=arm):
+                obj = humanoid("Coated", arm)
+                mesh = obj.data
+                assert isinstance(mesh, bpy.types.Mesh)
+                bm = bmesh.new()
+                bm.from_mesh(mesh)
+                # From the armpits to below the knees, a scarf, and a pauldron on one shoulder.
+                bmesh.ops.create_cone(bm, cap_ends=True, segments=32, radius1=0.27, radius2=0.18, depth=0.93,
+                                      matrix=Matrix.Translation((0.0, 0.0, 0.865)))
+                bmesh.ops.create_cone(bm, cap_ends=True, segments=24, radius1=0.13, radius2=0.11, depth=0.09,
+                                      matrix=Matrix.Translation((0.0, 0.0, 1.45)))
+                bmesh.ops.create_uvsphere(bm, u_segments=16, v_segments=8, radius=0.1,
+                                          matrix=Matrix.Translation((0.2, 0.0, 1.4)))
+                bm.to_mesh(mesh)
+                bm.free()
+                with self.assertRaises(ValueError):
+                    _ = rig.markers_from_mesh(obj)
+                found = rig.guess_markers(obj)
+                self.assertIn("hips", found["guessed"])
+                self.assertEqual(set(found["markers"]), set(rig.MARKERS))
+                limbs = {name: place for name, place in truth(arm).items() if name not in ("neck", "head_top")}
+                self.assert_near(found["markers"], limbs, 0.08)
+                armature = rig.build_rig(found["markers"], name="CoatedRig")
+                assert isinstance(armature.data, bpy.types.Armature)
+                self.assertLessEqual(set(UE_DEFORM), {bone.name for bone in armature.data.bones})
+        # Arms that hang in the coat cannot be told from it.
+        with self.assertRaisesRegex(ValueError, "no arm is seen"):
+            _ = rig.guess_markers(self.pillar())
+
+    @staticmethod
+    def pillar() -> bpy.types.Object:
+        _ = bpy.ops.mesh.primitive_cylinder_add(radius=0.25, depth=1.7, location=(0.0, 0.0, 0.85))
+        made = bpy.context.active_object
+        assert made is not None
+        return made
+
     def test_turned_scaled_object(self) -> None:
         obj = humanoid()
         m = Matrix.Translation((3.0, 1.0, 0.5)) @ Matrix.Rotation(math.pi / 2.0, 4, 'Z') @ Matrix.Scale(2.0, 4)
