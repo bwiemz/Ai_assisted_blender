@@ -97,6 +97,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `shots` | Camera angles found for whatever the scene is about, as thumbnails to choose from (below, "Light and camera") |
 | `checkup` | Everything that is wrong with the models in plain words, from holes and faces inside out to floating objects and a wrong scale, each with its fix (below, "Check and fix") |
 | `weather` | Rain, thunderstorms, snow, blizzards and fog over any scene, with wet or white ground, all of it to be keyframed, and taken away again without a trace (below, "Weather") |
+| `breaking` | Walls, windows, crates or whole buildings broken into closed pieces that fit, how they come down as keyframes, and files of it for a game engine (below, "Breaking things") |
 | `materials` | Finished materials with settings to change: worn paint, rusty iron, mossy stone, wet wood, bricks, cloth and more, weathered as you like, or one made of a photo (below, "Materials") |
 | `recipes` | Sequences of steps that worked, kept under a name to be made again with other settings (below, "Recipes") |
 | `scenemap` | Where everything is, which places on floors, tables and shelves are free, and where a thing fits (below, "What is where, and what fits") |
@@ -166,6 +167,8 @@ The MCP server adds these tools to the stock set:
 - `agent_light`: lights the scene in a mood; `agent_shots`: camera angles for it on one sheet, and `agent_take_shot`
   takes one (see below)
 - `agent_weather`: makes it rain, storm, snow or fog over the scene, or changes its weather at a frame (see below)
+- `agent_break`: hits, blows up, drops, brings down or rams something, in pieces that fit, and shows a few frames of it;
+  `agent_break_export` writes it for a game engine (see below)
 - `agent_checkup`: lists what is wrong with the models and mends it; `agent_material`: puts a finished material on
   things, makes one of a photo, or changes one (see below)
 - `agent_animal`: gives a four-legged model a skeleton, or makes a new animal, and has it walk or run (see below)
@@ -759,6 +762,45 @@ hero.looks.shade(body, skin=(0.93, 0.68, 0.56))  # what suits each surface's col
 - **Clothes** are cut and draped on the figure as it is built, then fitted over one another: `garment.layers.clear` presses
   cloth out where the skin or a shirt is too near, and `garment.layers.tuck` draws in what is covered, as far as it would come
   through in a set of poses. `garment.layers.check` counts what still shows. `hero.outfit.fit` does it all.
+
+### Breaking things
+
+*Break*, in the same sidebar, breaks what is selected: a wall, a window, a crate, a vase, a statue, or an empty with a whole
+building under it.
+
+- **Hit** and **Blast**: click on it where that is. A wall gets a hole and stands, or comes down if too little is left to
+  carry what is above.
+- **Drop**: it falls and breaks where it lands. **Collapse**: it gives way at the bottom and comes down on itself.
+- **Ram**: something that is animated goes through it, such as a car or a ball. Select that first and then, with Shift, what
+  it breaks.
+- **Only Pieces**: no movement; do with the pieces what you like.
+
+How it breaks goes by what its materials are called: stone and concrete in rough lumps, bricks along their joints, panes
+in a web around the blow, wood in splinters, pots in shards, ice in blocks; metal and cloth only come apart into the parts
+they were made of. *Breaks Like* says otherwise. Broken faces get a material of their own, the outside keeps what it has.
+
+It breaks at the current frame. Until then the whole is seen, so there are no cracks to notice beforehand. The movement is
+ordinary keyframes, with nothing to simulate again, and the same settings always give the same break. If too little comes
+off, raise *Strength*; *Keep These Pieces* tries another blow quickly. *Mend* takes it all away: the original was only
+hidden.
+
+**For a Game** writes it for Unreal, Unity or Godot, with its materials as pictures: as an *Animation* that plays there as it
+does here (one model with a bone for each piece), or as *Loose Pieces* with colliders for the game's own physics. A file
+`<name>.pieces.json` beside them has each piece's weight, friction and joints, with the blow that breaks each joint.
+
+```python
+from agent import breaking
+
+broken = breaking.smash("Wall", "HIT", pieces=200, at=(0, 0, 1.5), frame=20)["broken"]
+breaking.film(broken, "/tmp/wall.png")                          # four frames of it, to look at
+breaking.simulate(broken, "BLAST", strength=2)                  # the same pieces, another way
+breaking.smash("Tower", "COLLAPSE", pieces=600, seconds=6)      # an empty: all that is under it
+breaking.export(broken, "//wall", target="UE5")                 # or what="PIECES"
+breaking.mend(broken)
+```
+
+A wall of 150 pieces takes a few seconds, a building of 700 about half a minute. Pieces do not bend, and there is no dust.
+The files were read back and checked here, but not yet in the engines themselves.
 
 ### Check and fix
 

@@ -358,7 +358,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_landscape_extend",
                      "agent_animal", "agent_film_strip", "agent_scene_map",
                      "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at",
-                     "agent_furnish", "agent_light", "agent_weather", "agent_shots", "agent_take_shot", "agent_checkup",
+                     "agent_furnish", "agent_light", "agent_weather", "agent_break", "agent_break_export", "agent_shots", "agent_take_shot", "agent_checkup",
                      "agent_material"):
             checks.check(name in tools, f"tool {name} registered")
         # What OpenAI's clients take: Codex shortens larger schemas, and passes structured results on
@@ -517,6 +517,23 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      and any(isinstance(c, ImageContent) for c in rain.content) and gale.get("frame") == 10
                      and dry.get("cleared") is True,
                      f"agent_weather rains, blows and goes away (got {text_of(rain)[:300]}, {json.dumps(gale)[:200]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nbpy.ops.mesh.primitive_cube_add(size=1, location=(40, 0, 1))\nbox = bpy.context.object\n"
+            "box.name = 'Smoke Crate'\nbox.data.materials.append(bpy.data.materials.new('Oak'))\nresult = {}")}))
+        ways = json_of(await session.call_tool("agent_break", {}))
+        crate = await session.call_tool("agent_break", {"objects": ["Smoke Crate"], "way": "BLAST", "pieces": 20,
+                                                        "strength": 2.0, "seconds": 0.5})
+        broke = described(crate)
+        checks.check("RAM" in ways.get("ways", {}) and broke.get("kinds") == {"WOOD": broke.get("pieces")}
+                     and broke.get("loose", 0) > 0 and any(isinstance(c, ImageContent) for c in crate.content),
+                     f"agent_break blows up a crate and shows it (got {text_of(crate)[:300]})")
+        with tempfile.TemporaryDirectory() as folder:
+            sent = json_of(await session.call_tool("agent_break_export", {
+                "broken": broke.get("broken", ""), "out_dir": folder, "target": "GODOT", "pictures": 256}))
+            checks.check(sent.get("frames") == 13 and Path(folder, str(sent.get("facts"))).is_file(),
+                         f"agent_break_export writes it for Godot (got {json.dumps(sent)[:300]})")
+        whole = json_of(await session.call_tool("agent_break", {"objects": ["Smoke Crate"], "way": "MEND"}))
+        checks.check(whole.get("restored") == ["Smoke Crate"], f"agent_break mends it (got {json.dumps(whole)[:200]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nfrom agent import building\nbuilding.floor_plan([(20, 0), (29, 0), (29, 7), (20, 7)], rooms=3, "
             "name='Smoke Plan')\nresult = {}")}))

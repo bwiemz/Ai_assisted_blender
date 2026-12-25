@@ -6,8 +6,9 @@
  * \ingroup pyagent
  *
  * How separate objects sit against each other (`agent.contact`): the exact gap between the
- * triangles of two objects, how deep one sinks into the other, faces lying in one plane, and how
- * far an object can fall until it lands. Distances are between triangles, not only their corners:
+ * triangles of two objects, how deep one sinks into the other, faces lying in one plane, how much
+ * of their surfaces lies against each other, and how far an object can fall until it lands.
+ * Distances are between triangles, not only their corners:
  * two crossed beams touch where neither has a vertex.
  */
 
@@ -18,6 +19,7 @@
 #include <limits>
 
 #include "BLI_array.hh"
+#include "BLI_function_ref.hh"
 #include "BLI_index_range.hh"
 #include "BLI_map.hh"
 #include "BLI_math_vector.hh"
@@ -717,6 +719,132 @@ static void measure(
   }
 }
 
+/**
+ * The pairs of objects, the lower index first, whose boxes are no further apart than
+ * `reach_of(a, b)`; below 0: they are left out. `most_of(a)`: the most that is for any b.
+ */
+static Vector<int2> near_pairs(const Span<Tree> trees,
+                               const FunctionRef<double(int)> most_of,
+                               const FunctionRef<double(int, int)> reach_of)
+{
+  /* Swept along X, so a city of objects does not test every one against every other. */
+  Vector<int> order;
+  for (const int64_t i : trees.index_range()) {
+    if (!trees[i].is_empty()) {
+      order.append(int(i));
+    }
+  }
+  std::sort(order.begin(), order.end(), [&](const int a, const int b) {
+    return trees[a].root().box.min.x < trees[b].root().box.min.x;
+  });
+  Vector<int2> pairs;
+  for (const int64_t i : order.index_range()) {
+    const Box &box = trees[order[i]].root().box;
+    const double farthest = box.max.x + most_of(order[i]);
+    for (const int other : order.as_span().drop_front(i + 1)) {
+      const Box &other_box = trees[other].root().box;
+      if (other_box.min.x > farthest) {
+        break;
+      }
+      const double reach = reach_of(order[i], other);
+      if (reach >= 0.0 && box.distance_sq(other_box) <= reach * reach) {
+        pairs.append({std::min(order[i], other), std::max(order[i], other)});
+      }
+    }
+  }
+  return pairs;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name What lies against each other
+ * \{ */
+
+struct Joint {
+  /** Of faces that look at each other. */
+  double facing = 0.0;
+  /** Of the surface of one that is within the other, for whichever that is less. */
+  double sunk = 0.0;
+  double3 at = double3(0.0);
+  /** From the first to the second. */
+  double3 normal = double3(0.0);
+};
+
+/** The area of \a a's triangles whose middle is within \a b. */
+static double area_within(const Tree &a, const Tree &b, double3 &r_weighted)
+{
+  double area = 0.0;
+  const Box &box = b.root().box;
+  for (const int64_t i : a.tris.index_range()) {
+    const Triangle t = a.triangle(int(i));
+    const double3 middle = (t[0] + t[1] + t[2]) / 3.0;
+    if (box.distance_sq(middle) == 0.0 && is_inside(b, middle)) {
+      const double part = 0.5 * math::length(math::cross(t[1] - t[0], t[2] - t[0]));
+      area += part;
+      r_weighted += middle * part;
+    }
+  }
+  return area;
+}
+
+static Joint joint_of(const Tree &a, const Tree &b, const double reach)
+{
+  constexpr double cos_facing = -0.9;
+  Joint joint;
+  double3 weighted(0.0);
+  bool cross = false;
+  visit_pairs(
+      a,
+      b,
+      a.root(),
+      b.root(),
+      [&](const Box &x, const Box &y) { return x.distance_sq(y) <= reach * reach; },
+      [&](const Span<int> tris_a, const Span<int> tris_b) {
+        for (const int i : tris_a) {
+          const Triangle ta = a.triangle(i);
+          const double3 na = math::normalize(math::cross(ta[1] - ta[0], ta[2] - ta[0]));
+          for (const int j : tris_b) {
+            const Triangle tb = b.triangle(j);
+            const double3 nb = math::normalize(math::cross(tb[1] - tb[0], tb[2] - tb[0]));
+            if (math::dot(na, nb) < cos_facing) {
+              double3 middle;
+              const double area = shared_area(ta, tb, middle);
+              /* In the middle of what they share, not at corners far from it. */
+              if (area > 0.0 && std::abs(math::dot(middle - ta[0], na)) <= reach) {
+                joint.facing += area;
+                joint.normal += na * area;
+                weighted += middle * area;
+              }
+            }
+            else if (!cross) {
+              double3 at;
+              cross = triangles_cross(ta, tb, at);
+            }
+          }
+        }
+      },
+      [](const Box & /*x*/, const Box & /*y*/) { return 0.0; });
+  if (joint.facing > 0.0) {
+    joint.at = weighted / joint.facing;
+  }
+  if (joint.facing == 0.0 || cross) {
+    double3 at_a(0.0), at_b(0.0);
+    const double a_in_b = b.closed ? area_within(a, b, at_a) : 0.0;
+    const double b_in_a = a.closed ? area_within(b, a, at_b) : 0.0;
+    /* The smaller thing is the one that is in the other. */
+    const bool first = a_in_b > 0.0 && (b_in_a == 0.0 || a_in_b < b_in_a);
+    joint.sunk = first ? a_in_b : b_in_a;
+    if (joint.sunk > joint.facing) {
+      joint.at = (first ? at_a : at_b) / joint.sunk;
+      joint.normal = (b.root().box.min + b.root().box.max) -
+                     (a.root().box.min + a.root().box.max);
+    }
+  }
+  joint.normal = math::normalize(joint.normal);
+  return joint;
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */
@@ -856,31 +984,18 @@ static PyObject *py_contact_pairs(PyObject * /*self*/, PyObject *args)
   Py_BEGIN_ALLOW_THREADS;
   objects.build();
   const Span<Tree> trees = objects.trees;
-  /* Swept along X, so a city of objects does not test every one against every other. */
-  Vector<int> order;
-  for (const int64_t i : trees.index_range()) {
-    if (!trees[i].is_empty()) {
-      order.append(int(i));
-    }
-  }
-  std::sort(order.begin(), order.end(), [&](const int a, const int b) {
-    return trees[a].root().box.min.x < trees[b].root().box.min.x;
-  });
-  for (const int64_t i : order.index_range()) {
-    const Box &box = trees[order[i]].root().box;
-    for (const int other : order.as_span().drop_front(i + 1)) {
-      const Box &other_box = trees[other].root().box;
-      if (other_box.min.x > box.max.x + reaches[order[i]]) {
-        break;
-      }
-      const double reach = std::max(tolerance, std::min(reaches[order[i]], reaches[other]));
-      if ((checked[order[i]] || checked[other]) && box.distance_sq(other_box) <= reach * reach) {
-        Contact contact;
-        contact.a = std::min(order[i], other);
-        contact.b = std::max(order[i], other);
-        contacts.append(contact);
-      }
-    }
+  const Vector<int2> found = near_pairs(
+      trees,
+      [&](const int a) { return std::max(tolerance, reaches[a]); },
+      [&](const int a, const int b) {
+        return checked[a] || checked[b] ? std::max(tolerance, std::min(reaches[a], reaches[b])) :
+                                          -1.0;
+      });
+  for (const int2 &pair : found) {
+    Contact contact;
+    contact.a = pair.x;
+    contact.b = pair.y;
+    contacts.append(contact);
   }
   threading::parallel_for(contacts.index_range(), 1, [&](const IndexRange range) {
     for (const int64_t i : range) {
@@ -1079,10 +1194,94 @@ static PyObject *py_fall_distances(PyObject * /*self*/, PyObject *args)
   return bytes_from(values.as_span());
 }
 
+PyDoc_STRVAR(
+    /* Wrap. */
+    py_joint_areas_doc,
+    ".. function:: joint_areas(positions, tris, vert_offsets, tri_offsets, reaches)\n"
+    "\n"
+    "   How much of the objects' surfaces lies against each other.\n"
+    "\n"
+    "   :arg positions, tris, vert_offsets, tri_offsets: See ``contact_pairs``.\n"
+    "   :arg reaches: float64 per object: two objects lie against each other where they are no\n"
+    "      further apart than the larger of theirs.\n"
+    "   :return: ``(pairs, values)``: int32, 2 object indices per pair with any; and float64, 8\n"
+    "      per pair: the area of faces that look at each other, the area of the one that is\n"
+    "      within the other, the middle of the larger of these (3), and the way from the first\n"
+    "      to the second there (3).\n"
+    "   :rtype: tuple[bytes, bytes]\n");
+static PyObject *py_joint_areas(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *py_positions, *py_tris, *py_vert_offsets, *py_tri_offsets, *py_reaches;
+  if (!PyArg_ParseTuple(args,
+                        "OOOOO:joint_areas",
+                        &py_positions,
+                        &py_tris,
+                        &py_vert_offsets,
+                        &py_tri_offsets,
+                        &py_reaches))
+  {
+    return nullptr;
+  }
+  Objects objects;
+  PyBuf reaches_buf;
+  if (!objects.acquire(py_positions, py_tris, py_vert_offsets, py_tri_offsets) ||
+      !reaches_buf.acquire(py_reaches, 'd', objects.trees.size(), "reaches"))
+  {
+    return nullptr;
+  }
+  const Span<double> reaches = reaches_buf.span<double>();
+  if (std::any_of(reaches.begin(), reaches.end(), [](const double r) {
+        return !(r >= 0.0 && std::isfinite(r));
+      }))
+  {
+    return value_error("reaches must be at least 0");
+  }
+  Vector<int2> found;
+  Array<Joint> joints;
+  Py_BEGIN_ALLOW_THREADS;
+  objects.build();
+  const Span<Tree> trees = objects.trees;
+  const double most = reaches.is_empty() ? 0.0 : *std::max_element(reaches.begin(), reaches.end());
+  const auto reach_of = [&](const int a, const int b) { return std::max(reaches[a], reaches[b]); };
+  found = near_pairs(trees, [&](const int /*a*/) { return most; }, reach_of);
+  std::sort(found.begin(), found.end(), [](const int2 &x, const int2 &y) {
+    return x.x != y.x ? x.x < y.x : x.y < y.y;
+  });
+  joints.reinitialize(found.size());
+  threading::parallel_for(found.index_range(), 4, [&](const IndexRange range) {
+    for (const int64_t i : range) {
+      const int2 pair = found[i];
+      joints[i] = joint_of(trees[pair.x], trees[pair.y], reach_of(pair.x, pair.y));
+    }
+  });
+  Py_END_ALLOW_THREADS;
+
+  Vector<int> pairs;
+  Vector<double> values;
+  for (const int64_t i : found.index_range()) {
+    const Joint &joint = joints[i];
+    if (joint.facing > 0.0 || joint.sunk > 0.0) {
+      pairs.extend({found[i].x, found[i].y});
+      values.extend({joint.facing, joint.sunk});
+      values.extend({joint.at.x, joint.at.y, joint.at.z});
+      values.extend({joint.normal.x, joint.normal.y, joint.normal.z});
+    }
+  }
+  PyObject *py_pairs = bytes_from(pairs.as_span());
+  PyObject *py_values = bytes_from(values.as_span());
+  if (py_pairs == nullptr || py_values == nullptr) {
+    Py_XDECREF(py_pairs);
+    Py_XDECREF(py_values);
+    return nullptr;
+  }
+  return Py_BuildValue("(NN)", py_pairs, py_values);
+}
+
 /** \} */
 
 PyMethodDef contact_methods[] = {
     {"contact_pairs", py_contact_pairs, METH_VARARGS, py_contact_pairs_doc},
+    {"joint_areas", py_joint_areas, METH_VARARGS, py_joint_areas_doc},
     {"fall_distances", py_fall_distances, METH_VARARGS, py_fall_distances_doc},
     {nullptr, nullptr, 0, nullptr},
 };

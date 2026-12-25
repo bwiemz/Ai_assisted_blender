@@ -16,7 +16,7 @@ from collections import deque
 from dataclasses import dataclass
 
 #: The bridge's own functions (``agent._mcp``) that make or change something; the rest only look.
-MAKERS = frozenset({"animal", "build_node_tree", "create", "find_space", "generate_load", "landscape_build",
+MAKERS = frozenset({"animal", "break_thing", "build_node_tree", "create", "find_space", "generate_load", "landscape_build",
                     "landscape_cave", "landscape_change", "recipe_make"})
 #: How much is kept: this many requests, and this much code.
 _MOST_STEPS, _MOST_CODE = 300, 4_000_000

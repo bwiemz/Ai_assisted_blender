@@ -46,6 +46,8 @@ from ._numbers import whole
 __all__ = (
     "animal",
     "api_reference",
+    "break_export",
+    "break_thing",
     "build_node_tree",
     "checkpoint",
     "checkup",
@@ -1062,6 +1064,53 @@ def weather(kind: str | None = None, options: Mapping[str, Any] | None = None, p
     else:
         found = dict(sky.make(kind, **given))
     return {**found, **_seen(size, found["frame"])} if picture else found
+
+
+def break_thing(objects: str | Sequence[str] | None = None, way: str | None = None, options: Mapping[str, Any] | None = None,
+                same_pieces: bool = False, picture: bool = True) -> dict[str, Any]:
+    """
+    ``agent.breaking.smash``; ``SHATTER`` only makes the pieces, ``MEND`` puts what it was back.
+
+    :param options: What ``smash`` or ``shatter`` takes; with ``same_pieces`` what ``simulate`` takes.
+    :param same_pieces: Something broken already moves another way, in the pieces it has.
+    :param picture: Also a few frames of how it breaks, as ``png_base64``.
+    :return: What the module says; without anything to do the ``ways`` and ``materials`` there are, and what is
+        ``broken`` already.
+    """
+    from . import breaking
+    from .breaking import _out
+
+    given = dict(options or {})
+    if objects is None or not objects:
+        if given or way is not None:
+            raise ValueError("objects: say what to break")
+        return {"ways": {key: one.note for key, one in breaking.WAYS.items()},
+                "materials": {key: one.note for key, one in breaking.KINDS.items()}, "broken": breaking.broken_things()}
+    names = _names("objects", [objects] if isinstance(objects, str) else objects)
+    if way == "MEND":
+        done = [breaking.mend(name) for name in names]
+        return {"restored": [name for one in done for name in one["restored"]], "removed": sum(one["removed"] for one in done)}
+    if same_pieces:
+        if len(names) != 1:
+            raise ValueError("same_pieces: give one thing that is broken already")
+        found = dict(breaking.simulate(names[0], way or "HIT", **given))
+    elif way == "SHATTER":
+        found = dict(breaking.shatter(names, **given))
+    else:
+        found = dict(breaking.smash(names, way or "HIT", **given))
+    _out.without_lines()
+    if not picture:
+        return found
+    seen: dict[str, Any] = {}
+    png = _drawn("agent_break_", lambda path: seen.update(breaking.film(found["broken"], str(path), size=400)))
+    return {**found, "shown": seen["frames"], "png_base64": png}
+
+
+def break_export(broken: str, out_dir: str, options: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """``agent.breaking.export``."""
+    from . import breaking
+
+    return dict(breaking.export(broken, out_dir, **(options or {})))
 
 
 def _seen(size: int, frame: int | None = None) -> dict[str, Any]:

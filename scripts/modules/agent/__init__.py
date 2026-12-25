@@ -40,6 +40,8 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``interior``    furnished rooms and homes: a kitchen, a tavern, a house of rooms, one piece of furniture; or
                   furniture for the walls there are
 - ``lighting``    a scene lit in a mood, fitted to it: golden hour, horror, a product shot; and back again
+- ``breaking``    walls, windows, crates or whole buildings broken into pieces that fit, how they come down, and that
+                  for a game engine
 - ``weather``     rain, storms, snow and fog over any scene, with wet or white ground; each number can be keyframed
 - ``materials``   worn metal, mossy stone, wet wood, bricks, cloth ... with settings to change, or one of a photo
 - ``shots``       good camera angles of whatever the scene is, with pictures to choose from
@@ -139,6 +141,7 @@ if TYPE_CHECKING:
     # Add each submodule here when it is created.
     from . import anim_layers as anim_layers
     from . import animal as animal
+    from . import breaking as breaking
     from . import building as building
     from . import checkpoint as checkpoint
     from . import checkup as checkup
@@ -298,6 +301,7 @@ SUBMODULES: tuple[str, ...] = (
     "rocks",
     "water",
     "weather",
+    "breaking",
     "gameplay",
     "vehicle",
     "library",

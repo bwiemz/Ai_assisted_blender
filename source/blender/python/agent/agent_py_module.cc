@@ -47,6 +47,7 @@ static Span<const PyMethodDef *> feature_tables()
       nearest_methods,
       uv_pack_methods,
       image_methods,
+      break_methods,
   };
   return Span<const PyMethodDef *>(tables, ARRAY_SIZE(tables));
 }
