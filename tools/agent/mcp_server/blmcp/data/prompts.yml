@@ -88,6 +88,8 @@ initial_instructions: |
       `agent_landscape_walk` - where a game's character can walk on it, and what is cut off.
     * `agent_landmark` - a castle, temple, lighthouse and more where it stands best in the land;
       `agent_ruin` lets any building fall into ruin, with rubble and ivy, and brings it back.
+    * `agent_formation` - rock formations in the land: arches, hoodoos, buttes, basalt columns, sea
+      stacks and more, where its climate, shape and sea would have made them.
     * `agent_composition` - is the view of a landscape, a town or a room a good picture: what is wrong with
       it and what helps; `agent_walk` - what one sees along a path, and where there is nothing to see.
   Never guess Blender names:

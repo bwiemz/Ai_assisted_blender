@@ -24,7 +24,7 @@ import json
 import math
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 import bpy
@@ -738,6 +738,7 @@ def regenerate(
     ways = there
     if wish.villages:
         hf, ways = _resettled(land, hf, free, ease, there, going, wish.village, many, int(settings["houses"]), start, notes)
+        ways = replace(ways, clear=ways.clear | land.rooted)
 
     # What lies and grows on it.
     found = biomes_there(land, first, regions)

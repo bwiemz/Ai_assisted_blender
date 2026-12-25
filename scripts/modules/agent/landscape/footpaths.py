@@ -55,6 +55,7 @@ from ._routes import STEP, Country, Stop, Trail, fresh, lay_out
 from ._rules import laws
 from ._stack import Stack
 from ._there import (
+    ROOTED,
     _co,
     _covered,
     _free,
@@ -249,6 +250,8 @@ def _thing(obj: bpy.types.Object, land: _Land) -> Stop | None:
         at = frame @ Vector((x, y, low[2]))
         ends.append((at.x, at.y, toll))
     foot = frame @ Vector((middle[0], middle[1], low[2]))
+    if obj.get(ROOTED) == land.terrain:  # it goes down into the ground as far as that slopes
+        foot.z = _height(land, np.array(foot[:]))
     half = 0.5 * np.array(land.hf.extent)
     return Stop(obj.name, "THING", (foot.x, foot.y, foot.z), tuple(ends)) if (np.abs(foot[:2]) < half).all() else None
 
@@ -256,10 +259,12 @@ def _thing(obj: bpy.types.Object, land: _Land) -> Stop | None:
 def _things_ground(land: _Land) -> Mask:
     """The cells that what others put on the land stands on, and its houses: paths go round them."""
     hf = land.hf
-    out = np.zeros(hf.data.shape, dtype=np.bool_)
+    out = land.rooted.copy()
     boxes: list[tuple[Matrix, Floats, Floats]] = []
     into = land.terrain.matrix_world.inverted()
     for obj, _ in _things(land):
+        if obj.get(ROOTED) == land.terrain:  # rocks: by their shape, not by a box about it
+            continue
         for each in (obj, *obj.children_recursive):
             if each.type == 'MESH' and PLANTED not in each:
                 corners = np.array([corner[:] for corner in each.bound_box])

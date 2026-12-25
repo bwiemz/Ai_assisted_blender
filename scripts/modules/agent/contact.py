@@ -90,7 +90,8 @@ def triangle_counts(objects: Sequence[bpy.types.Object]) -> dict[bpy.types.Objec
         mesh = None if evaluated is None else evaluated.data
         return len(mesh.loops) - 2 * len(mesh.polygons) if isinstance(mesh, bpy.types.Mesh) else 0
 
-    counts = {obj: count(obj.evaluated_get(depsgraph)) for obj in objects}
+    # An object that instances onto its own faces or vertices is not drawn itself.
+    counts = {obj: count(obj.evaluated_get(depsgraph)) if obj.instance_type in {'NONE', 'COLLECTION'} else 0 for obj in objects}
     if any(_makes_instances(obj) for obj in objects):
         for instance in depsgraph.object_instances:
             if instance.is_instance and instance.parent is not None:

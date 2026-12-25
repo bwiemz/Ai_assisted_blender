@@ -93,7 +93,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `decals` | Decal pictures (grime, cracks, puddles, posters, graffiti), decals projected onto a mesh, and decals scattered by rules (convex edges, wall bases, walls, ground) |
 | `cinematic` | Cutscenes: shots framed on a head by shot size with a camera move, a timeline of shots, dialogue keyed on heads, and their export as OpenTimelineIO and as an Unreal Level Sequence |
 | `variants` | Character variants on one skeleton for crowds: outfit parts by slot, recoloured materials, body morphs, generated combinations, LOD chains that keep shape keys, and crowd VAT textures |
-| `create` | A town, building, roof, stairs, arch, plant, rock, railing, bridge, railway, pipe, character, animal, hair or clothes from a few settings, and changed in place later: what the Create panel makes (below, "The Create panel") |
+| `create` | A town, building, roof, stairs, arch, plant, rock, rock formation, railing, bridge, railway, pipe, character, animal, hair or clothes from a few settings, and changed in place later: what the Create panel makes (below, "The Create panel") |
 | `pointing` | What the person at Blender means by "this": what they selected, their viewpoint, and what they circled or drew an arrow to (below, "Showing the AI what you mean") |
 | `animal` | Four-legged animals: a dog, cat, horse, cow, deer or bear to start from, a skeleton with controls for any model of one, and gaits that suit its size (below, "Animals") |
 | `interior` | Furnished rooms and homes: eleven kinds of room, 64 pieces of furniture in four styles that stand as people place them, and the rooms of a floor plan furnished (below, "Furnished rooms") |
@@ -107,6 +107,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `scenemap` | Where everything is, which places on floors, tables and shelves are free, and where a thing fits (below, "What is where, and what fits") |
 | `filmstrip` | An animation in one picture, many frames over a floor that stays still, and measured: sliding feet, joints that jump or shake, a broken loop (below, "Checking an animation") |
 | `landscape` | Whole landscapes in a call: mountains to islands with rivers, waterfalls, lakes, caves, the biomes of a climate with their plants, roads, villages and footpaths, after a painted map if you like, through the seasons and hours, and their files for an engine (below, "Landscapes") |
+| `geology` | Rock formations: natural arches, hoodoos, buttes, basalt columns, sea stacks and more, by themselves or where a landscape would have them (below, "Rock formations") |
 | `rocks` | Faceted stylized rocks: chiselled hulls with soft normals and box-mapped UVs |
 | `water` | Rivers on a terrain heightfield: the course along its flow, a water surface that never rises downstream, and flow and shoreline-foam maps |
 | `gameplay` | Gameplay metadata for a level: ledges, climbable surfaces, grapple points and vaults, tags, written for an engine in its axes and units |
@@ -168,6 +169,8 @@ The MCP server adds these tools to the stock set:
   `agent_landscape_walk` (where a character can walk) and `agent_cave` (see below)
 - `agent_landmark`: puts a castle, temple, lighthouse and more where it stands best in a landscape, and `agent_ruin` lets
   any building fall into ruin (see below)
+- `agent_formation`: puts arches, hoodoos, sea stacks and other rock formations in a landscape, where they would be found (see
+  below)
 - `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
 - `agent_town_district`: lists the districts of a town, makes one anew, or locks one (see below)
 - `agent_furnish`: furnishes the rooms of a floor plan (a whole room or home, or one piece of furniture, is made with
@@ -690,11 +693,48 @@ landmarks.ruin("Landscape House.002", 0, overgrown=0)       # and whole again
   `agent.export` as for any other. A landmark has up to some 10,000 faces, and its
   rubble up to 14,000.
 
+### Rock formations
+
+`agent.geology` makes the rocks that a land is known by: `ARCH`, `HOODOOS`, `BUTTE`, `MESA`, `PINNACLES` (limestone towers),
+`COLUMNS` (basalt), `STACK` (in the sea), `TOR`, `HOGBACK` (beds tilted on end) and `MUSHROOM_ROCK`.
+
+![An arch and hoodoos in a canyon, basalt columns on a shore, limestone towers in a jungle](img/formations.png)
+
+```python
+from agent import geology
+
+geology.fill(count=8, seed=2)["formations"]      # what the landscape would have, where it would have it
+geology.place("STACK")                           # one, at its best place
+geology.sites("ARCH", 3)["sites"]                # the best places for a kind, and why
+geology.make("COLUMNS", at=(30, 0, 0), size=1.5) # one by itself, without a landscape
+```
+
+- **As the weather makes them.** Each is worked out of a block of rock in beds: the soft beds wear back and the hard ones
+  stand out, all over it at the same heights, joints open, blocks break off at the edges and lie at the foot. `weathered`, 0 to
+  1, is how far that has gone. Each is one mesh of closed solids, and a `seed` always gives the same one.
+- **Where.** `fill` chooses by the climate, the shape of the land and its sea: arches, hoodoos, buttes and mushroom rocks where
+  it is dry, limestone towers where it is hot and wet, stacks off a coast, columns by a volcano or the sea, tors and hogbacks
+  elsewhere. Arches stand along crests, hoodoos on slopes, buttes in the open, tors on heights; none on a road, a house or
+  what you locked. Say `kinds` to choose from others, or give `place` an `at`.
+- **In the land.** The ground is not changed: the rock goes down into it as it lies, on a steep slope too, and takes its colour
+  at the foot. It is of the land's own rock (basalt columns are always basalt), or of any `stone` in `STONES`. The plants in its
+  way go; grass, ferns and bushes grow on its ledges as the climate has it (`grown`), and snow lies on it where the ground is
+  under snow. The snow of a season falls on it as on the land.
+- **After.** Its settings change in the Create panel, or with `create.change`, and it keeps following the ground. After you moved
+  one or made it larger, *Fit to the Ground* (`geology.settle`) fits it to where it stands and takes the plants out of its way.
+  What is made anew in the landscape round it, and layers
+  you lay, leave the ground under it alone, and nothing is planted or built in it.
+- In the panels: *Landscape > Rock Formations* puts several or one in the land, *Create > Rock Formation* makes one at the 3D
+  cursor. An agent calls `agent_formation`.
+- **For a game** they are dense: some 10,000 faces for basalt columns, 20,000 to 67,000 for the others. `detail` below 1 makes them lighter, and levels of detail and collisions
+  come from `agent.export` as for any other mesh.
+
 ### The Create panel
 
 In the 3D view's sidebar, Agent tab, *Create* makes a furnished room or home, a town, building, building of shared
-pieces or the pieces alone, roof, stairs, arch, plant, rock, railing, bridge, railway, pipe, rigged character, hair or
-clothes at the 3D cursor (*Add > Agent* has the same). Select what it made and the panel below, *Change ...*, has its settings:
+pieces or the pieces alone, landmark, roof, stairs, arch, plant, rock, rock formation, railing, bridge, railway, pipe, rigged
+character, hair or clothes at the 3D cursor (*Add > Agent* has the same). Select what it made and the panel below,
+*Change ...*, has its settings:
 
 - Quick things change as you drag a slider. What takes longer than about half a second (a town, a
   character, clothes) waits for *Update*, and *Discard* drops the change.

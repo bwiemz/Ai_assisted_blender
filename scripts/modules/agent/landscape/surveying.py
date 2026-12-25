@@ -160,7 +160,7 @@ def survey(landscape: str | bpy.types.Collection | bpy.types.Object | None = Non
         and how wide each is, metres, and whether the two meet in nature (``natural``). The ``woods``: the share of the
         land under the crowns of trees, how many ``trees`` there are, and to a hectare, their mean ``height`` and the
         ``tallest``. The ``plants`` by kind. What is ``misplaced``, by ``why``: OFF_GROUND, in the WATER, on ground too
-        STEEP for it, on a ROAD (or at a house or a cave), or in a climate it does not live in (CLIMATE); how many of which
+        STEEP for it, on a ROAD (or at a house or a cave, or in a rock formation), or in a climate it does not live in (CLIMATE); how many of which
         kinds, and where the first few are. How many were ``fixed``.
     :raises ValueError: For a landscape there is not.
     """
