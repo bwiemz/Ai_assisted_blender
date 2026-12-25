@@ -40,7 +40,8 @@ class LabelsTest(unittest.TestCase):
             self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], agent_labels.SCHEMA_VERSION)
             folder = agent_labels.labels_dir()
-            self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+            if os.name != "nt":  # has no such modes
+                self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
 
             aid = agent_labels.asset_id("kit/wall_door.blend")
             self.assertEqual(len(aid), 16)

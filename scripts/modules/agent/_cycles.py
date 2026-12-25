@@ -54,7 +54,10 @@ def _has_kernels(backend: str) -> bool:
 
 
 def backend_devices(backend: str) -> list[Any]:
-    """The preferences' entries of ``backend``'s GPUs whose driver is recent enough."""
+    """
+    The preferences' entries of ``backend``'s GPUs whose driver is recent enough. Not a virtual Mac's
+    ("Apple Paravirtual device"), which has only a part of Metal: Cycles starts on it and never ends.
+    """
     prefs = preferences()
     if prefs is None:
         return []
@@ -62,7 +65,8 @@ def backend_devices(backend: str) -> list[Any]:
         entries = prefs.get_devices_for_type(backend)
     except (AttributeError, RuntimeError, TypeError, ValueError):
         return []  # a build without this backend
-    return [entry for entry in entries if entry.type == backend and getattr(entry, "meets_driver_requirement", True)]
+    return [entry for entry in entries if entry.type == backend and getattr(entry, "meets_driver_requirement", True)
+            and "paravirtual" not in str(entry.name).lower()]
 
 
 def _backends() -> list[str]:

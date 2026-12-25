@@ -89,7 +89,8 @@ def _scope(cap: int) -> list[str]:
     command = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", f"MemoryMax={cap}", "-p",
                "MemorySwapMax=0"]
     try:  # there may be no user session to ask (a container, a bare ssh login)
-        works = subprocess.run([*command, "true"], capture_output=True, timeout=10, check=False).returncode == 0
+        works = subprocess.run([*command, "true"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False
+                               ).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return []
     return command if works else []

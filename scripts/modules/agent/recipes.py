@@ -631,7 +631,8 @@ def _tried(draft: Path, examples: Mapping[str, bpy.types.Object], place: Path) -
     command = [bpy.app.binary_path, "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(_RUNNER),
                "--", str(job)]
     try:
-        done = subprocess.run(command, cwd=place, capture_output=True, text=True, errors="replace", timeout=_LONGEST, check=False)
+        done = subprocess.run(command, cwd=place, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                              timeout=_LONGEST, check=False)
     except subprocess.TimeoutExpired:
         raise RecipeError(f"it was not done after {_LONGEST:g} s in a Blender of its own; check=False keeps it untried") from None
     if not told.is_file():

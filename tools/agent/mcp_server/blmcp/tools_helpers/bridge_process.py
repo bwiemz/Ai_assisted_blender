@@ -28,6 +28,7 @@ import collections
 import os
 import socket
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -121,6 +122,8 @@ def _stop(child: _Child) -> None:
         except subprocess.TimeoutExpired:
             child.proc.kill()
             _ = child.proc.wait(timeout=_STOP_WAIT_SECONDS)
+        # Killed, as every process is that is stopped on Windows, it could not do this itself.
+        token_path(child.port).unlink(missing_ok=True)
 
 
 def _stop_at_exit() -> None:
@@ -159,6 +162,8 @@ def ensure_bridge(host: str, port: int, *, blend_file: str | None = None,
             raise ValueError(f"blend_file {blend_file!r} is not a file")
         command = [blender_path(), "--background", *([blend_file] if blend_file else []),
                    "--online-mode", "--command", "agent_bridge", "--host", host, "--port", str(port)]
+        if sys.platform == "darwin":  # the other systems end it with this process (child_process)
+            command += ["--parent", str(os.getpid())]
         try:
             proc = spawn(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         except OSError as ex:

@@ -16,7 +16,8 @@ class InstallTest(unittest.TestCase):
 
     def test_portable_config(self) -> None:
         user = Path(bpy.utils.resource_path('USER')).resolve()
-        portable = (Path(bpy.app.binary_path).parent / "portable").resolve()
+        # Beside the folder named after the version: next to the program, but inside the app on macOS.
+        portable = (Path(bpy.utils.resource_path('LOCAL')).parent / "portable").resolve()
         self.assertEqual(user, portable)
         self.assertNotIn(".config/blender", str(user))
 

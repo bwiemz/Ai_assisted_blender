@@ -136,19 +136,19 @@ class UnwrapTrialsTest(unittest.TestCase):
             seams[piece.edges] = cut
         # Conformal unwraps hold two vertices still, which Blender picks in an order that hangs on the
         # vertices' numbers: only the whole mesh, numbered the same, gives the same.
-        for method, piece, cuts in (("MINIMUM_STRETCH", piece, cuts), ("ANGLE_BASED", piece, cuts),
+        for method, part, tried in (("MINIMUM_STRETCH", piece, cuts), ("ANGLE_BASED", piece, cuts),
                                     ("CONFORMAL", everything, cuts_of_whole)):
-            solved = agent._seams.unwrap_trials(piece.graph, cuts, method, 50)
-            self.assertEqual(len(solved), len(cuts))
-            for cut, uvs in zip(cuts, solved, strict=True):
+            solved = agent._seams.unwrap_trials(part.graph, tried, method, 50)
+            self.assertEqual(len(solved), len(tried))
+            for cut, uvs in zip(tried, solved, strict=True):
                 seams = np.ones(len(whole.edges), dtype=np.bool_)
-                seams[piece.edges] = cut
+                seams[part.edges] = cut
                 with agent._seams.Unwrapper(obj, "UVMap", method) as unwrapper:
-                    expected = unwrapper.unwrap(seams, iterations=50)[0][piece.corners]
-                labels = agent._seams.charts(piece.graph, cut)
+                    expected = unwrapper.unwrap(seams, iterations=50)[0][part.corners]
+                labels = agent._seams.charts(part.graph, cut)
                 for label in range(int(labels.max()) + 1):
-                    corners = labels[piece.graph.face_of] == label
-                    ours, theirs = self.shape(uvs, piece.graph)[corners], self.shape(expected, piece.graph)[corners]
+                    corners = labels[part.graph.face_of] == label
+                    ours, theirs = self.shape(uvs, part.graph)[corners], self.shape(expected, part.graph)[corners]
                     np.testing.assert_allclose(ours / ours.mean(), theirs / theirs.mean(), atol=0.03, err_msg=method)
 
     def test_part_keeps_what_the_whole_says(self) -> None:

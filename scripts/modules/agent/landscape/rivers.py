@@ -434,11 +434,11 @@ def _lay_surface(reach: _Reach, lake_levels: Sequence[float], end: float | None)
     in_lake = reach.lake >= 0
     if in_lake.any():
         level = np.where(in_lake, np.array([*lake_levels, 0.0])[reach.lake], level)
+    # What waits downstream holds the water above it up: a dip in the ground before a lake fills to the lake's level.
+    held = np.where(in_lake, level, -np.inf)
     if end is not None:
         level[-1] = min(level[-1], end)
     level = np.minimum.accumulate(level)
-    # What waits downstream holds the water above it up.
-    held = np.where(in_lake, level, -np.inf)
     if end is not None:
         held[-1] = end
     level = np.maximum(level, np.maximum.accumulate(held[::-1])[::-1])

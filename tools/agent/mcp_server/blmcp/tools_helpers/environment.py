@@ -43,9 +43,9 @@ def private_dir(path: Path) -> bool:
         info = path.stat()
     except OSError:
         return False
-    getuid = getattr(os, "getuid", None)
-    owned = getuid is None or info.st_uid == getuid()
-    return path.is_dir() and owned and (info.st_mode & 0o077) == 0
+    if os.name == "nt":  # has no such modes: what is in %LOCALAPPDATA% is the user's alone
+        return path.is_dir()
+    return path.is_dir() and info.st_uid == os.getuid() and (info.st_mode & 0o077) == 0
 
 
 def token_path(port: int) -> Path:
@@ -54,10 +54,10 @@ def token_path(port: int) -> Path:
     the Agent MCP Bridge add-on (``agent_bridge/mcp_to_blender_server.py``).
     """
     runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime and private_dir(Path(runtime)):
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "blender-agent"
+    elif runtime and private_dir(Path(runtime)):
         base = Path(runtime)
     else:
-        getuid = getattr(os, "getuid", None)
-        user = str(getuid()) if getuid is not None else os.environ.get("USERNAME", "user")
-        base = Path(tempfile.gettempdir()) / "blender-agent-{:s}".format(user)
+        base = Path(tempfile.gettempdir()) / "blender-agent-{:d}".format(os.getuid())
     return base / "blender-agent-bridge-{:d}.token".format(port)

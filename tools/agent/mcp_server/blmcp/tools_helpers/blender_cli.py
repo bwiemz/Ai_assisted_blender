@@ -101,8 +101,11 @@ def run_blender_cli(
     try:
         proc = subprocess.run(
             [blender, "--background", blend_file, "--python-expr", wrapper],
+            # Not this server's own: its client writes there, and on Windows Blender would wait for it.
+            stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )

@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+name: Set up for the agent's builds and tests
+description: Python, uv and the folders that tools/agent/ci.py and run_tests.py use, on any system.
+
+outputs:
+  key:
+    description: A name for the compiled part of this source (tools/agent/ci.py key).
+    value: ${{ steps.key.outputs.key }}
+
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        version: "0.11.32"
+        python-version: "3.13"
+        activate-environment: true
+        no-project: true
+        venv-path: ${{ runner.temp }}/python
+        enable-cache: false
+    - id: key
+      shell: bash
+      run: |
+        python -c "import os; print('BLENDER_AGENT_ROOT=' + os.path.join(os.environ['RUNNER_TEMP'], 'agent'))" >> "$GITHUB_ENV"
+        echo "PYTHONUTF8=1" >> "$GITHUB_ENV"
+        echo "key=$(python tools/agent/ci.py key)" | tee -a "$GITHUB_OUTPUT"

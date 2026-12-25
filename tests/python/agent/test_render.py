@@ -87,9 +87,9 @@ class RenderTest(unittest.TestCase):
             ("quality", {"quality": "BEST"}), ("engine", {"engine": "ARNOLD"}), ("device", {"device": "TPU"}),
             ("samples", {"samples": 0}), ("time_limit", {"time_limit": -1.0}))
         for word, options in cases:
-            with self.subTest(word=word), self.assertRaises(ValueError) as caught:
-                with agent.render.settings(scene, **options):
-                    pass
+            with self.subTest(word=word), self.assertRaises(ValueError) as caught, \
+                    agent.render.settings(scene, **options):
+                pass
             self.assertIn(word, str(caught.exception))
         _ = cube()
         made = counts()
@@ -147,9 +147,9 @@ class RenderTest(unittest.TestCase):
     def test_a_stopped_frame_is_not_left_behind(self) -> None:
         _ = cube()
         _ = camera_and_light()
-        with mock.patch.object(agent.render, "_render", side_effect=RuntimeError("stopped")):
-            with self.assertRaises(RuntimeError):
-                _ = agent.render.frames(self.folder, start=1, end=2)
+        with mock.patch.object(agent.render, "_render", side_effect=RuntimeError("stopped")), \
+                self.assertRaises(RuntimeError):
+            _ = agent.render.frames(self.folder, start=1, end=2)
         self.assertEqual(list(self.folder.glob("*.png")), [])
 
     def test_beauty_sheet(self) -> None:
@@ -215,6 +215,17 @@ class DeviceTest(unittest.TestCase):
                 mock.patch.object(_cycles, "backend_devices", return_value=[listed]), \
                 mock.patch.object(_cycles, "_has_kernels", return_value=False):
             self.assertEqual(_cycles.use_gpu(), "NONE")
+
+    def test_a_virtual_macs_gpu_is_left_alone(self) -> None:
+        given = mock.Mock()
+        for name, found in (("Apple Paravirtual device (GPU - 0 cores)", "NONE"), ("Apple M4 (GPU - 10 cores)", "METAL")):
+            listed = mock.Mock(type="METAL", use=False, meets_driver_requirement=True)
+            listed.name = name
+            given.get_devices_for_type.return_value = given.devices = [listed]
+            with mock.patch.object(_cycles, "_backends", return_value=["METAL"]), \
+                    mock.patch.object(_cycles, "preferences", return_value=given), \
+                    mock.patch.object(_cycles, "_has_kernels", return_value=True):
+                self.assertEqual(_cycles.use_gpu(), found)
 
     def test_unknown_backend(self) -> None:
         with self.assertRaises(ValueError) as caught:
