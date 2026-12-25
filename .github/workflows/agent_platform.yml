@@ -74,7 +74,7 @@ jobs:
           cd "$RUNNER_TEMP"
           curl -sSfL --retry 3 -o sccache.zip "https://github.com/mozilla/sccache/releases/download/v0.23.0/$name.zip"
           echo "7c206a459043cedd80071427ab405001db4dc839fef9eb39989f24246d3d201e *sccache.zip" | sha256sum -c
-          unzip -q sccache.zip
+          python -m zipfile -e sccache.zip .
           cygpath -w "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
       - name: Take what the compiler did before
         id: compiled
