@@ -31,6 +31,7 @@ from __future__ import annotations
 
 __all__ = ("BLENDS", "MODES", "VERBS", "do", "guide", "look", "undo", "verbs")
 
+import dataclasses
 import inspect
 import re
 import tempfile
@@ -51,12 +52,32 @@ from ..schema import suggest
 from . import _eyes, _faces, _form, _make, _paint, _place
 from ._cel import toon
 from ._cloth import band, cloth
+from ._cloud import cloud
 from ._coat import coat
 from ._compare import Reference, gaps, laid, over, reference_arg
 from ._eyes import Held
+from ._fall import fall
+from ._finish import finish
+from ._hair import hair
+from ._land import land
+from ._light import light
+from ._lit import halved, lit
 from ._paint import BLENDS, keep_painted
-from ._picture import MODES, draw, is_simple_toon, line, rulers, seen_colours, skin
+from ._picture import (
+    MODES,
+    draw,
+    is_simple_toon,
+    line,
+    rulers,
+    seen_colours,
+    skin,
+    whole_skin,
+)
+from ._pose import pose
+from ._rock import rock
 from ._sky import behind, sky
+from ._trim import trim
+from ._water import water
 from ._work import (
     Journal,
     Missed,
@@ -72,16 +93,17 @@ from ._work import (
 _KEPT = 8  # calls of ``do`` that can be undone
 _ALSO = 4  # views beside the first in one picture
 _TOLD, _TOLD_AFTER = 40, 12  # things told of in ``shows``: after a look, and after steps
+_SMOOTH = 1400  # pixels: a LIT picture up to so large is drawn twice as large first
 _GROUPED = 4  # copies of a thing named together in ``shows``
 
 #: Each step ``do`` takes, by the name to give as "do".
 VERBS: dict[str, Callable[..., dict[str, Any]]] = {
     "sculpt": _form.sculpt, "move": _form.move, "bend": _form.bend, "outline": _form.outline, "detail": _form.detail,
-    "draw": _make.draw, "form": _make.form, "block": _make.block, "revolve": _make.revolve, "add": _make.add,
-    "poly": _make.poly, "ridge": _make.ridge, "band": band, "cloth": cloth,
+    "draw": _make.draw, "hair": hair, "form": _make.form, "block": _make.block, "revolve": _make.revolve, "add": _make.add,
+    "poly": _make.poly, "band": band, "cloth": cloth, "trim": trim, "ridge": _make.ridge, "land": land, "rock": rock, "water": water, "fall": fall,
     "faces": _faces.faces, "edges": _faces.edges, "slice": _faces.slice_, "surface": _faces.surface, "merge": _faces.merge,
-    "paint": _paint.paint, "gradient": _paint.gradient, "sky": sky, "toon": toon,
-    "place": _place.place, "scatter": _place.scatter, "coat": coat, "remove": _place.remove,
+    "paint": _paint.paint, "gradient": _paint.gradient, "sky": sky, "cloud": cloud, "light": light, "toon": toon, "finish": finish,
+    "place": _place.place, "pose": pose, "scatter": _place.scatter, "coat": coat, "remove": _place.remove,
 }
 #: Steps done to each of several things when ``on`` names more than one.
 _EACH = frozenset({"paint", "gradient", "surface", "detail", "slice", "band"})
@@ -179,7 +201,8 @@ def look(objects: str | Sequence[str] | None = None, view: str = "three_quarter"
     :param toward: ... to this one, or an object; default the middle of what shows.
     :param size: Pixels, one number or (with perspective) [width, height]; 64 to 2048.
     :param mode: ``"COLOUR"`` (materials' own colours, softly lit), ``"CLAY"`` (form alone), ``"FLAT"`` (colours alone, for
-        painting), ``"TOON"`` (as ``agent.toon`` shades it), ``"NORMAL"`` or ``"SILHOUETTE"``.
+        painting), ``"TOON"`` (as ``agent.toon`` shades it), ``"LIT"`` (as a game shows it, in the scene's own light, which the step ``light``
+        sets: sun and shadows, air, water that mirrors, glow; drawn here, without a graphics card), ``"NORMAL"`` or ``"SILHOUETTE"``.
     :param wire: Draw the mesh's faces.
     :param grid: Pixel numbers along the edges and a small cross every 100 pixels.
     :param light: Toward the light, in the world, for ``"CLAY"`` and ``"COLOUR"``: turn it to read a form.
@@ -307,10 +330,21 @@ def _seen(held: Held, sight: Any) -> Any:
     """A view's picture alone, its sky behind it."""
     how = held.drawn
     mode, covered = how.get("mode", "COLOUR"), sight.part >= 0
+    if mode == "LIT":
+        return _lit_picture(held)
     top = _toon(held, covered) if mode == "TOON" and _has_toon(sight) else draw(sight, mode, wire=how.get("wire", False), light=how.get("light"))
     if mode in {"COLOUR", "FLAT", "TOON"}:
         behind(top, held.view, covered)
     return top
+
+
+def _lit_picture(held: Held) -> Any:
+    """A view as a game shows it, drawn twice as large and made smaller, so that its edges are smooth."""
+    view = held.view
+    times = 2 if max(view.width, view.height) <= _SMOOTH else 1
+    large = dataclasses.replace(view, width=times * view.width, height=times * view.height)
+    top = lit(see(large, only=held.only, extra=whole_skin), held.only, light=held.drawn.get("light"))
+    return halved(top) if times == 2 else top
 
 
 def _drawn(held: Held, picture: str | None, notes: list[str], marks: Sequence[Any] = (), others: Sequence[Held] = (),

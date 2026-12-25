@@ -1,0 +1,626 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""
+The step of ``agent.hand.do`` that says what things are made of: skin, cloth, silk, leather, metal, gem, hair, sheer.
+
+An anime game's character is lit by hand as much as by its shader. Its pictures have the corners darkened, the hems
+lightened and a metal's gleam painted in; its shadows are of another colour on skin than on cloth, and its outlines a
+dark shade of what they go round. This paints and sets all of that for a thing at once, on the colours it has:
+
+- into its colours: corners (rays, against everything near), light from above, edges, and what the material shows;
+- into a picture of masks (``agent.toon``'s ``ilm``): where it shines, and where shadow comes early;
+- into its toon look: the shadow's tint, the outline's colour, how soft and how large the shine is.
+"""
+
+from __future__ import annotations
+
+__all__ = ("KINDS", "finish")
+
+import math
+from dataclasses import dataclass
+from typing import Any, cast
+
+import _agent
+import bmesh
+import bpy
+import numpy as np
+import numpy.typing as npt
+
+from .._links import components
+from .._nearest import Surface
+from .._numbers import number, shown
+from ..schema import suggest
+from ..snapshot import SKIP_ATTRIBUTE
+from ._cel import _LINE, _again, one_picture
+from ._eyes import things, visible
+from ._paint import in_pieces, noise_at, used_elsewhere
+from ._picture import encoded, paints_of
+from ._pixels import PAINTED, read_part, write_part
+from ._work import Work, box_of, check_colour, linear
+
+Floats = npt.NDArray[np.float64]
+Floats32 = npt.NDArray[np.float32]
+Bools = npt.NDArray[np.bool_]
+
+_RAYS = 16  # to each place, to find how much is in its way
+_MOST = 3_000_000  # triangles that can be in the way
+#: The object's property that says it was finished: once is enough for the corners.
+_DONE = "agent_hand_finish"
+
+
+@dataclass(frozen=True)
+class _Kind:
+    """How a material takes the light. Colours are linear, times the thing's own."""
+
+    shadow: tuple[float, float, float]
+    corner: tuple[float, float, float]
+    #: How strongly edges are lightened, and how much of white is in that.
+    edge: float = 0.25
+    white: float = 0.35
+    #: Whether its sharp edges are lightened too, or only its open ends.
+    ridges: bool = True
+    #: How strong its shine is, and how large (``agent.toon``'s ``specular_size``).
+    shine: float = 0.0
+    size: float = 0.03
+    soft: float = 0.03
+    rim: float = 0.0
+    metal: float = 0.0
+    #: How thick its outline is, of what a figure's would be: a landscape has none.
+    line: float = 1.0
+
+
+KINDS: dict[str, _Kind] = {
+    "SKIN": _Kind((0.86, 0.6, 0.57), (0.88, 0.62, 0.58), edge=0.0, soft=0.05),
+    "CLOTH": _Kind((0.58, 0.54, 0.74), (0.62, 0.55, 0.74), edge=0.3, ridges=False),
+    "SILK": _Kind((0.55, 0.5, 0.74), (0.6, 0.5, 0.74), edge=0.35, ridges=False, shine=0.3, size=0.1, soft=0.08, rim=0.15),
+    "LEATHER": _Kind((0.5, 0.42, 0.52), (0.5, 0.4, 0.48), edge=0.45, shine=0.2, size=0.035),
+    "METAL": _Kind((0.62, 0.47, 0.5), (0.5, 0.36, 0.36), edge=0.8, white=0.75, shine=0.8, size=0.03, metal=1.0),
+    "GEM": _Kind((0.7, 0.62, 0.8), (0.55, 0.45, 0.65), edge=0.5, white=0.7, shine=1.0, size=0.02),
+    "HAIR": _Kind((0.6, 0.5, 0.7), (0.6, 0.48, 0.68), edge=0.0, soft=0.04, line=0.6),
+    "ROCK": _Kind((0.42, 0.45, 0.66), (0.5, 0.46, 0.6), edge=0.6, white=0.25, soft=0.05, line=0.0),
+    # What shines of itself, and falling water, spray and mist: no shade on it.
+    "GLOW": _Kind((1.0, 1.0, 1.0), (1.0, 1.0, 1.0), edge=0.0, line=0.0),
+    "SHEER": _Kind((0.68, 0.55, 0.66), (0.6, 0.5, 0.62), edge=0.0, shine=0.12, size=0.12, soft=0.06),
+}
+#: A polished metal's bands: how far along each is, and what it is of the metal's own colour (below 1), or of white (above).
+_BANDS = np.array(((0.0, 0.42), (0.2, 0.5), (0.24, 0.72), (0.44, 0.8), (0.48, 1.0), (0.64, 1.06), (0.66, 1.62), (0.73, 1.7), (0.75, 1.1),
+                   (0.9, 0.96), (0.93, 1.3), (1.0, 1.35)))
+
+
+# -- The thing, laid out in its picture -----------------------------------------------------------
+
+
+@dataclass(eq=False)
+class _Laid:
+    """A thing's surface at the texels of its picture."""
+
+    obj: bpy.types.Object
+    uv_map: str
+    size: int
+    texels: npt.NDArray[np.int64]
+    places: Floats
+    normals: Floats
+
+
+def _corners_of(obj: bpy.types.Object, mesh: bpy.types.Mesh) -> tuple[Floats32, Floats32]:
+    """Every corner's place and normal, in the world."""
+    matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
+    verts = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", verts)
+    co = np.empty(3 * len(mesh.vertices), dtype=np.float32)
+    mesh.vertices.foreach_get("co", co)
+    normals = np.empty(3 * len(mesh.loops), dtype=np.float32)
+    mesh.corner_normals.foreach_get("vector", normals)
+    places = (co.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3])[verts]
+    return places.astype(np.float32), (normals.reshape(-1, 3) @ np.linalg.pinv(matrix[:3, :3])).astype(np.float32)
+
+
+def _laid(obj: bpy.types.Object, uv_map: str, size: int) -> _Laid:
+    mesh = cast(bpy.types.Mesh, obj.data)
+    places, normals = _corners_of(obj, mesh)
+    raw, covers = _agent.uv_rasterize(mesh, uv_map, np.concatenate([places, normals], axis=1), 6, size, size, padding=1)
+    texels = np.flatnonzero(np.frombuffer(covers, dtype=np.uint8))
+    values = np.frombuffer(raw, dtype=np.float32).reshape(-1, 6)[texels].astype(np.float64)
+    turned = values[:, 3:]
+    turned /= np.sqrt(np.maximum(np.einsum("nk,nk->n", turned, turned), 1e-18))[:, None]
+    return _Laid(obj, uv_map, size, texels, values[:, :3], turned)
+
+
+def _solid(obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph) -> Surface | None:
+    """A thing's surface in its own space, without its outline and without the thickness of a sheet: from both, its own faces lie hidden."""
+    from .. import toon
+
+    outline = toon.outline_modifier(obj)
+    others = [entry for entry in obj.modifiers if entry != outline and entry.show_viewport and entry.type != 'SOLIDIFY']
+    if not others:
+        return Surface.of(cast(bpy.types.Mesh, obj.data))
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    try:
+        if mesh is None or not len(mesh.polygons):
+            return None
+        own = Surface.of(mesh)
+        skip = cast(Any, mesh.attributes.get(SKIP_ATTRIBUTE))
+        if skip is None or skip.domain != 'FACE':
+            return own
+        values = np.empty(len(mesh.polygons), dtype=np.bool_)
+        skip.data.foreach_get("value", values)
+        return Surface(own.positions, own.triangles[~values[own.faces]])
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def _near_by(found: list[bpy.types.Object], reach: float) -> Surface | None:
+    """Everything that can be in the way of light to some things, as one surface in the world."""
+    boxes = [box_of(obj) for obj in found]
+    low, high = np.min([a for a, _b in boxes], axis=0) - reach, np.max([b for _a, b in boxes], axis=0) + reach
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    spots: list[Floats] = []
+    triangles: list[npt.NDArray[np.int64]] = []
+    count = total = 0
+    for obj in dict.fromkeys([*found, *visible()]):
+        if obj.type != 'MESH':
+            continue
+        a, b = box_of(obj)
+        if (a > high).any() or (b < low).any():
+            continue
+        own = _solid(obj, depsgraph)
+        if own is None or total + len(own.triangles) > _MOST:
+            continue
+        matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
+        spots.append(own.positions @ matrix[:3, :3].T + matrix[:3, 3])
+        triangles.append(own.triangles + count)
+        count += len(own.positions)
+        total += len(own.triangles)
+    return Surface(np.concatenate(spots), np.concatenate(triangles)) if spots else None
+
+
+def _is_open(obj: bpy.types.Object) -> bool:
+    mesh = cast(bpy.types.Mesh, obj.data)
+    edges = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("edge_index", edges)
+    return bool((np.bincount(edges, minlength=len(mesh.edges)) == 1).any())
+
+
+def _hidden(laid: _Laid, around: Surface, reach: float) -> Floats32:
+    """How much of the light from all round is kept from each texel, 0 to 1, as a picture."""
+    first = (np.arange(_RAYS) + 0.5) / _RAYS
+    turn = np.arange(_RAYS) * math.pi * (3.0 - math.sqrt(5.0))
+    wide = np.sqrt(first)
+    local = np.column_stack([wide * np.cos(turn), wide * np.sin(turn), np.sqrt(1.0 - first)])
+    n = laid.normals
+    helper = np.where(np.abs(n[:, [0]]) < 0.9, [[1.0, 0.0, 0.0]], [[0.0, 1.0, 0.0]])
+    tangent = np.cross(n, helper)
+    tangent /= np.maximum(np.linalg.norm(tangent, axis=1), 1e-9)[:, None]
+    other = np.cross(n, tangent)
+    # Each texel its own turn of the same rays: the noise is then smoothed away.
+    spin = np.random.default_rng(0).random(len(n)) * 2.0 * math.pi
+    across, along = np.cos(spin)[:, None] * tangent + np.sin(spin)[:, None] * other, np.cos(spin)[:, None] * other - np.sin(spin)[:, None] * tangent
+    kept = np.full(len(n), float(_RAYS), dtype=np.float32)
+    for side in (1.0, -1.0) if _is_open(laid.obj) else (1.0,):  # a sheet is seen from the side that is not against anything
+        met = np.zeros(len(n), dtype=np.float32)
+        starts = laid.places + 0.012 * reach * side * n
+        for ray in local:
+            hit, _far = around.cast(starts, ray[0] * across + ray[1] * along + ray[2] * side * n, reach=reach)
+            met += hit >= 0
+        kept = np.minimum(kept, met)
+    out = np.zeros(laid.size * laid.size, dtype=np.float32)
+    share = np.zeros_like(out)
+    out[laid.texels], share[laid.texels] = kept / _RAYS, 1.0
+    out, share = out.reshape(laid.size, laid.size), share.reshape(laid.size, laid.size)
+    for _round in range(3):
+        for picture in (out, share):
+            for axis in (0, 1):
+                moved = np.moveaxis(picture, axis, 0)
+                moved[1:-1] = 0.25 * moved[:-2] + 0.5 * moved[1:-1] + 0.25 * moved[2:]
+    return out / np.maximum(share, 1e-3)
+
+
+def _at(picture: Floats32, texels: npt.NDArray[np.int64], size: int) -> Floats:
+    """A small picture's values at the texels of a larger one."""
+    small = picture.shape[0]
+    y, x = np.divmod(texels, size)
+    a, b = (x + 0.5) * small / size - 0.5, (y + 0.5) * small / size - 0.5
+    left, low = np.floor(a).astype(np.int64), np.floor(b).astype(np.int64)
+    fx, fy = a - left, b - low
+    out = np.zeros(len(texels))
+    for right, up, share in ((0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)):
+        out += share * picture[np.clip(low + up, 0, small - 1), np.clip(left + right, 0, small - 1)]
+    return out
+
+
+def _ends(obj: bpy.types.Object, *, ridges: bool, rock: bool = False, folds: bool = False) -> Surface | None:
+    """A thing's open ends and (``ridges``) sharp edges, as triangles without width, to ask for the nearest of; None without any.
+
+    ``rock``: shorter edges count too, and less sharp ones; ``folds``: the edges that are folded inward instead."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
+    co = np.empty(3 * len(mesh.vertices), dtype=np.float32)
+    mesh.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3).astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3]
+    ends = np.empty(2 * len(mesh.edges), dtype=np.int32)
+    mesh.edges.foreach_get("vertices", ends)
+    ends = ends.reshape(-1, 2)
+    edges, faces = np.empty(len(mesh.loops), dtype=np.int32), np.repeat(np.arange(len(mesh.polygons)), [len(face.loop_indices) for face in mesh.polygons])
+    mesh.loops.foreach_get("edge_index", edges)
+    normals = np.empty(3 * len(mesh.polygons), dtype=np.float32)
+    mesh.polygons.foreach_get("normal", normals)
+    normals = normals.reshape(-1, 3).astype(np.float64)
+    middles = np.empty(3 * len(mesh.polygons), dtype=np.float32)
+    mesh.polygons.foreach_get("center", middles)
+    middles = middles.reshape(-1, 3).astype(np.float64)
+    met = np.bincount(edges, minlength=len(ends))
+    order = np.argsort(edges, kind="stable")
+    starts = np.concatenate(([0], np.cumsum(met)))[:-1]
+    two = np.flatnonzero(met == 2)
+    a, b = faces[order[starts[two]]], faces[order[starts[two] + 1]]
+    bent = np.einsum("nk,nk->n", normals[a], normals[b]) < math.cos(math.radians(36.0 if rock else 38.0))
+    ridge = (np.einsum("nk,nk->n", normals[a], middles[b] - middles[a]) < 0.0) != folds  # out, not a fold inward
+    sharp = two[bent & ridge & ridges]
+    if len(sharp):  # a rim, not the many short creases of a glove
+        label = components(len(co), ends[sharp].astype(np.int64))[ends[sharp, 0]]
+        lengths = np.linalg.norm(co[ends[sharp, 1]] - co[ends[sharp, 0]], axis=1)
+        piece = components(len(co), ends.astype(np.int64))
+        low, high = np.full((len(co), 3), np.inf), np.full((len(co), 3), -np.inf)
+        np.minimum.at(low, piece, co)
+        np.maximum.at(high, piece, co)
+        big = np.linalg.norm(high - low, axis=1)[piece[ends[sharp, 0]]]
+        sharp = sharp[np.bincount(label, lengths)[label] > (0.1 if rock else 0.6) * big]
+    chosen = sharp if folds else np.concatenate([np.flatnonzero(met == 1), sharp])
+    if not len(chosen):
+        return None
+    p, q = co[ends[chosen, 0]], co[ends[chosen, 1]]
+    return Surface(np.concatenate([p, q]), np.column_stack([np.arange(len(p)), np.arange(len(p)) + len(p), np.arange(len(p)) + len(p)]))
+
+
+# -- What a material shows ------------------------------------------------------------------------
+
+
+def _eased(x: Any) -> Any:
+    return x * x * (3.0 - 2.0 * x)
+
+
+def _gleam(colours: Floats, normals: Floats, middle: Floats, span: Floats, places: Floats) -> Floats:
+    """A polished metal, as it is painted: hard bands of dark, own colour and white, by which way the surface turns."""
+    flat = np.hypot(normals[:, 0], normals[:, 1])
+    turned = np.arctan2(normals[:, 0], -normals[:, 1])  # 0 to the front
+    along = 0.5 + 0.34 * normals[:, 2] + 0.3 * flat * np.sin(2.0 * turned + 0.9) + 0.06 * np.sin(5.0 * turned)
+    size = max(float(span.max()), 1e-6)
+    along += 0.12 * ((places - middle) @ np.array((0.35, 0.0, 0.9))) / size  # flat faces show a run as well
+    value = np.interp(np.clip(along, 0.0, 1.0), _BANDS[:, 0], _BANDS[:, 1])[:, None]
+    own = np.minimum(value, 1.0)
+    # The dark of gold is brown, of silver blue: its own colour, deeper.
+    deep = colours ** (1.0 + 0.45 * (1.0 - own)) * own
+    pale = np.clip(value - 1.0, 0.0, 1.0)
+    return deep + pale * (1.0 - deep) * (0.35 + 0.65 * (colours / np.maximum(colours.max(axis=1), 1e-3)[:, None]))
+
+
+def _jewel(colours: Floats, middle: Floats, span: Floats, places: Floats) -> Floats:
+    """A cut stone: dark above, lit from within below, a pale rim at its foot."""
+    size = max(0.5 * float(span[2]), 1e-6)
+    low = np.clip(0.5 - 0.5 * (places[:, 2] - middle[2]) / size, 0.0, 1.0)[:, None]
+    deep = colours ** 1.35 * (0.45 + 0.35 * low)
+    light = np.clip(1.5 * colours + 0.12, 0.0, 1.0)
+    out = deep + _eased(np.clip((low - 0.35) / 0.6, 0.0, 1.0)) * (light - deep)
+    return out
+
+
+def _weathered(colours: Floats, normals: Floats, places: Floats, low: Floats, size: float) -> Floats:
+    """Rock, as it is painted: a tone for each plane, pale and warm above and cool under what stands over, a few broad washes
+    of a brush within a plane, thin layers here and there, and dark where water runs down or the foot is wet."""
+    up = normals[:, 2]
+    # A plane's tone goes with the way it faces, coarsely: neighbours differ, and one plane is one tone.
+    way = np.round(normals * 2.2)
+    own = np.modf(np.abs(np.sin(way @ np.array((12.9898, 78.233, 37.719))) * 43758.5453))[0] - 0.5
+    broad = noise_at(places / (0.5 * size), 21) - 0.5
+    across = np.column_stack([places[:, 0] + 0.6 * places[:, 1], places[:, 1] - 0.6 * places[:, 0], np.zeros(len(places))])
+    steep = np.clip(1.0 - np.abs(up) * 1.6, 0.0, 1.0)
+    # Washes: the edge of each stroke is crisp on one side, and all of them slant one way.
+    slant = np.column_stack([across[:, 0] + 0.8 * places[:, 2], across[:, 1], places[:, 2] - 0.5 * across[:, 0]]) / (0.11 * size)
+    wash = noise_at(slant * (1.0, 1.0, 0.45), 25) + 0.25 * (noise_at(slant * 3.1, 26) - 0.5)
+    wash = _eased(np.clip((wash - 0.5) / 0.05, 0.0, 1.0)) * 0.5 + _eased(np.clip((wash - 0.62) / 0.04, 0.0, 1.0)) * 0.5 - 0.4
+    side = across / (0.05 * size)
+    side[:, 2] = places[:, 2] / (0.45 * size)
+    run = np.clip(noise_at(side, 22) - 0.66, 0.0, 1.0) * steep * np.clip(2.0 * broad + 0.6, 0.0, 1.0)
+    # The layers it was laid down in show in some places only.
+    level = across / (0.9 * size)
+    level[:, 2] = (places[:, 2] + 0.07 * places[:, 0] + 0.05 * size * broad) / (0.05 * size)
+    layer = -_eased(np.clip((noise_at(level, 24) - 0.6) / 0.05, 0.0, 1.0)) * steep * _eased(np.clip(3.0 * noise_at(places / (0.3 * size), 27) - 1.5, 0.0, 1.0))
+    foot = np.clip(1.0 - (places[:, 2] - low[2]) / (0.3 * size), 0.0, 1.0) ** 1.5
+    under = np.clip(-up, 0.0, 1.0)
+    tone = 1.0 + 0.26 * np.clip(up, 0.0, 1.0) - 0.3 * under + 0.24 * own + 0.26 * broad + 0.12 * wash + 0.12 * layer - 0.7 * run - 0.16 * foot
+    warm = np.clip(0.55 * up + 1.1 * broad + 0.5 * own - 0.4 * foot, -0.6, 0.7)[:, None] * np.array((0.10, 0.02, -0.13))
+    return np.clip(colours * (tone[:, None] + warm), 0.0, 1.0)
+
+
+def _sheer(colours: Floats, normals: Floats, under: Floats) -> Floats:
+    """A thin knit over skin: the skin comes through where it is stretched towards you, and not at the sides."""
+    faced = np.abs(normals[:, 1:2]) ** 2.2
+    return colours + 0.42 * faced * (under - colours)
+
+
+def _ring(places: Floats, normals: Floats, middle: Floats, radius: float, at: float) -> Floats:
+    """The sheen of hair: a band round the head, on each lock a wedge that is pointed below."""
+    out_from = places - middle
+    away = np.maximum(np.linalg.norm(out_from, axis=1), 1e-9)
+    out_from /= away[:, None]
+    up = out_from[:, 2]
+    round_ = np.arctan2(out_from[:, 0], -out_from[:, 1])
+    # Where a lock's surface faces the way the whole head does there is its ridge; its sides turn away.
+    level = np.column_stack([np.cos(round_), np.sin(round_), np.zeros(len(round_))])
+    aside = np.abs(np.einsum("nk,nk->n", normals, level))
+    ridge = np.clip(1.0 - aside / 0.62, 0.0, 1.0)
+    wave = 0.03 * np.sin(5.0 * round_ + 0.7) + 0.02 * np.sin(11.0 * round_)
+    top, foot = at + 0.07 + wave - 0.05 * (1.0 - ridge), at - 0.02 + wave - 0.17 * ridge ** 1.5
+    inside = _eased(np.clip((top - up) / 0.02, 0.0, 1.0)) * _eased(np.clip((up - foot) / 0.03, 0.0, 1.0))
+    return np.where((ridge > 0.12) & (away > 0.6 * radius), inside, 0.0)
+
+
+def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None = None, edges: float | None = None, shine: float | None = None,
+           part: object = None, under: object = None, ring: float | None = None, line: object = None, width: float | None = None,
+           shadow: object = None) -> dict[str, Any]:
+    """What things are made of, painted and set."""
+    from .. import toon
+
+    found = things(on, "on")
+    name = kind.upper() if isinstance(cast(object, kind), str) else ""
+    if name not in KINDS:
+        raise ValueError(f"kind must be one of {', '.join(KINDS)}, not {shown(kind)}{suggest(str(kind).upper(), KINDS)}")
+    look = KINDS[name]
+    only = None if part is None else linear(check_colour(part, "part"))
+    skin = linear(check_colour("#f6cdb9" if under is None else under, "under"))
+    thick = None if width is None else number(width, "width", low=0.0, high=200.0)
+    ink = None if line is None else linear(check_colour(line, "line"))
+    tint = np.array(look.shadow) if shadow is None else linear(check_colour(shadow, "shadow"))
+    gloss = look.shine if shine is None else number(shine, "shine", low=0.0, high=1.0)
+    height = None if ring is None else number(ring, "ring", low=-1.0, high=1.0)
+    if height is None and name == "HAIR":
+        height = 0.62
+    for obj in found:
+        if obj.type != 'MESH':
+            raise TypeError(f"on: {obj.name!r} is a {obj.type.lower()}, not a mesh")
+        if cast(bpy.types.Mesh, obj.data).users > 1:
+            raise ValueError(f"on: {obj.name!r} shares its mesh with others, whose colours would change too: JOIN them, or make their meshes their own")
+    spans = np.array([max(obj.dimensions[:]) for obj in found])
+    whole = float(max(max(obj.dimensions[:]) for obj in found)) if len(found) < 4 else float(np.ptp(np.concatenate(
+        [np.array(cast(Any, obj.matrix_world))[None, :3, 3] for obj in found]), axis=0).max() + spans.max())
+    reach = max(0.06 * whole, 0.25 * float(np.median(spans)))
+    around = _near_by(found, reach)
+    middle, radius = _head_of(found) if height is not None else (np.zeros(3), 1.0)
+    done: list[str] = []
+    texels = 0
+    for obj in found:
+        mesh = work.editable(obj)
+        before = toon.settings_of(obj)
+        settings = {} if before is None else before.to_dict()
+        if not isinstance(settings.get("base_color"), str):
+            if not len(mesh.polygons):
+                raise ValueError(f"on: {obj.name!r} has no faces")
+            name_ = one_picture(work, obj, mesh, None)
+            shared = bpy.data.images[name_].users > 1 or any(slot.material is not None and used_elsewhere(slot.material, obj) for slot in obj.material_slots)
+            if shared and bpy.data.images[name_] not in work.journal.made:
+                name_ = _copied(work, name_)
+            was = paints_of(obj.material_slots[0].material) if len(obj.material_slots) else None
+            settings["base_color"] = name_
+            settings["uv_map"] = was.uv_map if was is not None and was.image is not None else None
+        elif before is not None:
+            settings["base_color"] = _own(work, obj, settings["base_color"])
+        image = bpy.data.images[settings["base_color"]]
+        size = int(image.size[0])
+        uv_map = settings.get("uv_map") or next((layer.name for layer in mesh.uv_layers if layer.active_render), mesh.uv_layers[0].name)
+        _turned_out(work, obj, mesh)
+        laid = _laid(obj, uv_map, size)
+        if not len(laid.texels) or image.size[0] != image.size[1]:
+            work.note(f"finish: {obj.name!r} has no square picture laid out: it only got its shadow and line")
+            laid = None
+        again = _DONE in obj
+        much = (0.0 if again else 0.75) if corners is None else number(corners, "corners", low=0.0, high=1.0)
+        bright = (0.0 if again else look.edge) if edges is None else number(edges, "edges", low=0.0, high=1.0)
+        masks = None
+        if laid is not None:
+            masks = _painted(work, laid, image, name, look, only, around, reach, much, bright, gloss, skin, (middle, radius, height))
+            texels += len(laid.texels)
+        settings.update(shadow_tint=[*tint.tolist(), 1.0], shadow_softness=look.soft, specular_size=look.size, rim=look.rim)
+        if masks is not None:
+            settings["ilm"] = _masks(work, obj, *masks, before_name=settings.get("ilm"), partly=only is not None)
+        settings["outline_color"] = [*(ink if ink is not None else _ink_of(image)).tolist(), 1.0]
+        if thick is not None:
+            settings["outline_width"] = thick * work.view.pixel_size(work.held.focus_depth)
+        elif before is None:
+            settings["outline_width"] = look.line * min(_LINE, 0.004 * max(obj.dimensions[:]))
+        settings["uv_map"] = uv_map if len(mesh.uv_layers) > 1 else None
+        _ = toon.setup(obj, settings)
+        kept = obj.get(_DONE)
+        obj[_DONE] = name
+        work.journal.ways.append(_again(obj, before))
+        work.journal.ways.append(lambda obj=obj, kept=kept: obj.pop(_DONE, None) if kept is None else obj.__setitem__(_DONE, kept))
+        work.touch(obj, moved=False)
+        done.append(obj.name)
+    return {"on": done, "texels": texels}
+
+
+def _turned_out(work: Work, obj: bpy.types.Object, mesh: bpy.types.Mesh) -> None:
+    """Turn closed pieces of a mesh that are inside out: they would be painted, lit and lined as their own inner side."""
+    mesh.calc_loop_triangles()
+    count = len(mesh.loop_triangles)
+    verts, faces = np.empty(3 * count, dtype=np.int32), np.empty(count, dtype=np.int32)
+    mesh.loop_triangles.foreach_get("vertices", verts)
+    mesh.loop_triangles.foreach_get("polygon_index", faces)
+    verts = verts.reshape(-1, 3)
+    co = np.empty(3 * len(mesh.vertices), dtype=np.float32)
+    mesh.vertices.foreach_get("co", co)
+    corners = co.reshape(-1, 3).astype(np.float64)[verts]
+    label = components(len(mesh.vertices), np.concatenate([verts[:, :2], verts[:, 1:]]))
+    ends, met = np.empty(2 * len(mesh.edges), dtype=np.int32), np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.edges.foreach_get("vertices", ends)
+    mesh.loops.foreach_get("edge_index", met)
+    most = int(label.max(initial=0)) + 1
+    unclosed = np.bincount(label[ends[::2]], np.bincount(met, minlength=len(mesh.edges)) != 2, most)
+    piece = label[verts[:, 0]]
+    volume = np.bincount(piece, np.einsum("nk,nk->n", corners[:, 0], np.cross(corners[:, 1], corners[:, 2])), most)
+    inside_out = (volume < 0.0) & (unclosed == 0)
+    if not inside_out.any():
+        return
+    graph = bmesh.new()
+    try:
+        graph.from_mesh(mesh)
+        graph.faces.ensure_lookup_table()
+        chosen = np.unique(faces[inside_out[piece]]).tolist()
+        _ = bmesh.ops.reverse_faces(graph, faces=[graph.faces[k] for k in chosen])
+        graph.to_mesh(mesh)
+    finally:
+        graph.free()
+    work.note(f"{obj.name!r} was inside out: its faces were turned")
+
+
+def _own(work: Work, obj: bpy.types.Object, name: str) -> str:
+    """A thing's picture, a copy of it where others are painted with it too."""
+    from .. import toon
+
+    others = (toon.settings_of(other) for other in bpy.data.objects if other != obj and other.type == 'MESH')
+    if not any(own is not None and own.base_color == name for own in others):
+        return name
+    return _copied(work, name)
+
+
+def _copied(work: Work, name: str) -> str:
+    old = bpy.data.images[name]
+    image = cast(bpy.types.Image, old.copy())
+    work.journal.made.append(image)
+    write_part(image, 0, 0, read_part(old, 0, 0, *old.size))  # what was painted and not yet saved is not in Blender's copy
+    return image.name
+
+
+def _head_of(found: list[bpy.types.Object]) -> tuple[Floats, float]:
+    """The middle and radius of the ball that hair goes round: its upper part, for hair hangs down."""
+    boxes = [box_of(obj) for obj in found]
+    low, high = np.min([a for a, _b in boxes], axis=0), np.max([b for _a, b in boxes], axis=0)
+    wide = 0.5 * min(float(high[0] - low[0]), float(high[1] - low[1]))
+    return np.array((0.5 * (low[0] + high[0]), 0.5 * (low[1] + high[1]), high[2] - 1.05 * wide)), wide
+
+
+def _ink_of(image: bpy.types.Image) -> Floats:
+    """A deep, full shade of what a picture mostly is: anime's lines are coloured, not black, and fair things have lighter ones."""
+    wide, tall = image.size
+    pixels = read_part(image, 0, 0, wide, tall)[::max(tall // 128, 1), ::max(wide // 128, 1), :3].reshape(-1, 3)
+    colours = linear((pixels / 255.0 if pixels.dtype == np.uint8 else pixels).astype(np.float64))
+    own = np.median(colours, axis=0)
+    most = max(float(own.max()), 1e-3)
+    full = own / most
+    warm = np.array((1.0, 0.62, 0.55)) if float(full.min()) > 0.7 else np.ones(3)  # what is almost white gets a warm brown
+    return np.clip(warm * full ** 2.6 * (0.03 + 0.17 * most ** 1.5) + 0.004, 0.0, 1.0)
+
+
+def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _Kind, only: Floats | None, around: Surface | None, reach: float,
+             much: float, bright: float, gloss: float, skin: Floats, head: tuple[Floats, float, float | None]) -> tuple[Floats32, Floats32, Floats32, int]:
+    """Paint a thing's own light into its picture; the masks of where it shines, how hidden it is and where it is of this kind, and their size."""
+    size = laid.size
+    small = min(size, 2 ** min(max(math.ceil(math.log2(max(max(laid.obj.dimensions[:]) / (0.035 * reach), 1.0))), 6), 9))
+    pixels = read_part(image, 0, 0, size, size)
+    work.journal.pictures.append((image, 0, 0, pixels))
+    scale = 255.0 if pixels.dtype == np.uint8 else 1.0
+    new = pixels.copy().reshape(-1, pixels.shape[2])
+    here = np.ones(len(laid.texels))
+    if only is not None:
+        there = encoded(only)
+
+        def alike(piece: slice) -> None:
+            off = np.linalg.norm(new[laid.texels[piece], :3] / scale - there, axis=1)
+            here[piece] = _eased(np.clip((0.24 - off) / 0.08, 0.0, 1.0))
+
+        _ = in_pieces(len(here), alike)
+        if not here.any():
+            raise ValueError(f"part: nothing of {laid.obj.name!r} is painted that colour")
+    hidden = np.zeros((small, small), dtype=np.float32)
+    if around is not None and much > 0.0:
+        hidden = _hidden(laid if small == size else _laid(laid.obj, laid.uv_map, small), around, reach)
+    low, high = box_of(laid.obj)
+    middle, span = 0.5 * (low + high), high - low
+    rock = name == "ROCK"
+    ends = None if bright <= 0.0 else _ends(laid.obj, ridges=look.ridges, rock=rock)
+    cracks = _ends(laid.obj, ridges=True, rock=True, folds=True) if rock and much > 0.0 else None
+    whole = max(float(span.max()), 1e-6)
+    width = max(0.0065 * whole if rock else 0.0035 * min(1.0, max(laid.obj.dimensions[:]) / 0.12), 1.5 * _texel(laid))
+
+    def colour(piece: slice) -> None:
+        texels, places, normals = laid.texels[piece], laid.places[piece], laid.normals[piece]
+        was = linear(new[texels, :3].astype(np.float64) / scale)
+        out = was
+        if look.metal > 0.0:
+            out = _gleam(out, normals, middle, span, places)
+        elif name == "GEM":
+            out = _jewel(out, middle, span, places)
+        elif name == "ROCK":
+            out = _weathered(out, normals, places, low, whole)
+        elif name == "SHEER":
+            out = _sheer(out, normals, skin)
+        if look.metal <= 0.0:  # light from the sky, and none from below: what faces down is a little deeper
+            out = out * (1.0 + 0.1 * much * normals[:, [2]])
+        if much > 0.0:
+            shaded = np.clip(1.5 * (_at(hidden, texels, size) - 0.12), 0.0, 1.0)[:, None] * much
+            out = out * (1.0 + shaded * (np.array(look.corner) - 1.0))
+        worn: Any = 1.0
+        if rock:  # chipped here and whole there, as a dry brush leaves it
+            worn = np.clip(2.2 * noise_at(places / (0.03 * whole), 26) - 0.35, 0.0, 1.0)
+        if cracks is not None:
+            deep = np.clip(1.0 - cracks.nearest(places, reach=0.7 * width).distance / (0.7 * width * (0.35 + 0.65 * worn)), 0.0, 1.0)
+            out = out * (1.0 + (_eased(deep) * much)[:, None] * (np.array(look.corner) * 0.8 - 1.0))
+        if ends is not None:
+            off = ends.nearest(places, reach=width).distance / (width * (0.3 + 0.7 * worn))
+            near = _eased(np.clip((1.5 if rock else 1.0) * (1.0 - off), 0.0, 1.0))[:, None] * bright
+            if rock:  # an edge catches the sky more than one that looks down
+                near *= np.clip(0.75 + 0.6 * normals[:, [2]], 0.2, 1.0)
+            pale = out + look.white * (1.0 - out)
+            out = out + near * (np.minimum(1.35 * pale, 1.0) - out)
+        if head[2] is not None:
+            sheen = _ring(places, normals, head[0], head[1], head[2])[:, None]
+            light = np.clip(out * 1.5 + 0.3 * (1.0 - out), 0.0, 1.0)
+            out = out + 0.85 * sheen * (light - out)
+        out = was + here[piece, None] * (out - was)
+        values = encoded(np.clip(out, 0.0, 1.0)) * scale
+        new[texels, :3] = np.round(values) if scale == 255.0 else values
+
+    _ = in_pieces(len(here), colour)
+    write_part(image, 0, 0, new.reshape(pixels.shape))
+    image[PAINTED] = True
+    # Of each texel of the masks, the share that is of this kind.
+    rows, columns = np.divmod(laid.texels, size)
+    spots = (rows * small // size) * small + columns * small // size
+    count = np.maximum(np.bincount(spots, minlength=small * small), 1)
+    where = (np.bincount(spots, here, small * small) / count).reshape(small, small).astype(np.float32)
+    shining = gloss * where
+    if look.metal <= 0.0 and name != "GEM":  # the same shine is much louder on something dark
+        light = np.bincount(spots, new[laid.texels, :3].astype(np.float32) @ np.float32((0.3, 0.6, 0.1)) / scale, small * small) / count
+        shining = shining * (0.2 + 0.8 * light.reshape(small, small)).astype(np.float32)
+    return shining, hidden * much, where, small
+
+
+def _texel(laid: _Laid) -> float:
+    """About how many metres a texel is wide."""
+    mesh = cast(bpy.types.Mesh, laid.obj.data)
+    areas = np.empty(len(mesh.polygons), dtype=np.float32)
+    mesh.polygons.foreach_get("area", areas)
+    scale = float(np.prod(np.abs(np.array(laid.obj.matrix_world.to_scale()[:])))) ** (2.0 / 3.0)
+    return math.sqrt(float(areas.sum()) * scale / max(len(laid.texels), 1))
+
+
+def _masks(work: Work, obj: bpy.types.Object, glint: Floats32, hidden: Floats32, where: Floats32, size: int, *, before_name: str | None, partly: bool) -> str:
+    """The picture of masks: red where it shines, green where shadow begins, blue where it is metal, alpha which tint."""
+    values = np.zeros((size, size, 4), dtype=np.uint8)
+    values[..., 0] = np.round(255.0 * np.clip(glint * (1.0 - 0.7 * hidden), 0.0, 1.0))
+    values[..., 1] = np.round(255.0 * np.clip(0.5 + 0.3 * np.clip(hidden - 0.25, 0.0, 1.0), 0.0, 1.0))
+    old = None if before_name is None else bpy.data.images.get(before_name)
+    if partly and old is not None and tuple(old.size) == (size, size):
+        rest = read_part(old, 0, 0, size, size)
+        if rest.dtype == np.uint8 and rest.shape[2] == 4:
+            values[..., 0] = np.where(where > 0.5, values[..., 0], rest[..., 0])
+            values[..., 1] = np.maximum(values[..., 1], rest[..., 1])
+    image = bpy.data.images.new(f"{obj.name}_masks", size, size, alpha=True, is_data=True)
+    work.journal.made.append(image)
+    image.alpha_mode = 'CHANNEL_PACKED'
+    write_part(image, 0, 0, values)
+    return image.name

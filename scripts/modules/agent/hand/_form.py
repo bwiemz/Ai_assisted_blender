@@ -31,6 +31,7 @@ from ._work import (
     LAID_OUT,
     Work,
     flips,
+    off_line,
     path_arg,
     point_arg,
     replaced,
@@ -159,42 +160,78 @@ def _pulled(work: Work, obj: bpy.types.Object, axes: str, pull: Any) -> Floats:
     return total / np.maximum(counted, 1e-12)[:, None]
 
 
+def _spots(value: object, arg: str) -> Floats:
+    """A pixel, or a line of them: always as rows."""
+    several = isinstance(value, (Sequence, np.ndarray)) and not isinstance(value, str) and len(value) > 0 and not isinstance(value[0], (int, float))
+    return path_arg(value, arg) if several else point_arg(value, arg)[None]
+
+
+def _in_step(first: Floats, last: Floats, count: int = 33) -> tuple[Floats, Floats]:
+    """Two lines as the same number of points, each as far along its own line as its partner is along the other."""
+    at = np.linspace(0.0, 1.0, count)
+
+    def spread(points: Floats) -> Floats:
+        along = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))))
+        return np.column_stack([np.interp(at, along / max(float(along[-1]), 1e-9), points[:, k]) for k in range(2)])
+
+    return spread(smoothed(first)), spread(smoothed(last))
+
+
 def move(work: Work, *, start: object, to: object, width: float = 120, through: bool = False, nearer: float = 0.0,
          on: str | None = None, mirror: object = None) -> dict[str, Any]:
-    """Take hold of a place and pull it to another pixel, what is round it following softly."""
-    first, last = point_arg(start, "start"), point_arg(to, "to")
+    """Take hold of a place, or of a line, and pull it to other pixels, what is round it following softly."""
+    first, last = _spots(start, "start"), _spots(to, "to")
+    if len(first) == 1 and len(last) > 1:
+        raise ValueError("to: a line needs a line to come from; give 'from' as the line that is there now, [[x, y], ...]")
+    if len(first) > 1:
+        if len(last) == 1:  # all of the line goes as its middle does
+            last = first + (last - resampled(first, 1.0)[0].mean(axis=0))
+        first, last = _in_step(first, last)
     reach = 0.5 * number(width, "width", low=1.0, high=8000.0)
     ahead = number(nearer, "nearer", low=-4000.0, high=4000.0)
     axes = work.mirror if mirror is None else symmetry(mirror)
-    obj = work.target(first[None], on)
-    places, _normals = work.places(first[None], obj)
-    if np.isfinite(places).all():
-        depth = float(work.view.project(places)[1][0])
+    obj = work.target(first, on)
+    places, _normals = work.places(first, obj)
+    good = np.isfinite(places).all(axis=1)
+    if not good.any() and not through:
+        raise ValueError(f"start: {obj.name!r} does not show at [{first[0, 0]:g}, {first[0, 1]:g}]; give a pixel on it, or "
+                         "'through': true to move all that lies under the width")
+    if good.any():
+        # Where a line does not show (over an eye, along its lid) it is as far off as where it does, nearest by along it. What
+        # shows far behind the rest of it is seen through a gap, such as the inside of the head past a lid.
+        shown_at = np.flatnonzero(good)
+        depths = work.view.project(places[shown_at])[1]
+        order = np.argsort(depths)
+        gaps = np.flatnonzero(np.diff(depths[order]) > 2.0 * reach * work.view.pixel_size(float(depths.min())))
+        front = np.sort(order[:gaps[0] + 1] if len(gaps) else order)
+        fars = np.interp(np.arange(len(first)), shown_at[front], depths[front])
     else:
-        depth = work.depth_near(first[None], obj)
-        places = work.on_plane(first[None], depth)
-        if not through:
-            raise ValueError(f"start: {obj.name!r} does not show at [{first[0]:g}, {first[1]:g}]; give a pixel on it, or "
-                             "'through': true to move all that lies under the width")
+        fars = np.full(len(first), work.depth_near(first, obj))
+    depth = float(np.median(fars))
     size = work.view.pixel_size(depth)
-    step = work.step(last - first, depth)[0] - ahead * size * work.view.direction
+    gone = last - first
+    steps = gone[:, :1] * work.step(np.array((1.0, 0.0)), depth) + gone[:, 1:] * work.step(np.array((0.0, 1.0)), depth) - ahead * size * work.view.direction
 
     def pull(world: Floats) -> tuple[Floats, Floats]:
-        if through:
-            spots, _depths = work.view.project(world)
-            away = np.linalg.norm(np.nan_to_num(spots, nan=1e9) - first, axis=1) / reach
-        else:
-            away = np.linalg.norm(world - places[0], axis=1) / (reach * size)
-        weight = _soft(away)
-        return np.broadcast_to(step, world.shape), weight
+        if len(first) == 1 and not through:
+            return np.broadcast_to(steps, world.shape), _soft(np.linalg.norm(world - places, axis=1) / (reach * size))
+        spots, depths = work.view.project(world)
+        spots = np.nan_to_num(spots, nan=1e9)
+        if len(first) == 1:
+            return np.broadcast_to(steps, world.shape), _soft(np.linalg.norm(spots - first, axis=1) / reach)
+        away, at = off_line(spots, first)
+        weight = _soft(away / reach)
+        if not through:
+            weight *= _soft((depths - np.interp(at, np.arange(len(first)), fars)) / (2.0 * reach * size))
+        return np.column_stack([np.interp(at, np.arange(len(steps)), steps[:, k]) for k in range(3)]), weight
 
     moved = offset(work, obj, _pulled(work, obj, axes, pull))
     _coarse(work, obj, moved)
     if abs(ahead) > 0.5 * reach:
         work.note(f"{abs(ahead):g} pixels {'out of' if ahead > 0 else 'into'} a place only {2.0 * reach:g} across is a knob with a rim: for a nose, a cheek or a dent take "
                   "a finer mesh there ('detail' LOCAL) and a 'sculpt' stroke with DRAW, or a wider pull")
-    work.marks.append(np.array([first, last]))
-    return {"on": obj.name, "vertices": moved, "moved_px": round(math.hypot(float(np.linalg.norm(last - first)), ahead), 1)}
+    work.marks += [first, last] if len(first) > 1 else [np.concatenate([first, last])]
+    return {"on": obj.name, "vertices": moved, "moved_px": round(math.hypot(float(np.linalg.norm(gone, axis=1).max()), ahead), 1)}
 
 
 def _pieces(mesh: bpy.types.Mesh, moving: npt.NDArray[np.bool_]) -> npt.NDArray[np.int64]:
@@ -472,6 +509,8 @@ def _subdivided(work: Work, obj: bpy.types.Object, levels: int) -> None:
         made = bpy.data.meshes.new_from_object(copy.evaluated_get(depsgraph), depsgraph=depsgraph)
     finally:
         bpy.data.objects.remove(copy)
+    if LAID_OUT in mesh:  # what was laid out well still is, and what was not is not
+        made[LAID_OUT] = len(made.polygons) if mesh[LAID_OUT] == len(mesh.polygons) else mesh[LAID_OUT]
     take_over(work, mesh, made)
 
 

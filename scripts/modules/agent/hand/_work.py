@@ -14,7 +14,7 @@ changes, so keeping a mesh costs only what a step then alters. Of a picture the 
 
 from __future__ import annotations
 
-__all__ = ("LAID_OUT", "Journal", "Missed", "Work", "check_colour", "flips", "history", "linear", "path_arg", "point_arg", "replaced", "resampled",
+__all__ = ("LAID_OUT", "LOCK", "Journal", "Missed", "Work", "box_of", "check_colour", "flips", "history", "linear", "off_line", "path_arg", "point_arg", "replaced", "resampled",
            "smoothed", "symmetry")
 
 import math
@@ -38,6 +38,8 @@ Bools = npt.NDArray[np.bool_]
 
 _KEPT = ".hand_kept"
 #: The property of a mesh made here: how many faces its own UVs were laid out for; 0 for none yet, -1 for not all of them.
+#: The object's property that says it is a lock of hair.
+LOCK = "agent_hand_lock"
 LAID_OUT = "agent_hand_faces"
 _REACH = 14  # pixels: a point this near a thing's edge is meant to be on it
 
@@ -97,6 +99,18 @@ def resampled(points: Floats, step: float, *, most: int = 2000) -> tuple[Floats,
     count = min(max(2, math.ceil(along[-1] / step) + 1), most)
     at = np.linspace(0.0, along[-1], count)
     return np.column_stack([np.interp(at, along, points[:, k]) for k in range(points.shape[1])]), at / along[-1]
+
+
+def off_line(spots: Floats, line: Floats) -> tuple[Floats, Floats]:
+    """How far places are off a line, and where along it (in its points) they are nearest."""
+    best, at = np.full(len(spots), np.inf), np.zeros(len(spots))
+    for k in range(len(line) - 1):
+        a, way = line[k], line[k + 1] - line[k]
+        t = np.clip((spots - a) @ way / max(float(way @ way), 1e-12), 0.0, 1.0)
+        away = np.linalg.norm(spots - a - t[:, None] * way, axis=1)
+        closer = away < best
+        best[closer], at[closer] = away[closer], k + t[closer]
+    return best, at
 
 
 def smoothed(points: Floats, *, closed: bool = False, each: int = 8) -> Floats:
@@ -270,6 +284,14 @@ class Work:
             self._sights[key] = see(self.held.view, only=self._shown() if key is None else (key,))
         return self._sights[key]
 
+    def bare(self) -> Sight:
+        """What the view shows but for locks of hair, which lie over each other."""
+        if -1 not in self._sights:
+            shown_ = self._shown()
+            kept = [obj.session_uid for obj in bpy.context.view_layer.objects if LOCK not in obj and (shown_ is None or obj.session_uid in shown_)]
+            self._sights[-1] = see(self.held.view, only=frozenset(kept))
+        return self._sights[-1]
+
     def _shown(self) -> frozenset[int] | None:
         """The objects of the view, and those made since."""
         if self.held.only is None:
@@ -430,7 +452,8 @@ class Work:
             return None
         table, matrix = self.sight.table(index), self.sight.parts[index].matrix
         pixels, depths = self.view.project(table.positions.astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3])
-        near = np.nan_to_num(pixels, nan=1e9)[table.verts] - spot
+        # A little beside the pixel: on an edge, it would go in through both the faces that meet there.
+        near = np.nan_to_num(pixels, nan=1e9)[table.verts] - (spot + (0.0137, 0.0071))
         a, b, c = near[:, 0], near[:, 1], near[:, 2]
         # The corners' shares of the pixel, and which way round the triangle is seen: into the form, or out of it.
         one, two, three = (p[:, 0] * q[:, 1] - p[:, 1] * q[:, 0] for p, q in ((b, c), (c, a), (a, b)))
@@ -474,6 +497,13 @@ class Work:
 
 def _spot(point: Floats) -> str:
     return f"[{point[0]:g}, {point[1]:g}]"
+
+
+def box_of(obj: bpy.types.Object) -> tuple[Floats, Floats]:
+    """The lowest and highest corner of what holds a thing, in the world."""
+    matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
+    corners = np.array([corner[:] for corner in obj.bound_box]) @ matrix[:3, :3].T + matrix[:3, 3]
+    return corners.min(axis=0), corners.max(axis=0)
 
 
 def symmetry(value: object, arg: str = "mirror") -> str:

@@ -36,7 +36,7 @@ def register(mcp: FastMCP) -> None:
             view: str = "three_quarter", objects: list[str] | None = None, without: list[str] | None = None, at: list[float] | str | None = None,
             across: float | None = None, box: list[float] | None = None, stand: list[float] | None = None,
             toward: list[float] | str | None = None, lens: float = 50.0, size: int | list[int] = 768,
-            mode: Literal["COLOUR", "CLAY", "FLAT", "TOON", "NORMAL", "SILHOUETTE"] = "COLOUR", wire: bool = False,
+            mode: Literal["COLOUR", "CLAY", "FLAT", "TOON", "LIT", "NORMAL", "SILHOUETTE"] = "COLOUR", wire: bool = False,
             grid: bool = True, light: list[float] | None = None, reference: dict[str, Any] | str | None = None,
             also: list[str] | None = None) -> list[Image | str]:
         """
@@ -47,7 +47,8 @@ def register(mcp: FastMCP) -> None:
         "person" (what the user sees), or a view had before ("v3"). at (a place or an object's name) and
         across (metres) frame it; on an empty scene they give an empty canvas. box [left, top, right,
         bottom] looks closer at part of the view. stand and toward look with perspective, for
-        landscapes. reference (a file's path, or {"path", "how": "OVER"|"OUTLINE"|"BESIDE", "fit":
+        landscapes. mode: CLAY for the form alone, FLAT for the colours alone, TOON for the cel look, LIT
+        for all of it as a game shows it, with sun, shadows, air and glow. reference (a file's path, or {"path", "how": "OVER"|"OUTLINE"|"BESIDE", "fit":
         "FRAME"|"SUBJECT", "opacity", "crop"}) lays a picture to work from over it and measures where
         the outlines part. also: up to 4 more views drawn small beside it, such as ["right", "back"],
         each with a name to work in ("also" in the answer). objects: show just these; without: leave these
@@ -67,12 +68,14 @@ def register(mcp: FastMCP) -> None:
         from there. All or nothing: if a step fails, the error names it and nothing is changed.
 
         steps: a list of {"do": verb, ...}. Verbs: sculpt, move, bend (an elbow, a knee), outline (bring the
-        silhouette to a drawn line), detail, draw (limbs, hair locks, ribbons along a line), form (a solid from its
+        silhouette to a drawn line), detail (a finer mesh), draw (limbs, hair locks, ribbons along a line), form (a solid from its
         outline), block (from its front and side outlines), revolve (pots, skirts with pleats), add,
-        poly, band (belt, cuff, hem: fitted right round), cloth (a cape in folds), ridge (hills by their
-        skyline), faces (extrude, inset, COVER with cloth ...), edges,
-        slice, surface, merge, paint, gradient, sky (one to paint clouds on), toon (the cel look in the file), place, scatter, coat
-        (a crown with leaves, a wing with feathers), remove.
+        poly, band (belt, cuff, hem: fitted right round), trim (a strap or a row of small things along an edge),
+        cloth (a cape in folds), ridge (hills by their skyline), land (raise, lower, level a ground), rock (hew a
+        form into a cliff), water (fill a hollow), fall (a waterfall), faces (extrude, inset, COVER with cloth ...),
+        edges, slice, surface, merge, paint, gradient, sky, cloud, light (sun, haze, glow), finish (skin, silk,
+        metal, hair, rock ... as such games shade them), toon (the plain cel look), pose (a figure with a skeleton),
+        place, scatter, coat (a crown with leaves, a meadow with grass), remove.
         agent_hand_guide("steps") says what each takes. Lengths are pixels. Example:
         [{"do": "draw", "path": [[300, 80], [280, 200], [310, 330]], "width": [30, 44, 4],
         "section": "LOCK", "ends": ["ROUND", "POINT"], "onto": "Head", "name": "Lock", "mirror": "X"}]

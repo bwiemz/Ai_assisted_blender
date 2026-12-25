@@ -8,9 +8,8 @@
 
 from __future__ import annotations
 
-__all__ = ("toon",)
+__all__ = ("one_picture", "toon")
 
-import math
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -20,14 +19,15 @@ import numpy as np
 from .._numbers import number, whole
 from ._carry import carried
 from ._eyes import things
-from ._picture import paints_of
-from ._work import Work, check_colour, linear
+from ._layout import lay_out
+from ._paint import new_image, picture_size
+from ._picture import Paints, paints_of
+from ._work import LAID_OUT, Work, check_colour, linear
 
 if TYPE_CHECKING:
     from ..toon import ToonSettings
 
 _LINE = 0.002  # metres: the outline of a person-sized thing
-_TEXEL = 0.0005  # metres: what a pixel of a new picture covers, unless that takes more than 2048 of them
 _MOST = 800_000  # faces that are laid out in a picture
 
 
@@ -67,7 +67,7 @@ def toon(work: Work, *, on: object, width: float | None = None, line: object = N
         if before is None:
             looks = [paints_of(slot.material) for slot in obj.material_slots]
             if any(look.attribute is not None for look in looks) or len({(look.image, tuple(look.colour)) for look in looks}) > 1:
-                settings["base_color"] = _one_picture(work, obj, mesh, size)
+                settings["base_color"] = one_picture(work, obj, mesh, size)
         if thick is not None:
             middle = work.view.project(_middle(obj))[1]
             settings["outline_width"] = thick * work.view.pixel_size(float(middle[0]))
@@ -87,15 +87,24 @@ def toon(work: Work, *, on: object, width: float | None = None, line: object = N
                                                           if settings is not None), default=0.0), 2)}
 
 
-def _one_picture(work: Work, obj: bpy.types.Object, mesh: bpy.types.Mesh, size: int | None) -> str:
-    """All of a thing's colours, of its materials, pictures and vertices, in one new picture: its name."""
+def one_picture(work: Work, obj: bpy.types.Object, mesh: bpy.types.Mesh, size: int | None) -> str:
+    """A picture with all of a thing's colours, of its materials, pictures and vertices: its name. It is the one that it has,
+    or a new one, for which the thing is laid out anew where it must be."""
     if len(mesh.polygons) > _MOST:
         raise ValueError(f"on: {obj.name!r} has {len(mesh.polygons):,} faces in several colours, too many to lay out in a picture: "
                          "'surface' REDUCE it first")
     if size is None and not any(paints_of(slot.material).image is not None for slot in obj.material_slots):
-        wide, deep, high = obj.dimensions[:]
-        side = math.sqrt(2.0 * (wide * deep + deep * high + high * wide)) / _TEXEL
-        size = 2 ** min(max(math.ceil(math.log2(max(side, 1.0))), 8), 11)
+        size = picture_size(work, obj)
+    looks = [paints_of(slot.material) for slot in obj.material_slots] or [Paints()]
+    if all(look.attribute is None for look in looks) and len({(look.image, look.uv_map, tuple(look.colour)) for look in looks}) == 1:
+        if looks[0].image is not None and len(mesh.uv_layers):
+            return looks[0].image.name
+        if looks[0].image is None:  # one plain colour: nothing to carry over
+            if not len(mesh.uv_layers) or mesh.get(LAID_OUT) != len(mesh.polygons):
+                _ = lay_out(obj, size or picture_size(work, obj))
+                mesh = cast(bpy.types.Mesh, obj.data)
+                mesh[LAID_OUT] = len(mesh.polygons)
+            return new_image(work, obj, size or picture_size(work, obj), looks[0].colour).name
     before, told = cast(bpy.types.Mesh, mesh.copy()), len(work.notes)
     try:
         carried(work, obj, before, size)

@@ -9,7 +9,7 @@ delete, give a thickness or a colour, and cut one form with another."""
 
 from __future__ import annotations
 
-__all__ = ("edges", "faces", "merge", "slice_", "surface")
+__all__ = ("edges", "faces", "fewer", "merge", "slice_", "surface")
 
 import math
 from collections.abc import Callable, Sequence
@@ -264,7 +264,7 @@ def _pixel(work: Work, obj: bpy.types.Object) -> float:
 def faces(work: Work, *, op: str, at: object = None, area: object = None, path: object = None, everything: bool = False,
           width: float = 20, by: float | None = None, times: int = 1, scale: float | None = None, grow: int = 0,
           like: str | None = None, through: bool = False, each: bool = False, to: object = None, colour: object = None,
-          name: str | None = None, on: str | None = None, mirror: object = None) -> dict[str, Any]:
+          taut: float = 0.0, name: str | None = None, on: str | None = None, mirror: object = None) -> dict[str, Any]:
     """Work on faces: EXTRUDE, INSET, DELETE, COVER, SEPARATE, COLOUR and so on."""
     kind = _one_of(op, "op", FACE_OPS)
     group = None if like is None else _one_of(like, "like", ("ISLAND", "FLAT"))
@@ -300,7 +300,8 @@ def faces(work: Work, *, op: str, at: object = None, area: object = None, path: 
         result["made"] = _separated(work, obj, picked, name)
         return result
     if kind == "COVER":
-        result["made"] = _cover(work, obj, picked, 4.0 if by is None else number(by, "by", low=-1e5, high=1e5), name, colour, neat, axes)
+        result["made"] = _cover(work, obj, picked, 4.0 if by is None else number(by, "by", low=-1e5, high=1e5), name, colour, neat, axes,
+                                 number(taut, "taut", low=0.0, high=1.0))
         return result
 
     way: Any = None
@@ -450,6 +451,8 @@ def _of_faces(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: st
     finally:
         graph.free()
     made.update()
+    if LAID_OUT in cast(bpy.types.Mesh, obj.data):
+        made[LAID_OUT] = -1  # laid out by hand's own rules, but for more than it is now
     new.matrix_world = obj.matrix_world.copy()
     collection = bpy.context.collection
     assert collection is not None
@@ -549,7 +552,7 @@ def _cut_to(work: Work, obj: bpy.types.Object, line: Floats, axes: str) -> None:
 
 
 def _cover(work: Work, obj: bpy.types.Object, picked: Sequence[int], lift: float, name: str | None, colour: object,
-           neat: Floats | None, axes: str) -> str:
+           neat: Floats | None, axes: str, taut: float) -> str:
     """Lay a new sheet over faces, ``lift`` pixels off them, such as a sleeve over an arm; what is below stays."""
     view, mesh = work.view, cast(bpy.types.Mesh, obj.data)
     scale = float(np.cbrt(abs(obj.matrix_world.to_3x3().determinant())))
@@ -557,6 +560,8 @@ def _cover(work: Work, obj: bpy.types.Object, picked: Sequence[int], lift: float
     depths = view.project(work.world(obj, mesh))[1] if view.perspective else np.ones(len(mesh.vertices))
     known = np.where(np.isfinite(depths) & (depths > 0.0), depths, 0.0)
     new = _of_faces(work, obj, picked, name or f"{obj.name} cover", known * view.pixel_size(1.0) * lift / max(scale, 1e-12))
+    if taut > 0.0:
+        _drawn_taut(cast(bpy.types.Mesh, new.data), taut, 0.7 * max(lift, 0.0) * _pixel(work, new))
     if neat is not None:
         _cut_to(work, new, neat, axes)
     if colour is not None:
@@ -565,6 +570,34 @@ def _cover(work: Work, obj: bpy.types.Object, picked: Sequence[int], lift: float
         mesh.materials.append(new_material(work, new.name, check_colour(colour)))
         mesh[LAID_OUT] = 0  # its share of the picture under it is too small: it is laid out anew when painted
     return new.name
+
+
+def _drawn_taut(mesh: bpy.types.Mesh, taut: float, slack: float) -> None:
+    """Pull a sheet tight, as cloth is: small bumps under it no longer show, up to ``slack`` high, and it spans hollows."""
+    count = len(mesh.vertices)
+    co, normals = np.empty(3 * count, dtype=np.float32), np.empty(3 * count, dtype=np.float32)
+    mesh.vertices.foreach_get("co", cast(Any, co))
+    start = co.reshape(-1, 3).astype(np.float64)
+    places = _evened(mesh, start, round(120 * taut))
+    ends, corners = np.empty(2 * len(mesh.edges), dtype=np.int32), np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.edges.foreach_get("vertices", cast(Any, ends))
+    mesh.loops.foreach_get("edge_index", cast(Any, corners))
+    a, b = ends.reshape(-1, 2).T
+    many = np.maximum(np.bincount(ends, minlength=count), 1)
+    free = np.ones(count)
+    free[ends.reshape(-1, 2)[np.bincount(corners, minlength=len(mesh.edges)) < 2]] = 0.0
+    mesh.vertices.foreach_set("co", cast(Any, places.astype(np.float32).ravel()))
+    mesh.update()
+    mesh.vertex_normals.foreach_get("vector", cast(Any, normals))
+    out = normals.reshape(-1, 3).astype(np.float64)
+    height = np.maximum(np.einsum("nk,nk->n", start - places, out) - slack, 0.0)  # never through what it lies on
+    places += (free * height)[:, None] * out
+    for _round in range(round(90 * taut)):
+        near = np.column_stack([np.bincount(a, places[b, k], count) + np.bincount(b, places[a, k], count) for k in range(3)])
+        hollow = np.einsum("nk,nk->n", near / many[:, None] - places, out)
+        places += (0.6 * free * np.maximum(hollow, 0.0))[:, None] * out
+    mesh.vertices.foreach_set("co", cast(Any, places.astype(np.float32).ravel()))
+    mesh.update()
 
 
 def _separated(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: str | None) -> str:
@@ -734,6 +767,20 @@ def slice_(work: Work, *, path: object, keep: str = "BOTH", close: bool = True, 
 # -- Whole things ---------------------------------------------------------------------------------
 
 
+def _has_corners(mesh: bpy.types.Mesh) -> bool:
+    """Whether a mesh turns sharply at more than a stray place, as a box does and cloth does not."""
+    if not len(mesh.polygons):
+        return False
+    corners, normals, faces = np.empty(len(mesh.loops), dtype=np.int32), np.empty(3 * len(mesh.vertices), dtype=np.float32), np.empty(3 * len(mesh.polygons), dtype=np.float32)
+    sizes = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", cast(Any, corners))
+    mesh.vertices.foreach_get("normal", cast(Any, normals))
+    mesh.polygons.foreach_get("normal", cast(Any, faces))
+    mesh.polygons.foreach_get("loop_total", cast(Any, sizes))
+    turned = np.einsum("nk,nk->n", normals.reshape(-1, 3)[corners], np.repeat(faces.reshape(-1, 3), sizes, axis=0)) < 0.9
+    return float(turned.mean()) > 0.02
+
+
 def surface(work: Work, *, op: str, on: str | None = None, at: object = None, angle: float = 40, levels: int = 2, thick: float = 4,
             axis: str = "X", texture: int = 2048, times: int = 5, faces: int = 5000, mirror: object = None) -> dict[str, Any]:
     """The surface of a whole thing: SMOOTH or FLAT shading, a live SUBSURF, a SHELL's thickness, a live MIRROR, APPLY
@@ -768,7 +815,7 @@ def surface(work: Work, *, op: str, on: str | None = None, at: object = None, an
     elif kind in {"REDUCE", "QUADS"}:
         many = whole(faces, "faces", low=8, high=1_000_000)
         axes = work.mirror if mirror is None else symmetry(mirror)
-        _fewer(work, obj, many, quads=kind == "QUADS", alike="X" in axes)
+        fewer(work, obj, many, quads=kind == "QUADS", alike="X" in axes)
     elif kind == "APPLY":
         if mesh.shape_keys is not None:
             raise ValueError(f"{obj.name!r} has shape keys, which applying modifiers would lose")
@@ -792,7 +839,9 @@ def surface(work: Work, *, op: str, on: str | None = None, at: object = None, an
             added.levels = added.render_levels = whole(levels, "levels", low=0, high=5)
         elif kind == "SHELL":
             added.thickness, added.offset = number(thick, "thick", low=0.0, high=1e4) * _pixel(work, obj), 0.0
-            added.use_even_offset = True
+            # Walls keep their thickness round corners; cloth has none, and a fold of it in a pose would shoot out as a spike.
+            added.use_even_offset = _has_corners(mesh)
+            _rim_sharp(cast(bpy.types.Mesh, obj.data))
         else:
             chosen = symmetry(axis)
             for k in range(3):
@@ -804,7 +853,16 @@ def surface(work: Work, *, op: str, on: str | None = None, at: object = None, an
     return {"on": obj.name, "faces": len(cast(bpy.types.Mesh, obj.data).polygons), "faces_shown": len(cast(bpy.types.Mesh, evaluated.data).polygons)}
 
 
-def _fewer(work: Work, obj: bpy.types.Object, many: int, *, quads: bool, alike: bool) -> None:
+def _rim_sharp(mesh: bpy.types.Mesh) -> None:
+    """Mark open edges sharp: a sheet given a thickness is then lit up to its edge as the sheet is, not as its rim."""
+    met = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("edge_index", cast(Any, met))
+    sharp = np.empty(len(mesh.edges), dtype=np.bool_)
+    mesh.edges.foreach_get("use_edge_sharp", cast(Any, sharp))
+    mesh.edges.foreach_set("use_edge_sharp", cast(Any, sharp | (np.bincount(met, minlength=len(mesh.edges)) == 1)))
+
+
+def fewer(work: Work, obj: bpy.types.Object, many: int, *, quads: bool, alike: bool) -> None:
     """Give an object about ``many`` faces, the same form and its paint; ``alike``: the same on both sides of its X axis."""
     mesh = cast(bpy.types.Mesh, obj.data)
     if mesh.shape_keys is not None:

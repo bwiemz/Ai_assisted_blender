@@ -15,7 +15,7 @@ from __future__ import annotations
 __all__ = ("Part", "Sight", "View", "by_part", "find_view", "flat_view", "metres", "past_view", "pixels_of", "see")
 
 import math
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -221,6 +221,9 @@ class Part:
     matrix: Floats
     triangles: int
     distance: float
+    #: The middle of what holds it, and how far that reaches.
+    middle: Floats
+    radius: float
     #: As drawn; None for what is made for the drawing (Edit Mode, curves, text).
     mesh: bpy.types.Mesh | None = None
 
@@ -409,8 +412,9 @@ def _gather(view: View, depsgraph: bpy.types.Depsgraph, only: Collection[int] | 
         if mesh is None and copied and original == owner:
             continue  # curves and the like made by nodes
         source = original if not copied or original != owner else None
+        middle = box.mean(axis=0)
         parts.append(Part(owner, source, matrix, 0 if mesh is None else len(mesh.loops) - 2 * len(mesh.polygons),
-                          float(np.linalg.norm(box.mean(axis=0) - view.eye)), mesh))
+                          float(np.linalg.norm(middle - view.eye)), middle, float(np.linalg.norm(box[0] - middle)), mesh))
     return sorted(parts, key=lambda part: part.distance)
 
 
@@ -473,6 +477,53 @@ def see(view: View, cache: dict[int, _Table] | None = None, *, only: Collection[
     shape = (view.height, view.width)
     return Sight(view, drawn, part.reshape(shape)[::-1], triangle.reshape(shape)[::-1],
                  weights.reshape(*shape, 2)[::-1], len(waiting) - len(drawn), cache, tables)
+
+
+def shadow_maps(squares: Sequence[tuple[Floats, Floats, float]], size: int, only: Collection[int] | None = None) -> list[npt.NDArray[np.float32]]:
+    """What the sun sees, as how far toward it the first thing is at each texel of a square, minus infinity for nothing; row 0 lowest.
+    ``squares``: the same axes for all (rows: across, up, toward the sun), then each one's middle along those and half its width."""
+    if not squares:
+        return []
+    axes = squares[0][0]
+    low = np.min([centre[:2] - half for _axes, centre, half in squares], axis=0)
+    high = np.max([centre[:2] + half for _axes, centre, half in squares], axis=0)
+    # Whatever is over them may cast on them, however far toward the sun it is.
+    clip = np.zeros((4, 4))
+    clip[0, :3], clip[1, :3], clip[3, 3] = 2.0 * axes[0] / (high[0] - low[0]), 2.0 * axes[1] / (high[1] - low[1]), 1.0
+    clip[0, 3], clip[1, 3] = -(high[0] + low[0]) / (high[0] - low[0]), -(high[1] + low[1]) / (high[1] - low[1])
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    casters = _gather(View("OWN", np.eye(4), clip, size, size, perspective=False), depsgraph, only)
+    heights = [float(part.middle @ axes[2]) for part in casters]
+    top = max((height + part.radius for height, part in zip(heights, casters, strict=True)), default=1.0)
+    bottom = min((height - part.radius for height, part in zip(heights, casters, strict=True)), default=0.0)
+    middle, reach = 0.5 * (top + bottom), max(0.5 * (top - bottom), 1e-6) * 1.01
+    maps = [np.full(size * size, np.inf, dtype=np.float32) for _ in squares]
+    views: list[Floats] = []
+    for _axes, centre, half in squares:
+        view = np.eye(4)
+        view[0, :3], view[1, :3], view[2, :3] = axes[0] / half, axes[1] / half, -axes[2] / reach
+        view[0, 3], view[1, 3], view[2, 3] = -centre[0] / half, -centre[1] / half, middle / reach
+        views.append(view)
+    total = 0
+    for part in casters:
+        total += part.triangles
+        if total > _MOST_TRIANGLES:
+            break
+        on = [k for k, (_axes, centre, half) in enumerate(squares) if (np.abs(axes[:2] @ part.middle - centre[:2]) < half + part.radius).all()]
+        evaluated = None
+        mesh = part.mesh
+        if mesh is None and on:
+            assert part.source is not None
+            evaluated = part.source.evaluated_get(depsgraph)
+            mesh = evaluated.to_mesh()
+        try:
+            for k in on if mesh is not None else ():
+                _ = _agent.raster_view(mesh, (views[k] @ part.matrix).ravel().tolist(), size, size, "BUFFERS", depth_buffer=maps[k],
+                                       skip_attribute=SKIP_ATTRIBUTE)
+        finally:
+            if evaluated is not None:
+                evaluated.to_mesh_clear()
+    return [(middle - reach * depth).reshape(size, size) for depth in maps]
 
 
 def pixels_of(points: Floats) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:

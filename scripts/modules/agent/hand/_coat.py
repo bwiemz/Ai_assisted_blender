@@ -13,7 +13,7 @@ mass, and they have the colour the form is painted with where they grow.
 
 from __future__ import annotations
 
-__all__ = ("coat",)
+__all__ = ("Thing", "coat", "filled", "thing_of", "wound")
 
 import math
 from collections.abc import Sequence
@@ -123,7 +123,7 @@ def _skin(obj: bpy.types.Object, uv_map: str | None, attribute: str | None) -> _
 
 
 @dataclass(eq=False)
-class _Thing:
+class Thing:
     """What is copied: its corners seen from its root, with x across it, y toward its tip and z out of the form."""
 
     places: Floats
@@ -137,7 +137,7 @@ class _Thing:
     mirrored: bool
 
 
-def _thing(work: Work, obj: bpy.types.Object) -> _Thing:
+def thing_of(work: Work, obj: bpy.types.Object) -> Thing:
     if not isinstance(obj.data, bpy.types.Mesh):
         raise TypeError(f"what: {obj.name!r} is a {obj.type.lower()}, not a mesh")
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
@@ -163,15 +163,28 @@ def _thing(work: Work, obj: bpy.types.Object) -> _Thing:
     seen = (places - middle) @ frame
     seen -= np.array((0.5 * (seen[:, 0].min() + seen[:, 0].max()), seen[:, 1].min(), 0.0))
     uvs = None if mesh.uv_layers.active is None else _read(mesh.uv_layers.active.uv, "vector", np.float32, 2)
-    return _Thing(seen, _read(mesh.loops, "vertex_index", np.int32), _read(mesh.polygons, "loop_start", np.int32), normals @ frame,
+    return Thing(seen, _read(mesh.loops, "vertex_index", np.int32), _read(mesh.polygons, "loop_start", np.int32), normals @ frame,
                   _read(mesh.polygons, "use_smooth", np.bool_), _read(mesh.polygons, "material_index", np.int32), uvs,
                   [slot.material for slot in obj.material_slots], bool(np.linalg.det(matrix) < 0.0))
 
 
-def _candidates(skin: _Skin, many: int, rng: np.random.Generator) -> tuple[Ints, Floats, float]:
-    """Places all over a form, as many on each part as it is large: their triangles and where they are; and its area."""
+def _within(work: Work, skin: _Skin, drawn: Floats, room: float) -> Bools:
+    """The triangles of a form that may show in what is drawn."""
+    spots, depths = work.view.project(skin.world)
+    spots = np.where((depths > 0.0)[:, None], spots, np.nan)[skin.tris]
+    known = np.isfinite(spots).all(axis=2).any(axis=1)
+    out = np.zeros(len(spots), dtype=np.bool_)
+    mine = spots[known]
+    out[known] = ((np.nanmax(mine, axis=1) >= drawn.min(axis=0) - room) & (np.nanmin(mine, axis=1) <= drawn.max(axis=0) + room)).all(axis=1)
+    return out
+
+
+def _candidates(skin: _Skin, many: int, rng: np.random.Generator, chosen: Bools | None) -> tuple[Ints, Floats, float]:
+    """Places all over a form, or some triangles of it, as many on each part as it is large: their triangles and where they are; and its area."""
     corners = skin.world[skin.tris]
     size = 0.5 * np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
+    if chosen is not None and chosen.any():  # a meadow is a small part of a valley
+        size = np.where(chosen, size, 0.0)
     whole_ = float(size.sum())
     if not whole_ > 0.0:
         raise ValueError("the form to cover has no surface")
@@ -211,7 +224,7 @@ def _way(work: Work, toward: object) -> Floats | None:
     return way / float(np.linalg.norm(way))
 
 
-def _filled(name: str, places: Floats, faces: npt.NDArray[np.int64], starts: npt.NDArray[np.int64], smooth: Bools, slots: Ints) -> bpy.types.Mesh:
+def filled(name: str, places: Floats, faces: npt.NDArray[np.int64], starts: npt.NDArray[np.int64], smooth: Bools, slots: Ints) -> bpy.types.Mesh:
     mesh = bpy.data.meshes.new(name)
     mesh.vertices.add(len(places))
     mesh.vertices.foreach_set("co", cast(Any, places.astype(np.float32).ravel()))
@@ -254,7 +267,7 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     like, stray = number(shade, "shade", low=0.0, high=1.0), number(vary, "vary", low=0.0, high=10.0)
     swing = math.radians(number(turn, "turn", low=0.0, high=180.0) if turn is not None else 180.0 if toward is None else 12.0)
     rng = np.random.default_rng(whole(seed, "seed", low=0, high=2**31))
-    copied = [_thing(work, source) for source in sources]
+    copied = [thing_of(work, source) for source in sources]
     if many * max(len(thing.faces) for thing in copied) > _MOST_CORNERS:
         raise ValueError(f"that is over {_MOST_CORNERS:,} face corners: give a smaller 'count', or draw 'what' with fewer faces")
 
@@ -269,7 +282,8 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     skin = _skin(form, uv_map, attribute)
 
     # Where they grow.
-    triangles, places, surface = _candidates(skin, min(_TRIED * many + 200, 60_000 + many), rng)
+    chosen = None if drawn is None else _within(work, skin, drawn, 0.0 if outline is not None else number(width, "width", low=1.0, high=4000.0))
+    triangles, places, surface = _candidates(skin, min(_TRIED * many + 200, 60_000 + many), rng, chosen)
     normals = skin.normals_at(triangles, places)
     good = np.ones(len(places), dtype=np.bool_)
     if side is not None:
@@ -347,7 +361,7 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
             continue
         spots = roots[mine][:, None] + np.einsum("nij,vj->nvi", frames[mine], thing.places) * scales[mine][:, None, None]
         verts.append(spots.reshape(-1, 3))
-        table, begin, size_of = _wound(thing)
+        table, begin, size_of = wound(thing)
         corners.append((np.arange(len(mine))[:, None] * len(thing.places) + table + first_vert).ravel())
         starts.append((np.arange(len(mine))[:, None] * len(table) + begin + first_corner).ravel())
         smooth.append(np.tile(thing.smooth, len(mine)))
@@ -372,7 +386,7 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
 
     points = np.concatenate(verts)
     middle = 0.5 * (points.min(axis=0) + points.max(axis=0))
-    mesh = _filled(name, points - middle, np.concatenate(corners), np.concatenate(starts), np.concatenate(smooth), np.concatenate(slots))
+    mesh = filled(name, points - middle, np.concatenate(corners), np.concatenate(starts), np.concatenate(smooth), np.concatenate(slots))
     cast(Any, mesh.uv_layers.new(name=uv_map or "UVMap")).uv.foreach_set("vector", np.concatenate(uvs).astype(np.float32).ravel())
     if tints and attribute:
         layer = cast(Any, mesh.color_attributes.new(attribute, 'FLOAT_COLOR', 'CORNER'))
@@ -393,7 +407,7 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     return {"made": obj.name, "copies": count_, "faces": len(mesh.polygons), "metres_apart": round(gap, 4)}
 
 
-def _wound(thing: _Thing) -> tuple[Ints, Ints, Ints]:
+def wound(thing: Thing) -> tuple[Ints, Ints, Ints]:
     """A thing's corners in the order that faces them out: their vertices, where each face starts, which corner each was."""
     order = np.arange(len(thing.faces))
     if thing.mirrored:
@@ -402,7 +416,7 @@ def _wound(thing: _Thing) -> tuple[Ints, Ints, Ints]:
     return thing.faces[order].astype(np.int64), thing.starts.astype(np.int64), order
 
 
-def _shaded(skin: _Skin, thing: _Thing, roots: Floats, normals: Floats, frames: Floats, scales: Floats, own: Floats, table: Ints,
+def _shaded(skin: _Skin, thing: Thing, roots: Floats, normals: Floats, frames: Floats, scales: Floats, own: Floats, table: Ints,
             like: float) -> Floats:
     """The normals of the corners of copies: the form's, bent over each copy as the form bends there, or their own."""
     if like <= 0.0:

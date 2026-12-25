@@ -15,7 +15,7 @@ to straight above. So a texel is about as large as a pixel of a picture through 
 
 from __future__ import annotations
 
-__all__ = ("FAR", "SKY", "behind", "colour_runs", "directions", "painted_sky", "sky")
+__all__ = ("FAR", "SKY", "behind", "colour_runs", "directions", "painted_sky", "sky", "sky_at", "sky_towards")
 
 import math
 from collections.abc import Sequence
@@ -87,6 +87,33 @@ def behind(top: Picture, view: Any, covered: npt.NDArray[np.bool_]) -> None:
     found = texels(source, _spots(ways, int(source.size[0])))
     if found is not None:
         top[rows, columns, :3] = found
+
+
+def sky_at(ways: Floats) -> Floats | None:
+    """The painted sky's colours each way (unit vectors), as displayed; None without one."""
+    source = painted_sky()
+    return None if source is None else texels(source, _spots(ways, int(source.size[0])))
+
+
+def sky_towards(ways: Floats) -> Floats | None:
+    """The sky's colour just over the horizon each way (unit vectors), as displayed; None without a painted sky."""
+    source = painted_sky()
+    if source is None:
+        return None
+    count = 72
+    round_ = np.arange(count) / count * 2.0 * math.pi
+    lines: list[Floats] = []
+    for up in np.radians((1.0, 2.5, 4.5)):
+        found = texels(source, _spots(np.column_stack([np.sin(round_) * math.cos(up), np.cos(round_) * math.cos(up), np.full(count, math.sin(up))]),
+                                      int(source.size[0])))
+        if found is None:
+            return None
+        lines.append(found)
+    ring = np.mean(lines, axis=0)
+    ring = np.mean([np.roll(ring, k, axis=0) for k in range(-4, 5)], axis=0)  # clouds that touch it leave no streaks
+    at = np.arctan2(ways[:, 0], ways[:, 1]) % (2.0 * math.pi)
+    closed = np.concatenate([ring, ring[:1]])
+    return np.column_stack([np.interp(at, np.append(round_, 2.0 * math.pi), closed[:, k]) for k in range(3)])
 
 
 def colour_runs(colours: object, *, least: int = 2) -> tuple[Floats, Floats]:
