@@ -313,7 +313,8 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
             ClientSession(read, write) as session:
         _ = await session.initialize()
         tools = {t.name: t for t in (await session.list_tools()).tools}
-        for name in ("agent_mesh_health", "agent_snapshot", "agent_node_schema", "agent_rna_schema",
+        for name in ("agent_hand_look", "agent_hand_do", "agent_hand_undo", "agent_hand_guide",
+                     "agent_mesh_health", "agent_snapshot", "agent_node_schema", "agent_rna_schema",
                      "agent_build_node_tree", "agent_checkpoint", "agent_api_reference", "agent_qa_sheet",
                      "agent_reference_match", "agent_toon_snapshot", "agent_style_check", "agent_library_search",
                      "agent_spend_reserve", "agent_spend_result", "agent_spend_status", "agent_diagnostic_sheet",
@@ -325,8 +326,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_generate_cancel", "agent_landscape", "agent_landscape_change", "agent_cave", "agent_create",
                      "agent_animal", "agent_film_strip", "agent_scene_map",
                      "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at",
-                     "agent_furnish", "agent_light", "agent_shots", "agent_take_shot",
-                     "agent_hand_look", "agent_hand_do", "agent_hand_undo", "agent_hand_guide"):
+                     "agent_furnish", "agent_light", "agent_shots", "agent_take_shot"):
             checks.check(name in tools, f"tool {name} registered")
         # What OpenAI's clients take: Codex shortens larger schemas, and passes structured results on
         # without the pictures beside them.
