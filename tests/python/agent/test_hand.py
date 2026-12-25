@@ -1999,7 +1999,7 @@ class Together(Case):
             text = hand.verbs(verb)
             for name in list(inspect.signature(function).parameters)[1:]:
                 with self.subTest(verb=verb, argument=name):
-                    self.assertIn(f"`{ {'everything': 'all', 'with_': 'with', 'start': 'from'}.get(name, name)}", text)
+                    self.assertIn(f"`{ {'everything': 'all', 'with_': 'with', 'open_': 'open', 'start': 'from'}.get(name, name)}", text)
         self.assertGreater(len(hand.guide()), 1000)
         self.assertIn("## judging", hand.guide())
         self.assertNotIn("## landscape", hand.guide())  # only what is asked for
