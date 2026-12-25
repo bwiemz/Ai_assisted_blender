@@ -67,6 +67,9 @@ landscape, painting, judging.
 - Compose from a standing eye (`stand`, `toward`, 1.7 m up, lens 24 to 35), as a painter would, and work in that view; check from the top.
 - Three depths that differ in value: near and dark with crisp detail, the middle ground lit, where the eye goes, the far one pale and bluish with
   hardly any detail. Then one landmark, off the middle, against the brightest part of the sky, and a path or river that leads to it.
+- The sky is a third of the picture: `sky` early, pale and warm at the horizon and deep overhead. A cloud is three layers of `paint` with `dabs`, the
+  same path each time: a blue-grey one, a pale one a little up toward the sun, a white one smaller and further up; its foot flat, its top in big and
+  small bulges. One large heap, two or three small ones, much of the sky clear, and a few thin streaks (`width` [2, 20, 2], `hardness` 0, `grain`).
 - Ground first (`ridge` far, middle and near, each with its own skyline: long slopes, one main peak, lower ones beside it, never even
   waves), then cliffs (`draw`, `form`, `slice`), then trees and rocks (`scatter` in uneven groups: a big one, two middle, several small;
   leave clear ground between groups), then paths, then paint (`paint` with `where` UP for grass and snow, SIDE for rock).

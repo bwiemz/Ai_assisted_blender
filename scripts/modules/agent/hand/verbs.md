@@ -84,7 +84,12 @@ Put forms together. `op` JOIN (one object), FUSE (one skin, faces of `cell` pixe
 Colour on a surface, into its texture (made and unwrapped if there is none) or its vertices. One of `path` (a stroke), `area` (an outline to
 fill) or `all` true; `colour`; `width` 30, or one for each pixel of the path; `hardness` 0.7; `opacity` 1; `pressure`; `taper` true thins both ends; `softness` pixels an area's edge fades over;
 `blend` MIX, MULTIPLY, SCREEN, OVERLAY, ADD, BLUR; `grain` 0 to 1 breaks it up like a dry brush (`grain_size`); `where` UP, DOWN, SIDE, CAVITY or EDGE only;
+`dabs` makes a stroke of separate round dabs of many sizes, thrown that share of the width to its sides (0.2 to 0.6: clouds, leaves, moss, freckles; `seed`);
 `through` paints what is hidden too; `into` AUTO, TEXTURE, VERTICES; `texture` 2048; `smooth` false keeps corners; `on`; `mirror`; `seed`.
+
+## sky
+A sky behind everything, to paint on. `colours` from the horizon up to overhead: one or more, or `[share, colour]` pairs (0 the horizon, 1 overhead); `strength` 1, its light
+in a render; `texture` 4096. It shows in views with perspective. Then `paint` and `gradient` with `on` SKY, or whose first pixel is on the sky, paint it: clouds, a sun, stars.
 
 ## gradient
 A run of colours over all of a thing, or an `area` of it. `from`, `to` pixels; `colours` two or more, or `[share, colour]` pairs; `round` true runs

@@ -52,6 +52,7 @@ from ._compare import Reference, gaps, laid, over, reference_arg
 from ._eyes import Held
 from ._paint import BLENDS, keep_painted
 from ._picture import MODES, draw, line, rulers, skin
+from ._sky import behind, sky
 from ._work import Journal, Work, history, symmetry
 
 _KEPT = 8  # calls of ``do`` that can be undone
@@ -62,7 +63,7 @@ VERBS: dict[str, Callable[..., dict[str, Any]]] = {
     "draw": _make.draw, "form": _make.form, "block": _make.block, "revolve": _make.revolve, "add": _make.add,
     "poly": _make.poly, "ridge": _make.ridge,
     "faces": _faces.faces, "edges": _faces.edges, "slice": _faces.slice_, "surface": _faces.surface, "merge": _faces.merge,
-    "paint": _paint.paint, "gradient": _paint.gradient,
+    "paint": _paint.paint, "gradient": _paint.gradient, "sky": sky,
     "place": _place.place, "scatter": _place.scatter, "remove": _place.remove,
 }
 #: Names a step may use for an argument that cannot, or need not, be spelled so in Python.
@@ -211,6 +212,8 @@ def _drawn(held: Held, picture: str | None, notes: list[str], marks: Sequence[An
     mode = how.get("mode", "COLOUR")
     covered = sight.part >= 0
     top = _toon(held, covered) if mode == "TOON" else draw(sight, mode, wire=how.get("wire", False), light=how.get("light"))
+    if mode in {"COLOUR", "FLAT", "TOON"}:
+        behind(top, view, covered)
     found: dict[str, Any] = {"view": held.name, "size": [view.width, view.height],
                              "metres_across": float(f"{view.pixel_size(held.focus_depth) * view.width:.4g}")}
     shows: dict[str, list[Any]] = {}

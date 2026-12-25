@@ -145,7 +145,7 @@ def skin(mesh: bpy.types.Mesh) -> _Skin:
     return _Skin(paints, corners.reshape(-1, 3), uvs, attributes)
 
 
-def _texels(source: bpy.types.Image, uv: Floats) -> Floats | None:
+def texels(source: bpy.types.Image, uv: Floats) -> Floats | None:
     """An image's colours at places, as displayed. Only the part of it that they take up is read."""
     wide, tall = source.size
     if wide * tall == 0:
@@ -185,7 +185,7 @@ def _colours(sight: Sight, rows: Any, columns: Any, part: Any, face: Any) -> Flo
                 colour = np.einsum("nk,nkj->nj", weights[at], values[index_of][..., :3])
             out[here[at]] = colour
     for source, spots, places in images.values():
-        found = _texels(source, np.concatenate(places))
+        found = texels(source, np.concatenate(places))
         if found is not None:
             out[np.concatenate(spots)] = found
     return np.clip(out, 0.0, 1.0)

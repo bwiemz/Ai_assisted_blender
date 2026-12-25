@@ -69,6 +69,7 @@ def state() -> dict[str, Any]:
                                [s.material.name if s.material else None for s in obj.material_slots])
                     for obj in bpy.data.objects},
         "meshes": {mesh.name: _agent.attribute_hashes(mesh) for mesh in bpy.data.meshes if mesh.users},
+        "world": bpy.context.scene.world.name if bpy.context.scene.world else None,
         "images": {entry.name: hash(np.array(entry.pixels).tobytes()) for entry in bpy.data.images if entry.source == 'GENERATED'}}
 
 
@@ -569,6 +570,139 @@ class Painting(Case):
             _ = bpy.ops.wm.open_mainfile(filepath=path)
             view = self.canvas()
             np.testing.assert_allclose(self.colour_at(view, 200, 200), (1.0, 0.0, 0.0), atol=0.03)
+            # Painted again, the picture that the file already holds is saved anew.
+            _ = self.do({"do": "paint", "path": [[200, 200]], "width": 60, "hardness": 1, "colour": "#0000ff", "on": "Ball"}, view=view)
+            _ = bpy.ops.wm.save_as_mainfile(filepath=path)
+            _ = bpy.ops.wm.open_mainfile(filepath=path)
+            view = self.canvas()
+            np.testing.assert_allclose(self.colour_at(view, 200, 200), (0.0, 0.0, 1.0), atol=0.03)
+            np.testing.assert_allclose(self.colour_at(view, 200, 130), (1.0, 0.0, 0.0), atol=0.03)
+
+    def test_a_file_that_is_painted_on_stays_as_it_is(self) -> None:
+        obj = ball()
+        with tempfile.TemporaryDirectory() as folder:
+            path = image.write(Path(folder) / "skin.png", np.full((64, 64, 3), 0.5), origin="TOP")
+            before = path.read_bytes()
+            material = bpy.data.materials.new("Skin")
+            node = material.node_tree.nodes.new("ShaderNodeTexImage")
+            node.image = bpy.data.images.load(str(path))
+            material.node_tree.links.new(node.outputs["Color"], material.node_tree.nodes["Principled BSDF"].inputs["Base Color"])
+            obj.data.materials.append(material)
+            self.assertTrue(len(obj.data.uv_layers))
+            told = self.do({"do": "paint", "all": True, "colour": "#ff0000", "on": "Ball"}, view=self.canvas())
+            self.assertIn("stays as it is", " ".join(told["notes"]))
+            blend = str(Path(folder) / "painted.blend")
+            _ = bpy.ops.wm.save_as_mainfile(filepath=blend)
+            _ = bpy.ops.wm.open_mainfile(filepath=blend)
+            np.testing.assert_allclose(self.colour_at(self.canvas(), 200, 200), (1.0, 0.0, 0.0), atol=0.03)
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_dabs(self) -> None:
+        """A scattered stroke is ragged: it leaves gaps, goes past its width, and is the same again for the same seed."""
+        _ = plane()
+        bpy.data.objects["Ground"].rotation_euler.x = np.pi / 2
+        bpy.context.view_layer.update()
+        view = self.canvas()
+        stroke = {"do": "paint", "path": [[100, 200], [300, 200]], "width": 40, "hardness": 1, "colour": "#ff0000", "on": "Ground"}
+        pictures = []
+        for extra in ({}, {"dabs": 0.8, "seed": 3}, {"dabs": 0.8, "seed": 3}, {"dabs": 0.8, "seed": 4}):
+            _ = self.do({**stroke, **extra}, view=view)
+            pictures.append(shown(hand.look(view=view, mode="FLAT", grid=False))[..., 1] < 0.4)
+            _ = hand.undo()
+        plain, ragged, again, other = pictures
+        self.assertFalse(plain[:170].any())
+        self.assertTrue(ragged[:170].any())
+        self.assertLess(ragged[185:215, 110:290].mean(), 0.98)
+        np.testing.assert_array_equal(ragged, again)
+        self.assertGreater((ragged != other).sum(), 100)
+
+
+class Sky(Case):
+    COLOURS: tuple[list[Any], ...] = ([0, "#ffffff"], [0.3, "#80c0ff"], [1, "#0040a0"])
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = plane(size=4.0)
+
+    def look(self, **options: Any) -> Any:
+        options = {"stand": (0, 0, 1.6), "toward": (0, 10, 4.0), "lens": 24, "size": (480, 270), "mode": "FLAT", "grid": False, **options}
+        told = hand.look(**options)
+        return told["view"], shown(told)[..., :3]
+
+    def test_colours_go_up(self) -> None:
+        view, empty_ = self.look()
+        before = bpy.context.scene.world
+        _ = self.do({"do": "sky", "colours": self.COLOURS, "texture": 1024}, view=view)
+        _view, seen = self.look()
+        horizon = hand._eyes.held(view).view.project(np.array([[0.0, 1000.0, 1.6]]))[0][0]
+        np.testing.assert_allclose(seen[int(horizon[1]) - 2, 240], (1.0, 1.0, 1.0), atol=0.05)
+        self.assertLess(seen[0, 240, 0], 0.7)
+        self.assertGreater(np.abs(seen[0] - empty_[0]).max(), 0.3)
+        _ = hand.undo()
+        np.testing.assert_array_equal(self.look()[1], empty_)
+        self.assertEqual(bpy.context.scene.world, before)
+
+    def test_paint_stays_where_it_is_in_the_sky(self) -> None:
+        """What is painted at a pixel shows there, and at the same place of the sky from another view."""
+        for way in ((0, 10, 4), (10, 0.5, 4), (-3, -10, 5), (10, 3, 12)):
+            with self.subTest(toward=way):
+                view, _seen = self.look(toward=way)
+                _ = self.do({"do": "sky", "colours": ["#80c0ff"], "texture": 2048}, {"do": "paint", "path": [[300, 90]], "width": 40, "hardness": 1, "colour": "#ff0000"},
+                            view=view)
+                _view, seen = self.look(toward=way)
+                red = np.argwhere((seen[..., 0] > 0.8) & (seen[..., 2] < 0.3))
+                np.testing.assert_allclose(red.mean(axis=0), (90, 300), atol=1.5)
+                self.assertAlmostEqual(len(red), np.pi * 20 ** 2, delta=130)
+                held = hand._eyes.held(view).view
+                place = hand._eyes.place_at(held, np.array([[300.0, 90.0]]), 1.0)[0]
+                spot = held.eye + (place - held.eye) * 1000.0
+                turned, seen = self.look(toward=tuple(float(v) for v in np.array(way) + (2.0, 1.0, 1.0)))
+                at = hand._eyes.held(turned).view.project(spot[None])[0][0]
+                np.testing.assert_allclose(seen[int(at[1]), int(at[0])], (1.0, 0.0, 0.0), atol=0.05)
+
+    def test_a_first_pixel_tells_sky_from_things(self) -> None:
+        view, _seen = self.look(toward=(0, 10, -3))
+        _ = self.do({"do": "sky", "colours": ["#80c0ff"], "texture": 2048}, view=view)
+        told = self.do({"do": "paint", "path": [[240, 10], [240, 60]], "colour": "#ff0000"},
+                       {"do": "paint", "path": [[240, 260], [240, 200]], "colour": "#00ff00"},
+                       {"do": "gradient", "from": [0, 0], "to": [0, 100], "colours": ["#000000", "#ffffff"], "on": "SKY"}, view=view)
+        self.assertEqual([step["on"] for step in told["steps"]], ["SKY", "Ground", "SKY"])
+        with self.assertRaisesRegex(ValueError, "where"):
+            _ = self.do({"do": "paint", "path": [[240, 10]], "colour": "#ff0000", "where": "UP", "on": "SKY"}, view=view)
+
+    def test_without_one(self) -> None:
+        with self.assertRaisesRegex(ValueError, "no sky"):
+            _ = self.do({"do": "paint", "path": [[240, 10]], "colour": "#ff0000", "on": "SKY"}, view=self.look()[0])
+        told = self.do({"do": "sky", "colours": ["#80c0ff"], "texture": 2048}, view=self.canvas())
+        self.assertIn("perspective", " ".join(told["notes"]))
+        with self.assertRaisesRegex(ValueError, "perspective"):
+            _ = self.do({"do": "paint", "path": [[200, 10]], "colour": "#ff0000", "on": "SKY"}, view=self.canvas())
+
+    def test_a_render_shows_the_same(self) -> None:
+        """The world's shader and ``look`` find the same place of the picture for a direction."""
+        scene = bpy.context.scene
+        scene.camera = bpy.data.objects.new("Camera", bpy.data.cameras.new("Camera"))
+        scene.collection.objects.link(scene.camera)
+        scene.render.engine, scene.cycles.samples, scene.cycles.device = 'CYCLES', 1, 'CPU'
+        scene.cycles.use_denoising = False
+        scene.view_settings.view_transform = 'Standard'
+        scene.render.resolution_x, scene.render.resolution_y = 128, 128
+        bpy.data.objects["Ground"].hide_render = True
+        bpy.data.objects["Ground"].hide_set(True)
+        with tempfile.TemporaryDirectory() as folder:
+            scene.render.filepath = str(Path(folder) / "sky.png")
+            for turn in ((1.75, 0, 0), (1.6, 0, 1.5), (2.2, 0, 3.0), (1.5, 0.2, 4.6)):
+                with self.subTest(turn=turn):
+                    scene.camera.rotation_euler = turn
+                    bpy.context.view_layer.update()
+                    view = hand.look(view="camera", size=128)["view"]
+                    _ = self.do({"do": "sky", "colours": self.COLOURS, "texture": 2048}, {"do": "paint", "on": "SKY", "path": [[30, 30], [90, 60]], "width": 24, "colour": "#ff0000"},
+                                {"do": "paint", "on": "SKY", "path": [[100, 100], [20, 90]], "width": 16, "colour": "#008000"}, view=view)
+                    _ = bpy.ops.render.render(write_still=True)
+                    rendered = image.read(scene.render.filepath, origin="TOP")[..., :3]
+                    seen = shown(hand.look(view=view, mode="FLAT", grid=False))[..., :3]
+                    self.assertLess(float(np.abs(rendered - seen).mean()), 0.02)
 
 
 class Placing(Case):
@@ -617,6 +751,7 @@ EVERY: dict[str, dict[str, Any]] = {
     "surface": {"op": "SHELL", "thick": 4, "on": "Ball"},
     "merge": {"op": "JOIN", "on": "Ball", "with": ["Box"]},
     "paint": {"path": [[180, 200], [220, 200]], "colour": "#aa3322", "on": "Ball"},
+    "sky": {"colours": ["#ddeeff", "#3366cc"], "texture": 512},
     "gradient": {"from": [200, 100], "to": [200, 300], "colours": ["#ffffff", "#000000"], "on": "Ball"},
     "place": {"on": "Ball", "to": [120, 120], "turn": 30, "about": "Z"},
     "scatter": {"what": "Box", "area": [[20, 180], [380, 180], [380, 380], [20, 380]], "count": 5, "on": "Ground"},
@@ -650,7 +785,7 @@ class Together(Case):
                 told = self.do({"do": verb, **arguments}, view=view)
                 self.assertTrue(told["steps"][0])
                 self.assertNotEqual(state(), before, "the step changed nothing")
-                self.assertEqual(bool(told["changed"]), verb != "remove")
+                self.assertEqual(bool(told["changed"]), verb not in {"remove", "sky"})
                 self.assertEqual(hand.undo()["notes"], [])
                 self.assertEqual(state(), before)
 

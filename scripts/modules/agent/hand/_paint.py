@@ -35,6 +35,7 @@ from .._numbers import number, shown, whole
 from ..schema import suggest
 from ._picture import Paints, base_socket, blurred, encoded, paints_of
 from ._pixels import PAINTED, read_part, write_part
+from ._sky import FAR, SKY, colour_runs, directions, painted_sky
 from ._work import (
     Work,
     check_colour,
@@ -58,6 +59,7 @@ INTO = ("AUTO", "TEXTURE", "VERTICES")
 _TILE = 1024  # texels: how much of a texture is worked on at once
 _CHECKED = 512  # texels: how finely it is checked that materials do not lie over each other in the UV map
 _BLEED = 4  # texels: how far colour goes past the edge of an island, against dark seams
+_SKY_TILE = 512  # texels
 _MOST_UNWRAPPED = 150_000  # faces: a finer mesh without UVs is painted by its vertices
 
 
@@ -66,9 +68,10 @@ _MOST_UNWRAPPED = 150_000  # faces: a finer mesh without UVs is painted by its v
 
 @persistent
 def keep_painted(*_unused: object) -> None:
-    """Put painted pictures into the blend file before it is saved: Blender does not save their pixels itself."""
+    """Put painted pictures into the blend file before it is saved: Blender does not save their pixels itself. One read
+    from a file is kept there too, the file left as it is; so is one that an earlier save put there and was painted since."""
     for image in bpy.data.images:
-        if image.get(PAINTED) and image.is_dirty and image.library is None and image.source != 'FILE':
+        if image.get(PAINTED) and image.is_dirty and image.library is None:
             _ = keep(image)
             del image[PAINTED]
 
@@ -307,8 +310,22 @@ def _eased(x: Any) -> Any:
     return x * x * (3.0 - 2.0 * x)
 
 
-def _stroke(points: Floats, radii: Floats, hardness: float, view: Any) -> _Cover:
-    """A brush stroke, as wide at each point as its radius."""
+def _dabbed(points: Floats, along: Floats, radii: Floats, spread: float, seed: int) -> tuple[Floats, Floats]:
+    """The dabs of a scattered stroke: many sizes, thrown up to ``spread`` of the width to either side."""
+    far = float(np.linalg.norm(np.diff(points, axis=0), axis=1).sum()) if len(points) > 1 else 0.0
+    count = min(max(round((1.0 + 2.0 * spread) * (far / max(0.7 * float(np.median(radii)), 0.25) + 4.0)), 3), 4000)
+    noise = np.random.default_rng(seed)
+    at = np.sort(noise.random(count))
+    middle = np.column_stack([np.interp(at, along, points[:, k]) for k in range(2)]) if len(points) > 1 else np.repeat(points, count, axis=0)
+    room = np.interp(at, along, radii) if len(points) > 1 else np.full(count, radii[0])
+    turn, away = noise.random(count) * 2.0 * math.pi, np.sqrt(noise.random(count)) * 2.0 * spread * room
+    # Small ones reach the edge, large ones stay in the middle: a ragged outline round a full body.
+    size = room * (0.18 + 0.62 * noise.random(count) ** 1.4) * (1.0 - 0.45 * np.clip(away / np.maximum(2.0 * room, 1e-9), 0.0, 1.0))
+    return middle + np.column_stack([np.cos(turn), np.sin(turn)]) * away[:, None], size
+
+
+def _stroke(points: Floats, radii: Floats, hardness: float, view: Any, *, joined: bool = True) -> _Cover:
+    """A brush stroke, as wide at each point as its radius; not ``joined``: a dab at each."""
     scale = min(max(2.0, 6.0 / float(radii.max())), 8.0)
     low = np.maximum((points - radii[:, None]).min(axis=0) - 1.0, -2.0)
     high = np.minimum((points + radii[:, None]).max(axis=0) + 1.0, (view.width + 2.0, view.height + 2.0))
@@ -318,9 +335,9 @@ def _stroke(points: Floats, radii: Floats, hardness: float, view: Any) -> _Cover
     wide, tall = np.maximum(np.ceil((high - low) * scale).astype(np.int64), 1)
     share = np.full((tall, wide), np.inf, dtype=np.float32)
     spots, reach = (points - low) * scale - 0.5, radii * scale
-    ends = range(1, len(points)) if len(points) > 1 else (0,)
-    for k in ends:
-        a, b, ra, rb = spots[max(k - 1, 0)], spots[k], reach[max(k - 1, 0)], reach[k]
+    back = 1 if joined and len(points) > 1 else 0
+    for k in range(back, len(points)):
+        a, b, ra, rb = spots[k - back], spots[k], reach[k - back], reach[k]
         most = max(ra, rb)
         c0, r0 = np.maximum(np.floor(np.minimum(a, b) - most).astype(np.int64), 0)
         c1, r1 = np.ceil(np.maximum(a, b) + most).astype(np.int64) + 1
@@ -663,6 +680,16 @@ def _covered(work: Work, obj: bpy.types.Object, sides: list[_Side], cover: _Cove
     return amount, spots
 
 
+def _mixed(part: npt.NDArray[Any], at: tuple[Ints, Ints], amount: Floats, colour_on: Callable[[Floats], Floats], is_linear: bool) -> None:
+    """Lay colour on texels of a part of an image, as strongly as ``amount``: ``colour_on`` makes it from what is there."""
+    whole_, channels = 1.0 if part.dtype == np.float32 else 255.0, min(part.shape[2], 3)
+    under = part[at][:, :channels].astype(np.float64) / whole_
+    under = encoded(under) if is_linear else under
+    mixed = under + amount[:, None] * (colour_on(under) - under)
+    values = (linear(mixed) if is_linear else np.clip(mixed, 0.0, 1.0)) * whole_
+    part[at[0], at[1], :channels] = values.astype(np.float32) if whole_ == 1.0 else np.round(values).astype(np.uint8)
+
+
 def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_Side], cover: _Cover | None, ink: _Ink,
              image: bpy.types.Image, places: npt.NDArray[np.float32], here: Ints, chosen: Bools, tile: tuple[int, int, int, int], *, through: bool,
              radius: float) -> int:
@@ -695,22 +722,16 @@ def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_
     r1, c1 = min(int(rows.max()) + _BLEED + 1, tall), min(int(columns.max()) + _BLEED + 1, wide)
     was = read_part(image, x0 + c0, y0 + r0, c1 - c0, r1 - r0)
     part = was.copy()
-    whole_ = 1.0 if part.dtype == np.float32 else 255.0
-    channels = min(part.shape[2], 3)
     is_linear = _is_linear(image)
     at = (rows - r0, columns - c0)
-    under = part[at][:, :channels].astype(np.float64) / whole_
-    under = encoded(under) if is_linear else under
-    if ink.blend == "BLUR":
-        source = part[..., :channels].astype(np.float64) / whole_
-        size = max(1, round(radius))
-        colour = _softened(encoded(source) if is_linear else source, (triangle >= 0).reshape(tall, wide)[r0:r1, c0:c1], size)[at]
-    else:
-        colour = _blended(under, ink.colour(spots)[:, :channels], ink.blend)
-    mixed = under + amount[:, None] * (colour - under)
-    mixed = linear(mixed) if is_linear else np.clip(mixed, 0.0, 1.0)
-    values = mixed * whole_
-    part[at[0], at[1], :channels] = values.astype(np.float32) if whole_ == 1.0 else np.round(values).astype(np.uint8)
+
+    def colour_on(under: Floats) -> Floats:
+        if ink.blend != "BLUR":
+            return _blended(under, ink.colour(spots)[:, :under.shape[1]], ink.blend)
+        source = part[..., :under.shape[1]].astype(np.float64) / (1.0 if part.dtype == np.float32 else 255.0)
+        return _softened(encoded(source) if is_linear else source, (triangle >= 0).reshape(tall, wide)[r0:r1, c0:c1], max(1, round(radius)))[at]
+
+    _mixed(part, at, amount, colour_on, is_linear)
     painted = np.zeros(part.shape[:2], dtype=np.bool_)
     painted[at] = True
     free = (triangle < 0).reshape(tall, wide)[r0:r1, c0:c1]
@@ -718,6 +739,74 @@ def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_
     work.journal.pictures.append((image, x0 + c0, y0 + r0, was))
     write_part(image, x0 + c0, y0 + r0, part)
     return len(texels)
+
+
+def _on_sky(work: Work, cover: _Cover | None, ink: _Ink, *, radius: float) -> dict[str, Any]:
+    """Paint the sky: behind whatever stands before it too, so that nothing shows when the viewer moves."""
+    if ink.where is not None:
+        raise ValueError("where: a sky has no sides; leave it out")
+    image, view = painted_sky(), work.view
+    assert image is not None
+    size, changed = int(image.size[0]), 0
+    eye, reach = view.eye, max(1, round(radius * size / math.pi * view.pixel_size(1.0))) if ink.blend == "BLUR" else 0
+    coarse = np.linspace(0.0, _SKY_TILE - 1.0, 9)
+    for y0 in range(0, size, _SKY_TILE):
+        for x0 in range(0, size, _SKY_TILE):
+            tall, wide = min(_SKY_TILE, size - y0), min(_SKY_TILE, size - x0)
+            if cover is not None:
+                c, r = np.meshgrid(x0 + np.minimum(coarse, wide - 1), y0 + np.minimum(coarse, tall - 1))
+                spots = view.project(eye + directions(c.ravel(), r.ravel(), size) * FAR)[0]
+                ahead = np.isfinite(spots).all(axis=1)
+                if not ahead.any():
+                    continue
+                if ahead.all():
+                    net, (left, top, right, bottom) = spots.reshape(9, 9, 2), cover.box
+                    margin = max(float(np.abs(np.diff(net, axis=axis)).max()) for axis in (0, 1))
+                    low, high = spots.min(axis=0) - margin, spots.max(axis=0) + margin
+                    if low[0] > right or high[0] < left or low[1] > bottom or high[1] < top:
+                        continue
+            rows, columns = np.divmod(np.arange(tall * wide), wide)
+            ways = directions((columns + x0).astype(np.float64), (rows + y0).astype(np.float64), size)
+            spots = view.project(eye + ways * FAR)[0]
+            amount = np.ones(len(ways)) if cover is None else cover.at(np.where(np.isfinite(spots), spots, -1e6))
+            kept = amount > 1.0 / 512.0
+            if not kept.any():
+                continue
+            rows, columns, ways, spots, amount = rows[kept], columns[kept], ways[kept], spots[kept], amount[kept]
+            amount = amount * ink.share(ways * FAR, ways, None)
+            # What a blur takes in lies round the tile too.
+            c0, c1 = max(x0 + int(columns.min()) - 2 * reach, 0), min(x0 + int(columns.max()) + 1 + 2 * reach, size)
+            r0, r1 = max(y0 + int(rows.min()) - 2 * reach, 0), min(y0 + int(rows.max()) + 1 + 2 * reach, size)
+            was = read_part(image, c0, r0, c1 - c0, r1 - r0)
+            part, at = was.copy(), (rows + y0 - r0, columns + x0 - c0)
+            soft = _softened(was[..., :3] / 255.0, np.ones(was.shape[:2], dtype=np.bool_), reach)[at] if reach else None
+
+            def colour_on(under: Floats, soft: Floats | None = soft, spots: Floats = spots) -> Floats:
+                return _blended(under, ink.colour(spots), ink.blend) if soft is None else soft
+
+            _mixed(part, at, amount, colour_on, False)
+            work.journal.pictures.append((image, c0, r0, was))
+            write_part(image, c0, r0, part)
+            changed += len(rows)
+    if not changed:
+        raise ValueError("none of the sky was painted: the stroke is outside the picture, or where the sky ends, 15 degrees below the horizon")
+    if SKY not in work.changed:
+        work.changed.append(SKY)
+    return {"on": SKY, "into": image.name, "texels": changed}
+
+
+def _target(work: Work, points: Floats, on: str | None) -> bpy.types.Object | None:
+    """What to paint: None is the sky, which a step names, or whose first pixel shows nothing else."""
+    name = on if on is not None else work.on
+    if name is not None and isinstance(cast(object, name), str) and name.upper() == SKY and name not in bpy.data.objects:
+        if painted_sky() is None:
+            raise ValueError("on: the scene has no sky to paint; make one first with the step sky")
+        if not work.view.perspective:
+            raise ValueError("on: the sky shows only in views with perspective: look with stand and toward, or through the camera")
+        return None
+    if name is None and work.view.perspective and painted_sky() is not None and not work.shows(points[0]):
+        return None
+    return work.target(points, on)
 
 
 def pixel_sizes(view: Any, depths: Floats) -> Floats | float:
@@ -812,13 +901,18 @@ def _one_of(value: object, arg: str, options: Sequence[str]) -> str:
     return value.upper()
 
 
-def _smallest(work: Work, points: Floats, obj: bpy.types.Object) -> float:
-    return work.view.pixel_size(work.depth_near(points[:: max(len(points) // 16, 1)], obj))
+def _smallest(work: Work, points: Floats, obj: bpy.types.Object | None) -> float:
+    return work.view.pixel_size(FAR) if obj is None else work.view.pixel_size(work.depth_near(points[:: max(len(points) // 16, 1)], obj))
 
 
-def _paint(work: Work, obj: bpy.types.Object, cover: _Cover | None, ink: _Ink, *, axes: str, through: bool, into: str, texture: int,
+def _paint(work: Work, obj: bpy.types.Object | None, cover: _Cover | None, ink: _Ink, *, axes: str, through: bool, into: str, texture: int,
            radius: float) -> dict[str, Any]:
+    if obj is None:
+        return _on_sky(work, cover, ink, radius=radius)
     slots = _slots(work, obj, _one_of(into, "into", INTO), whole(texture, "texture", low=64, high=8192))
+    for slot in slots:
+        if slot.image is not None and slot.image.source == 'FILE' and slot.image.packed_file is None:
+            work.note(f"image {slot.image.name!r} is read from a file, which stays as it is: the painted picture is saved in the blend file")
     size = radius * _density(work, obj, slots[0]) if ink.blend == "BLUR" and slots[0].image is not None else 1.0
     changed = _lay_on(work, obj, cover, ink, slots, through=through, radius=size, axes=axes)
     if not changed:
@@ -847,7 +941,7 @@ def _inked(*, shares: Floats, colours: Floats, line: tuple[Floats, Floats] | Non
 def paint(work: Work, *, colour: object = None, path: object = None, area: object = None, everything: bool = False,
           width: object = 30, hardness: float = 0.7, opacity: float = 1.0, pressure: object = None, taper: bool = False,
           blend: str = "MIX", grain: float = 0.0, grain_size: float | None = None, where: str | None = None,
-          through: bool = False, smooth: bool = True, softness: float = 2.0, into: str = "AUTO", texture: int = 2048,
+          dabs: float | None = None, through: bool = False, smooth: bool = True, softness: float = 2.0, into: str = "AUTO", texture: int = 2048,
           on: str | None = None, seed: int = 0, mirror: object = None) -> dict[str, Any]:
     """Paint a stroke, an area or all of a thing in one colour."""
     if sum(entry is not None for entry in (path, area)) + bool(everything) != 1:
@@ -860,10 +954,12 @@ def paint(work: Work, *, colour: object = None, path: object = None, area: objec
     widths = np.array([number(v, "width", low=0.0, high=4000.0) for v in cast("Sequence[object]", width)]) if listed else \
         np.array([number(width, "width", low=0.5, high=4000.0)])
     across = max(float(widths.max(initial=0.0)), 0.5)
+    if dabs is not None and path is None:
+        raise ValueError("dabs: only a stroke ('path') is made of dabs")
     cover: _Cover | None = None
     if path is not None:
         points = path_arg(path, "path")
-        obj = work.target(points, on)
+        obj = _target(work, points, on)
         soft = smoothed(points) if smooth else points
         line, along = resampled(soft, max(0.12 * across, 1.0)) if len(soft) > 1 else (soft, np.zeros(1))
         radii = np.full(len(line), 0.5 * across)
@@ -877,18 +973,23 @@ def paint(work: Work, *, colour: object = None, path: object = None, area: objec
                 radii *= np.interp(along, knots, given)
         if taper:
             radii *= np.sqrt(np.clip(4.0 * along * (1.0 - along), 0.0, 1.0)) * 0.95 + 0.05
-        cover = _stroke(line, np.maximum(radii, 0.05), number(hardness, "hardness", low=0.0, high=1.0), work.view)
+        hard = number(hardness, "hardness", low=0.0, high=1.0)
+        if dabs is None:
+            cover = _stroke(line, np.maximum(radii, 0.05), hard, work.view)
+        else:
+            spots, sizes = _dabbed(line, along, radii, number(dabs, "dabs", low=0.0, high=4.0), whole(seed, "seed", low=0, high=1_000_000))
+            cover = _stroke(spots, np.maximum(sizes, 0.05), hard, work.view, joined=False)
         work.marks.append(line)
     elif area is not None:
         points = path_arg(area, "area", least=3)
         middle = points.mean(axis=0, keepdims=True)
-        obj = work.target(np.concatenate([middle, points]), on)
+        obj = _target(work, np.concatenate([middle, points]), on)
         outline_ = smoothed(points, closed=True) if smooth and len(points) > 4 else points
         cover = filled(outline_, number(softness, "softness", low=0.0, high=2000.0), work.view)
         work.marks.append(np.concatenate([outline_, outline_[:1]]))
     else:
         points = np.array([[0.5 * work.view.width, 0.5 * work.view.height]])
-        obj = work.target(points, on)
+        obj = _target(work, points, on)
     pixel = _smallest(work, points, obj)
     grit = max(across, 6.0) / 5.0 * pixel if grain_size is None else number(grain_size, "grain_size", low=0.5, high=4000.0) * pixel
     ink = _inked(shares=np.zeros(1), colours=tone[None], line=None, round_=False, opacity=opacity, blend=mode, grain=grain,
@@ -904,25 +1005,17 @@ def gradient(work: Work, *, start: object, to: object, colours: object, area: ob
     first, last = point_arg(start, "start"), point_arg(to, "to")
     if np.allclose(first, last):
         raise ValueError("start and to are the same pixel: a gradient runs from one to the other")
-    if isinstance(colours, str) or not isinstance(colours, (Sequence, np.ndarray)) or len(colours) < 2:
-        raise TypeError(f"colours must be two or more colours, or [share, colour] pairs, not {shown(colours)}")
-    pairs = [entry for entry in colours if isinstance(entry, (list, tuple)) and len(entry) == 2]
-    if pairs and len(pairs) != len(colours):
-        raise ValueError("colours: give [share, colour] for each, or for none")
-    shares = np.array([number(entry[0], "colours", low=0.0, high=1.0) for entry in pairs]) if pairs else np.linspace(0.0, 1.0, len(colours))
-    if (np.diff(shares) < 0.0).any():
-        raise ValueError("colours: the shares must go up")
-    tones = np.array([check_colour(entry[1] if pairs else entry, "colours") for entry in cast("Sequence[Any]", colours)])
+    shares, tones = colour_runs(colours)
     cover = None
     if area is not None:
         points = path_arg(area, "area", least=3)
-        obj = work.target(np.concatenate([points.mean(axis=0, keepdims=True), points]), on)
+        obj = _target(work, np.concatenate([points.mean(axis=0, keepdims=True), points]), on)
         outline_ = smoothed(points, closed=True) if smooth and len(points) > 4 else points
         cover = filled(outline_, number(softness, "softness", low=0.0, high=2000.0), work.view)
         work.marks.append(np.concatenate([outline_, outline_[:1]]))
     else:
         points = np.array([first, 0.5 * (first + last), last])
-        obj = work.target(points, on)
+        obj = _target(work, points, on)
     pixel = _smallest(work, points, obj)
     grit = 6.0 * pixel if grain_size is None else number(grain_size, "grain_size", low=0.5, high=4000.0) * pixel
     ink = _inked(shares=shares, colours=tones, line=(first, last), round_=bool(round), opacity=opacity, blend=blend, grain=grain,

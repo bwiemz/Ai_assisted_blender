@@ -177,7 +177,7 @@ class Journal:
             try:
                 home = {'OBJECT': bpy.data.objects, 'MESH': bpy.data.meshes, 'MATERIAL': bpy.data.materials,
                         'IMAGE': bpy.data.images, 'COLLECTION': bpy.data.collections, 'CURVE': bpy.data.curves,
-                        'NODETREE': bpy.data.node_groups}[block.id_type]
+                        'NODETREE': bpy.data.node_groups, 'WORLD': bpy.data.worlds}[block.id_type]
                 cast(Any, home).remove(block)
             except ReferenceError:
                 pass
@@ -306,6 +306,11 @@ class Work:
         if found is None:
             raise ValueError(f"on: there is no object {name!r}{suggest(name, bpy.data.objects.keys())}")
         return found
+
+    def shows(self, point: Floats) -> bool:
+        """Whether a pixel is on a thing."""
+        row, column = self._pixels(point[None])
+        return bool(self.sight.part[row[0], column[0]] >= 0)
 
     def target(self, points: Floats, on: object = None, *, edit: bool = True, reach: float = _REACH) -> bpy.types.Object:
         """The mesh object that pixels are on (or within ``reach`` pixels of): the one named, else that under the
