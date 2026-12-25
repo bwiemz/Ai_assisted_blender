@@ -102,6 +102,7 @@ __all__ = (
     "shots",
     "snapshot",
     "styles",
+    "sync",
     "take_shot",
 )
 
@@ -994,6 +995,8 @@ def furnish(plan: str, options: Mapping[str, Any]) -> dict[str, Any]:
 
 #: How many findings of one kind are named.
 _CHECKUP_IDS = 12
+#: How many names of a kind ``sync`` tells.
+_SYNC_NAMES = 20
 
 
 def checkup(which: str | Sequence[str] | None = None, ignore: Sequence[str] = (),
@@ -1029,6 +1032,35 @@ def _told_by_kind(report: Mapping[str, Any]) -> dict[str, Any]:
         else:
             kind["more"] += 1
     return {**report, "findings": list(kinds.values())}
+
+
+def sync(action: str = "SEND", options: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """
+    ``agent.export.sync``: what changed in the scene written for Unreal, or what became of it there.
+
+    :param action: ``SEND``, ``PREVIEW`` (only say what would be sent) or ``STATUS``.
+    :param options: Where to and what, as ``send`` takes it; of these ``STATUS`` takes the folder.
+    :return: What ``send`` or ``status`` says, of each kind the first names and how many there are.
+    """
+    from .export import sync as unreal
+
+    _check_choice("action", action, ("SEND", "PREVIEW", "STATUS"))
+    given = dict(options or {})
+    if action == "STATUS":
+        result = dict(unreal.status(given.get("folder")))
+        result["unreal"] = _counted(result["unreal"], whole_lists=("problems", "advice"))
+        return _counted(result)
+    result = dict(unreal.send(**given, dry_run=action == "PREVIEW"))
+    for key in ("sent", "gone", "skipped"):
+        result[key] = _counted({kind: names for kind, names in result[key].items() if names})
+    return result
+
+
+def _counted(said: Mapping[str, Any], whole_lists: Sequence[str] = ()) -> dict[str, Any]:
+    """``said`` with each long list of names in it cut to its first ones, and how many more there are."""
+    return {key: [*value[:_SYNC_NAMES], f"and {len(value) - _SYNC_NAMES} more"]
+            if isinstance(value, list) and len(value) > _SYNC_NAMES and key not in whole_lists else value
+            for key, value in said.items()}
 
 
 def light(mood: str | None = None, options: Mapping[str, Any] | None = None, picture: bool = True,

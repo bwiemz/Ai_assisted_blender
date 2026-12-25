@@ -55,6 +55,7 @@ TOOLS = (
     "tools/agent/unreal/test_fx.py",
     "tools/agent/unreal/test_world.py",
     "tools/agent/unreal/test_pcg.py",
+    "tools/agent/unreal/test_sync.py",
     "tools/agent/unreal/test_ue_runner.py",
     "tools/agent/unreal/test_gym.py",
     "tools/agent/unreal/test_ue_ticks.py",

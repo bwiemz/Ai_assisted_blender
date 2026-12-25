@@ -82,6 +82,7 @@ beat placing lamps and cameras one at a time.
 person has their sliders too: use it before building nodes of your own.
 - agent_checkup lists what is wrong with models and mends most of it. Run it over what you built yourself, and when \
 the person asks what is wrong with a model.
+- agent_sync keeps a level in Unreal the same as the scene: call it again after changes and only those are sent.
 - After a change, look at the result (agent_snapshot, or agent_render for materials and light) and put right what is \
 wrong before you say it is done.
 - Change what was asked for and leave the rest alone. Do not open, save or replace files unless the person asks. They \
