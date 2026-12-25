@@ -454,9 +454,10 @@ def _edges(sight: Sight, covered: Bools, places: Floats, normals: Floats, step: 
     return found & ~_crumbs(found, apart)
 
 
-def _crumbs(lined: Bools, apart: Bools) -> Bools:
-    """The bits of line that are too short to say anything, where a fold just covers itself or one lock another: nobody would draw
-    them. What parts two things, such as a small one from what it lies on, is no crumb."""
+def _crumbs(lined: Bools, apart: Bools | None = None) -> Bools:
+    """The bits of line that reach too short a way to say anything, where a fold just covers itself or one lock another: nobody
+    would draw them, and small rings and dots look like dirt. What parts two things (``apart``), such as a small one from what it
+    lies on, is no crumb."""
     rows, columns = np.nonzero(lined)
     out = np.zeros_like(lined)
     if not len(rows):
@@ -469,9 +470,16 @@ def _crumbs(lined: Bools, apart: Bools) -> Bools:
         there = beside >= 0
         pairs.append(np.column_stack([np.flatnonzero(there), beside[there]]))
     label = components(len(rows), np.concatenate(pairs))
-    many = np.bincount(label, minlength=len(rows))
-    kept = np.bincount(label, apart[rows, columns], len(rows)) > 0
-    short = ((many < max(lined.shape) // 50) & ~kept)[label]
+    reach = np.zeros(len(rows), dtype=np.int64)
+    for along in (rows, columns):
+        least, most = np.full(len(rows), len(index) + index.shape[1]), np.full(len(rows), -1)
+        np.minimum.at(least, label, along)
+        np.maximum.at(most, label, along)
+        reach = np.maximum(reach, most - least + 1)
+    crumb = reach < max(lined.shape) // 50
+    if apart is not None:
+        crumb &= np.bincount(label, apart[rows, columns], len(rows)) == 0
+    short = crumb[label]
     out[rows[short], columns[short]] = True
     return out
 
@@ -620,6 +628,8 @@ def edge_lines(sight: Sight, top: Picture, covered: Bools, places: Floats, facin
         strong[within] = np.clip((step[within] - 0.002) / 0.018, 0.0, 0.5)
         if still is not None:  # a line round each eye would make it stare: a face has only those that are painted, and its outline
             ends &= ~still | lies | (step > 0.012)
+        # What these rules leave of a line may be a dot here and there.
+        ends &= ~(_crumbs(ends & (strong > 0.12)) & (lies if still is None else lies | still))
     crowd = blurred(ends.astype(np.float32), max(3, max(ends.shape) // 160))[ends]
     thick = 1.0 - np.clip(4.0 * crowd - 0.8, 0.0, 1.0)  # fine things, such as grass, would be all outline
     thick *= (drawn[sight.part[ends]] > 0.0) * strong[ends]

@@ -36,7 +36,9 @@ painting, finishing, judging. Name things so that one name with a star means a g
   stiffness out of STAND or POISE: the hips a hand's breadth further over the standing foot, both feet put back where they were (`at` and `to` the same), the free knee `toward` the other and the viewer, the chest and the head each `tilt` 4 to 6 to that side.
   Shares that worked: `turn` the pelvis `tilt` -4, spine_01 3, spine_03 7, the head -9; the hips 8 pixels over the standing foot and 6 up in a picture 1.8 m across, until that leg is straight. A foot's `flex` lowers its toes, `abduct` swings them out, `twist`
   only rolls it; heel up, the ball bends back as far as the foot goes down. Then look from the "right" whether both soles are on one line.
-  Livelier: the free foot a foot's length back and out, its heel up (`to` 26 pixels aside and 12 up in a picture 1.8 m across, `nearer` -50), the knee `toward` the viewer. A hand that offers something reads best open and
+  Livelier: the free foot a foot's length back and out, its heel up (`to` 26 pixels aside and 12 up in a picture 1.8 m across, `nearer` -50), the knee `toward` the viewer.
+  Two legs that slant the same way look like stilts. The surest cure: the free foot nearly under its own hip (17 pixels aside of it there, `nearer` -45, its toes `flex` -48 and the ball 48) and its knee pulled 120 pixels
+  `toward` the standing leg and to the viewer: the thighs close, the shins part. A hand that offers something reads best open and
   low before the hip, `palm` up; an arm that holds a staff is nearly straight, for a sharp elbow at the mouth of a glove looks broken. Any other
   is posed before it is dressed: weight on one leg, the hips tipped down to the free side and the shoulders the other way, the free knee `bend` a little and that foot set out
   and forward, elbows never straight, wrists and fingers curved. Straight parallel legs and level shoulders look like a doll.
@@ -115,6 +117,7 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - What lies close (bodice, sleeves, gloves, stockings) is `faces` COVER: an `area` over the limb with `through`, lifted 3 to 6 mm. What
   hangs is `cloth` with `folds` (cape, coat tails, sash) or `revolve` with `pleats` (skirt), its folds modelled, not painted on.
 - A coat tail falls a hand's breadth straight down from the belt before it spreads, and a sash or a belt lies over where it begins: one that leaves the waist at once in a straight line is a plank.
+- A long glove or gauntlet ends a hand's breadth below the elbow, no wider than the arm and 4 millimetres: nearer, its mouth hides the joint once the arm bends, and the arm looks broken.
 - A cuff ends in a wide flare or a clean ring. A point drawn out at the elbow looks like a second thumb.
 - What goes round (belt, cuffs, hems, collar, choker, garter) is a `band`: one line across the thing. Every hem and cuff gets one, in the accent colour, thin.
 - Every edge has thickness: `surface` SHELL. Along every open edge a `trim` in the accent metal, 3 to 6 mm wide; that alone makes a costume look made. Then two or three

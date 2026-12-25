@@ -41,7 +41,7 @@ A finer mesh. `how` SUBDIVIDE (`times`), REMESH (even faces of `size` pixels, jo
 ## clear
 Bring one thing out of another that it passes through, in the pose the figure is in: hair out of a sleeve or a shoulder, a skirt off a thigh. `on` what gives way, `of` what stays,
 a name or several each; `lift` 3 pixels off it; `soft` 80, how far what is beside goes along; `deep` 60, how deep in it may lie: what is deeper is left alone. A long piece, such as a lock, goes to
-the side from which it is out soonest, all of it one way. Look afterwards from the front and the back.
+the side from which it is out soonest, all of it one way. A skirt lies inside the suit at the waist on purpose: with `deep` 3, `lift` 0.5 and `soft` 10 only the hip that just comes through is cleared; then the belt `of` the skirt. Look afterwards from the front and the back.
 
 ## draw
 A form swept along a line: limbs, locks of hair, horns, ribbons, branches, cables. `path` pixels `[x, y]` or `[x, y, nearer]`;

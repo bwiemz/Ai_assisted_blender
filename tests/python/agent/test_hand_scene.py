@@ -846,17 +846,39 @@ class Finished(Case):
         self.assertGreater(dark["Hair"][1], 0.02, dark)
 
     def test_no_crumbs_of_ink(self) -> None:
-        """A dot where a fold just covers itself is no line; as short a one that parts two things is."""
+        """A dot or a small ring where a fold just covers itself is no line; as short a one that parts two things is."""
         from agent.hand._picture import _crumbs
         lined = np.zeros((400, 400), dtype=bool)
         lined[50, 50:54] = lined[100, 50:54] = lined[150, 50:90] = True
         lined[200:204, 200:204] = np.eye(4, dtype=bool)
         lined[210 + np.arange(20), 300 - np.arange(20)] = True  # aslant it is one line all the same
+        lined[300:306, 300:306] = True
+        lined[301:305, 301:305] = False  # twenty dots, but they reach no farther than six
         apart = np.zeros_like(lined)
         apart[100, 52] = True
         gone = lined & _crumbs(lined, apart)
-        self.assertEqual(sorted(set(np.nonzero(gone)[0].tolist())), [50, 200, 201, 202, 203])
+        self.assertEqual(sorted(set(np.nonzero(gone)[0].tolist())), [50, *range(200, 204), *range(300, 306)])
+        self.assertTrue(_crumbs(lined)[100, 50:54].all())  # where nothing is said to be parted, it is one as well
         np.testing.assert_array_equal(_crumbs(np.zeros_like(lined), apart), False)
+
+    def test_no_dots_of_ink_on_hair(self) -> None:
+        """Where another lock of the hair comes through for a moment there is no dot; a bead that is worn there has its outline."""
+        dark = {}
+        for kind in ("HAIR", "GEM"):
+            empty()
+            view = self.canvas()
+            _ = self.do({"do": "draw", "section": "LOCK", "path": [[200, 60], [200, 340]], "width": 160, "name": "Hair", "colour": "#c0b0e0"},
+                        {"do": "draw", "section": "LOCK", "path": [[200, 198], [200, 203]], "width": 5, "nearer": 40, "name": "Bit", "colour": "#c0b0e0"}, view=view)
+            if kind == "GEM":
+                del bpy.data.objects["Bit"]["agent_hand_lock"]
+            rows = []
+            for width in ({"width": 0}, {"width": 0.02}):  # without a line, and with it
+                _ = self.do({"do": "finish", "on": "Hair", "kind": "HAIR", "corners": 0, "edges": 0, **width},
+                            {"do": "finish", "on": "Bit", "kind": kind, "corners": 0, "edges": 0, **width}, view=view)
+                rows.append(self.seen(view)[190:212, 188:212].mean(axis=2))
+            dark[kind] = float((rows[0] - rows[1]).max())
+        self.assertLess(dark["HAIR"], 0.02, dark)
+        self.assertGreater(dark["GEM"], 0.1, dark)
 
     def test_the_shade_in_a_corner_fades(self) -> None:
         """The farther a thing stands before a wall, the less it darkens it: at no distance does the shade end at once, which would be a blotch."""
