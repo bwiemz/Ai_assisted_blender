@@ -11,7 +11,8 @@ back when the request asks for a checkpoint. Its Asset review panel (``labels_pa
 explicit verdicts on assets for BlenderAgent's label store; its Picture to 3D panel
 (``generate_panel``) makes models of pictures on this computer, Movement from a Video
 (``video_panel``) has a character move like somebody in a video, one (``landscape_panel``) builds
-landscapes, the Create panel (``create_panel``) makes towns, buildings, furnished rooms, characters
+landscapes and puts landmarks in them (``landmarks_panel``, which also lets buildings fall into
+ruin), the Create panel (``create_panel``) makes towns, buildings, furnished rooms, characters
 and more, Light & Camera (``light_camera_panel``) lights the scene in a mood and suggests camera
 angles, Weather (``weather_panel``) makes it rain, snow or thunder, Check & Fix (``check_panel``) lists what is wrong with the models with a button to mend
 each, Materials (``materials_panel``) puts worn metal, mossy stone and the like on them with
@@ -48,7 +49,7 @@ from bpy.props import (
 )  # pylint: disable=import-error
 
 from . import mcp_to_blender_server
-from . import animal_panel, create_panel, generate_panel, landscape_panel, styles_panel, sync_panel
+from . import animal_panel, create_panel, generate_panel, landmarks_panel, landscape_panel, styles_panel, sync_panel
 from . import chat_panel, check_panel, labels_panel, light_camera_panel, materials_panel, pointing_panel, recipes_panel
 from . import video_panel, weather_panel
 
@@ -395,6 +396,7 @@ _classes = (
     *generate_panel.classes,
     *video_panel.classes,
     *landscape_panel.classes,
+    *landmarks_panel.classes,
     *sync_panel.classes,
 )
 
@@ -414,6 +416,7 @@ def register() -> None:
     generate_panel.register()
     video_panel.register()
     landscape_panel.register()
+    landmarks_panel.register()
     sync_panel.register()
     _cli_commands.append(bpy.utils.register_cli_command("agent_bridge", _cli_execute_handler))
 
@@ -445,6 +448,7 @@ def unregister() -> None:
     if bpy.app.timers.is_registered(execute_interactive.run):
         bpy.app.timers.unregister(execute_interactive.run)
     sync_panel.unregister()
+    landmarks_panel.unregister()
     landscape_panel.unregister()
     video_panel.unregister()
     generate_panel.unregister()

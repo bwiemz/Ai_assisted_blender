@@ -416,6 +416,7 @@ def _draw_settings(layout: bpy.types.UILayout, group: Any, thing: Thing, *, of_t
 class AGENT_BRIDGE_PT_create(bpy.types.Panel):  # type: ignore[misc]
     """Things to make, and the button that makes them"""
 
+    bl_idname = "AGENT_BRIDGE_PT_create"
     bl_label = "Create"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'

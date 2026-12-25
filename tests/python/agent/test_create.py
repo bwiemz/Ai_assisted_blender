@@ -20,7 +20,7 @@ from typing import Any, override
 import addon_utils
 import bpy
 import numpy as np
-from agent import _mcp, building, city, create, garment, interior, themes
+from agent import _mcp, building, city, create, garment, interior, landmarks, themes
 from agent._things import THINGS
 from agent.landscape import plants
 
@@ -30,6 +30,7 @@ QUICK: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
     "BUILDING": ({"floors": 2}, {"floors": 4, "roof": "GABLE"}),
     "MODULAR_BUILDING": ({"floors": 2}, {"floors": 3, "roof": "GABLE"}),
     "BUILDING_KIT": ({"style": "COTTAGE"}, {"style": "GOTHIC"}),
+    "LANDMARK": ({"kind": "OBELISK"}, {"size": 2.0}),
     "ROOF": ({}, {"kind": "GABLE", "width": 7.0}),
     "STAIRS": ({}, {"kind": "SPIRAL"}),
     "ARCH": ({}, {"kind": "POINTED"}),
@@ -74,6 +75,7 @@ class TableTest(unittest.TestCase):
         styles = {*building.STYLES, *themes.THEMES}
         for kind in ("BUILDING", "MODULAR_BUILDING", "BUILDING_KIT"):
             self.assertEqual(choices[kind]["style"], styles)
+        self.assertEqual(choices["LANDMARK"]["kind"], set(landmarks.KINDS))
         self.assertEqual(choices["TOWN"]["style"], {"MIXED", *styles})
         self.assertEqual(choices["TOWN"]["layout"], set(city.TOWN_LAYOUTS))
         self.assertEqual(choices["TOWN"]["tree"], {"NONE", *plants.TREES})

@@ -164,6 +164,8 @@ The MCP server adds these tools to the stock set:
   season and hour), `agent_landscape_regenerate` (one part of it anew), `agent_landscape_lock` (what stays),
   `agent_landscape_layer` (the ground in layers), `agent_landscape_extend` (another beside it, without a seam)
   and `agent_cave` (see below)
+- `agent_landmark`: puts a castle, temple, lighthouse and more where it stands best in a landscape, and `agent_ruin` lets
+  any building fall into ruin (see below)
 - `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
 - `agent_furnish`: furnishes the rooms of a floor plan (a whole room or home, or one piece of furniture, is made with
   `agent_create`; see below)
@@ -573,7 +575,7 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
   lake is made. In the panel: *One Part of It*, round the 3D cursor or an object.
 - **The ground in layers.** `landscape.layer("Crater", "LOWER", {"at": (60, 80), "radius": 45}, height=12)`
   (`agent_landscape_layer`) lays a hollow over the ground there is; `MOUNTAINS`, `HILLS`, `PLAINS`, `PLATEAU`,
-  `RAISE`, `SMOOTH` and `TERRACES` lay other things. `change_layer("Crater", on=False)` turns it off, `strength=0.5`
+  `RAISE`, `LEVEL`, `SMOOTH` and `TERRACES` lay other things. `change_layer("Crater", on=False)` turns it off, `strength=0.5`
   lays half of it, `remove_layer` takes it away, or with `keep=True` makes it part of the ground. With all of
   them off, the ground and its colours are what they were, to the last bit. `landscape.layer("Mine")` lays an
   empty one: what you sculpt then goes into it. Plants follow the ground; waters, caves, roads, houses and locked
@@ -614,6 +616,41 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
   `biomes.plant` lay and plant biomes, `landscape.dig` digs a cave alone or under a terrain,
   `landscape.read` gives a terrain's heightfield back after it was sculpted, and
   `landscape.remove` takes a landscape away.
+
+### Landmarks and ruins
+
+`agent.landmarks` makes what one finds one's way by: `WATCHTOWER`, `CASTLE`, `TEMPLE`, `CHAPEL`, `STONE_CIRCLE`,
+`AQUEDUCT`, `OBELISK`, `LIGHTHOUSE`, `WINDMILL`, `TORII`, `PAGODA`, `GATE` and `PYRAMID`, whole or in ruins, and lets any
+other building fall into ruin.
+
+![A castle and a lighthouse placed in a landscape, a temple and a town house in ruins](img/landmarks.png)
+
+```python
+from agent import landmarks
+
+landmarks.place("CASTLE", ruin=0.5, overgrown=0.5)          # where it stands best in the landscape
+landmarks.sites("LIGHTHOUSE", 3)["sites"]                   # the best places, and how much of the land sees each
+landmarks.ruin("Landscape House.002", 0.6, overgrown=0.4)   # a village's house
+landmarks.ruin("Landscape House.002", 0, overgrown=0)       # and whole again
+```
+
+- **Where.** Each kind has places it likes: a castle, a watchtower, a temple, a windmill or a pagoda stands on a height, a
+  lighthouse or a torii by the water, a gate or an obelisk at a road, and the rest in the open. Of the places level
+  enough, and free of water, roads, houses and what you locked, `place` takes the one that most of the land sees, away from
+  the landmarks there are; or give `at`. It levels the ground in a layer of its own (`<name> Ground`, among the *Ground
+  Layers*), and takes away the plants in its way.
+- **Ruins.** `ruin` is how much has come down, 0 to 1: first the roof, then the walls in courses of stone, high here and low
+  there. Nothing is left hanging in the air. The stones lie in heaps where they fell, `overgrown` lays moss on the walls and
+  ivy, grass, bushes and at last young birches over all of it. The mesh stays closed solids, so it can be exported and cut
+  as any other.
+- **Any building**: `landmarks.ruin` works on what the building tools make, houses of a town or a village too, and on a mesh
+  of your own of closed solids. The whole building is kept in the file: another amount starts from it, and 0 brings it back.
+- In the panels: *Landscape > Landmarks* places one; *Create* makes one at the 3D cursor and has *Ruin* and *Overgrown* among
+  the settings of a landmark and a building; *Create > Ruins* does it to the building you select. An agent calls
+  `agent_landmark` and `agent_ruin`.
+- **For a game** each is an object with its rubble, ivy and plants as children; levels of detail and collisions come from
+  `agent.export` as for any other. A landmark has up to some 10,000 faces, and its
+  rubble up to 14,000.
 
 ### The Create panel
 

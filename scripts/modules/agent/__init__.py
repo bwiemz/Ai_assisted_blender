@@ -37,6 +37,8 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``terrain``     heightfields, hydraulic/thermal erosion, terrain masks, engine heightmaps, scattering
 - ``landscape``   whole landscapes in a call: rivers, waterfalls, lakes, caves, biomes with their plants; any
                   of them alone
+- ``landmarks``   what one finds one's way by: watchtowers, castles, temples, lighthouses, standing stones, whole or
+                  in ruins; and ruins of any building, with rubble and ivy
 - ``interior``    furnished rooms and homes: a kitchen, a tavern, a house of rooms, one piece of furniture; or
                   furniture for the walls there are
 - ``lighting``    a scene lit in a mood, fitted to it: golden hour, horror, a product shot; and back again
@@ -176,6 +178,7 @@ if TYPE_CHECKING:
     from . import interior as interior
     from . import job as job
     from . import kit as kit
+    from . import landmarks as landmarks
     from . import landscape as landscape
     from . import library as library
     from . import lighting as lighting
@@ -292,6 +295,7 @@ SUBMODULES: tuple[str, ...] = (
     "decals",
     "cinematic",
     "variants",
+    "landmarks",
     "landscape",
     "interior",
     "lighting",

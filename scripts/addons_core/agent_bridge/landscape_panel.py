@@ -118,6 +118,7 @@ _LAYERS_OF = (
     ("LOWER", "Lower", "The ground there lower"),
     ("SMOOTH", "Smooth", "The ground there smoother"),
     ("TERRACES", "Terraces", "The ground there cut into terraces"),
+    ("LEVEL", "Level", "The ground there flat, to build on: at this height, or its mean height"),
 )
 _SIDES = (
     ("NORTH", "North", "Along Y"),

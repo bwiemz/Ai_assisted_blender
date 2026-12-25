@@ -83,6 +83,8 @@ initial_instructions: |
       `agent_landscape_lock` keeps what the person has approved; `agent_landscape_layer` shapes
       the ground in layers to turn off, weaken or take away later; `agent_landscape_extend` builds
       another land at its side that runs on from it without a seam, for a larger world.
+    * `agent_landmark` - a castle, temple, lighthouse and more where it stands best in the land;
+      `agent_ruin` lets any building fall into ruin, with rubble and ivy, and brings it back.
   Never guess Blender names:
     * `agent_node_schema` / `agent_rna_schema` - exact node types, sockets, properties and
       enum values of this build.

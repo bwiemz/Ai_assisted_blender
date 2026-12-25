@@ -498,6 +498,10 @@ def change(obj: bpy.types.Object | str, settings: Mapping[str, Any] | None = Non
             if home.name.split(".")[0] == was:
                 home.name = _titled(thing, values)
         root.name = _titled(thing, values)
+    if "ruin" in values:
+        from ..landmarks._down import called_after
+
+        called_after(_pieces(root), name, root.name)
     _remember(root, kind, values, base, time.perf_counter() - started, pieces)
     bpy.context.view_layer.update()
     return {"object": root.name, "kind": kind, "settings": dict(values), "on": None if base is None else base.name,

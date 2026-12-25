@@ -168,6 +168,7 @@ _LOOKS: dict[str, tuple[Colour, str, Colour, Colour]] = {
     "DRY_GRASS": ((0.2, 0.16, 0.08), "", (0.24, 0.18, 0.07), (0.55, 0.44, 0.2)),
     "REED": ((0.1, 0.12, 0.05), "", (0.12, 0.17, 0.05), (0.42, 0.38, 0.17)),
     "FLOWERS": ((0.1, 0.16, 0.05), "BLOSSOM", (0.2, 0.36, 0.1), (0.94, 0.62, 0.25)),
+    "IVY": ((0.1, 0.07, 0.045), "ROUND", (0.075, 0.19, 0.05), (0.27, 0.44, 0.13)),
 }
 
 
@@ -249,6 +250,11 @@ def _leaf_material(name: str, look: str) -> bpy.types.Material:
         both = nodes.add("ShaderNodeMixShader", {0: shown, 1: clear.outputs[0], 2: both.outputs[0]})
     _ = links.new(both.outputs[0], end.inputs["Surface"])
     return made
+
+
+def leaves(look: str) -> bpy.types.Material:
+    """The leaves of a look (``IVY``, ``BUSH`` ...): sprays cut out of a painted atlas of 2 x 2, made once in a file."""
+    return _leaf_material(f"{look.title()} Leaves", look)
 
 
 def _sprays(kind: str, base: Colour, tip: Colour) -> F32:

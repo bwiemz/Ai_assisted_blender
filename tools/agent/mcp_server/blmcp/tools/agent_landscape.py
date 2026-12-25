@@ -209,7 +209,7 @@ def register(mcp: FastMCP) -> None:
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Landscape Layers", destructiveHint=False))
     def agent_landscape_layer(
         layer: str | None = None,
-        what: Literal["MOUNTAINS", "HILLS", "PLAINS", "PLATEAU", "RAISE", "LOWER", "SMOOTH", "TERRACES"] | None = None,
+        what: Literal["MOUNTAINS", "HILLS", "PLAINS", "PLATEAU", "RAISE", "LOWER", "SMOOTH", "TERRACES", "LEVEL"] | None = None,
         area: dict[str, Any] | list[dict[str, Any]] | str | None = None,
         height: float | None = None,
         edge: float | None = None,
@@ -227,8 +227,8 @@ def register(mcp: FastMCP) -> None:
 
         With ``what``: lays a layer called ``layer``, or shapes the one of that name anew, over an ``area`` (as
         ``agent_landscape_regenerate`` takes it; by default where it was, or all): that kind of land, or the ground there
-        raised, lowered, smoothed or cut into terraces. ``height``: metres it rises, sinks, or each terrace is high;
-        ``edge``: metres it is eased in over. With a new name and no ``what``: an empty layer for the person to sculpt in.
+        raised, lowered, smoothed, cut into terraces or made level. ``height``: metres it rises, sinks, or each terrace is
+        high, or where the level ground lies; ``edge``: metres it is eased in over. With a new name and no ``what``: an empty layer for the person to sculpt in.
         Without ``what``, changes the layer: ``strength`` (0 to 3 times), ``on``, ``rename``, ``active`` (what the person
         sculpts goes into it), or ``remove`` it (KEEP: its ground stays). With no ``layer``: tells the layers there are.
 
