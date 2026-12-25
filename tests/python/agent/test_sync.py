@@ -5,6 +5,7 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 # pyright: reportAttributeAccessIssue=false, reportOptionalMemberAccess=false, reportUninitializedInstanceVariable=false
 # pyright: reportArgumentType=false, reportCallIssue=false, reportUnannotatedClassAttribute=false
+# pyright: reportOptionalSubscript=false, reportPrivateUsage=false
 
 """
 ``agent.export.sync``: what a scene sends the first time and after each kind of change, and what the script beside it

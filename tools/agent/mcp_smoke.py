@@ -477,6 +477,13 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
         checks.check([item["code"] for item in faults.get("findings", []) if item["code"] == "HOLES"] == ["HOLES"]
                      and "HOLES" not in [item["code"] for item in mended.get("findings", [])],
                      f"agent_checkup finds a hole and closes it (got {json.dumps(faults)[:300]}, {json.dumps(mended)[:300]})")
+        there = {"folder": str(Path(labels) / "unreal"), "name": "Smoke"}
+        first = json_of(await session.call_tool("agent_sync", there))
+        again = json_of(await session.call_tool("agent_sync", {}))
+        held = json_of(await session.call_tool("agent_sync", {"action": "STATUS"}))
+        checks.check(first.get("failed") == {} and first["written"] and not again["written"]
+                     and Path(first["script"]).is_file() and held["holds"]["models"] == len(first["sent"]["models"]) > 0,
+                     f"agent_sync sends the scene for Unreal, then nothing (got {json.dumps([first, again, held])[:900]})")
         looks = json_of(await session.call_tool("agent_material", {}))
         stone = json_of(await session.call_tool("agent_material", {
             "kind": "MOSSY_STONE", "settings": {"cracks": 0.2}, "objects": ["Holed Ball"]}))

@@ -46,11 +46,11 @@ class TakeTest(unittest.TestCase):
     def test_run_and_verdict(self) -> None:
         folder = self.folder()
         _ = (folder / "sync.json").write_text('{"name": "Harbour"}')
-        old = {"revision": 1, "problems": []}
+        old: dict[str, object] = {"revision": 1, "problems": []}
         asked: list[dict[str, Any]] = []
 
         def taking(answer: Mapping[str, Any] | None, returncode: int = 0) -> dict[str, Any]:
-            def run(_project: Path, script: Path, *, args: Mapping[str, str], render: bool, cvars: object) -> ue.UERun:
+            def run(_project: Path, script: Path, *, args: Mapping[str, str], render: bool, **_more: object) -> ue.UERun:
                 self.assertFalse((folder / "unreal.json").exists())  # an answer from before is not taken for this one
                 asked.append({"script": script.name, "render": render, **args})
                 if answer is not None:
