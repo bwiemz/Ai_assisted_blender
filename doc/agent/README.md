@@ -1084,8 +1084,11 @@ Add-ons and extensions installed into the stock config do not come across with i
   no regressions. Lumps and melted edges were not fixed by the operators the router tried.
 - **The hero's fit is a start, not a match.** On Lyra's concept the fitted base reached a front
   silhouette IoU of 0.41, and 0.51 once dressed.
-- **The toon master costs 710 pixel instructions,** over every tier's budget (T1 400, T2 300,
-  T3 200). `perf.py` reports it on every toon asset.
+- **The toon master cost 710 pixel instructions when last measured in Unreal,** over every tier's
+  budget (T1 400, T2 300, T3 200). Each optional part of its shading now compiles only for the
+  assets that use it, which should take off up to about 100 of them; the rest is mostly the Substrate
+  Toon BSDF's own cost. `tools/agent/unreal/toon_variants.py` measures every kind of asset, and the
+  same shading on an unlit BSDF, on a machine with Unreal; it has not been run yet.
 - **Screen-space AO darkens the toon master's creases in a lit view without Lumen.** Unreal's
   indirect-lighting composite multiplies the scene colour, emissive included, by the AO, and the
   toon master's colour is its emissive. The gym's round-trip light (`toon_default`) turns the AO

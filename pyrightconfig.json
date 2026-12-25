@@ -33,6 +33,7 @@
     "tools/agent/validate_gap4_mcp.py",
     "tools/agent/test_validate_gap4_mcp.py",
     "tools/agent/unreal/build_toon_master.py",
+    "tools/agent/unreal/toon_variants.py",
     "tools/agent/unreal/check_toon_import.py",
     "tools/agent/unreal/check_combat_import.py",
     "tools/agent/unreal/check_gameplay_import.py",
