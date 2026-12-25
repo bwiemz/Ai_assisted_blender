@@ -899,7 +899,8 @@ def _pleated(round_: int, many: int, vary: float, seed: int) -> tuple[Floats, Fl
     pleat = np.floor(phase + 1e-9).astype(np.int64)
     within = phase - pleat
     valley = (pleat + (within > 0.5)) % many
-    return edges[pleat] + (edges[pleat + 1] - edges[pleat]) * within, np.abs(2.0 * within - 1.0) * deep[valley], starts[valley]
+    wave = (1.0 - vary) * np.abs(2.0 * within - 1.0) + vary * (0.5 + 0.5 * np.cos(2.0 * math.pi * within))  # pressed pleats are sharp, falling cloth is round
+    return edges[pleat] + (edges[pleat + 1] - edges[pleat]) * within, wave * deep[valley], starts[valley]
 
 
 def revolve(work: Work, *, profile: object, axis: object = None, sides: int = 32, deep: float = 1.0, name: str = "Form",

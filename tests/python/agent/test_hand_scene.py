@@ -20,7 +20,7 @@ import bmesh
 import bpy
 import numpy as np
 from agent import hand, hero, image, toon
-from agent.hand import _eyes
+from agent.hand import _eyes, _finish
 from agent.hand._work import LAID_OUT, history
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -1098,6 +1098,40 @@ class Finished(Case):
         self.assertLess(front[:, 1].max(), 0.0)  # only as far as the line runs
         self.assertAlmostEqual(np.ptp(front[:, 0]), 1.6, delta=0.15)
 
+    def test_shade_is_as_wide_beside_a_cut_as_elsewhere(self) -> None:
+        """Where a cut left places close together, the mean round each still has its middle there: else the border of the shade is ragged beside it."""
+        line = np.linspace(-1.0, 1.0, 61)
+        line = np.sort(np.concatenate([line, line[20:41:2] + 0.004]))
+        count = len(line)
+        spots = np.array([(x, 0.0, z) for z in line for x in line])
+        mesh = bpy.data.meshes.new("Cut")
+        mesh.from_pydata(spots.tolist(), [], [(row * count + k, row * count + k + 1, (row + 1) * count + k + 1, (row + 1) * count + k) for row in range(count - 1) for k in range(count - 1)])
+        wide = _finish._Wide(mesh, spots).of(spots)
+        middle = np.abs(spots).max(axis=1) < 0.5
+        self.assertLess(float(np.linalg.norm(wide - spots, axis=1)[middle].max()), 0.02 / 30)  # each neighbour alike, 0.85 of a step
+
+    def test_a_trim_turns_a_corner_with_a_mitre(self) -> None:
+        """Along a pennant's point both sides of the strap come to a corner of their own, on one line with the cloth's, and it is as wide before it as behind."""
+        view = self.canvas()
+        corner = np.array([200.0, 300.0])
+        _ = self.do({"do": "poly", "points": [[120, 100], [280, 100], [280, 220], corner.tolist(), [120, 220]], "name": "Pennant"},
+                    {"do": "trim", "path": [[200, 298]], "width": 12, "on": "Pennant", "name": "Border"}, view=view)
+        pixels = _eyes.held(view).view.project(places(bpy.data.objects["Border"]))[0]
+        self.assertGreater(len(pixels), 400)
+        legs = [(np.array([120.0, 220.0]), corner), (corner, np.array([280.0, 220.0]))]
+        within: list[Any] = []
+        for a, b in legs:
+            way = (b - a) / np.linalg.norm(b - a)
+            within.append((pixels - a) @ np.array([way[1], -way[0]]))  # how far in from the edge
+        point = np.hypot(*(pixels - corner).T) < 30.0
+        tip = pixels[point]
+        self.assertLess(float(np.abs(tip[tip[:, 1].argmax()] - corner)[0]), 0.5)  # the outer corner is below the cloth's, not beside it
+        for side, (own, sign) in enumerate(zip(within, (-1.0, 1.0), strict=True)):
+            near = point & (sign * (pixels[:, 0] - corner[0]) > 0.0)
+            with self.subTest(leg=side):
+                self.assertAlmostEqual(float(own[near].min()), -0.96, delta=0.25)  # a twelfth of its width outside
+                self.assertAlmostEqual(float(own[near].max()), 11.04, delta=0.25)
+
     def test_a_long_trim_follows_every_fold_of_its_hem(self) -> None:
         """A step too long cuts across a sharp fold, and the cloth comes through the trim there."""
         def pleat(x: Any) -> Any:
@@ -1711,9 +1745,32 @@ class Posed(unittest.TestCase):
         self.assertGreater(float(np.linalg.norm(steps, axis=1).max()), 0.02 * self.tall)
         jump = np.linalg.norm(steps[ends[:, 0]] - steps[ends[:, 1]], axis=1) / np.maximum(long, 0.002 * self.tall)
         self.assertLess(float(jump.max()), 2.1)  # cut to four bones before a leg's were made one, 2.6
-        self.assertLess(float(np.abs(np.linalg.norm(moved[0] - moved[1], axis=1) - apart).max()), 0.0015 * self.tall)  # tied each by itself, 0.0025
+        self.assertLess(float(np.quantile(np.abs(np.linalg.norm(moved[0] - moved[1], axis=1) - apart), 0.99)), 0.0008 * self.tall)  # tied each by itself, 0.0016
         for obj in (cloth, lining):
             self.assertLessEqual(max(sum(entry.weight > 1e-6 for entry in vertex.groups) for vertex in obj.data.vertices), 8)
+
+    def test_a_vest_bends_in_wide_curves(self) -> None:
+        """The skin's weights have creases on the trunk, where a bone is one too many for a place: what is worn over it does not take them on."""
+        def at(x: float, z: float) -> list[float]:
+            return [300 + x * 600 / 1.4, 300 - (z - 0.5) * 600 / 1.4]
+
+        _ = self.do({"do": "faces", "op": "COVER", "on": self.body.name, "area": [at(-0.075, 0.79), at(0.075, 0.79), at(0.075, 0.63), at(-0.075, 0.63)], "by": 3, "name": "Vest"})
+        vest = bpy.data.objects["Vest"]
+        rest, count = places(vest), len(vest.data.vertices)
+        a, b = np.array([edge.vertices[:] for edge in vest.data.edges]).T
+        once = np.bincount([loop.edge_index for loop in vest.data.loops], minlength=len(a)) < 2
+        inner = np.abs(rest[:, 0]) < 0.055 * self.tall
+        inner[np.concatenate([a[once], b[once]])] = False
+        _ = self.do({"do": "pose", "turn": {"spine_02": [["flex", 14], ["twist", 12]], "spine_04": ["flex", -10], "upperarm_l": ["abduct", -50], "upperarm_r": ["abduct", -30]}, "on": self.figure.name})
+        sight = vest.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        moved = np.array([(sight.matrix_world @ vertex.co)[:] for vertex in sight.data.vertices]) - rest
+        self.assertGreater(float(np.linalg.norm(moved, axis=1).max()), 0.03 * self.tall)
+        near = 1.0 / np.maximum(np.linalg.norm(rest[a] - rest[b], axis=1), 1e-4 * self.tall)
+        whole = np.bincount(a, near, count) + np.bincount(b, near, count)
+        around = np.column_stack([np.bincount(a, near * moved[b, k], count) + np.bincount(b, near * moved[a, k], count) for k in range(3)]) / whole[:, None]
+        long = 2.0 * (np.bincount(a, minlength=count) + np.bincount(b, minlength=count)) / whole
+        crease = np.linalg.norm(around - moved, axis=1) / long
+        self.assertLess(float(np.quantile(crease[inner], 0.98)), 0.06)  # with the skin's own weights 0.29
 
     def test_a_hand_takes_hold_of_a_pole(self) -> None:
         name = self.figure.name

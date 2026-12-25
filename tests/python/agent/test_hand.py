@@ -16,7 +16,7 @@ import tempfile
 import unittest
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, override
+from typing import Any, cast, override
 
 import _agent
 import bmesh
@@ -628,6 +628,33 @@ class Making(Case):
                 sides = [sum(face.area for face in faces if (face.center[0] < 0.0) == left) for left in (True, False)]
                 self.assertGreater(min(sides), 0.05)
                 self.assertAlmostEqual(sides[0] / sides[1], 1.0, delta=0.02)
+
+    def test_a_cover_reaches_its_outline_everywhere(self) -> None:
+        """What the outline only clips belongs to it too, and what shows of a thick sheet lies off its own faces: else its edge has notches."""
+        across, up = np.linspace(-1.0, 1.0, 60), np.linspace(-1.0, 1.0, 50)
+        mesh = bpy.data.meshes.new("Sheet")
+        mesh.from_pydata([(x, -0.8 * z, z) for z in up for x in across], [],
+                         [(row * 60 + k, row * 60 + k + 1, (row + 1) * 60 + k + 1, (row + 1) * 60 + k) for row in range(49) for k in range(59)])
+        obj = bpy.data.objects.new("Sheet", mesh)
+        bpy.context.collection.objects.link(obj)
+        shell = cast(bpy.types.SolidifyModifier, obj.modifiers.new("Shell", 'SOLIDIFY'))
+        shell.thickness, shell.offset = 0.08, 1.0
+        area = np.array([[150.0, 132.0], [207.0, 120.0], [262.0, 231.0], [214.0, 279.0], [161.0, 214.0]])
+        view = self.canvas()
+        _ = self.do({"do": "faces", "op": "COVER", "area": area.tolist(), "by": 0, "on": "Sheet", "name": "Panel"}, view=view)
+        graph = bmesh.new()
+        graph.from_mesh(bpy.data.objects["Panel"].data)
+        spots = _eyes.held(view).view.project(np.array([vert.co[:] for vert in graph.verts if vert.is_boundary]))[0]
+        usual = float(np.median([edge.calc_length() for edge in graph.edges]))
+        nearest = min(edge.calc_length() for vert in graph.verts if not vert.is_boundary for edge in vert.link_edges)
+        self.assertGreater(nearest, 0.3 * usual)  # and no splinters beside it
+        self.assertFalse([vert for vert in graph.verts if not vert.link_faces])
+        graph.free()
+        far = np.full(len(spots), np.inf)
+        for a, b in zip(np.roll(area, 1, axis=0), area, strict=True):
+            along = np.clip((spots - a) @ (b - a) / float((b - a) @ (b - a)), 0.0, 1.0)
+            far = np.minimum(far, np.linalg.norm(spots - a - along[:, None] * (b - a), axis=1))
+        self.assertLess(float(far.max()), 0.2)
 
     def test_poly_and_weld(self) -> None:
         view = self.canvas()

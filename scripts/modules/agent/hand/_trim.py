@@ -12,6 +12,7 @@ __all__ = ("trim",)
 
 import math
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any, cast
 
 import bpy
@@ -32,6 +33,7 @@ Ints = npt.NDArray[np.int64]
 _NEAR = 40.0  # pixels an open edge may be from where it is asked for
 _EACH = 3.0  # pixels from one place of a drawn line to the next
 _MOST = 4000  # copies in a row
+_SHARP = math.radians(38.0)  # an edge that turns more than this within the width of its trim has a corner there
 _MOST_CORNERS = 4_000_000
 
 
@@ -160,6 +162,86 @@ def _framed(line: _Line, step: float, soft: float) -> tuple[Floats, Floats, Floa
     return places, ahead, outward, side * np.where(np.einsum("nk,nk->n", side, inward) >= 0.0, 1.0, -1.0)[:, None]
 
 
+def _corners(line: _Line, reach: float) -> tuple[Floats, Ints]:
+    """How far each place lies along a line, its end too when it is closed; and which are corners. Only a turn within the cloth is one:
+    a fold turns out of it, and a trim goes over that."""
+    count = len(line.places)
+    round_ = np.concatenate([line.places, line.places[:1]]) if line.closed else line.places
+    far = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(round_, axis=0), axis=1))))
+    if not reach < 0.2 * far[-1]:
+        return far, np.empty(0, dtype=np.int64)
+    before, beyond = far[:count] - reach, far[:count] + reach
+    if line.closed:
+        before, beyond = before % far[-1], beyond % far[-1]
+    back, on = (np.column_stack([np.interp(at, far, round_[:, k]) for k in range(3)]) for at in (before, beyond))
+    up = line.normals / np.maximum(np.linalg.norm(line.normals, axis=1, keepdims=True), 1e-12)
+    ways = [way - np.einsum("nk,nk->n", way, up)[:, None] * up for way in (line.places - back, on - line.places)]
+    longs = [np.linalg.norm(way, axis=1) for way in ways]
+    turn = np.arccos(np.clip(np.einsum("nk,nk->n", ways[0], ways[1]) / np.maximum(longs[0] * longs[1], 1e-18), -1.0, 1.0))
+    turn[np.minimum(*longs) < 0.4 * reach] = 0.0
+    if not line.closed:
+        turn[(far < reach) | (far > far[-1] - reach)] = 0.0
+    found: list[int] = []
+    for at in np.argsort(-turn, kind="stable").tolist():
+        if turn[at] < _SHARP:
+            break
+        gaps = np.abs(far[found] - far[at])
+        if not found or float(np.minimum(gaps, far[-1] - gaps if line.closed else gaps).min()) > 1.5 * reach:
+            found.append(at)
+    return far, np.sort(np.array(found, dtype=np.int64))
+
+
+def _mitred(line: _Line, step: float, soft: float, inner: float, outer: float) -> tuple[Floats, Floats, Floats]:
+    """As ``_framed``, with a place right in every corner, where the way to the inner side runs aslant and is longer, so that a strap keeps
+    its width on both sides of it. ``inner`` and ``outer``: how far the strap reaches to its two sides, for near a corner it has no room."""
+    far, corners = _corners(line, 0.6 * (inner + outer))
+    if not len(corners):
+        places, _ahead, outward, inward = _framed(line, step, soft)
+        return places, outward, inward
+    entries = [line.places, line.normals, line.inward]
+    if line.closed:  # from corner to corner
+        entries = [np.concatenate([entry[corners[0]:], entry[:corners[0] + 1]]) for entry in entries]
+        ends = np.append(far[corners] - far[corners[0]], far[-1])
+        far = np.concatenate([far[corners[0]:-1] - far[corners[0]], far[:corners[0] + 1] + far[-1] - far[corners[0]]])
+    else:
+        ends = np.concatenate(([0.0], far[corners], far[-1:]))
+    runs: list[tuple[Floats, Floats, Floats, Floats, Floats]] = []
+    for low, high in pairwise(ends.tolist()):
+        at = np.linspace(low, high, max(math.ceil((high - low) / step), 3) + 1)
+        places, outward, inward = (np.column_stack([np.interp(at, far, entry[:, k]) for k in range(3)]) for entry in entries)
+        ahead = softened(np.gradient(places, axis=0), 0.7, closed=False)
+        ahead /= np.maximum(np.linalg.norm(ahead, axis=1, keepdims=True), 1e-12)
+        outward = softened(outward, soft, closed=False)
+        outward -= np.einsum("nk,nk->n", outward, ahead)[:, None] * ahead
+        outward /= np.maximum(np.linalg.norm(outward, axis=1, keepdims=True), 1e-12)
+        side = np.cross(outward, ahead)
+        runs.append((at - low, places, ahead, outward, side if float(np.einsum("nk,nk->", side, inward)) >= 0.0 else -side))
+    many = len(runs)
+    turns: list[tuple[Floats, Floats, float]] = []  # at the start of each run: out, to the inner side, and how near it the next place may be
+    for k in range(many):
+        if k == 0 and not line.closed:
+            turns.append((runs[0][3][0], runs[0][4][0], 0.0))
+            continue
+        (_a, _b, _c, out, side), (_d, _e, onward, out_on, side_on) = runs[k - 1], runs[k]
+        up = out[-1] + out_on[0]
+        up /= max(float(np.linalg.norm(up)), 1e-12)
+        one, other = (way - (way @ up) * up for way in (side[-1], side_on[0]))
+        one, other = one / max(float(np.linalg.norm(one)), 1e-12), other / max(float(np.linalg.norm(other)), 1e-12)
+        both = max(1.0 + float(one @ other), 0.35)  # a needle's point would be endless
+        slope = math.sqrt(max(2.0 / both - 1.0, 0.0))
+        turns.append((up, (one + other) / both, slope * (inner if float(side[-1] @ onward[0]) > 0.0 else outer)))
+    kept: list[tuple[Floats, Floats, Floats]] = []
+    for k, (at, places, _ahead, outward, inward) in enumerate(runs):
+        last = k == many - 1
+        room = 0.0 if last and not line.closed else turns[(k + 1) % many][2]
+        fits = (at > turns[k][2]) & (at < at[-1] - room)
+        fits[0], fits[-1] = True, last and not line.closed
+        outward[0], inward[0] = turns[k][0], turns[k][1]
+        kept.append((places[fits], outward[fits], inward[fits]))
+    places, outward, inward = (np.concatenate(parts) for parts in zip(*kept, strict=True))
+    return places, outward, inward
+
+
 def trim(work: Work, *, path: object, rim: bool = True, what: object = None, width: float = 10, thick: float | None = None,
          section: str = "FLAT", lift: float = 0.0, apart: float | None = None, count: int | None = None, size: float = 1.0,
          turn: float = 0.0, hang: bool | None = None, on: str | None = None, name: str = "Trim", colour: object = None,
@@ -191,15 +273,15 @@ def trim(work: Work, *, path: object, rim: bool = True, what: object = None, wid
     around = float(np.linalg.norm(np.diff(line.places, axis=0), axis=1).sum())
     # As fine as it is wide: a longer step cuts across the folds of a hem, and the cloth comes through it there.
     step = min(max(0.35 * wide * pixel, around / 1200.0), around / 12.0)
-    places, _ahead, outward, inward = _framed(line, step, max(0.4 * wide * pixel / step, 0.5))
+    # Round the edge of a cloth it shows on both sides; on a form it lies on top.
+    in_by = 0.0 if not rim or kind == "ROUND" else 0.42 * wide
+    places, outward, inward = _mitred(line, step, max(0.4 * wide * pixel / step, 0.5), (0.5 * wide + in_by) * pixel, (0.5 * wide - in_by) * pixel)
     if rim:  # round the whole thickness of a sheet that has one
         shells = [entry for entry in obj.modifiers if isinstance(entry, bpy.types.SolidifyModifier) and entry.show_viewport]
         deep += sum(abs(entry.thickness) for entry in shells) / pixel
         places = places + outward * sum(0.5 * entry.thickness * entry.offset for entry in shells)
     profile, _closed = section_of(kind, 10 if kind == "ROUND" else 16)
     x, y = 0.5 * wide * profile[:, 0], 0.5 * deep * profile[:, 1]
-    # Round the edge of a cloth it shows on both sides; on a form it lies on top.
-    in_by = 0.0 if not rim or kind == "ROUND" else 0.42 * wide
     middle = places + outward * (pixel * (off + (0.0 if rim else 0.35 * deep))) + inward * (pixel * in_by)
     build = Build()
     swept(build, middle, pixel * x[:, None, None] * inward + pixel * y[:, None, None] * outward, line.closed, (0, 1))

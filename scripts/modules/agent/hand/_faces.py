@@ -32,7 +32,7 @@ from ._carry import carried, is_pictured
 from ._eyes import things
 from ._form import offset, take_over
 from ._layout import lay_out
-from ._paint import new_material, own_material, pixel_sizes, shows_at
+from ._paint import new_material, own_material, pixel_sizes, shell_of, shows_at
 from ._picture import base_socket
 from ._place import taken_out
 from ._work import (
@@ -183,7 +183,7 @@ def _edges_near(work: Work, obj: bpy.types.Object, path: object, near: float, *,
         shows = np.ones(len(ends), dtype=np.bool_)
     else:
         slack = 4.0 * np.broadcast_to(np.asarray(pixel_sizes(work.view, depths)), depths.shape)
-        seen = shows_at(work, obj, spots, depths, slack)
+        seen = shows_at(work, obj, spots, depths, slack + shell_of(obj))
         shows = seen[ends[:, 0]] & seen[ends[:, 1]]
     reach = number(near, "near", low=0.5, high=500.0)
     middle, half = 0.5 * (a + b), 0.5 * np.linalg.norm(b - a, axis=1)
@@ -481,18 +481,38 @@ def _touched(work: Work, obj: bpy.types.Object, line: Floats, *, through: bool, 
         matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
         world = (world - matrix[:3, 3]) @ np.linalg.inv(matrix[:3, :3]).T * sign @ matrix[:3, :3].T + matrix[:3, 3]
     spots, depths = work.view.project(world)
-    within = inside(np.nan_to_num(spots, nan=-1e9), cast(Any, line))
+    shown_ = np.isfinite(spots).all(axis=1)
     if not through:
-        within &= shows_at(work, obj, spots, depths, 0.01 * float(np.ptp(world, axis=0).max()))
+        shown_ &= shows_at(work, obj, spots, depths, 0.01 * float(np.ptp(world, axis=0).max()) + shell_of(obj))
+    within = inside(np.nan_to_num(spots, nan=-1e9), cast(Any, line)) & shown_
     corners = np.empty(len(mesh.loops), dtype=np.int32)
     mesh.loops.foreach_get("vertex_index", cast(Any, corners))
     starts = np.empty(len(mesh.polygons), dtype=np.int32)
     mesh.polygons.foreach_get("loop_start", cast(Any, starts))
-    out = np.logical_or.reduceat(within[corners], starts)
+    # With a corner in it, or an edge that it runs across: of a face it only clips no corner need be inside.
+    onward = np.arange(1, len(corners) + 1)
+    onward[np.append(starts[1:], len(corners)) - 1] = starts
+    a, b = corners, corners[onward]
+    out = np.logical_or.reduceat(within[a] | (_crossed(spots[a], spots[b], line) & (shown_[a] | shown_[b])), starts)
     if not through:  # and those larger than the outline, which have no corner in it
         rows, columns = np.nonzero(work.parts_of(obj))
         under = inside(cast(Any, np.column_stack([columns + 0.5, rows + 0.5])), cast(Any, line))
         out = _own(work, rows[under], columns[under], out) if under.any() else out
+    return out
+
+
+def _crossed(a: Floats, b: Floats, line: Floats) -> Bools:
+    """Which of the stretches from ``a`` to ``b`` a closed outline runs across."""
+    out = np.zeros(len(a), dtype=np.bool_)
+    low, high = np.minimum(a, b), np.maximum(a, b)
+    near = np.flatnonzero((high >= line.min(axis=0)).all(axis=1) & (low <= line.max(axis=0)).all(axis=1))  # none that is not a number
+    for start, end in zip(np.roll(line, 1, axis=0), line, strict=True):
+        left = near[~out[near] & (high[near] >= np.minimum(start, end)).all(axis=1) & (low[near] <= np.maximum(start, end)).all(axis=1)]
+        one, other, way, ahead = a[left] - start, b[left] - start, end - start, b[left] - a[left]
+        sides = (one[:, 0] * way[1] - one[:, 1] * way[0]) * (other[:, 0] * way[1] - other[:, 1] * way[0])
+        first = one[:, 1] * ahead[:, 0] - one[:, 0] * ahead[:, 1]
+        last = (a[left, 1] - end[1]) * ahead[:, 0] - (a[left, 0] - end[0]) * ahead[:, 1]
+        out[left[(sides < 0.0) & (first * last < 0.0)]] = True
     return out
 
 
@@ -538,6 +558,7 @@ def _cut_to(work: Work, obj: bpy.types.Object, line: Floats, axes: str, *, hole:
     graph = bmesh.new()
     try:
         graph.from_mesh(mesh)
+        old, usual = set(graph.verts), float(np.median([edge.calc_length() for edge in graph.edges])) if len(graph.edges) else 0.0
         for sign in sides:
             # Only faces the outline runs over are cut, each along the whole of the lines that cross it.
             border = list(graph.faces)
@@ -586,12 +607,31 @@ def _cut_to(work: Work, obj: bpy.types.Object, line: Floats, axes: str, *, hole:
         _ = bmesh.ops.delete(graph, geom=cast(Any, [face for face, stays in zip(graph.faces, kept.tolist(), strict=True) if not stays]), context='FACES')
         rim = [vert for vert in graph.verts if vert.is_boundary]
         _ = bmesh.ops.remove_doubles(graph, verts=rim, dist=fine)
+        _swept(graph, old, 0.3 * usual)
         graph.normal_update()
         graph.to_mesh(mesh)
     finally:
         graph.free()
     mesh.update()
     work.touch(obj)
+
+
+def _swept(graph: bmesh.types.BMesh, old: set[Any], near: float) -> None:
+    """Take the splinters out that a cut leaves beside it: they have no way of their own, and would be shaded and painted as they please.
+    What lies nearly on the new edge goes onto it, and what was made inside (not ``old``) and is nearly one becomes one; the edge stays."""
+    onto: dict[Any, Any] = {}
+    for vert in graph.verts:
+        if vert.is_boundary:
+            continue
+        beside = [(edge.calc_length(), edge.other_vert(vert)) for edge in vert.link_edges]
+        beside = [(long, other) for long, other in beside if other.is_boundary and long < near]
+        if beside:
+            onto[vert] = min(beside, key=lambda pair: pair[0])[1]
+    if onto:
+        bmesh.ops.weld_verts(graph, targetmap=onto)
+    made = [vert for vert in graph.verts if vert not in old and not vert.is_boundary]
+    if made:
+        _ = bmesh.ops.remove_doubles(graph, verts=made, dist=near)
 
 
 def _cover(work: Work, obj: bpy.types.Object, picked: Sequence[int], lift: float, name: str | None, colour: object,

@@ -66,6 +66,7 @@ _WRIST = 75.0  # degrees that a wrist bends
 _ON = 0.008  # of the figure's height: what is no farther off a larger thing lies on it
 _LINED = 0.003  # and what is no farther off one of about its own size is its lining, or the cloth over that
 _SLOW = 0.06  # over how much of the height the share of a leg that goes with a hanging cloth changes, at the least
+_SMOOTH = 0.03  # as far, of the height, are the weights of the trunk's skin evened out for what is worn on it
 _THUMB = ("thumb", "index", "middle", "ring", "pinky")
 
 
@@ -254,13 +255,20 @@ def _tie(work: Work, armature: bpy.types.Object, wear: object, stiff: Sequence[b
     for obj in found:
         if obj not in meshes:
             work.note(f"{obj.name!r} is a {obj.type.lower()}, not a mesh: it does not follow the figure")
+    # The skin's weights have creases on the trunk, where a bone is one too many for a place. Cloth drawn over it has none.
+    limbs = [k for part in (*(arm.upper for arm in rig.arms.values()), *(leg.thigh for leg in rig.legs.values()), rig.neck[0] if rig.neck else rig.head) if part in names
+             for k in _below(armature, part, names)]
+    links = _ends_of(mesh)
+    soft = weights.copy()
+    _evened(soft, links, np.linalg.norm(now[links[:, 0]] - now[links[:, 1]], axis=1), np.clip(1.0 - weights[:, limbs].sum(axis=1), 0.0, 1.0), _SMOOTH * tall)
+    soft /= np.maximum(soft.sum(axis=1, keepdims=True), 1e-12)
     over = [Surface.of(worn, work.world(obj, worn)) for obj in meshes if isinstance(worn := obj.data, bpy.types.Mesh)]
     order, under = stacked(over, on=_ON * tall, lined=_LINED * tall)
     tied: dict[int, _Worn] = {}
     for k in order:
         carrier = None if under[k] < 0 else (over[under[k]], tied[under[k]])
-        tied[k] = _tie_one(work, meshes[k], armature, names, surface, weights, tall, top, arms, shifts, meshes[k] in stiff, carrier)
-    _swells(armature, body, list(tied.values()))
+        tied[k] = _tie_one(work, meshes[k], armature, names, surface, soft, tall, top, arms, shifts, meshes[k] in stiff, carrier)
+    _swells(armature, body, list(tied.values()), lambda obj: np.clip(1.0 - _weights_of(obj, names)[:, limbs].sum(axis=1), 0.0, 1.0))
     if over:
         crown = weights[:, _below(armature, names[top], names)].sum(axis=1) > 0.5 if top >= 0 else np.zeros(len(now), dtype=np.bool_)
         _under(work, body, now, crown, over, tall)
@@ -485,23 +493,29 @@ def _mixed(middles: Floats, theirs: Floats, places: Floats, off: Floats, tall: f
 
 def _evened(weights: Floats, links: Ints, lengths: Floats, much: Floats, reach: float) -> None:
     """Even weights out along a cloth, as far as ``reach``: laid over a crease of the skin it bends in a wide curve, and does not crumple in it."""
-    count = len(weights)
-    if not len(links) or not much.any():
-        return
-    rounds = min(max(round((reach / max(float(np.median(lengths)), 1e-9)) ** 2), 1), 40)
     used = np.flatnonzero(weights.max(axis=0) > 0.004)
+    weights[:, used] = np.maximum(_spread(weights[:, used], links, lengths, much, reach), 0.0)
+
+
+def _spread(values: Floats, links: Ints, lengths: Floats, much: Floats, reach: float) -> Floats:
+    """The mean of values round each place of a mesh, as wide as ``reach``, as far as each place takes part (``much``)."""
+    count, wide = values.shape
+    if not len(links) or not much.any():
+        return values
+    usual = max(float(np.median(lengths)), 1e-9)
+    rounds = min(max(round((reach / usual) ** 2), 1), 160)
     a, b = links.T
-    pull = 1.0 / np.maximum(lengths / max(float(np.median(lengths)), 1e-9), 0.05)  # the nearer, the more: beside a cut some are very near
+    pull = 1.0 / np.maximum(lengths / usual, 0.05)  # the nearer, the more: beside a cut some are very near
     share = (much / np.maximum(np.bincount(a, pull, count) + np.bincount(b, pull, count), 1e-9))[:, None].astype(np.float32)
     left = (1.0 - much)[:, None].astype(np.float32)
 
     def meaned(table: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
         """Each vertex as the mean of those it is joined to, as far as it takes part."""
-        around = np.column_stack([np.bincount(a, pull * table[b, k], count) + np.bincount(b, pull * table[a, k], count) for k in range(len(used))]).astype(np.float32)
+        around = np.column_stack([np.bincount(a, pull * table[b, k], count) + np.bincount(b, pull * table[a, k], count) for k in range(wide)]).astype(np.float32)
         return (left * table + share * around).astype(np.float32)
 
     # So many rounds of going half way to the mean, written out in Chebyshev polynomials of it: the late ones hardly count.
-    here = weights[:, used].astype(np.float32)
+    here = values.astype(np.float32)
     part = math.exp(math.lgamma(2 * rounds + 1) - 2.0 * math.lgamma(rounds + 1) - 2.0 * rounds * math.log(2.0))
     out, before, now = part * here, here, meaned(here)
     for k in range(1, rounds + 1):
@@ -510,7 +524,7 @@ def _evened(weights: Floats, links: Ints, lengths: Floats, much: Floats, reach: 
         if part < 2e-3:
             break
         before, now = now, 2.0 * meaned(now) - before
-    weights[:, used] = np.maximum(out, 0.0)
+    return out.astype(np.float64)
 
 
 def _small(world: Floats, links: Ints, tall: float) -> tuple[Ints, npt.NDArray[np.bool_]]:
@@ -784,9 +798,9 @@ def _reassigned(obj: bpy.types.Object, names: Sequence[str], weights: Floats) ->
     _weights.assign(obj, [obj.vertex_groups.get(names[k]) or obj.vertex_groups.new(name=names[k]) for k in used.tolist()], weights[:, used])
 
 
-def _swells(armature: bpy.types.Object, body: bpy.types.Object, worn: Sequence[_Worn]) -> None:
+def _swells(armature: bpy.types.Object, body: bpy.types.Object, worn: Sequence[_Worn], trunk: Callable[[bpy.types.Object], Floats]) -> None:
     """Give what lies on the skin the shapes that the body takes at its bent joints: a muscle that swells lifts the sleeve on it, and
-    does not come through. What hangs free, by its share, does not take them."""
+    does not come through. What hangs free, by its share, does not take them. On the ``trunk`` they are as smooth as the weights."""
     close = [entry for entry in worn if entry.close.any()]
     keys = cast(bpy.types.Mesh, body.data).shape_keys
     if keys is None or not close:
@@ -802,13 +816,15 @@ def _swells(armature: bpy.types.Object, body: bpy.types.Object, worn: Sequence[_
             obj, much = entry.obj, entry.close
             _ = follow(obj, body)
             shapes = cast(bpy.types.Mesh, obj.data).shape_keys
-            if shapes is None or much.min() >= 1.0:
+            if shapes is None:
                 continue
             here, there = (np.empty(3 * len(much), dtype=np.float32) for _ in range(2))
+            links, smooth = _ends_of(cast(bpy.types.Mesh, obj.data)), trunk(obj)
             cast(Any, shapes.reference_key).points.foreach_get("co", here)
             for block in shapes.key_blocks[1:]:
                 block.points.foreach_get("co", there)
-                block.points.foreach_set("co", here + (there - here) * np.repeat(much, 3).astype(np.float32))
+                by = _spread((there - here).reshape(-1, 3).astype(np.float64), links, entry.long, smooth, _SMOOTH)
+                block.points.foreach_set("co", here + (by * much[:, None]).astype(np.float32).ravel())
     finally:
         data.pose_position = stood
         for entry in hidden:

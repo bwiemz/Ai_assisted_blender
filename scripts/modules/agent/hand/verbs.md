@@ -74,7 +74,7 @@ half, from the middle round to the middle again, or a thing apart from it, such 
 A form turned on an axis: vases, columns, domes, hats, wheels. `profile` pixels down one side; `axis` two pixels (default: straight down
 from the profile's innermost); `sides` 32; `deep` 0.6 squashes it front to back; `close` false leaves the ends open, for a collar, a
 sleeve or a bell (default: closed, but open with `pleats`); `pleats` how many folds round it, for a skirt
-or a cape, `fold` pixels deep at the far end, `vary` 0 to 1 makes them uneven in width, depth and where they begin, as in cloth (0.7; `seed`); `smooth`; `nearer`; `depth` (default: the middle of what shows on the axis, so that it goes round it); `name`; `colour`; `mirror`.
+or a cape, `fold` pixels deep at the far end, `vary` 0 to 1 makes them uneven in width, depth and where they begin, and round, as in falling cloth (0.5; pressed pleats: 0; `seed`); `smooth`; `nearer`; `depth` (default: the middle of what shows on the axis, so that it goes round it); `name`; `colour`; `mirror`.
 
 ## add
 A simple solid, square to the world. `kind` BALL (even squares: good to sculpt), BOX, CYLINDER, CONE, PLANE, RING; `at` a pixel; `size` pixels,
@@ -95,7 +95,7 @@ where it passes, its hem last (`[x, y, nearer]` to billow); `folds` how many, op
 lies over all that shows there, `lift` 6 off it. Draw it from the side you see it best from, a cape from the back. `depth`; `nearer`; `thick` 3; `seed`; `name`; `colour`; `mirror`.
 
 ## trim
-A strap or a cord along the open edge of a cloth: all of the edge nearest to one pixel, `path` `[[x, y]]`, or the stretch of it that a longer `path` runs beside; or, with `rim` false, along `path` as drawn on a form: hems, piping, seams, a harness. `width` 10; `thick`; `section` FLAT, ROUND
+A strap or a cord along the open edge of a cloth, mitred at its corners: all of the edge nearest to one pixel, `path` `[[x, y]]`, or the stretch of it that a longer `path` runs beside; or, with `rim` false, along `path` as drawn on a form: hems, piping, seams, a harness. `width` 10; `thick`; `section` FLAT, ROUND
 or BLADE; `lift` off it. With `what`, one name or several in turn, a row of small things there instead: studs, tassels, lace, buttons, beads, a chain's links; `count` or `apart` pixels;
 `size` 1; `turn` degrees; `hang` true lets them hang down, false lays them square to it. `on`; `name`; `colour`; `mirror`. For one right round a thing `band` is simpler.
 

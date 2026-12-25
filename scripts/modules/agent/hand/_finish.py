@@ -669,7 +669,9 @@ class _Wide:
         mesh.edges.foreach_get("vertices", cast(Any, ends))
         a, b = ends.reshape(-1, 2).T
         share = np.clip((np.einsum("nk,nk->n", self.ways[a], self.ways[b]) - 0.3) / 0.4, 0.0, 1.0)
-        each = max(float(np.median(np.linalg.norm(places[a] - places[b], axis=1))), 1e-9)
+        long = np.linalg.norm(places[a] - places[b], axis=1)
+        each = max(float(np.median(long)), 1e-9)
+        share /= np.maximum(long / each, 0.05)  # the nearer, the more: beside a cut some are very near
         self.times = min(max(round((0.09 * float(np.median(np.ptp(places, axis=0))) / each) ** 2), 2), 160)
         self.a, self.b, self.twice = np.concatenate([a, b]), np.concatenate([b, a]), np.concatenate([share, share])
         self.met = 1.0 + np.bincount(self.a, self.twice, len(places))

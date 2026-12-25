@@ -727,7 +727,7 @@ def _reaches(work: Work, obj: bpy.types.Object, keep: Bools | None) -> tuple[Flo
     return nearest, farthest
 
 
-def _shell(obj: bpy.types.Object) -> float:
+def shell_of(obj: bpy.types.Object) -> float:
     """How thick a cloth or a coat is made by a modifier, in metres: what shows of it lies so far off its own faces, on either side."""
     scale = float(max(np.abs(np.array(obj.matrix_world.to_scale()[:]))))
     return scale * sum(abs(cast(bpy.types.SolidifyModifier, entry).thickness) for entry in obj.modifiers if entry.type == 'SOLIDIFY' and entry.show_viewport)
@@ -813,7 +813,7 @@ def _lay_on(work: Work, obj: bpy.types.Object, cover: Cover | None, ink: Ink, sl
     if slots[0].attribute is not None:
         return _on_vertices(work, obj, sides, cover, ink, slots[0].attribute, through=through)
     surface = _surface(obj, {slot.uv_map for slot in slots if slot.uv_map is not None}, hollow=ink.where in {"CAVITY", "EDGE"})
-    chosen, thick = np.full(len(surface.tris), cover is None), _shell(obj) > 0.0
+    chosen, thick = np.full(len(surface.tris), cover is None), shell_of(obj) > 0.0
     for side in sides if cover is not None else ():
         assert cover is not None
         seen = side.seen(surface.world)
@@ -890,7 +890,7 @@ def _on_image(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[
 def _covered(work: Work, obj: bpy.types.Object, sides: list[_Side], cover: Cover | None, world: Floats, *, through: bool,
              slack: float, normals: Floats | None = None, facing: Callable[[_Side, Floats], Bools] | None = None) -> tuple[Floats, Floats]:
     """How much paint gets to places of an object, and the pixel each has it from: its own, or that of the place it mirrors."""
-    amount, spots, thick = np.zeros(len(world)), np.full((len(world), 2), np.nan), _shell(obj)
+    amount, spots, thick = np.zeros(len(world)), np.full((len(world), 2), np.nan), shell_of(obj)
     for side in sides:
         seen = side.seen(world)
         at, depths = work.view.project(seen)
@@ -1142,7 +1142,7 @@ def _on_vertices(work: Work, obj: bpy.types.Object, sides: list[_Side], cover: C
     turned = local @ np.linalg.pinv(matrix[:3, :3])
     turned /= np.maximum(np.linalg.norm(turned, axis=1, keepdims=True), 1e-12)
 
-    thick = _shell(obj) > 0.0
+    thick = shell_of(obj) > 0.0
 
     def facing(side: _Side, seen: Floats) -> Bools:
         if thick:
