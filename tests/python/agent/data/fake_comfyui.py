@@ -96,8 +96,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Upgrade", "websocket")
             self.send_header("Connection", "Upgrade")
             self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
+            SOCKETS[path.partition("=")[2]] = self.wfile  # before it is answered: work may be asked for at once
             self.end_headers()
-            SOCKETS[path.partition("=")[2]] = self.wfile
             while self.connection.recv(1024):
                 pass
             self.close_connection = True

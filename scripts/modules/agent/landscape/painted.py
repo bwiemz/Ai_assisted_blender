@@ -32,6 +32,7 @@ import numpy.typing as npt
 
 from .._links import components, shortest
 from .._numbers import number, shown, whole
+from .._result import returns
 from ..schema import suggest
 from ..terrain import Heightfield, _bilinear, _fbm, _near, _ridged, _smoothstep
 from ._make import Nodes
@@ -42,10 +43,12 @@ __all__ = (
     "Map",
     "Mark",
     "Sketch",
+    "covers",
     "draw",
     "finish",
     "images",
     "read",
+    "regions",
     "sheet",
     "sketch",
 )
@@ -170,6 +173,27 @@ def _within(x: Floats, y: Floats, area: Floats) -> Mask:
     return inside
 
 
+def covers(shape: Mapping[str, Any], x: Floats, y: Floats, across: float, called: str, *, least: float = 0.0) -> Mask:
+    """
+    Which of the places ``x``, ``y`` (which broadcast) a shape of ``draw`` covers.
+
+    :param across: Metres a side of the land.
+    :param called: What to call the shape in an error.
+    :param least: Half the width of the thinnest line.
+    :raises ValueError: For a shape without a place.
+    """
+    if "path" in shape:
+        wide = number(shape.get("width", 0.02 * across), f"{called}'s width", low=0.0, above=True)
+        return _to_line(x, y, _points(shape["path"], f"{called}'s path", 2)) <= max(0.5 * wide, least)
+    if "area" in shape:
+        return _within(x, y, _points(shape["area"], f"{called}'s area", 3))
+    if "at" in shape:
+        middle = _points([shape["at"]], f"{called}'s at", 1)[0]
+        reach = number(shape.get("radius", 0.1 * across), f"{called}'s radius", low=0.0, above=True)
+        return np.hypot(x - middle[0], y - middle[1]) <= reach
+    raise ValueError(f"{called} has no place: give at and radius, area, or path and width")
+
+
 def draw(shapes: Sequence[Mapping[str, Any]], size: float, *, pixels: int = PIXELS, on: Map | None = None) -> Map:
     """
     Draw a map from shapes, one after another, over ``on`` if given. Places are metres from the middle
@@ -201,17 +225,7 @@ def draw(shapes: Sequence[Mapping[str, Any]], size: float, *, pixels: int = PIXE
         unknown = set(shape) - {"what", "at", "radius", "area", "path", "width"}
         if unknown:
             raise ValueError(f"shape {k} ({what}): unknown key {min(unknown)!r}; give at and radius, area, or path and width")
-        if "path" in shape:
-            wide = number(shape.get("width", 0.02 * across), f"shape {k}'s width", low=0.0, above=True)
-            covered = _to_line(x, y, _points(shape["path"], f"shape {k}'s path", 2)) <= max(0.5 * wide, 0.75 * across / side)
-        elif "area" in shape:
-            covered = _within(x, y, _points(shape["area"], f"shape {k}'s area", 3))
-        elif "at" in shape:
-            middle = _points([shape["at"]], f"shape {k}'s at", 1)[0]
-            reach = number(shape.get("radius", 0.1 * across), f"shape {k}'s radius", low=0.0, above=True)
-            covered = np.hypot(x - middle[0], y - middle[1]) <= reach
-        else:
-            raise ValueError(f"shape {k} ({what}) has no place: give at and radius, area, or path and width")
+        covered = covers(shape, x, y, across, f"shape {k} ({what})", least=0.75 * across / side)
         for name in LAYERS if what == "ERASE" else (LEGEND[what].layer,):
             layers[name][covered] = 0 if what == "ERASE" else _NAMES.index(what) + 1
     return Map(layers["LAND"], layers["COVER"])
@@ -529,12 +543,7 @@ def sketch(drawn: Map, *, size: float = 512.0, cells: int = 513, relief: float |
     pixels = drawn.land.shape[0]
     cell = across / (side - 1)
 
-    # Edges as nature draws them: each cell looks at the map a little beside itself.
-    away = [0.007 * pixels * (_evened(_fbm(side, 6, 3, start + 951 + k)) + 0.5 * _evened(_fbm(side, 24, 4, start + 953 + k)))
-            for k in (0, 1)]
-    along = np.linspace(-0.5, pixels - 0.5, side)
-    x = np.clip(along[None, :] + away[0], 0.0, pixels - 1.0).astype(np.float64)
-    y = np.clip(along[:, None] + away[1], 0.0, pixels - 1.0).astype(np.float64)
+    away, x, y = _looked_at(pixels, side, start)
 
     def placed(points: Floats) -> Floats:
         """Pixels as metres from the middle, moved as the edges are."""
@@ -542,7 +551,7 @@ def sketch(drawn: Map, *, size: float = 512.0, cells: int = 513, relief: float |
         moved = points - np.column_stack([_bilinear(a, at[:, 0], at[:, 1]) for a in away])
         return np.clip(((moved + 0.5) / pixels - 0.5) * across, -0.5 * across, 0.5 * across)
 
-    def covers(mask: Mask) -> F32:
+    def cells_of(mask: Mask) -> F32:
         return _bilinear(mask.astype(np.float32), x, y).astype(np.float32)
 
     shares = _shares(drawn, x, y, max(1, round(0.03 * side)))
@@ -555,18 +564,18 @@ def sketch(drawn: Map, *, size: float = 512.0, cells: int = 513, relief: float |
     if "MOUNTAINS" in shares:
         # As high as what is painted has room for: steeply up from its edge, then easing.
         deep = 1.6 * high / cell
-        inward = (1.0 - _near(covers(drawn.holds("MOUNTAINS")) < 0.5, deep)) * deep * cell / high
+        inward = (1.0 - _near(cells_of(drawn.holds("MOUNTAINS")) < 0.5, deep)) * deep * cell / high
         rise = 1.0 - np.exp(-1.9 * inward)
         heights += shares["MOUNTAINS"] * 0.07 + 1.15 * rise * (0.28 + 0.72 * _ridged(side, 5, 7, start + 964))
     if "PLATEAU" in shares:
-        edge = mean_about(covers(drawn.holds("PLATEAU")), max(1, round(0.008 * side)))
+        edge = mean_about(cells_of(drawn.holds("PLATEAU")), max(1, round(0.008 * side)))
         top = _smoothstep(0.35, 0.65, edge)
         heights += shares["PLATEAU"] * 0.1
         heights = heights * (1.0 - top) + top * (0.36 + 0.035 * _fbm(side, 6, 5, start + 965))
     heights = (heights * high).astype(np.float32)
 
-    sea = covers(drawn.holds("SEA")) > 0.5
-    lake = covers(_filled(drawn.holds("LAKE"), drawn.holds("RIVER"))) > 0.5
+    sea = cells_of(drawn.holds("SEA")) > 0.5
+    lake = cells_of(_filled(drawn.holds("LAKE"), drawn.holds("RIVER"))) > 0.5
     labels = np.full(side * side, -1, dtype=np.int32)
     for k, patch in enumerate(part for part in _pieces(lake & ~sea) if len(part) >= 24):
         labels[patch] = k
@@ -603,7 +612,7 @@ def sketch(drawn: Map, *, size: float = 512.0, cells: int = 513, relief: float |
         into.append(line.into)
     if rivers:
         heights = _valleys(heights, rivers, into, cell)
-    regions = _regions(drawn, covers, side, start)
+    regions = _regions(drawn, cells_of, side, start)
     places: list[tuple[float, float, float]] = []
     for patch in _pieces(drawn.holds("VILLAGE")):
         if len(patch) >= 12:
@@ -633,7 +642,24 @@ def sketch(drawn: Map, *, size: float = 512.0, cells: int = 513, relief: float |
                   result.roads)
 
 
-def _regions(drawn: Map, covers: Callable[[Mask], F32], side: int, seed: int) -> dict[str, F32]:
+def _looked_at(pixels: int, side: int, seed: int) -> tuple[list[F32], Floats, Floats]:
+    """Where on a map each cell looks: a little beside itself, for edges as nature draws them. How far beside, then
+    the columns and the rows."""
+    away = [(0.007 * pixels * (_evened(_fbm(side, 6, 3, seed + 951 + k)) + 0.5 * _evened(_fbm(side, 24, 4, seed + 953 + k)))
+             ).astype(np.float32) for k in (0, 1)]
+    along = np.linspace(-0.5, pixels - 0.5, side)
+    x, y = (np.clip(at, 0.0, pixels - 1.0).astype(np.float64) for at in (along[None, :] + away[0], along[:, None] + away[1]))
+    return away, x, y
+
+
+@returns(dynamic=True)
+def regions(drawn: Map, cells: int, seed: int = 0) -> dict[str, F32]:
+    """How much of each place each painted biome holds, by name, as ``sketch`` with that ``seed`` has it."""
+    _, x, y = _looked_at(drawn.land.shape[0], cells, seed)
+    return _regions(drawn, lambda mask: _bilinear(mask.astype(np.float32), x, y).astype(np.float32), cells, seed)
+
+
+def _regions(drawn: Map, cells_of: Callable[[Mask], F32], side: int, seed: int) -> dict[str, F32]:
     """How much of each place each painted biome holds, its edge as ragged as a wood's."""
     names = [name for name in drawn.names() if LEGEND[name].layer == "COVER" and name not in ("ROAD", "VILLAGE")]
     if not names:
@@ -652,7 +678,7 @@ def _regions(drawn: Map, covers: Callable[[Mask], F32], side: int, seed: int) ->
             filled[seen] = near[seen] / all_near[seen]
             hole &= ~seen
             about *= 2
-        soft = mean_about(covers(filled > 0.5), max(1, round(0.012 * side)))
+        soft = mean_about(cells_of(filled > 0.5), max(1, round(0.012 * side)))
         out[name] = _smoothstep(0.36, 0.64, soft + ragged)
     return out
 

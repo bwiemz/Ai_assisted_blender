@@ -68,7 +68,7 @@ import json
 import math
 import os
 import tempfile
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
@@ -110,6 +110,7 @@ __all__ = (
     "VIEW_CORRECTIVES_KEY",
     "ToonSettings",
     "contract",
+    "feature_flags",
     "gbuffer_attributes",
     "light",
     "light_sweep",
@@ -1293,6 +1294,29 @@ def _engine_direction(obj: bpy.types.Object, direction: Vec3, target: str) -> li
     return [float(unit[0]), float(unit[1]), float(unit[2]), 0.0]
 
 
+@returns("UseILM", "UseRamp", "UseRim", "UseHighlight", "UseHairShadow", "UsePolish")
+def feature_flags(textures: Collection[str], scalars: Mapping[str, float]) -> dict[str, bool]:
+    """
+    The parts of the toon shading an asset uses, by the static switch of the engine's master that
+    compiles each in: those its shader can do without look the same left out. ``contract`` and the
+    export put them among the contract's ``flags``.
+
+    - ``UseILM``: an ``ILM`` texture (its threshold, its specular mask, its ramp row);
+    - ``UseRamp``: more than one ramp tint, and the ILM that picks between them;
+    - ``UseRim``: a ``Rim`` above 0;
+    - ``UseHighlight`` and ``UseHairShadow``: that texture;
+    - ``UsePolish``: a polish scale that is not its no-effect value.
+
+    :param textures: The names of the asset's own textures. An export leaves ``ILM`` out when the
+        file it writes holds only the defaults.
+    :param scalars: The contract's ``scalars``.
+    """
+    ilm = "ILM" in textures
+    return {"UseILM": ilm, "UseRamp": ilm and scalars["RampCount"] > 1.0, "UseRim": scalars["Rim"] > 0.0,
+            "UseHighlight": "Highlight" in textures, "UseHairShadow": "HairShadow" in textures,
+            "UsePolish": any(scalars[key] != off for key, off in _POLISH_OFF.items())}
+
+
 @returns("schema", "textures", "scalars", "vectors", "flags", "expressions?", "view_correctives?", "polish?",
          nested={"textures": ("*",), "scalars": ("*",), "vectors": ("*",), "flags": ("*",),
                  "expressions": ("property", "columns", "rows", "layout"), "expressions.layout": ("*",),
@@ -1331,7 +1355,8 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
       in the corner's tangent frame, and the width scale in alpha; an export always bakes it),
       ``AlphaFromAttribute`` (cut where ``AlphaUV``'s u is under 0.5: an alpha test),
       ``AlphaFromBaseColor`` (cut where the base colour's alpha is under 0.5, times the
-      attribute's with both).
+      attribute's with both); and ``feature_flags``' ``Use…``: a part of the shading whose flag is
+      off changes nothing for this asset, so the engine need not compile it.
     - ``expressions``, only for an expression atlas (``agent.expressions.texture_swap``):
       ``property`` (the object's int custom property picking the cell), ``columns``, ``rows``
       and ``layout`` (cell name -> [column, row], row 0 the top row, in index order).
@@ -1390,7 +1415,7 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
     flags = {"FaceSDF": face_sdf, "DrawOverHair": settings.draw_over,
              "OutlineFromVertexColor": settings.outline_attribute is not None,
              "AlphaFromAttribute": settings.alpha_attribute is not None,
-             "AlphaFromBaseColor": settings.alpha_from_base_color}
+             "AlphaFromBaseColor": settings.alpha_from_base_color, **feature_flags(textures, scalars)}
     result: dict[str, Any] = {"schema": CONTRACT_SCHEMA, "textures": textures, "scalars": scalars,
                               "vectors": vectors, "flags": flags}
     if record is not None and "ExpressionAtlas" in textures:

@@ -42,8 +42,9 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
-from .._numbers import number, shown, whole
+from .._numbers import number, shown
 from .._result import returns
+from .._settings import checked
 from .._things import GARMENT as GARMENT_MARK
 from .._things import ON, PIECE, RECORD, THINGS, Setting, Thing, Value, read, thing_of
 from ..landscape._make import all_or_nothing
@@ -59,29 +60,6 @@ def _thing(kind: object) -> tuple[str, Thing]:
     return kind, THINGS[kind]
 
 
-def _checked(kind: str, setting: Setting, value: object) -> Value:
-    what = f"{kind}: {setting.key}"
-    default = setting.default
-    if isinstance(default, bool):
-        if not isinstance(value, bool):
-            raise TypeError(f"{what} must be true or false, not {shown(value)}")
-        return value
-    if isinstance(default, str):
-        if not isinstance(value, str) or value not in setting.choices:
-            raise ValueError(f"{what}: unknown {shown(value)}{suggest(str(value), setting.choices)}; one of "
-                             f"{', '.join(setting.choices)}")
-        return value
-    if isinstance(default, tuple):
-        if isinstance(value, str | bytes) or not isinstance(value, Sequence) or len(value) != 3:
-            raise TypeError(f"{what} must be a colour (red, green, blue), not {shown(value)}")
-        red, green, blue = (number(v, f"{what}[{k}]", low=0.0, high=1.0) for k, v in enumerate(value))
-        return red, green, blue
-    if isinstance(default, int):
-        assert setting.low is not None
-        return whole(value, what, low=int(setting.low), high=None if setting.high is None else int(setting.high))
-    return number(value, what, low=setting.low, high=setting.high)
-
-
 def _filled(kind: str, thing: Thing, given: Mapping[str, object] | None, base: Mapping[str, Value] | None = None
             ) -> dict[str, Value]:
     """Every setting: ``given``'s, else ``base``'s, else the default."""
@@ -94,7 +72,7 @@ def _filled(kind: str, thing: Thing, given: Mapping[str, object] | None, base: M
     values = dict(base or {})
     for key, setting in known.items():
         if given is not None and key in given:
-            values[key] = _checked(kind, setting, given[key])
+            values[key] = checked(kind, setting, given[key])
         elif key not in values:
             values[key] = setting.default
     return values
@@ -164,7 +142,7 @@ def _known(thing: Thing, record: Mapping[str, Any]) -> dict[str, Value]:
         if setting.key in held:
             value = held[setting.key]
             try:
-                kept[setting.key] = _checked("", setting, value)
+                kept[setting.key] = checked("", setting, value)
             except (TypeError, ValueError):  # a file from another version: the default
                 continue
     return kept

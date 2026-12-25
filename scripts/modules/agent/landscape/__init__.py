@@ -16,6 +16,20 @@ or one after a map (``painted``), what is where as shapes or a picture::
                                    {"what": "RIVER", "path": [(-60, 150), (70, 40), (90, -130)]},
                                    {"what": "VILLAGE", "at": (110, -40), "radius": 40}])
 
+``regenerate`` makes one part of it anew and leaves the rest exactly as it is; what you ``lock`` stays too::
+
+    agent.landscape.lock({"at": (40, 60), "radius": 50}, name="Old wood")
+    agent.landscape.regenerate("MOUNTAINS", {"at": (-120, 150), "radius": 95})
+
+``layer`` lays hills, valleys or terraces over the ground, or what you sculpt, to turn off, weaken or take away later::
+
+    agent.landscape.layer("Crater", "LOWER", {"at": (60, 80), "radius": 45}, height=12)
+    agent.landscape.change_layer("Crater", strength=0.5)
+
+``extend`` builds another at its side, edge to edge with it, that runs on from it: ground, rivers, roads and sea::
+
+    agent.landscape.extend("EAST", "HILLS")
+
 ``change`` builds it again with other settings; ``season`` and ``daylight`` set the time of the year and
 the day at once, and can be keyframed.
 
@@ -36,17 +50,21 @@ from . import (
     biomes,
     caves,
     ground,
+    layering,
     painted,
     plants,
+    regions,
     rivers,
     roads,
     seasons,
     sky,
+    tiling,
     water,
 )
 from .assemble import (
     DETAIL,
     Land,
+    at_stake,
     build,
     change,
     export,
@@ -59,11 +77,14 @@ from .assemble import (
 )
 from .biomes import BIOMES, CLIMATES, Biome, Plant
 from .caves import dig
+from .layering import change_layer, layer, layers, remove_layer
 from .painted import LEGEND
+from .regions import lock, locks, regenerate, unlock
 from .rivers import carve
 from .roads import settle
 from .seasons import SEASONS
 from .sky import daylight, season
+from .tiling import extend, tiles
 
 __all__ = (
     "BIOMES",
@@ -75,20 +96,31 @@ __all__ = (
     "Land",
     "Plant",
     "assemble",
+    "at_stake",
     "biomes",
     "build",
     "carve",
     "caves",
     "change",
+    "change_layer",
     "daylight",
     "dig",
     "export",
+    "extend",
     "ground",
+    "layer",
+    "layering",
+    "layers",
+    "lock",
+    "locks",
     "make_land",
     "painted",
     "plants",
     "read",
+    "regenerate",
+    "regions",
     "remove",
+    "remove_layer",
     "replaced",
     "rivers",
     "roads",
@@ -98,5 +130,8 @@ __all__ = (
     "settings_of",
     "settle",
     "sky",
+    "tiles",
+    "tiling",
+    "unlock",
     "water",
 )

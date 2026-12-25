@@ -242,6 +242,11 @@ class Nodes:
         return self.add("ShaderNodeTexNoise", {"Vector": position, "Scale": scale, "Detail": detail, **inputs}
                         ).outputs[output]
 
+    def place(self, origin: Sequence[float] = (0.0, 0.0)) -> Any:
+        """The place on the object, metres; ``origin``: where its own middle counts as being."""
+        there = self.add("ShaderNodeTexCoord").outputs["Object"]
+        return self.vector('ADD', there, (float(origin[0]), float(origin[1]), 0.0)) if any(origin) else there
+
     def seconds(self) -> Any:
         """The scene's time in seconds, by a driver (a simple expression: no script to allow)."""
         node = self.add("ShaderNodeValue")

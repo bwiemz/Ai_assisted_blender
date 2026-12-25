@@ -33,12 +33,14 @@ from .rivers import LAKE, RIVER, SEA, Waters, _smoothed
 from .seasons import WARMTH, snowed, weather
 
 __all__ = (
+    "Gate",
     "House",
     "Road",
     "Village",
     "Ways",
     "build",
     "mean_about",
+    "read",
     "settle",
 )
 
@@ -73,6 +75,16 @@ class Road:
     @property
     def length(self) -> float:
         return float(np.linalg.norm(np.diff(self.course, axis=0), axis=1).sum())
+
+
+@dataclass(frozen=True)
+class Gate:
+    """Where a road comes onto a land from another: its middle's place there, which way it goes on (a unit x, y), and its
+    width, metres."""
+
+    at: tuple[float, float, float]
+    ahead: tuple[float, float]
+    width: float
 
 
 @dataclass(frozen=True)
@@ -125,6 +137,7 @@ class _Layer:
         wet = np.zeros(self.shape, dtype=np.bool_) if waters is None else waters.kind > 0
         self.wet: Mask = wet
         self.shore: Mask = _near(wet, 2.5) > 0.0 if wet.any() else wet.copy()  # not to be moved: it holds the water
+        self.rim: Mask = np.zeros(self.shape, dtype=np.bool_)  # the edge another land lies at: no place for a house
         self.level: F32 = np.where(wet, hf.data + (0.0 if waters is None else waters.depth), -np.inf).astype(np.float32)
 
     def cells(self, points: Floats) -> Floats:
@@ -135,17 +148,18 @@ class _Layer:
         at = np.clip(self.cells(points), 0.0, 2.0 * self.middle)
         return _bilinear(self.ground, at[:, 0], at[:, 1])
 
-    def _shape(self, block: tuple[slice, slice], out: Floats, level: Floats | float) -> None:
+    def _shape(self, block: tuple[slice, slice], out: Floats, level: Floats | float, cut: bool) -> None:
         """Move the ground of a block to ``level`` where ``out`` (metres past the edge) is under 0, and bank it
-        from there."""
-        ground = self.ground[block]
-        batter = np.maximum(out, 0.0) * _BATTER
-        moved = np.clip(ground, level - batter, level + batter)
-        self.ground[block] = np.where(self.shore[block], ground, moved).astype(np.float32)
+        from there; without ``cut`` only mark it as taken."""
+        if cut:
+            ground = self.ground[block]
+            batter = np.maximum(out, 0.0) * _BATTER
+            moved = np.clip(ground, level - batter, level + batter)
+            self.ground[block] = np.where(self.shore[block], ground, moved).astype(np.float32)
         self.away[block] = np.minimum(self.away[block], out)
 
-    def road(self, course: Floats, half: float, skip: Mask) -> None:
-        """Cut and fill along a course, but for the pieces that ``skip``."""
+    def road(self, course: Floats, half: float, skip: Mask, *, cut: bool = True) -> None:
+        """Cut and fill along a course, but for the pieces that ``skip``; without ``cut`` only mark the ground it takes."""
         spread = np.abs(self.height(course) - course[:, 2]) / _BATTER
         level: Floats = np.zeros(self.shape)
         out: Floats = np.full(self.shape, np.inf)
@@ -175,7 +189,7 @@ class _Layer:
             block = np.s_[rows.min():rows.max() + 1, columns.min():columns.max() + 1]
             known = np.where(np.isfinite(out[block]), out[block], 1e9)
             # A little under the road's own surface, and level a cell past its edge, so no triangle cuts through it.
-            self._shape(block, known - 1.1 * self.cell, level[block] - 0.05)
+            self._shape(block, known - 1.1 * self.cell, level[block] - 0.05, cut)
             self.away[block] = np.minimum(self.away[block], known)
 
     def yard(self, house: House) -> tuple[tuple[slice, slice], Floats]:
@@ -191,9 +205,9 @@ class _Layer:
         out = np.hypot(np.maximum(across, 0.0), np.maximum(along, 0.0)) + np.minimum(np.maximum(across, along), 0.0)
         return np.s_[low[1]:high[1] + 1, low[0]:high[0] + 1], out
 
-    def house(self, house: House) -> None:
+    def house(self, house: House, *, cut: bool = True) -> None:
         block, out = self.yard(house)
-        self._shape(block, out - _PLOT - self.cell, house.at[2] - 0.05)
+        self._shape(block, out - _PLOT - self.cell, house.at[2] - 0.05, cut)
         self.away[block] = np.minimum(self.away[block], out - _PLOT)
 
 
@@ -232,6 +246,18 @@ class _Net:
         grade = np.abs(flat[self.pairs[:, 0]] - flat[self.pairs[:, 1]]) / long
         self.lengths: Floats = long * (1.0 + (grade / 0.07) ** 2)
         self.used: Mask = np.zeros(rows * columns, dtype=np.bool_)
+
+    def confine(self, area: Mask) -> None:
+        """Lay nothing outside an area of the field."""
+        outside = _pooled(~area, self.step)[:self.shape[0], :self.shape[1]]
+        self.water |= outside
+        inside = ~outside.ravel()[self.pairs].any(axis=1)
+        self.pairs, self.lengths = self.pairs[inside], self.lengths[inside]
+
+    def run_over(self, course: Floats) -> None:
+        """Count the cells a course runs over as road."""
+        fine = _resampled(course, 0.5 * self.cell)
+        self.used[[self.at(float(x), float(y)) for x, y in fine[:, :2]]] = True
 
     def ways(self, sources: Ints) -> tuple[Floats, Ints]:
         """From cells: every cell's distance, and the pair that leads back."""
@@ -333,8 +359,7 @@ class _Builder:
         """A road along a drawn line."""
         self._piece(course[:, :2], width, 2.5 * width)
         if self.roads:
-            fine = _resampled(self.roads[-1].course, 0.5 * self.net.cell)
-            self.net.used[[self.net.at(float(x), float(y)) for x, y in fine[:, :2]]] = True
+            self.net.run_over(self.roads[-1].course)
 
     def _nearest(self, point: Floats) -> tuple[Floats, float] | None:
         """The point of the roads there are nearest to a place, and that road's half width, if one is
@@ -469,7 +494,7 @@ def _houses(layer: _Layer, roads: Sequence[Road], middle: Floats, radius: float,
         block, out = layer.yard(house)
         inside = out < _PLOT
         ground = layer.ground[block][inside]
-        if out.size == 0 or not len(ground) or (layer.away[block][inside] < 0.2).any() or layer.shore[block][inside].any() \
+        if out.size == 0 or not len(ground) or (layer.away[block][inside] < 0.2).any() or (layer.shore | layer.rim)[block][inside].any() \
                 or float(np.abs(ground - house.at[2]).max()) > 3.0 or len(ground) * layer.cell ** 2 < 0.8 * house.wide * house.deep:
             continue
         layer.house(house)
@@ -487,6 +512,10 @@ def settle(
     width: float = 4.5,
     places: Sequence[Sequence[float]] | None = None,
     courses: Sequence[npt.ArrayLike] = (),
+    there: Ways | None = None,
+    within: npt.ArrayLike | None = None,
+    gates: Sequence[Gate] = (),
+    closed: npt.ArrayLike | None = None,
     seed: int = 0,
 ) -> tuple[Heightfield, Ways]:
     """
@@ -503,6 +532,12 @@ def settle(
         each reaches, metres.
     :param courses: Roads as lines of N x 2 points, to lay as they are drawn before any other; a third
         column gives their width.
+    :param there: What an earlier call laid and still stands: new roads join it, new houses keep clear of it, and
+        it is not laid again, nor returned but in ``clear`` and ``worn``.
+    :param within: A grid of ``hf``'s shape: touch the ground, and lay roads and houses, only where it is True.
+    :param gates: Where roads come in from other land: each goes on to the villages, or with none and ``roads`` 0 across to
+        another edge.
+    :param closed: A grid of ``hf``'s shape: no road leads out to the edge where it is True.
     :param seed: Random seed.
     :return: The field with them cut into it (``hf`` is unchanged), and the roads and villages.
     """
@@ -515,6 +550,20 @@ def settle(
     if any(course.ndim != 2 or course.shape[1] not in (2, 3) or len(course) < 2 for course in drawn):
         raise ValueError("courses must be lines of two or more x, y (and width) points each")
     layer = _Layer(hf, waters)
+    area = None if within is None else np.asarray(within, dtype=np.bool_)
+    if area is not None:
+        if area.shape != hf.data.shape:
+            raise ValueError(f"within has shape {area.shape}, not the field's {hf.data.shape}")
+        layer.shore |= ~area
+    shut = None if closed is None else np.asarray(closed, dtype=np.bool_)
+    if shut is not None and shut.any():
+        layer.rim |= _near(shut, 6.0) > 0.0
+    laid = () if there is None else there.roads
+    for road in laid:
+        layer.road(road.course, 0.5 * road.width + 0.3, np.zeros(len(road.course), dtype=np.bool_), cut=False)
+    for village in () if there is None else there.villages:
+        for house in village.houses:
+            layer.house(house, cut=False)
     across = max(hf.extent)
     usual = min(16.0 + 9.0 * math.sqrt(homes), 0.2 * across)
     reaches = [usual] * count
@@ -525,21 +574,36 @@ def settle(
                 raise ValueError(f"places: {tuple(place)} is not an x, y on the land")
         count = len(places)
         reaches = [max(float(place[2]), 12.0) if len(place) == 3 else usual for place in places]
-    if not count and not out and not drawn:
-        return hf, Ways((), (), np.zeros(hf.data.shape, dtype=np.bool_), np.zeros(hf.data.shape, dtype=np.float32))
+    if not count and not out and not drawn and not gates:
+        return hf, _ways((), (), layer, start)
     net = _Net(hf, waters, start)
+    if area is not None:
+        net.confine(area)
     found = [net.at(float(place[0]), float(place[1])) for place in places] if places is not None else \
         _sites(net, max(count, 1), usual, across, start)
     if not found:
         found = [int(np.argmin(np.where(net.water, np.inf, net.heights)))]
         count = 0
     builder = _Builder(layer, net, broad)
+    builder.roads += laid
+    for road in laid:
+        net.run_over(road.course)
+    came: list[int] = []
+    for gate in gates:  # on the way it was going at first, and as high as it was
+        at, ahead = np.array(gate.at), np.array((*gate.ahead, 0.0))
+        builder.roads.append(Road(np.stack((at - ahead, at)), 0.0))
+        length = max(12.0, 3.0 * net.cell + 2.0 * max(broad, gate.width))
+        builder.follow(at[None, :] + np.linspace(0.0, length, 5)[:, None] * ahead[None, :], gate.width)
+        came.append(net.at(*(at + length * ahead)[:2].tolist()))
     for course in drawn:
         builder.follow(course, float(np.median(course[:, 2])) if course.shape[1] == 3 else broad)
 
     # The villages to the roads drawn and to one another, the cheapest link first; then out to the edge,
     # each way out far from the last.
-    if builder.roads:
+    if came and not laid and not drawn:
+        joined, left = came[:1], came[1:] + (list(found) if count else [])
+        out = out or (1 if len(came) == 1 and not count else 0)  # it leads somewhere
+    elif builder.roads:
         joined, left = np.flatnonzero(net.used).tolist(), list(found) if count else []
     else:
         joined, left = [found[0]], found[1:] if count else []
@@ -547,21 +611,26 @@ def settle(
     while left:
         distance, parent = net.ways(np.array(joined))
         nearest = min(left, key=lambda cell: float(distance[cell]))
-        builder.lay(net.back(parent, nearest), broad)
+        if distance[nearest] < math.inf:
+            builder.lay(net.back(parent, nearest), broad)
+        else:  # no way to it inside the area: it is on its own
+            net.used[nearest] = True
         joined.append(nearest)
         left.remove(nearest)
     rim = np.zeros(net.shape, dtype=np.bool_)
     rim[0] = rim[-1] = rim[:, 0] = rim[:, -1] = True
+    if shut is not None:
+        rim &= ~_pooled(shut, net.step)[:net.shape[0], :net.shape[1]]
     edge = np.flatnonzero(rim.ravel() & ~net.water.ravel())
-    exits: list[int] = []
-    for _ in range(max(out, 2) if out and not count and not drawn else out):
+    exits: list[int] = list(came)
+    for _ in range(max(out, 2) if out and not count and not drawn and not came else out):
         if not len(edge):
             break
         distance, parent = net.ways(np.array(joined))
         spots = net.places(edge)
         free = np.ones(len(edge), dtype=np.bool_)
         for past in exits:
-            free &= np.linalg.norm(spots - net.places([past]), axis=1) > across * (0.8 if len(exits) < 3 else 0.35)
+            free &= np.linalg.norm(spots - net.places([past]), axis=1) > across * (0.8 if len(exits) < 3 and not came else 0.35)
         if not free.any():
             break
         best = int(edge[free][int(np.argmin(distance[edge[free]]))])
@@ -577,12 +646,19 @@ def settle(
             stand = _houses(layer, builder.roads, middle, radius, homes, rng)
             z = float(layer.height(middle.reshape(1, 2))[0])
             made.append(Village((float(middle[0]), float(middle[1]), z), radius, tuple(stand)))
-    clear = layer.away < 0.7
+    new = [road for road in builder.roads[len(laid):] if road.width > 0.0]
+    return Heightfield(layer.ground, hf.cell_size), _ways(new, made, layer, start)
+
+
+def _ways(roads: Sequence[Road], villages: Sequence[Village], layer: _Layer, seed: int) -> Ways:
+    """What was laid, with where it and what was there before leave the ground clear and worn."""
+    if not np.isfinite(layer.away).any():
+        return Ways(tuple(roads), tuple(villages), np.zeros(layer.shape, dtype=np.bool_), np.zeros(layer.shape, dtype=np.float32))
     worn = 1.0 - _smoothstep(0.0, 2.2, np.where(np.isfinite(layer.away), layer.away, 1e9)
-                             + 1.6 * (_fbm(max(layer.shape), max(8, max(layer.shape) // 8), 3, start + 941)
+                             + 1.6 * (_fbm(max(layer.shape), max(8, max(layer.shape) // 8), 3, seed + 941)
                                       [:layer.shape[0], :layer.shape[1]] - 0.5))
     worn[layer.wet] = 0.0
-    return Heightfield(layer.ground, hf.cell_size), Ways(tuple(builder.roads), tuple(made), clear, worn.astype(np.float32))
+    return Ways(tuple(roads), tuple(villages), layer.away < 0.7, worn.astype(np.float32))
 
 
 # -- In the file ----------------------------------------------------------------------------------
@@ -638,6 +714,18 @@ def _ribbon(road: Road, name: str) -> bpy.types.Mesh:
     index = np.arange(count * columns).reshape(count, columns)
     faces = np.stack((index[:-1, :-1], index[:-1, 1:], index[1:, 1:], index[1:, :-1]), axis=-1).reshape(-1, 4)
     return make_mesh(name, positions.reshape(-1, 3), faces, uvs=uvs.reshape(-1, 2))
+
+
+def read(co: Floats) -> Road | None:
+    """The road whose surface has these vertices (N x 3), as ``build`` made it; None if they are not one's."""
+    if len(co) < 2 * 7 or len(co) % 7:
+        return None
+    rows = co.reshape(-1, 7, 3)
+    wide = np.linalg.norm(rows[:, 5, :2] - rows[:, 1, :2], axis=1)
+    middle = 0.5 * (rows[:, 1] + rows[:, 5])
+    if wide.min() < 0.5 or np.ptp(wide) > 0.05 * wide.max() or np.abs(middle[:, :2] - rows[:, 3, :2]).max() > 0.05 * wide.max():
+        return None
+    return Road(rows[:, 3] - np.array((0.0, 0.0, 0.04)), float(np.median(wide)))
 
 
 def _snowy(mesh: bpy.types.Mesh) -> None:

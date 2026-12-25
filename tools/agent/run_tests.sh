@@ -89,6 +89,7 @@ if [[ -z "${1:-}" ]]; then
     "tools/agent/unreal/test_pcg.py"
     "tools/agent/unreal/test_ue_runner.py"
     "tools/agent/unreal/test_gym.py"
+    "tools/agent/unreal/test_toon_master.py"
     "tools/agent/unreal/test_ue_ticks.py"
   )
   for test in "${plain_tests[@]}"; do

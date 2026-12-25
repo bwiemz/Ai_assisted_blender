@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import bpy
@@ -95,12 +96,12 @@ def grain(nodes: Nodes, place: Any, rock: Any) -> tuple[Any, Any]:
     return factor, nodes.math('ADD', height, nodes.math('MULTIPLY', nodes.math('MULTIPLY', beds, 1.3), rock))
 
 
-def ground_material(name: str = "Ground") -> bpy.types.Material:
+def ground_material(name: str = "Ground", origin: Sequence[float] = (0.0, 0.0)) -> bpy.types.Material:
     """Ground in the colours of the mesh's ``ground_colour``, broken up by finer grain than its
     vertices hold; where it is rock (the colour's alpha) rough and bedded. It turns with the
-    season (``seasons``)."""
+    season (``seasons``). ``origin``: where its grain has the land's middle, for it to go on from the land beside it."""
     made, nodes, shader = material(name, (0.12, 0.13, 0.06), 0.95)
-    place = nodes.add("ShaderNodeTexCoord").outputs["Object"]
+    place = nodes.place(origin)
     colour = nodes.add("ShaderNodeAttribute", attribute_name=COLOUR)
     factor, height = grain(nodes, place, colour.outputs["Alpha"])
     links = nodes.tree.links
@@ -124,7 +125,8 @@ def ground_material(name: str = "Ground") -> bpy.types.Material:
     return made
 
 
-def mesh(hf: Heightfield, land: Cover, collection: bpy.types.Collection, name: str) -> bpy.types.Object:
+def mesh(hf: Heightfield, land: Cover, collection: bpy.types.Collection, name: str,
+         origin: Sequence[float] = (0.0, 0.0)) -> bpy.types.Object:
     """The land as an object in ``collection``: one vertex to a cell, with ``ground_colour`` and its
     material."""
     obj = to_mesh(hf, name=name, material_masks=False)
@@ -136,5 +138,5 @@ def mesh(hf: Heightfield, land: Cover, collection: bpy.types.Collection, name: s
     set_attribute(data, COLOUR, np.concatenate((land.colour, land.layers["ROCK"][..., None]), axis=2).reshape(-1, 4))
     set_attribute(data, WARMTH, land.temperature.ravel())
     data.color_attributes.active_color_name = COLOUR
-    data.materials.append(ground_material(name))
+    data.materials.append(ground_material(name, origin))
     return obj
