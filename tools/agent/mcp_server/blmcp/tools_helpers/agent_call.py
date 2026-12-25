@@ -83,6 +83,11 @@ _FUNCTIONS: frozenset[str] = frozenset((
     "style_check",
     "take_shot",
     "toon_snapshot",
+    "video_motion_cancel",
+    "video_motion_load",
+    "video_motion_start",
+    "video_motion_status",
+    "weather",
     "walk",
 ))
 

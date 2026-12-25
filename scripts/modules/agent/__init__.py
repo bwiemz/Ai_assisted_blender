@@ -40,6 +40,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``interior``    furnished rooms and homes: a kitchen, a tavern, a house of rooms, one piece of furniture; or
                   furniture for the walls there are
 - ``lighting``    a scene lit in a mood, fitted to it: golden hour, horror, a product shot; and back again
+- ``weather``     rain, storms, snow and fog over any scene, with wet or white ground; each number can be keyframed
 - ``materials``   worn metal, mossy stone, wet wood, bricks, cloth ... with settings to change, or one of a photo
 - ``shots``       good camera angles of whatever the scene is, with pictures to choose from
 - ``composition`` whether a view of a landscape, a town or a room is a good picture: its faults and what helps,
@@ -62,6 +63,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``ingest``      image-to-3D meshes: import, clean, stand upright, symmetry
 - ``generate``    pictures to 3D models on this computer's graphics card, in the background
 - ``hand``        modelling, sculpting and painting by hand, at the pixels of a picture that is looked at and drawn on
+- ``video_motion`` the movement of somebody in a video, put on a character
 - ``hair``        anime hair: ribbons and clumps from guides, a check against the head, bone chains
 - ``hairstyle``   whole hairstyles of clumped, tapering locks: fringes, lengths, tails and buns from settings
 - ``motion``      keyframes from intent: pose assets, mirroring, blocking with anticipation and overshoot,
@@ -217,7 +219,9 @@ if TYPE_CHECKING:
     from . import variants as variants
     from . import vehicle as vehicle
     from . import vfx as vfx
+    from . import video_motion as video_motion
     from . import water as water
+    from . import weather as weather
     from . import wrangle as wrangle
 
 __all__ = (
@@ -254,6 +258,7 @@ SUBMODULES: tuple[str, ...] = (
     "pdg",
     "sim",
     "vfx",
+    "video_motion",
     "mocap",
     "export",
     "usd",
@@ -296,6 +301,7 @@ SUBMODULES: tuple[str, ...] = (
     "pointing",
     "rocks",
     "water",
+    "weather",
     "gameplay",
     "vehicle",
     "library",

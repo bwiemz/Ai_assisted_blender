@@ -12,7 +12,7 @@ bones from armature-space rotations, two-bone IK, and writing per-frame keys int
 from __future__ import annotations
 
 import math
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, cast
@@ -125,6 +125,7 @@ def playing(obj: bpy.types.Object, action: bpy.types.Action) -> Generator[None]:
     saved = (animation.action, animation.action_slot, animation.use_nla, animation.action_influence,
              animation.action_blend_type)
     current, subframe = scene.frame_current, scene.frame_subframe
+    influences = [(c, c.influence) for b in pose(obj).bones for c in b.constraints]
     try:
         if animation.action != action:
             animation.action = action
@@ -143,6 +144,8 @@ def playing(obj: bpy.types.Object, action: bpy.types.Action) -> Generator[None]:
                 animation.action_slot = saved[1]
             animation.use_nla, animation.action_influence = saved[2], saved[3]
             animation.action_blend_type = saved[4]
+        for constraint, influence in influences:  # ``action`` may key them (see ``free``)
+            constraint.influence = influence
         scene.frame_set(current, subframe=subframe)
 
 
@@ -158,20 +161,36 @@ class Frame:
 def sample(obj: bpy.types.Object, action: bpy.types.Action, frames: Sequence[float],
            names: Sequence[str] | None = None) -> list[Frame]:
     """The pose of ``names`` (default every bone) at each of ``frames`` (sub-frames allowed), ``action`` playing."""
-    scene = bpy.context.scene
-    bones_ = pose(obj).bones
-    names = [b.name for b in bones_] if names is None else list(names)
+    names = [b.name for b in pose(obj).bones] if names is None else list(names)
     if len(frames) * max(len(names), 1) > MAX_SAMPLES:
         raise ValueError(f"{len(frames)} frames of {len(names)} bones is too many poses to hold (at most "
                          f"{MAX_SAMPLES}); pass a shorter frame_range")
     out: list[Frame] = []
-    with playing(obj, action):
+    with playing(obj, action), _alone(obj) as scene:
         for frame in frames:
             whole = math.floor(frame)
             scene.frame_set(whole, subframe=frame - whole)
+            graph = scene.view_layers[0].depsgraph
+            assert graph is not None
+            posed = obj.evaluated_get(graph)
+            bones_ = pose(posed).bones
             out.append(Frame({n: bones_[n].matrix.copy() for n in names},
-                             {n: bones_[n].matrix_basis.copy() for n in names}, obj.matrix_world.copy()))
+                             {n: bones_[n].matrix_basis.copy() for n in names}, posed.matrix_world.copy()))
     return out
+
+
+@contextmanager
+def _alone(obj: bpy.types.Object) -> Generator[bpy.types.Scene]:
+    """
+    A scene with only ``obj`` (and so what moves it) in it: another frame there costs a fraction of one
+    in the open scene, where every character's skin is deformed for it.
+    """
+    scene = bpy.data.scenes.new("Agent Poses")
+    try:
+        scene.collection.objects.link(obj)
+        yield scene
+    finally:
+        bpy.data.scenes.remove(scene)
 
 
 class Solver:
@@ -344,10 +363,48 @@ def check_contacts(obj: bpy.types.Object, contacts: object) -> dict[str, list[tu
     return out
 
 
+def overriding(obj: bpy.types.Object, names: Collection[str]) -> list[tuple[str, str]]:
+    """
+    (bone, constraint) of the IK controls that hold the bones ``names``, so their own rotation does
+    not show: IK whose chain has one of them, and a bone of theirs copying a control's (a bone that
+    does not deform) rotation. Constraints between deform bones, as twist bones have, are none.
+    """
+    found: list[tuple[str, str]] = []
+    deform = {b.name for b in bones(obj) if b.use_deform}
+    for bone in pose(obj).bones:
+        for c in bone.constraints:
+            if isinstance(c, bpy.types.KinematicConstraint):
+                chain = [bone, *bone.parent_recursive] if c.use_tail else list(bone.parent_recursive)
+                held = {b.name for b in (chain[:c.chain_count] if c.chain_count else chain)}
+            elif c.type in {'COPY_ROTATION', 'COPY_TRANSFORMS', 'CHILD_OF', 'ARMATURE'}:
+                control = getattr(c, "subtarget", "")
+                held = {bone.name} if getattr(c, "target", None) == obj and control and control not in deform else set()
+            else:
+                continue
+            if not held.isdisjoint(names):
+                found.append((bone.name, c.name))
+    return found
+
+
+def free(bag: Any, obj: bpy.types.Object, names: Collection[str], start: float) -> None:
+    """
+    Key the influence of the controls ``overriding`` the bones ``names`` to 0 in ``bag``, whose
+    action turns those bones: they follow it while it plays (``rig.controls`` hands them back).
+    """
+    for bone, constraint in overriding(obj, names):
+        path = bone_path(bone, f'constraints["{bpy.utils.escape_identifier(constraint)}"].influence')
+        if bag.fcurves.find(path) is None:
+            write_keys(bag.fcurves.new(path), [float(start)], [0.0])
+
+
 class Keys:
-    """Per-frame channel values, consecutive frames from a start, written as F-curves."""
+    """
+    Per-frame channel values, consecutive frames from a start, written as F-curves; IK controls
+    holding the bones turned let go of them (see ``free``).
+    """
 
     def __init__(self, obj: bpy.types.Object, modes: dict[str, str] | None = None) -> None:
+        self.obj: bpy.types.Object = obj
         self.bones: Any = pose(obj).bones
         #: Bone to rotation mode, where it differs from the pose bone's (an action keying another property).
         self.modes: dict[str, str] = modes or {}
@@ -404,6 +461,7 @@ class Keys:
                     groups[name] = bag.groups.new(name)
                 curve.group = groups[name]
             write_keys(curve, [float(start + k) for k in range(len(values))], values)
+        free(bag, self.obj, {name for name, prop, _ in self.values if prop in ROTATION_PROPS}, start)
 
 
 def new_action(name: str, obj: bpy.types.Object) -> tuple[bpy.types.Action, bpy.types.ActionSlot]:
