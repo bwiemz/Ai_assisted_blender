@@ -20,7 +20,7 @@ __all__ = ("AGAIN", "DISTRICTS", "GARMENT", "ON", "PIECE", "RECORD", "THINGS", "
 import json
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, cast
 
 import bpy

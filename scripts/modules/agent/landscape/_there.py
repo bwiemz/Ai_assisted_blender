@@ -17,8 +17,9 @@ from typing import Any, cast
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
+from .._things import read as read_thing
 from ..terrain import Heightfield, _bilinear, _fbm, _near, _smoothstep
 from ._make import on_grid
 from ._own import ANEW, MAPS, PATH, kept_list, owned, terrain_of
@@ -46,6 +47,10 @@ LOOKS = {COLOUR: "agent_base_colour", WARMTH: "agent_base_warmth"}
 #: On an object that is no part of a landscape but comes out of its ground (a rock formation): the terrain. That ground
 #: stays, and nothing is planted or built on it.
 ROOTED = "agent_rooted_in"
+#: The kinds of thing of ``agent.create`` that nothing grows in.
+_BUILT = ("LANDMARK", "BUILDING", "MODULAR_BUILDING", "HOME", "ROOM", "TOWN")
+#: A box about something: its frame in the land's, and its lowest and highest corner in its own.
+Box = tuple[Matrix, Floats, Floats]
 
 
 def read_floats(mesh: bpy.types.Mesh, name: str) -> F32 | None:
@@ -113,7 +118,8 @@ def _co(mesh: bpy.types.Mesh) -> Floats:
 class _Land:
     """A landscape read back from the file, every place in its terrain's own frame. ``held``: the cells whose
     ground must stay as something lies in or on it: water, falls, caves, what is ``ROOTED`` in it. ``shared``: those along the
-    edges that another landscape lies at. ``rooted``: those that what is ``ROOTED`` in it takes up."""
+    edges that another landscape lies at. ``rooted``: those that what is ``ROOTED`` in it takes up; ``built``: those that
+    buildings of ``agent.create`` in the landscape's collection do, its landmarks among them."""
 
     home: bpy.types.Collection
     terrain: bpy.types.Object
@@ -127,6 +133,7 @@ class _Land:
     plants: dict[bpy.types.Object, Floats] = field(default_factory=dict[bpy.types.Object, Floats])
     others: list[tuple[str, float, float]] = field(default_factory=list[tuple[str, float, float]])
     rooted: Mask = field(default_factory=lambda: np.zeros((1, 1), dtype=np.bool_))
+    built: Mask = field(default_factory=lambda: np.zeros((1, 1), dtype=np.bool_))
 
     def cells(self, points: Floats) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
         """The rows and columns nearest to places, those off the land at its edge."""
@@ -203,14 +210,50 @@ def read_land(home: bpy.types.Collection) -> _Land:
     if (kind > 0).any():
         land.held |= _near(kind > 0, 3.0) > 0.0
     mine = set(own)
+    boxes: list[Box] = []
     for obj in home.all_objects:
         if obj not in mine and obj.type in ('MESH', 'CURVE', 'EMPTY', 'ARMATURE') and obj.parent is None:
             at = (into @ obj.matrix_world).translation
             land.others.append((obj.name, at.x, at.y))
             if obj.get(ROOTED) == terrain and isinstance(obj.data, bpy.types.Mesh):
                 land.rooted |= footing(land, obj)
-    land.held |= land.rooted
+            elif (record := read_thing(obj)) is not None and record["kind"] in _BUILT:
+                boxes += boxes_of(land, obj)
+    land.built = in_boxes(land, boxes, 0.5)
+    land.held |= land.rooted | land.built
     return land
+
+
+def boxes_of(land: _Land, obj: bpy.types.Object) -> list[Box]:
+    """The boxes about an object's mesh and those of its children, but for what grows on it."""
+    into = land.terrain.matrix_world.inverted()
+    out: list[Box] = []
+    for each in (obj, *obj.children_recursive):
+        if each.type == 'MESH' and PLANTED not in each:
+            corners = np.array([corner[:] for corner in each.bound_box])
+            out.append((into @ each.matrix_world, corners.min(axis=0), corners.max(axis=0)))
+    return out
+
+
+def in_boxes(land: _Land, boxes: Sequence[Box], margin: float) -> Mask:
+    """The cells in or under boxes, and as far as ``margin`` metres beside them."""
+    hf = land.hf
+    out = np.zeros(hf.data.shape, dtype=np.bool_)
+    x = (np.arange(hf.width) - 0.5 * (hf.width - 1)) * hf.cell_size
+    y = (np.arange(hf.height) - 0.5 * (hf.height - 1)) * hf.cell_size
+    for frame, low, high in boxes:
+        corners = np.array([(frame @ Vector((a, b, 0.0)))[:2] for a in (low[0], high[0]) for b in (low[1], high[1])])
+        first, last = corners.min(axis=0) - margin - 0.7, corners.max(axis=0) + margin + 0.7
+        columns, rows = np.flatnonzero((x >= first[0]) & (x <= last[0])), np.flatnonzero((y >= first[1]) & (y <= last[1]))
+        if not len(columns) or not len(rows):
+            continue
+        back = np.array(frame.inverted())
+        over_x, over_y = np.meshgrid(x[columns], y[rows])
+        z = float(frame.translation.z)
+        own = [back[k, 0] * over_x + back[k, 1] * over_y + back[k, 2] * z + back[k, 3] for k in (0, 1)]
+        inside = [(own[k] > low[k] - margin) & (own[k] < high[k] + margin) for k in (0, 1)]
+        out[np.ix_(rows, columns)] |= inside[0] & inside[1]
+    return out
 
 
 def footing(land: _Land, obj: bpy.types.Object) -> Mask:
@@ -275,11 +318,11 @@ def mouths(land: _Land) -> Mask:
 
 
 def standing(land: _Land, going: Sequence[bpy.types.Object], seed: int) -> Ways:
-    """The roads and houses that are not ``going``, with where they, and what is ``ROOTED`` there, keep the ground clear, and
-    where it is worn."""
+    """The roads and houses that are not ``going``, with where they, and what is ``ROOTED`` or built there, keep the
+    ground clear, and where it is worn."""
     houses = tuple(house for obj, house in land.houses.items() if obj not in going)
     lying = tuple(road for obj, road in land.roads.items() if obj not in going)
     none = np.zeros(land.hf.data.shape, dtype=np.bool_)
     there = Ways(lying, (Village((0.0, 0.0, 0.0), 0.0, houses),), none, none.astype(np.float32))
     _, ways = settle(land.hf, land.waters, villages=0, roads=0, there=there, seed=seed)
-    return Ways(lying, there.villages, ways.clear | land.rooted, ways.worn)
+    return Ways(lying, there.villages, ways.clear | land.rooted | land.built, ways.worn)

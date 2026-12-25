@@ -20,7 +20,17 @@ from typing import Any, override
 import addon_utils
 import bpy
 import numpy as np
-from agent import _mcp, building, city, create, garment, geology, interior, landmarks, themes
+from agent import (
+    _mcp,
+    building,
+    city,
+    create,
+    garment,
+    geology,
+    interior,
+    landmarks,
+    themes,
+)
 from agent._things import DISTRICTS, THINGS
 from agent.landscape import plants
 

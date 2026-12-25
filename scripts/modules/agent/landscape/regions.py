@@ -32,6 +32,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix
 
+from .._fallen import with_ruins
 from .._links import by_label, components
 from .._numbers import number, shown, whole
 from .._result import returns
@@ -738,7 +739,7 @@ def regenerate(
     ways = there
     if wish.villages:
         hf, ways = _resettled(land, hf, free, ease, there, going, wish.village, many, int(settings["houses"]), start, notes)
-        ways = replace(ways, clear=ways.clear | land.rooted)
+        ways = replace(ways, clear=ways.clear | land.rooted | land.built)
 
     # What lies and grows on it.
     found = biomes_there(land, first, regions)
@@ -790,7 +791,7 @@ def regenerate(
         _set_under(stack, under)
     for obj, others in growth.meshes.items():
         _swap(obj, others)
-    _drop(going)
+    _drop(with_ruins(going))
     keep(home, *added, *growth.added)
     if not by_hand:
         home[LANDSCAPE]["shape"] = shape_of(terrain)

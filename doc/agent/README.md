@@ -679,7 +679,8 @@ landmarks.ruin("Landscape House.002", 0, overgrown=0)       # and whole again
   lighthouse or a torii by the water, a gate or an obelisk at a road, and the rest in the open. Of the places level
   enough, and free of water, roads, houses and what you locked, `place` takes the one that most of the land sees, away from
   the landmarks there are; or give `at`. It levels the ground in a layer of its own (`<name> Ground`, among the *Ground
-  Layers*), and takes away the plants in its way.
+  Layers*), and takes away the plants in its way. Make the land or its plants anew later, and the ground under it stays
+  and nothing grows in it but its own ivy and bushes.
 - **Ruins.** `ruin` is how much has come down, 0 to 1: first the roof, then the walls in courses of stone, high here and low
   there. Nothing is left hanging in the air. The stones lie in heaps where they fell, `overgrown` lays moss on the walls and
   ivy, grass, bushes and at last young birches over all of it. The mesh stays closed solids, so it can be exported and cut
@@ -726,8 +727,8 @@ geology.make("COLUMNS", at=(30, 0, 0), size=1.5) # one by itself, without a land
   you lay, leave the ground under it alone, and nothing is planted or built in it.
 - In the panels: *Landscape > Rock Formations* puts several or one in the land, *Create > Rock Formation* makes one at the 3D
   cursor. An agent calls `agent_formation`.
-- **For a game** they are dense: some 10,000 faces for basalt columns, 20,000 to 67,000 for the others. `detail` below 1 makes them lighter, and levels of detail and collisions
-  come from `agent.export` as for any other mesh.
+- **For a game** they are dense: some 10,000 faces for basalt columns, 20,000 to 67,000 for the others. `detail` below 1
+  makes them lighter, and levels of detail and collisions come from `agent.export` as for any other mesh.
 
 ### The Create panel
 
@@ -1026,8 +1027,9 @@ hero.looks.shade(body, skin=(0.93, 0.68, 0.56))  # what suits each surface's col
 
 *Check & Fix*, in the same sidebar, looks over the whole scene or what is selected and lists what is wrong with it,
 worst first, in plain words. The button under each mends it (*Fill Them*, *Turn Them Round* ...), the arrow beside it
-takes you there with the faces selected, and the cross says that it is meant to be so. *Fix All* mends everything whose fix cannot take away something you meant; what may be meant (a
-floating object, a stray part, an open edge) has its own button and waits for you.
+takes you there with the faces selected, and the cross says that it is meant to be so. *Fix All* mends everything whose
+fix cannot take away something you meant; what may be meant (a floating object, a stray part, an open edge) has its own
+button and waits for you.
 
 - **It finds** holes, faces inside out or there twice, hidden walls, unjoined edges, loose points, stray bits, smeared
   or faceted shading, missing pictures and UV maps, scales that are uneven, mirrored or not applied, models a hundred
@@ -1452,8 +1454,8 @@ python3 tools/agent/run_tests.py                # the tests, on that install
 python3 tools/agent/ci.py package smoke         # the download, and a try of it
 ```
 
-`python3 tools/agent/guide_pictures.py` takes the pictures of the [first steps](guide.md) again, by going through them in a window;
-run it when a panel in them changed. `test_guide.py` tells when the guide names a button that is not there.
+`python3 tools/agent/guide_pictures.py` takes the pictures of the [first steps](guide.md) again, by going through them
+in a window; run it when a panel in them changed. `test_guide.py` tells when the guide names a button that is not there.
 
 They need [uv](https://docs.astral.sh/uv/), Git LFS, CMake, Ninja and a compiler: GCC 14 on Linux,
 Xcode on macOS, Visual Studio 2022 with its Clang on Windows. The build has no kernels for graphics

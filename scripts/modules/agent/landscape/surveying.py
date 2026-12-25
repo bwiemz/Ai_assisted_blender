@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import combinations
 from typing import Any, cast
 
@@ -33,6 +33,7 @@ from ._there import _covered, _Land, _terrain, biomes_there, read_land, standing
 from ._tiles import shared
 from .assemble import sculpted, shape_of
 from .biomes import BIOMES, Biome, Cover, cover
+from .footpaths import on_paths
 from .plants import KINDS, TREES, drop_unused, replant
 from .plants import RECORD as PLANTED
 from .regions import _at, _swap, locks
@@ -110,13 +111,17 @@ class _Climate:
 
 
 def _wrong(land: _Land, each: _Plants, climate: _Climate | None, clear: F32, steep: F32) -> dict[str, Mask]:
-    """Which of an object's plants stand where they could not, by why."""
+    """Which of an object's plants stand where they could not, by why. ``clear``: where the roads, the houses
+    and the like are; footpaths go by their own width, and what is small may grow at their edges."""
     hf, waters = land.hf, land.waters
     at = land.cells(each.points)
     found = {"OFF_GROUND": np.abs(each.over) > np.maximum(0.4, 0.12 * each.heights),
              "WATER": (waters.kind[at] > 0) & (_at(waters.depth, hf,
                                                    each.points) > (_REEDS if each.kind == "REED" else _WET)),
              "ROAD": _at(clear, hf, each.points) > 0.95}
+    walked = [(road.course[:, :2], road.width) for road in land.roads.values() if road.foot]
+    if walked:
+        found["ROAD"] |= on_paths(each.points, each.kind, walked)
     table = BIOMES if climate is None else climate.known
     hold = [plant.steepest for biome in table.values() for plant in biome.plants if plant.kind == each.kind]
     if hold:
@@ -160,8 +165,8 @@ def survey(landscape: str | bpy.types.Collection | bpy.types.Object | None = Non
         and how wide each is, metres, and whether the two meet in nature (``natural``). The ``woods``: the share of the
         land under the crowns of trees, how many ``trees`` there are, and to a hectare, their mean ``height`` and the
         ``tallest``. The ``plants`` by kind. What is ``misplaced``, by ``why``: OFF_GROUND, in the WATER, on ground too
-        STEEP for it, on a ROAD (or at a house or a cave, or in a rock formation), or in a climate it does not live in (CLIMATE); how many of which
-        kinds, and where the first few are. How many were ``fixed``.
+        STEEP for it, on a ROAD (or at a house or a cave, or in a rock formation), or in a climate it does not live in
+        (CLIMATE); how many of which kinds, and where the first few are. How many were ``fixed``.
     :raises ValueError: For a landscape there is not.
     """
     began = time.perf_counter()
@@ -194,7 +199,11 @@ def survey(landscape: str | bpy.types.Collection | bpy.types.Object | None = Non
         warm, wet, _, _ = climate_of(lies.weights, {name: (biome.temperature, biome.moisture) for name,
                                                     biome in known.items()})
         climate = _Climate(known, warm, wet, shared(home, hf.data.shape, round(0.2 * min(hf.data.shape))))
-    wrong = [_wrong(land, each, climate, ways.clear.astype(np.float32), steep) for each in all_plants]
+    driven = replace(land, roads={obj: road for obj, road in land.roads.items() if not road.foot})
+    # What was built keeps a little more clear than it takes up, and was laid to a cell or so: what stands at the edge
+    # is beside it.
+    clear = (_near(~standing(driven, [], seed).clear, max(1.5, 0.8 / hf.cell_size)) <= 0.0).astype(np.float32)
+    wrong = [_wrong(land, each, climate, clear, steep) for each in all_plants]
 
     fixed = 0
     if fix and any(which.any() for found in wrong for which in found.values()):

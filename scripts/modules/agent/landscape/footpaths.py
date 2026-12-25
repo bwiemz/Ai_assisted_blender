@@ -29,7 +29,7 @@ from typing import Any, cast
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import Matrix, Vector
+from mathutils import Vector
 
 from .._links import by_label, components
 from .._numbers import number, shown, whole
@@ -56,12 +56,15 @@ from ._rules import laws
 from ._stack import Stack
 from ._there import (
     ROOTED,
+    Box,
     _co,
     _covered,
     _free,
     _Land,
     _terrain,
     biomes_there,
+    boxes_of,
+    in_boxes,
     looks_of,
     mouths,
     read_land,
@@ -258,35 +261,15 @@ def _thing(obj: bpy.types.Object, land: _Land) -> Stop | None:
 
 def _things_ground(land: _Land) -> Mask:
     """The cells that what others put on the land stands on, and its houses: paths go round them."""
-    hf = land.hf
-    out = land.rooted.copy()
-    boxes: list[tuple[Matrix, Floats, Floats]] = []
-    into = land.terrain.matrix_world.inverted()
+    boxes: list[Box] = []
     for obj, _ in _things(land):
-        if obj.get(ROOTED) == land.terrain:  # rocks: by their shape, not by a box about it
-            continue
-        for each in (obj, *obj.children_recursive):
-            if each.type == 'MESH' and PLANTED not in each:
-                corners = np.array([corner[:] for corner in each.bound_box])
-                boxes.append((into @ each.matrix_world, corners.min(axis=0), corners.max(axis=0)))
+        if obj.get(ROOTED) != land.terrain:  # rocks: by their shape, not by a box about it
+            boxes += boxes_of(land, obj)
+    into = land.terrain.matrix_world.inverted()
     for obj, house in land.houses.items():
         boxes.append((into @ obj.matrix_world, np.array((-0.5 * house.wide, 0.0, 0.0)),
                       np.array((0.5 * house.wide, house.deep, 3.0))))
-    x = (np.arange(hf.width) - 0.5 * (hf.width - 1)) * hf.cell_size
-    y = (np.arange(hf.height) - 0.5 * (hf.height - 1)) * hf.cell_size
-    for frame, low, high in boxes:
-        corners = np.array([(frame @ Vector((a, b, 0.0)))[:2] for a in (low[0], high[0]) for b in (low[1], high[1])])
-        first, last = corners.min(axis=0) - 1.0, corners.max(axis=0) + 1.0
-        columns, rows = np.flatnonzero((x >= first[0]) & (x <= last[0])), np.flatnonzero((y >= first[1]) & (y <= last[1]))
-        if not len(columns) or not len(rows):
-            continue
-        back = np.array(frame.inverted())
-        over_x, over_y = np.meshgrid(x[columns], y[rows])
-        z = float(frame.translation.z)
-        own = [back[k, 0] * over_x + back[k, 1] * over_y + back[k, 2] * z + back[k, 3] for k in (0, 1)]
-        inside = (own[0] > low[0] - 0.3) & (own[0] < high[0] + 0.3) & (own[1] > low[1] - 0.3) & (own[1] < high[1] + 0.3)
-        out[np.ix_(rows, columns)] |= inside
-    return out
+    return land.rooted | in_boxes(land, boxes, 0.3)
 
 
 def _untrodden(land: _Land) -> F32:
@@ -523,7 +506,7 @@ def lay_built(home: bpy.types.Collection, count: int, planted: Sequence[Planting
     lines = [(road.course[:, :2], road.width) for road in land.roads.values() if road.foot]
     left: list[Planting] = []
     for each in planted:
-        stays = ~_under(each.points, each.kind, lines)
+        stays = ~on_paths(each.points, each.kind, lines)
         points = each.points[stays].copy()
         points[:, 2] += surface(land.hf, points[:, 0],
                                          points[:, 1]) - surface(before, points[:, 0], points[:, 1])
@@ -751,7 +734,7 @@ def _commit(land: _Land, hf: Heightfield, settings: Mapping[str, Any], *, laid: 
         notes.append("the ground keeps its colours: it was built with biomes of its own, which it does not keep")
     kept = _give_back(seen, looks, base, under, going, staying)
     lines = [(each.trail.points, each.width) for each in laid]
-    off = {obj: _under(points, str(obj[PLANTED]["kind"]), lines) for obj, points in land.plants.items()} if laid else {}
+    off = {obj: on_paths(points, str(obj[PLANTED]["kind"]), lines) for obj, points in land.plants.items()} if laid else {}
     made: list[bpy.types.Object] = []
     with all_or_nothing():
         shown_ = _on_ground(land, looks)
@@ -854,7 +837,7 @@ def _on_ground(land: _Land, looks: Mapping[str, F32]) -> dict[str, F32]:
     return out
 
 
-def _under(points: Floats, kind: str, lines: Sequence[tuple[Floats, float]]) -> Mask:
+def on_paths(points: Floats, kind: str, lines: Sequence[tuple[Floats, float]]) -> Mask:
     """Which plants stand on paths, by their lines and widths: those of some size with room about them, the small ones only
     where feet go."""
     out = np.zeros(len(points), dtype=np.bool_)

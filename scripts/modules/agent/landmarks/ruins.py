@@ -17,6 +17,7 @@ from typing import Any, cast
 import bpy
 import numpy as np
 
+from .._fallen import RUIN_OF
 from .._numbers import number, shown, whole
 from .._result import returns
 from .._things import PIECE, THINGS, read, thing_of
@@ -28,8 +29,6 @@ __all__ = ("WHOLE", "ruin")
 
 #: The property of a ruined object that holds the mesh it had when it was whole.
 WHOLE = "agent_whole"
-#: On what lies about a ruin and grows on it: the ruined object.
-OF = "agent_ruin_of"
 #: On a ruined object: what its mesh was like when it was made, to tell whether it was edited since.
 _MARK = "agent_ruin_mark"
 
@@ -101,14 +100,14 @@ def ruin(obj: bpy.types.Object | str, amount: float = 0.5, *, overgrown: float =
     if holes:
         raise ValueError(f"obj: {found.name!r} has {holes} open edges, and only closed solids fall into ruin: a wall needs "
                          "its thickness. agent.checkup closes holes")
-    old = [each for each in found.children if OF in each]
+    old = [each for each in found.children if RUIN_OF in each]
     made: list[bpy.types.Object] = []
     with all_or_nothing():
         if much > 0.0 or green > 0.0:
             home = next(iter(found.users_collection), None) or bpy.context.collection
             mesh, made = come_down(found.name, before, much, green, start, home)
             for each in made:
-                each[OF] = found
+                each[RUIN_OF] = found
                 each.parent = found
             found.data = mesh
             found[WHOLE], found[_MARK] = before, _mark(mesh)

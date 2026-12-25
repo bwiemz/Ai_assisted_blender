@@ -42,6 +42,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
+from .._fallen import with_ruins
 from .._numbers import number, shown
 from .._result import returns
 from .._settings import checked
@@ -207,13 +208,13 @@ def _mark(root: bpy.types.Object) -> str:
 
 
 def _changed(root: bpy.types.Object, record: Mapping[str, Any]) -> bool:
-    """Whether a thing's mesh was edited, or any of its pieces moved, added or taken away, by hand."""
+    """Whether a thing's mesh was edited, or any of its pieces moved, let fall into ruin, added or taken away, by hand."""
     if record.get("mark") != _mark(root):
         return True
     if not record.get("pieces"):
         return False
     pieces = _pieces(root)
-    if len(pieces) != record["pieces"]:
+    if len(pieces) != record["pieces"] or len(with_ruins(pieces)) > len(pieces):  # one of them fell into ruin since
         return True
     now = np.array([obj.matrix_world.translation for obj in pieces])
     put = np.array([obj.get(_PLACE, (0.0, 0.0, 0.0)) for obj in pieces])
@@ -322,6 +323,7 @@ def adopt(root: bpy.types.Object, fresh: Sequence[bpy.types.Object], gone: int) 
         obj[_PLACE] = (back @ obj.matrix_basis).translation[:]
     record["pieces"] = record.get("pieces", 0) + len(fresh) - gone
     root[RECORD] = json.dumps(record)
+    bpy.context.view_layer.update()  # ``edited`` goes by where they are
 
 
 def _titled(thing: Thing, values: Mapping[str, Value]) -> str:
@@ -434,7 +436,7 @@ def _take_pieces(root: bpy.types.Object, fresh: bpy.types.Collection, record: Ma
     """Give a thing of many the mesh and pieces of one made anew, where it stands. How many pieces. ``loose`` ones
     are among other things in their collection."""
     home = next((c for c in root.users_collection if c.name in bpy.data.collections), bpy.context.collection)
-    old = _pieces(root)
+    old = with_ruins(_pieces(root))
     data = [obj.data for obj in old]
     folders = {c.session_uid: c for obj in old for c in obj.users_collection if c != home}
     bpy.data.batch_remove(old)

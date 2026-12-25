@@ -18,6 +18,7 @@ from typing import Any, cast
 import bpy
 import numpy as np
 
+from .._fallen import with_ruins
 from .._numbers import shown
 from ..schema import suggest
 from ._quarters import DISTRICT, GROUNDS
@@ -119,7 +120,7 @@ def remake(home: bpy.types.Collection, record: dict[str, Any], index: int, kind:
             carry(look)
     now["locked"], now["first"] = was["locked"], was["first"]
     count = len(gone)
-    _take_away(gone, home)
+    _take_away(with_ruins(gone), home)
     fresh = plot.home
     assert fresh is not None  # filled just now
     _renamed(fresh, f"{home.name} {now['name']}")

@@ -55,8 +55,16 @@ Set *Floors* to 4 and *Roof* to *Mansard*: the building follows at once. The arr
 same kind. As long as it is selected its sliders are there, tomorrow too, and it keeps its place and its materials when
 you change it.
 
-The book at the top of *Create* opens this page. The other things there work alike: a town, a furnished room, a tree, stairs, a bridge that follows a curve. What takes
-longer to make waits until you press *Update*.
+The book at the top of *Create* opens this page. The other things there work alike: a town, a furnished room, a tree, stairs,
+a bridge that follows a curve. What takes longer to make waits until you press *Update*.
+
+### A town
+
+- *Style* gives its houses, streets and squares the look of a place, such as *Mediterranean* or *Neon City*. Give one house
+  the colours you like, select it and press *Save Its Style* under *My Styles*: then your style is in the list too.
+- *Districts* lays it out as a real one: shops round a market, homes, a park, works at its edge. The panel *Districts* then makes
+  one of them anew, or locks it, and leaves the rest alone.
+- *Ruins*, with a house selected, lets it fall down as far as you say, with rubble and ivy. The last button there builds it up again.
 
 ## A landscape
 
@@ -71,6 +79,11 @@ At the top right of the view are four small balls that say how it is drawn. The 
 - *Month* and *Hour*, further down, change season and daylight without building anew.
 - *A Painted Map* lets you draw where mountains, water, woods and villages go.
 - *One Part of It* makes a part anew and locks what you like.
+- *Footpaths* lays paths to the falls, the summits and what you put there, with steps where it is steep. *Show Where One Can Walk*
+  colours what a game's character cannot reach.
+- *Landmarks* puts a castle, a temple or a lighthouse where one would stand, whole or in ruins; *Rock Formations* does so with
+  arches, sea stacks and other rocks that such a land has.
+- *What Grows on It* looks for plants that stand where they could not, as after you changed the ground, and puts them right.
 
 This land was *Hills*, 400 m, with one village, two roads out and *Seed* 4.
 
@@ -97,7 +110,9 @@ is, and the dirt, moss or snow on it. *From a Photo...* makes a material of a pi
 1. Open *Light & Camera* and press a mood, such as *Golden Hour* or *Cozy Evening*. Its sliders change it.
 2. Press *Suggest Shots*. It looks for good places for the camera and shows each as a small picture. Click one, and you
    look through the camera.
-3. Press **F12** for the picture, and in its window *Image > Save As...* to keep it.
+3. *Is It a Good Picture?* says what is wrong with what the camera shows, such as a tree that hides the house, and *Better Frame*
+   turns the camera a little to mend it. It finds faults; whether the picture is beautiful is yours to say.
+4. Press **F12** for the picture, and in its window *Image > Save As...* to keep it.
 
 ## Ask for it
 
@@ -128,6 +143,10 @@ taking away something you meant. Say above what the scene is for: *Pictures*, *A
 
 Blender's own *File > Export* writes FBX and glTF files, which every game engine reads. Engines cannot read Blender's
 patterns, so first bake each material to pictures: *Pictures for a Game...* in the panel *Materials*.
+
+**A whole scene to Unreal:** open *Send to Unreal*, choose a folder and press the button. *Copy Command* gives a line to type in
+Unreal's Output Log with your level open. After that only what changed is sent, and what you moved in Unreal stays as you left it.
+See [how that works](README.md#sending-a-scene-to-unreal).
 
 For Unreal Engine, Unity and Godot there is more: names, levels of detail, collision, light maps and scripts that put it together
 in the engine. Ask for it in the chat ("export the crates for Unreal"), or read
