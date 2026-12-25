@@ -66,6 +66,7 @@ __all__ = (
     "hand_look",
     "hand_undo",
     "image_framing",
+    "landmark",
     "landscape_build",
     "landscape_cave",
     "landscape_change",
@@ -97,6 +98,7 @@ __all__ = (
     "render",
     "resolve_object",
     "rna_schema",
+    "ruin",
     "scene_map",
     "shots",
     "snapshot",
@@ -1088,6 +1090,25 @@ def recipe_make(name: str | None = None, object_name: str | None = None, setting
         return dict(_recipes.change(resolve_object(object_name), settings, force=force))
     assert name is not None
     return dict(_recipes.make(name, settings, at=at, turned=turned))
+
+
+def landmark(kind: str, at: Sequence[float] | None = None, turn: float | None = None, size: float = 1.0, ruin: float = 0.0,
+             overgrown: float = 0.0, seed: int = 0, only_sites: int | None = None, landscape: str | None = None,
+             name: str | None = None) -> dict[str, Any]:
+    """``agent.landmarks.place``, or with ``only_sites`` that many of ``agent.landmarks.sites``."""
+    from . import landmarks
+
+    if only_sites is not None:
+        return dict(landmarks.sites(kind, only_sites, size=size, landscape=landscape))
+    return dict(landmarks.place(kind, landscape, at=at, turn=turn, size=size, ruin=ruin, overgrown=overgrown, seed=seed, name=name))
+
+
+def ruin(object_name: str, amount: float = 0.5, overgrown: float = 0.4, seed: int | None = None,
+         force: bool = False) -> dict[str, Any]:
+    """``agent.landmarks.ruin``."""
+    from . import landmarks
+
+    return dict(landmarks.ruin(resolve_object(object_name), amount, overgrown=overgrown, seed=seed, force=force))
 
 
 def landscape_cave(under: str | None, options: Mapping[str, Any]) -> dict[str, Any]:

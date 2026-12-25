@@ -128,11 +128,16 @@ def thing_of(obj: bpy.types.Object | None) -> bpy.types.Object | None:
 
 
 _SEED = Setting("seed", "Seed", 0, 0, 2**31 - 1, note="Another number, another one of the kind")
+_YEARS = (
+    Setting("ruin", "Ruin", 0.0, 0.0, 1.0, note="How much of it has come down: its roof first, then its walls"),
+    Setting("overgrown", "Overgrown", 0.0, 0.0, 1.0, note="Moss, ivy, grass, bushes and, at the end, young trees"))
 _ROOM_SETTINGS = (
     Setting("lamps", "Lamps Lit", True, note="Lamps are real lights"),
     Setting("see_in", "See In", True, note="Walls and ceiling that cannot be seen from outside"))
 # The builders' own lists, written out so as not to load them (``test_create`` holds them equal).
 _STYLES = ("VICTORIAN", "MODERN", "EAST_ASIAN", "GOTHIC", "INDUSTRIAL", "COTTAGE")
+_LANDMARKS = ("WATCHTOWER", "CASTLE", "TEMPLE", "CHAPEL", "STONE_CIRCLE", "AQUEDUCT", "OBELISK", "LIGHTHOUSE", "WINDMILL",
+              "TORII", "PAGODA", "GATE", "PYRAMID")  # landmarks.KINDS
 _LAYOUTS = ("GRID", "CROOKED", "RADIAL", "ORGANIC")
 _ROOFS = ("FLAT", "GABLE", "HIP", "MANSARD")
 _TREES = ("OAK", "BIRCH", "PINE", "SAKURA", "ACACIA", "PALM", "JUNGLE_TREE", "AUTUMN_OAK", "AUTUMN_BIRCH", "SNOWY_PINE",
@@ -233,6 +238,38 @@ def _building(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.ty
         home.objects.link(obj)
     bpy.data.collections.remove(built)
     return join(pieces, name=name)
+
+
+def _in_time(build: Callable[[Values, str, bpy.types.Object | None], bpy.types.Object]
+             ) -> Callable[[Values, str, bpy.types.Object | None], bpy.types.Collection]:
+    """A builder of a building that also lets it fall into ruin and be grown over, by its settings of ``_YEARS``."""
+    def built(values: Values, name: str, on: bpy.types.Object | None) -> bpy.types.Collection:
+        obj = build(values, name, on)
+        home = bpy.data.collections.new(name)
+        for holder in list(obj.users_collection):
+            holder.objects.unlink(obj)
+        home.objects.link(obj)
+        if values["ruin"] > 0.0 or values["overgrown"] > 0.0:
+            from .landmarks._down import come_down
+
+            before = cast(bpy.types.Mesh, obj.data)
+            mesh, about = come_down(name, before, values["ruin"], values["overgrown"], values["seed"], home)
+            obj.data = mesh
+            bpy.data.meshes.remove(before)
+            for each in about:
+                each.parent = obj
+        return home
+
+    return built
+
+
+def _landmark(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Collection:
+    from .landmarks import build
+
+    made = build(values["kind"], size=values["size"], ruin=values["ruin"], overgrown=values["overgrown"], seed=values["seed"],
+                 name=name)
+    bpy.context.collection.children.link(made)
+    return made
 
 
 def _roof(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Object:
@@ -464,8 +501,11 @@ THINGS: dict[str, Thing] = {
         Setting("width", "Width", 14.0, 6.0, 200.0, 60.0, metres=True),
         Setting("depth", "Depth", 10.0, 6.0, 200.0, 60.0, metres=True),
         Setting("floors", "Floors", 3, 1, 100, 20),
-        Setting("roof", "Roof", "HIP", choices=_ROOFS, note="A mansard needs a rectangle"), _SEED),
-        _building),
+        Setting("roof", "Roof", "HIP", choices=_ROOFS, note="A mansard needs a rectangle"), _SEED, *_YEARS),
+        _in_time(_building), loose=True),
+    "LANDMARK": Thing("Landmark", "A castle, a temple, a lighthouse and more, whole or in ruins", 'WORLD', (
+        Setting("kind", "Landmark", "WATCHTOWER", choices=_LANDMARKS),
+        Setting("size", "Size", 1.0, 0.1, 10.0, 3.0, note="Times its own size"), *_YEARS, _SEED), _landmark, named="kind"),
     "ROOM": Thing("Furnished Room", "A kitchen, tavern, bedroom and more, with its furniture and lamps", 'HOME', (
         Setting("kind", "Room", "LIVING_ROOM", choices=_ROOMS),
         Setting("style", "Style", "AUTO", choices=("AUTO", *_FURNISHINGS), note="Automatic is what suits the room"),

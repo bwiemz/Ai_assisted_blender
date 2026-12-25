@@ -10,7 +10,8 @@ the custom build and the stock Blender can both be connected at once, and it can
 back when the request asks for a checkpoint. Its Asset review panel (``labels_panel``) gives
 explicit verdicts on assets for BlenderAgent's label store; its Picture to 3D panel
 (``generate_panel``) makes models of pictures on this computer, one (``landscape_panel``) builds
-landscapes, the Create panel (``create_panel``) makes towns, buildings, furnished rooms, characters
+landscapes and puts landmarks in them (``landmarks_panel``, which also lets buildings fall into
+ruin), the Create panel (``create_panel``) makes towns, buildings, furnished rooms, characters
 and more, Light & Camera (``light_camera_panel``) lights the scene in a mood and suggests camera
 angles, Check & Fix (``check_panel``) lists what is wrong with the models with a button to mend
 each, Materials (``materials_panel``) puts worn metal, mossy stone and the like on them with
@@ -46,7 +47,7 @@ from bpy.props import (
 )  # pylint: disable=import-error
 
 from . import mcp_to_blender_server
-from . import animal_panel, create_panel, generate_panel, landscape_panel
+from . import animal_panel, create_panel, generate_panel, landmarks_panel, landscape_panel
 from . import chat_panel, check_panel, labels_panel, light_camera_panel, materials_panel, pointing_panel, recipes_panel
 
 _PORT_MIN = 1024
@@ -389,6 +390,7 @@ _classes = (
     *recipes_panel.classes,
     *generate_panel.classes,
     *landscape_panel.classes,
+    *landmarks_panel.classes,
 )
 
 
@@ -405,6 +407,7 @@ def register() -> None:
     recipes_panel.register()
     generate_panel.register()
     landscape_panel.register()
+    landmarks_panel.register()
     _cli_commands.append(bpy.utils.register_cli_command("agent_bridge", _cli_execute_handler))
 
     # Defer auto-start so the server does not slow down Blender's startup.
@@ -434,6 +437,7 @@ def unregister() -> None:
     mcp_to_blender_server.stop()
     if bpy.app.timers.is_registered(execute_interactive.run):
         bpy.app.timers.unregister(execute_interactive.run)
+    landmarks_panel.unregister()
     landscape_panel.unregister()
     generate_panel.unregister()
     recipes_panel.unregister()

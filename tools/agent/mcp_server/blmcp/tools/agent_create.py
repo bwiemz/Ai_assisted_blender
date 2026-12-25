@@ -17,7 +17,7 @@ from mcp.types import ToolAnnotations  # pylint: disable=import-error,no-name-in
 
 from blmcp.tools_helpers.agent_call import call_agent
 
-_Kind = Literal["TOWN", "BUILDING", "ROOF", "STAIRS", "ARCH", "TREE", "ROCK", "RAILING", "BRIDGE", "TRACK", "TUBE",
+_Kind = Literal["TOWN", "BUILDING", "LANDMARK", "ROOF", "STAIRS", "ARCH", "TREE", "ROCK", "RAILING", "BRIDGE", "TRACK", "TUBE",
                 "CHARACTER", "ANIMAL", "HAIR", "GARMENT", "ROOM", "HOME", "FURNITURE"]
 
 
@@ -34,7 +34,8 @@ def register(mcp: FastMCP) -> None:
     ) -> dict[str, Any]:
         """
         Make a finished thing from a few settings, or change one made this way: a town with streets,
-        houses, trees and lamps; a building, roof, stairs, arch, tree or plant, rock; a railing,
+        houses, trees and lamps; a building, roof, stairs, arch, tree or plant, rock; a LANDMARK (castle, temple,
+        lighthouse ...); a railing,
         bridge, railway or pipe along a curve; a furnished ROOM (kitchen, tavern, bedroom ...), a whole HOME of them, or
         one piece of FURNITURE; a rigged character, and hair and clothes for it; a rigged animal (``agent_animal`` does more).
         The user has the same things, with the same settings, in the Create panel: either of you
