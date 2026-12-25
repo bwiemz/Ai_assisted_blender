@@ -37,6 +37,8 @@ import numpy.typing as npt
 from mathutils import kdtree
 
 from .. import _weights
+from .._hung import follow as _lines_follow
+from .._lids import join as _lids_join
 from .._numbers import number
 from .._result import returns
 from ..retopo._common import edge_pairs, mesh_object, positions
@@ -118,6 +120,14 @@ _NOSE_LIFT_MM = 2.0
 
 #: Jaw rotation of ``jawOpen``, radians.
 _JAW_OPEN = math.radians(20.0)
+#: How far the lids' moves reach, at most, as a share of the way from the eye to the brow.
+_LID_ROOM = 1.6
+#: How far past the eye's corners its lids' moves reach, in eye heights.
+_LID_CORNER = 0.3
+#: The share of the eye's width at each corner over which closing lids leave the line from corner to corner.
+_LID_EASE = 0.4
+#: How far closing lids come forward over the eyeball, and how far each stops short of the other, as shares of the opening.
+_LID_FORWARD, _LID_HAIR = 0.12, 0.006
 #: Where a blink closes the eye: the fraction of the opening above the lower lid.
 _BLINK_MEET = 0.2
 #: mouthTriangle: how far the lower lip's point drops below the corners (mouth widths), and the
@@ -184,10 +194,34 @@ class _Opening:
     def bottom(self, s: Array) -> Array:
         return np.interp(s, *self.lower_arc)
 
+    def eased(self, line: Array) -> Array:
+        """``line`` (a height per border vertex) led into the corners along the straight line between them: a line that
+        dips below a corner right beside it would fold the skin there."""
+        along = np.clip((self.s - self.s_min) / self.width, 0.0, 1.0)
+        chord = self.chord(self.s)
+        line = chord + (line - chord) * _smoothstep(np.minimum(along, 1.0 - along) / _LID_EASE)
+        # A hair's breadth stays open: two rows of vertices laid on one line cross each other between them.
+        return line + np.where(self.upper, _LID_HAIR, -_LID_HAIR) * (self.top(self.s) - self.bottom(self.s))
+
     @property
     def height(self) -> float:
         """The largest opening (upper minus lower border)."""
         return float((self.top(self.s) - self.bottom(self.s)).max())
+
+    def turn(self, s: Array, y: Array) -> Array:
+        """
+        Which way round the opening each point lies, in radians, points straight out from one place on
+        its border alike (elliptic coordinates). A plain angle from the centre would do for a round
+        opening, but gives nearly all of a slit's border to its corners.
+        """
+        wide, tall = 0.5 * self.width, 0.5 * self.height
+        focus = math.sqrt(abs(wide * wide - tall * tall))
+        if focus < 0.05 * max(wide, tall):
+            return np.arctan2(y, s)
+        if wide > tall:
+            return np.asarray(np.imag(np.arccosh((s + 1j * y) / focus)), dtype=np.float64)
+        turned: Array = np.asarray(np.imag(np.arccosh((y - 1j * s) / focus)), dtype=np.float64) + 0.5 * math.pi
+        return np.where(turned > math.pi, turned - 2.0 * math.pi, turned)
 
     @property
     def bump(self) -> Array:
@@ -195,7 +229,25 @@ class _Opening:
         return np.sin(math.pi * np.clip((self.s - self.s_min) / self.width, 0.0, 1.0))
 
 
-def _opening(co: Array, border: Indices, across: Array, up: Array) -> _Opening:
+def _in_order(border: Indices, edges: Indices) -> list[int] | None:
+    """The places in ``border`` of a hole's vertices, one after another round it along its ``edges``; None if they are
+    no single loop."""
+    place = {int(v): k for k, v in enumerate(border)}
+    beside: dict[int, list[int]] = {k: [] for k in range(len(border))}
+    for a, b in edges.tolist():
+        if a in place and b in place:
+            beside[place[a]].append(place[b])
+            beside[place[b]].append(place[a])
+    if any(len(two) != 2 for two in beside.values()):
+        return None
+    walk = [0, beside[0][0]]
+    while walk[-1] != 0 and len(walk) <= len(border):
+        one, other = beside[walk[-1]]
+        walk.append(other if one == walk[-2] else one)
+    return walk[:-1] if len(walk) == len(border) + 1 else None
+
+
+def _opening(co: Array, border: Indices, across: Array, up: Array, edges: Indices) -> _Opening:
     points = co[border]
     centre = points.mean(axis=0)
     s = (points - centre) @ across
@@ -203,6 +255,15 @@ def _opening(co: Array, border: Indices, across: Array, up: Array) -> _Opening:
     lo, hi = int(np.argmin(s)), int(np.argmax(s))
     chord = y[lo] + (y[hi] - y[lo]) * (s - s[lo]) / (s[hi] - s[lo])
     upper = y > chord
+    walk = _in_order(border, edges)
+    if walk is not None:
+        # The border's two halves between its corners: a slit's lips can both lie to one side of the line from corner to
+        # corner, as they stand further forward than the corners do.
+        start, end = sorted((walk.index(lo), walk.index(hi)))
+        one, other = walk[start + 1:end], walk[end + 1:] + walk[:start]
+        if one and other:
+            upper[:] = False
+            upper[one if float(y[one].mean()) > float(y[other].mean()) else other] = True
     upper[[lo, hi]] = False
     corners = np.zeros(len(s), dtype=bool)
     corners[[lo, hi]] = True
@@ -253,7 +314,9 @@ class _Face:
         self.landmarks: dict[str, Array] = {str(n): self.co[int(i)] for n, i in raw.items()}
 
         lm = self.landmarks
-        self.up = _unit(lm["crown"] - lm["chin"])
+        # Along the face, not from chin to crown: a deep skull's crown lies far behind the face, and lids closing along
+        # that line would slide out of the head.
+        self.up = _unit(lm["forehead"] - lm["chin"])
         left = lm["eye_outer_L"] - lm["eye_outer_R"]
         self.left = _unit(left - float(left @ self.up) * self.up)
         self.forward = np.cross(self.left, self.up)
@@ -280,19 +343,19 @@ class _Face:
             sides = np.zeros(len(mesh.polygons), dtype=np.int32)
             mesh.polygons.foreach_get("loop_total", sides)
             corner_edges = corner_edges[np.repeat(~np.isin(material, overlays), sides)]  # corners in face order
-        border = set(self.edges[np.bincount(corner_edges, minlength=len(mesh.edges)) == 1].ravel().tolist())
+        rims = self.edges[np.bincount(corner_edges, minlength=len(mesh.edges)) == 1].astype(np.int64)
         self.eyes: dict[str, _Opening] = {}
         for side, sign in (("L", 1.0), ("R", -1.0)):
             ring = weights.get(f"eye_ring_{side}")
-            self.eyes[side] = self._hole(obj, border, ring, f"eye {side}", sign * self.left)
-        self.mouth = self._hole(obj, border, weights.get("mouth_ring"), "mouth", self.left)
+            self.eyes[side] = self._hole(obj, rims, ring, f"eye {side}", sign * self.left)
+        self.mouth = self._hole(obj, rims, weights.get("mouth_ring"), "mouth", self.left)
 
-    def _hole(self, obj: bpy.types.Object, border: set[int], ring: Array | None, what: str,
+    def _hole(self, obj: bpy.types.Object, rims: Indices, ring: Array | None, what: str,
               across: Array) -> _Opening:
-        verts = [] if ring is None else sorted(v for v in border if ring[v] >= 0.99)
+        verts = [] if ring is None else sorted(v for v in set(rims.ravel().tolist()) if ring[v] >= 0.99)
         if len(verts) < 6:
             raise ValueError(f"{obj.name!r} has no open {what} border (were the holes filled?)")
-        return _opening(self.co, np.array(verts, dtype=np.int64), across, self.up)
+        return _opening(self.co, np.array(verts, dtype=np.int64), across, self.up, rims)
 
     def _smooth(self, w: Array) -> Array:
         """Soften a group's edge outward (neighbour averages), keeping its core weights."""
@@ -331,9 +394,9 @@ class _Face:
 
     def spread(self, opening: _Opening, moves: Array, radius: float) -> Array:
         """Moves of an opening's border vertices, spread around it: each vertex takes the move
-        of the border in its direction from the centre, fading out ``radius`` from the border."""
+        of the border beside it, fading out ``radius`` from the border."""
         rel = self.co - opening.centre
-        angle = np.arctan2(rel @ self.up, rel @ opening.across)
+        angle = opening.turn(rel @ opening.across, rel @ self.up)
         border_angle = angle[opening.border]
         order = np.argsort(border_angle, kind="stable")
         field = np.column_stack([np.interp(angle, border_angle[order], moves[order, c], period=2.0 * math.pi)
@@ -358,7 +421,15 @@ class _Face:
         moves = np.where(eye.upper[:, None], upper, lower)
         sign = 1.0 if side == "L" else -1.0
         reach = 0.6 * self.eye_inner_lateral(side)
-        return self.spread(eye, moves, radius_scale * eye.height) * self.side_mask(sign, reach)[:, None]
+        # A tall eye's lids stretch only the skin up to the brow, or they would drag it along.
+        brow = self.landmarks[f"brow_mid_{side}"]
+        room = _LID_ROOM * float(np.linalg.norm(self.co[eye.border] - brow, axis=1).min())
+        spread = self.spread(eye, moves, min(radius_scale * eye.height, room))
+        # Past the corners there is no opening to close: moved as the lids are, the skin there would fold.
+        s = (self.co - eye.centre) @ eye.across
+        beyond = np.maximum(np.maximum(s - eye.s_max, eye.s_min - s), 0.0)
+        spread *= _smoothstep(1.0 - beyond / (_LID_CORNER * eye.height))[:, None]
+        return spread * self.side_mask(sign, reach)[:, None]
 
     def lid_lift(self, side: str, upper: float, lower: float) -> Array:
         """Raise (or lower) the lids by fractions of the eye opening, most in the middle."""
@@ -408,9 +479,9 @@ def _eye_recipes(side: str) -> dict[str, Callable[[_Face], Array]]:
     def blink(f: _Face) -> Array:
         eye = f.eyes[side]
         top, bottom = eye.top(eye.s), eye.bottom(eye.s)
-        meet = bottom + _BLINK_MEET * (top - bottom)
+        meet = eye.eased(bottom + _BLINK_MEET * (top - bottom))
         # Both edges meet, a little forward (over the eyeball).
-        moves = (meet - eye.y)[:, None] * f.up + (0.12 * (top - bottom))[:, None] * f.forward
+        moves = (meet - eye.y)[:, None] * f.up + (_LID_FORWARD * (eye.top(eye.s) - eye.bottom(eye.s)))[:, None] * f.forward
         return f.lids(side, moves, moves)
 
     def look_across(amount: float) -> Callable[[_Face], Array]:
@@ -675,12 +746,18 @@ def _mouth_pout(f: _Face) -> Array:
 
 
 def _anime_eye_recipes(side: str) -> dict[str, Callable[[_Face], Array]]:
-    def closed(meet: Callable[[_Opening], Array]) -> Callable[[_Face], Array]:
+    def closed(meet: Callable[[_Opening], Array], other: Callable[[_Face], Array] | None = None
+               ) -> Callable[[_Face], Array]:
+        """The lids meeting along a line; with an ``other`` move of the face, they meet there all the same."""
         def recipe(f: _Face) -> Array:
             eye = f.eyes[side]
-            top, bottom = eye.top(eye.s), eye.bottom(eye.s)
-            moves = (meet(eye) - eye.y)[:, None] * f.up + (0.10 * (top - bottom))[:, None] * f.forward
-            return f.lids(side, moves, moves)
+            moves = ((eye.eased(meet(eye)) - eye.y)[:, None] * f.up
+                     + (_LID_FORWARD * (eye.top(eye.s) - eye.bottom(eye.s)))[:, None] * f.forward)
+            if other is None:
+                return f.lids(side, moves, moves)
+            also = other(f)
+            moves = moves - also[eye.border]
+            return f.lids(side, moves, moves) + also
         return recipe
 
     def happy_line(eye: _Opening) -> Array:
@@ -688,11 +765,11 @@ def _anime_eye_recipes(side: str) -> dict[str, Callable[[_Face], Array]]:
         bottom = eye.bottom(eye.s)
         return bottom + (_HAPPY_MEET + _HAPPY_ARCH * eye.bump) * (eye.top(eye.s) - bottom)
 
-    def happy(f: _Face) -> Array:
-        return closed(happy_line)(f) + f.region(_cheek_dome(f, side), 0.015 * f.height * f.up)
+    def cheek(f: _Face) -> Array:
+        return f.region(_cheek_dome(f, side), 0.015 * f.height * f.up)
 
     return {
-        f"eyeHappy{side}": happy,
+        f"eyeHappy{side}": closed(happy_line, cheek),
         f"eyeClosedFlat{side}": closed(lambda eye: eye.chord(eye.s)),
         f"eyeWide{side}": lambda f: f.lid_lift(side, 0.35, -0.12),
     }
@@ -834,6 +911,8 @@ def _add_shapes(head_obj: bpy.types.Object, recipes: dict[str, Callable[[_Face],
             block = head_obj.shape_key_add(name=name, from_mix=False)
             block.value = 0.0  # Blender adds a key at 1: the head must look as it did
         block.data.foreach_set("co", (face.co + moves[name]).reshape(-1))
+    _ = _lids_join(head_obj)
+    _ = _lines_follow(mesh)
     mesh.update()
     return names
 

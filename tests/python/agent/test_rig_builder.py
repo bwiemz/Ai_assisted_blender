@@ -320,6 +320,22 @@ class BuildRigTest(unittest.TestCase):
         self.assertAlmostEqual(bone_twist(bare, "thigh_twist_01_l", "pelvis"), 20.0, delta=0.5)
         self.assertAlmostEqual(bone_twist(bare, "thigh_twist_02_l", "pelvis"), 40.0, delta=0.5)
 
+    def test_a_limb_held_out_does_not_twist(self) -> None:
+        """A thigh sat on or an arm held out to the front swings by 90 degrees or more, and twists no more for it."""
+        bare = rig.build_rig(self.markers, name="Bare", controls=False)
+        pose = self.pose_bones(bare)
+        for bone, twists in (("thigh_l", "thigh"), ("upperarm_l", "upperarm"), ("hand_l", "lowerarm")):
+            limb = twists + "_l"
+            pose[bone].rotation_mode = 'XYZ'
+            for degrees in (60.0, 88.0, 90.0, 92.0, 130.0):
+                for turn in ((degrees, 0.0, 0.0), (0.0, 0.0, degrees)):
+                    pose[bone].rotation_euler = [math.radians(angle) for angle in turn]
+                    bpy.context.view_layer.update()
+                    for k in (1, 2):
+                        with self.subTest(bone=bone, turn=turn, twist=k):
+                            self.assertAlmostEqual(bone_twist(bare, f"{twists}_twist_{k:02d}_l", limb), 0.0, delta=0.5)
+            pose[bone].rotation_euler = (0.0, 0.0, 0.0)
+
     def check_ik(self, arm: bpy.types.Object, scale: float) -> None:
         pose = self.pose_bones(arm)
         bpy.context.view_layer.update()

@@ -19,6 +19,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from .._hung import slot_of
 from .._numbers import finite
 from .._result import returns
 
@@ -253,15 +254,19 @@ def mouth_interior(head: bpy.types.Object, *, lip_loop: Sequence[int] | str = "A
         None without an armature).
     :raises TypeError: For a head that is not a mesh object, an armature that is not an
         armature, or arguments of the wrong type.
-    :raises ValueError: For a head with no mouth opening ("no mouth opening") or in Edit mode, a
-        lip_loop that is not an open border in order, a depth that is not over 0, a bone the
-        armature lacks, or a bone name without an armature.
+    :raises ValueError: For a head with no mouth opening ("no mouth opening"), with a drawn mouth
+        (``agent.hero.drawn.mouth``, as an anime character has) or in Edit mode, a lip_loop that is
+        not an open border in order, a depth that is not over 0, a bone the armature lacks, or a
+        bone name without an armature.
     """
     if not isinstance(head, bpy.types.Object) or not isinstance(head.data, bpy.types.Mesh):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise TypeError(f"head must be a mesh object, not {head!r}")
     mesh = head.data
     if head.mode == 'EDIT':
         raise ValueError(f"head: {head.name!r} is in Edit mode; switch to Object mode first")
+    if slot_of(head, "MOUTH") is not None:
+        raise ValueError(f"head: {head.name!r} has a drawn mouth, which would hide a modelled one: take it off first "
+                         "(agent.hero.drawn.erase)")
     deep: float | None = None
     if depth is not None:
         given = cast(object, depth)
