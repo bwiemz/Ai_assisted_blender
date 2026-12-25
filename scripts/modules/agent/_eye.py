@@ -12,7 +12,8 @@ a window. Rows count from the top and pixels are (column, row), as in a picture.
 
 from __future__ import annotations
 
-__all__ = ("Part", "Sight", "View", "by_part", "find_view", "flat_view", "metres", "past_view", "pixels_of", "see")
+__all__ = ("Part", "Sight", "View", "by_part", "find_view", "flat_view", "metres", "past_view", "pixels_of", "see",
+           "through")
 
 import math
 from collections.abc import Callable, Collection, Iterable
@@ -126,6 +127,11 @@ def _camera_view(camera: bpy.types.Object, size: int, space: bpy.types.SpaceView
     placed = np.array(cast(Any, camera.matrix_world.normalized()), dtype=np.float64)
     return View("CAMERA", np.linalg.inv(placed), np.array(cast(Any, clip), dtype=np.float64), width, height,
                 data.type != 'ORTHO', data.lens if data.type == 'PERSP' else None, space)
+
+
+def through(camera: bpy.types.Object, size: int) -> View:
+    """What a camera shows, whatever the 3D view looks at; the longer side has ``size`` pixels."""
+    return _camera_view(camera, size, None)
 
 
 def _lens_clip(half: float, width: int, height: int, near: float, far: float, *, perspective: bool) -> Floats:

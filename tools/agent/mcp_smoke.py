@@ -359,8 +359,8 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_landmark", "agent_ruin",
                      "agent_animal", "agent_film_strip", "agent_scene_map",
                      "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at",
-                     "agent_furnish", "agent_light", "agent_weather", "agent_shots", "agent_take_shot", "agent_checkup",
-                     "agent_material", "agent_styles", "agent_sync", "agent_town_district"):
+                     "agent_furnish", "agent_light", "agent_weather", "agent_shots", "agent_take_shot", "agent_composition",
+                     "agent_walk", "agent_checkup", "agent_material", "agent_styles", "agent_sync", "agent_town_district"):
             checks.check(name in tools, f"tool {name} registered")
         # What OpenAI's clients take: Codex shortens larger schemas, and passes structured results on
         # without the pictures beside them.
@@ -555,6 +555,14 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
         checks.check(bool(taken.get("camera")) and done.get("mood") == "PRODUCT"
                      and any(isinstance(c, ImageContent) for c in lit.content),
                      f"agent_light lights the shot that was taken (got {text_of(lit)[:300]})")
+        judged = await session.call_tool("agent_composition", {"subject": "Cube"})
+        view = described(judged)
+        checks.check(any(isinstance(c, ImageContent) for c in judged.content) and view.get("subject") == "Cube"
+                     and view.get("score", 0) > 50,
+                     f"agent_composition judges the shot that was taken (got {text_of(judged)[:300]})")
+        way = json_of(await session.call_tool("agent_walk", {"path": [[-60, -9, 0], [60, -9, 0]], "watch": "Cube"}))
+        checks.check(way.get("length") == 120.0 and way["landmarks"][0]["object"] == "Cube",
+                     f"agent_walk goes past the cube (got {json.dumps(way)[:300]})")
         cleared = json_of(await session.call_tool("agent_light", {"mood": "NONE"}))
         kinds = json_of(await session.call_tool("agent_weather", {}))
         rain = await session.call_tool("agent_weather", {"kind": "RAIN", "strength": 0.5, "settings": {"puddles": 1.0}})

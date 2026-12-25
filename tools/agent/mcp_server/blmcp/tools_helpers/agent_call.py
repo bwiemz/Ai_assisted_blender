@@ -28,6 +28,7 @@ _FUNCTIONS: frozenset[str] = frozenset((
     "build_node_tree",
     "checkpoint",
     "checkup",
+    "composition",
     "contact",
     "create",
     "critique_packet",
@@ -94,6 +95,7 @@ _FUNCTIONS: frozenset[str] = frozenset((
     "video_motion_load",
     "video_motion_start",
     "video_motion_status",
+    "walk",
     "weather",
 ))
 

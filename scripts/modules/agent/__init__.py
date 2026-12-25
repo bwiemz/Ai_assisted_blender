@@ -45,6 +45,8 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``weather``     rain, storms, snow and fog over any scene, with wet or white ground; each number can be keyframed
 - ``materials``   worn metal, mossy stone, wet wood, bricks, cloth ... with settings to change, or one of a photo
 - ``shots``       good camera angles of whatever the scene is, with pictures to choose from
+- ``composition`` whether a view of a landscape, a town or a room is a good picture: its faults and what helps,
+                  a better frame, what one sees along a path
 - ``pointing``    what the person at Blender means by "this": their selection, their viewpoint and what
                   they circled or drew an arrow to
 - ``create``      what the Create panel makes: towns, buildings, trees, characters, hair, clothes and more
@@ -148,6 +150,7 @@ if TYPE_CHECKING:
     from . import checkup as checkup
     from . import cinematic as cinematic
     from . import city as city
+    from . import composition as composition
     from . import contact as contact
     from . import create as create
     from . import critique as critique
@@ -301,6 +304,7 @@ SUBMODULES: tuple[str, ...] = (
     "lighting",
     "materials",
     "shots",
+    "composition",
     "create",
     "pointing",
     "rocks",

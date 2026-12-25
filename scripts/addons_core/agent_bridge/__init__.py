@@ -14,9 +14,9 @@ explicit verdicts on assets for BlenderAgent's label store; its Picture to 3D pa
 landscapes and puts landmarks in them (``landmarks_panel``, which also lets buildings fall into
 ruin), the Create panel (``create_panel``) makes towns, buildings, furnished rooms, characters
 and more (``districts_panel`` has a town's parts), Light & Camera (``light_camera_panel``) lights
-the scene in a mood and suggests camera angles, Weather (``weather_panel``) makes it rain, snow or
-thunder, Check & Fix (``check_panel``) lists what is wrong with the models with a button to mend
-each, Materials (``materials_panel``) puts worn metal, mossy stone and the like on them with
+the scene in a mood and suggests camera angles, with what is wrong with the view under it
+(``composition_panel``), Weather (``weather_panel``) makes it rain, snow or thunder, Check & Fix
+(``check_panel``) lists what is wrong with the models with a button to mend each, Materials (``materials_panel``) puts worn metal, mossy stone and the like on them with
 sliders, or makes one of a photo, the Recipes panel (``recipes_panel``) makes again what an agent
 made well, Send to Unreal (``sync_panel``) keeps a level there the same as the scene, and in the
 Show the AI panel (``pointing_panel``) the person draws on the model to say which part they mean.
@@ -52,6 +52,7 @@ from bpy.props import (
 from . import mcp_to_blender_server
 from . import (
     animal_panel,
+    composition_panel,
     create_panel,
     districts_panel,
     generate_panel,
@@ -400,6 +401,7 @@ _classes = (
     *animal_panel.classes,
     *light_camera_panel.classes,
     *weather_panel.classes,
+    *composition_panel.classes,
     *check_panel.classes,
     *materials_panel.classes,
     *pointing_panel.classes,
@@ -468,6 +470,7 @@ def unregister() -> None:
     materials_panel.unregister()
     check_panel.unregister()
     weather_panel.unregister()
+    composition_panel.unregister()
     light_camera_panel.unregister()
     animal_panel.unregister()
     create_panel.unregister()

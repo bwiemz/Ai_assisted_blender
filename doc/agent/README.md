@@ -99,6 +99,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `interior` | Furnished rooms and homes: eleven kinds of room, 64 pieces of furniture in four styles that stand as people place them, and the rooms of a floor plan furnished (below, "Furnished rooms") |
 | `lighting` | Twelve moods, from golden hour to horror and product shot, fitted to the subject, the room and the camera, and taken away again without a trace (below, "Light and camera") |
 | `shots` | Camera angles found for whatever the scene is about, as thumbnails to choose from (below, "Light and camera") |
+| `composition` | Whether a view of a landscape, a town or a room is a good picture: its faults and what helps, a better frame from the same place, and what one sees walking along a path (below, "Is it a good picture?") |
 | `checkup` | Everything that is wrong with the models in plain words, from holes and faces inside out to floating objects and a wrong scale, each with its fix (below, "Check and fix") |
 | `weather` | Rain, thunderstorms, snow, blizzards and fog over any scene, with wet or white ground, all of it to be keyframed, and taken away again without a trace (below, "Weather") |
 | `materials` | Finished materials with settings to change: worn paint, rusty iron, mossy stone, wet wood, bricks, cloth and more, weathered as you like, or one made of a photo (below, "Materials") |
@@ -174,6 +175,8 @@ The MCP server adds these tools to the stock set:
 - `agent_light`: lights the scene in a mood; `agent_shots`: camera angles for it on one sheet, and `agent_take_shot`
   takes one (see below)
 - `agent_weather`: makes it rain, storm, snow or fog over the scene, or changes its weather at a frame (see below)
+- `agent_composition`: what is wrong with the view of a landscape, a town or a room, with a sheet to judge it by eye, and
+  a better frame; `agent_walk`: what one sees along a path (see below)
 - `agent_checkup`: lists what is wrong with the models and mends it; `agent_material`: puts a finished material on
   things, makes one of a photo, or changes one (see below)
 - `agent_sync`: keeps a level in Unreal the same as the scene, sending only what changed (see below)
@@ -900,6 +903,50 @@ weather.clear()
 The number of drops does not grow with the scene, and a town takes three seconds or so to fit. Fog renders slowest, the
 rest hardly slower than the scene itself. Things that move, and leaves, do not keep the rain off; materials linked from
 another file stay dry and are named, and characters that are drawn rather than lit keep the look they were drawn with.
+
+### Is it a good picture?
+
+*Light & Camera > Is It a Good Picture?* looks through the scene's camera at a landscape, a town or a room, says what is wrong
+with the picture in plain words, the worst first, and what helps.
+
+![A canyon seen from a camera that was turned away, with three faults, and the frame that was found from the same place](img/composition.png)
+
+- **Judge the View** renders the view small and measures it. *The camera*: a tilted horizon, next to nothing to see, the end
+  of the ground, something in the way. *The light*: burnt out, too dark, no lights and darks, things that melt into what is
+  behind them. *Where things lie*: nothing that draws the eye, or something at the edge that draws it out; a line through
+  the middle; all on one side; even bands; an empty near ground. Set to *Selected*, the selected things are what the
+  picture is of, and it also says whether they are hidden, cut off, too small, faint or outshone. One thing by itself before a
+  backdrop is judged as a picture of that thing, not of a place.
+- **Show the Sheet** opens the picture beside its lights and darks, what draws the eye, and what is near and far. An agent
+  gets the same sheet, to judge by eye what no number tells.
+- **Better Frame** turns the camera a little, levels it and brings the lens closer where that leaves less wrong, and leaves
+  it alone where nothing is gained. It stays where it stands: for other places there is *Suggest Shots*. A camera that is
+  animated or follows a constraint is not touched.
+- **Walk Along** a curve or a road tells what somebody on foot gets to see: where nothing new comes into sight for more than
+  90 m, where they are shut in, where a view opens, and where a landmark shows for the first time or is out of sight for
+  long. The button beside each takes the 3D view there.
+
+```python
+from agent import composition
+
+found = composition.evaluate(subject="Castle", sheet="/tmp/picture.png")
+[(fault["what"], fault["says"], fault["fix"]) for fault in found["faults"]]
+composition.reframe(subject="Castle")                  # apply=False only tells what it would come to
+composition.walk("Road", watch="Castle", pictures="/tmp/way.png")["stretches"]
+```
+
+**What the score is.** 100 less the points of each fault: it is about faults that can be measured, and a picture without
+any is not yet a beautiful one. It has not been compared with what people like. How it was checked: 14 views of seven
+scenes (mountains, hills, a volcano, islands, a canyon, a town, a tavern) were each spoiled in up to six ways: tilted, turned to
+the sky, lifted off the ground, blocked, burnt out, darkened. All 80 were given the right fault, and none of 42 unspoiled
+views one of these that it did not have. Those scenes also served to set the limits, so expect a little less of others: of the
+three that were added last, 34 of 36 were right at first, before the rule for dark pictures was changed. *Better Frame* was
+tried on 18 views of six of the scenes. It left them all alone as they were; turned away and tilted, it found for each a frame
+that a fresh render scored 18 to 52 points higher. A higher score is not always the better picture: one of those frames hid the
+end of the ground, but cut the tops off the trees.
+
+In a window it renders with the scene's own engine. Without one, or without a graphics card, it uses Cycles, as EEVEE takes
+minutes there: about 8 seconds for a view of a landscape, 15 for a better frame.
 
 ### Characters
 
