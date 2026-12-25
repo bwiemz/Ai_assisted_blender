@@ -1293,17 +1293,23 @@ static PyObject *py_rigid_break(PyObject * /*self*/, PyObject *args, PyObject *k
   if (events.size() % 8 != 0) {
     return value_error("events: expected 8 values each, got %lld", (long long)events.size());
   }
-  for (int64_t i = 0; i < events.size(); i += 8) {
-    const Span<double> e = events.slice(i, 8);
-    if (!is_piece(e[1])) {
-      return value_error("event %lld is of piece %g", (long long)(i / 8), e[1]);
+  /* The first one first. Their order is sorted, not they: MSVC's `stable_sort` refuses types with
+   * an alignment as large as that of `btVector3`. */
+  Array<int64_t> order(events.size() / 8);
+  for (const int64_t i : order.index_range()) {
+    if (!is_piece(events[i * 8 + 1])) {
+      return value_error("event %lld is of piece %g", (long long)i, events[i * 8 + 1]);
     }
+    order[i] = i;
+  }
+  std::stable_sort(order.begin(), order.end(), [&](const int64_t a, const int64_t b) {
+    return events[a * 8] < events[b * 8];
+  });
+  for (const int64_t i : order) {
+    const Span<double> e = events.slice(i * 8, 8);
     in.events.append(
         {e[0], int(e[1]), btVector3(e[2], e[3], e[4]), btVector3(e[5], e[6], e[7])});
   }
-  std::stable_sort(in.events.begin(), in.events.end(), [](const BreakEvent &a, const BreakEvent &b) {
-    return a.time < b.time;
-  });
 
   Vector<std::unique_ptr<PyBuf>> held;
   const auto next = [&](PyObject *value, const char kind, const int64_t least, const char *name) {

@@ -26,6 +26,7 @@ import re
 import tempfile
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -49,6 +50,7 @@ from ._shared import (
     compared,
     name_of,
     options_of,
+    patiently,
     put,
     quaternions,
     read_state,
@@ -984,7 +986,7 @@ def _tidy(plan: _Plan) -> None:
             plan.kept[name] = f"changed in {plan.setting.engine.title}; Blender has it no more"
             continue
         for each in (path, path.with_name(path.name + ".import"), path.with_name(path.name + ".meta")):
-            each.unlink(missing_ok=True)
+            patiently(partial(each.unlink, missing_ok=True))
 
 
 # ---------------------------------------------------------------------------------------------

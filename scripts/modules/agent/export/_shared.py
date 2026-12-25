@@ -17,6 +17,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -365,6 +366,17 @@ def read_state(path: Path) -> dict[str, Any]:
     return cast(dict[str, Any], state)
 
 
+def patiently(do: Callable[[], object]) -> None:
+    """``do`` to a file what Windows refuses while an engine reads it: tried for a second."""
+    for wait in (0.02, 0.05, 0.1, 0.2, 0.3, 0.4):
+        try:
+            _ = do()
+            return
+        except PermissionError:
+            time.sleep(wait)
+    _ = do()
+
+
 def put(path: Path, contents: bytes) -> None:
     """A file written whole or not at all."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -373,7 +385,7 @@ def put(path: Path, contents: bytes) -> None:
         with os.fdopen(handle, "wb") as file:
             _ = file.write(contents)
         Path(spare).chmod(0o644)
-        os.replace(spare, path)
+        patiently(lambda: os.replace(spare, path))
     except BaseException:
         with contextlib.suppress(OSError):
             Path(spare).unlink()

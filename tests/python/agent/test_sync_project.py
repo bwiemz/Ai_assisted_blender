@@ -29,7 +29,7 @@ import addon_utils
 import bpy
 import numpy as np
 from agent import _mcp, landscape
-from agent.export import _project, sync
+from agent.export import _project, _shared, sync
 from mathutils import Euler, Matrix
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -390,6 +390,24 @@ class SendTest(ProjectCase):
         self.assertFalse(result["written"])
         self.assertEqual(files(self.project), before)
         self.assertEqual(len(result["sent"]["models"]), 5)
+
+    def test_waits_for_a_file_the_engine_reads(self) -> None:
+        path, replace, tries = self.kept / "read.txt", os.replace, [0]
+
+        def held(source: str, target: Path) -> None:
+            tries[0] += 1
+            if tries[0] < 3:
+                raise PermissionError(13, "The process cannot access the file because it is being used")
+            replace(source, target)
+
+        with mock.patch("os.replace", held):
+            _shared.put(path, b"new")
+        self.assertEqual((path.read_bytes(), tries[0]), (b"new", 3))
+        with (mock.patch("os.replace", side_effect=PermissionError),
+                mock.patch("time.sleep"), self.assertRaises(PermissionError)):
+            _shared.put(path, b"newer")
+        self.assertEqual(path.read_bytes(), b"new")
+        self.assertEqual([each.name for each in self.kept.glob(".agent_*")], [])
 
     def test_broken_off_is_done_again(self) -> None:
         self.harbour()
