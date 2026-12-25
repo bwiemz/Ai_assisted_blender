@@ -46,6 +46,7 @@ from .._numbers import number, real, shown, whole
 from .._outline import outline_off
 from .._result import returns
 from ..gate import _concepts  # pyright: ignore[reportPrivateUsage]  # gate.check's concept, read as gate reads it
+from ..garment.layers import tucked_by
 from ..parts import faces_of
 from ..parts import mask as _part_mask
 from ..reference import (  # the silhouette framing gate.check uses
@@ -214,7 +215,8 @@ def measure(obj: bpy.types.Object) -> dict[str, Any]:
         just above the armpit, so ``arm_length`` moves the chest a few millimetres),
         ``shoulder_width`` (shoulder to
         shoulder landmark), ``arm_length`` (shoulder to elbow to wrist) and ``leg_length`` (hip to
-        knee to ankle), the limbs' the mean of both sides.
+        knee to ankle), the limbs' the mean of both sides. Skin drawn in under clothes (``agent.garment.tuck``) is
+        measured where it was.
     :raises TypeError: For an ``obj`` that is not a mesh object.
     :raises ValueError: For an ``obj`` in Edit mode, or without the landmarks or the arm and hand
         parts.
@@ -229,7 +231,10 @@ def measure(obj: bpy.types.Object) -> dict[str, Any]:
         _ = outline_off(obj, cleanup)
         _at_rest(obj, cleanup)
         # The hero's own axes, so its height and cut planes follow its up as it is turned.
-        co = _positions(obj) @ np.array(cast(Any, obj.matrix_world.to_3x3().normalized()), dtype=np.float64)
+        co = _positions(obj)
+        if (by := tucked_by(obj)) is not None:  # drawn in under its clothes: measured without that
+            co -= by @ np.array(cast(Any, obj.matrix_world), dtype=np.float64)[:3, :3].T
+        co = co @ np.array(cast(Any, obj.matrix_world.to_3x3().normalized()), dtype=np.float64)
     starts = np.zeros(len(mesh.polygons), dtype=np.int64)
     mesh.polygons.foreach_get("loop_start", starts)
     totals = np.zeros(len(mesh.polygons), dtype=np.int64)

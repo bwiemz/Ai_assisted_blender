@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+# pyright: reportUnknownMemberType=false
+
 """
 Dressing the hero with the existing generators: hair (``agent.hair.strands``), garments from the
 pattern templates (``agent.garment``), details (``agent.garment.details``) and accessories the
@@ -45,11 +47,13 @@ from ..garment import (
     build_pattern,
     drape,
     pants,
+    pattern_of,
     skirt,
     top,
     weld_seams,
 )
 from ..garment.details import belt, bow, buttons, frill, lace, ruffle_on_edge
+from ..garment.layers import clear, tuck, untuck
 from ..garment.pattern import _garment_part  # pyright: ignore[reportPrivateUsage]  # a garment's part from its name
 from ..hair import chains, strands
 from ..parts import check_name, has_parts, stamp
@@ -89,6 +93,11 @@ _PANELS: dict[str, tuple[tuple[str, float, float, str], ...]] = {
     "pants": (("front_r", 0.0, math.pi, "leg_R"), ("back_r", math.pi, math.pi, "leg_R"),
               ("front_l", 0.0, math.pi, "leg_L"), ("back_l", math.pi, math.pi, "leg_L")),
 }
+#: An edge longer by this many of the cloth's usual edges was pulled through something (3 and more), and not only drawn
+#: tight (up to 1.8, at the crotch of very short trousers).
+_TANGLED = 2.0
+_APART = 0.004  # how far each trouser leg starts from the plane between the legs, in metres
+_GAP, _TUCKED = 0.003, 0.002  # the room left under a garment, at rest and when the hero moves, in metres
 _NEEDED = ("waist_L", "waist_R", "hip_L", "hip_R", "knee_L", "knee_R", "ankle_L", "ankle_R", "crotch", "neck_front",
            "neck_back", "shoulder_L", "shoulder_R", "elbow_L", "elbow_R", "wrist_L", "wrist_R")
 
@@ -297,17 +306,104 @@ def _axis(kind: str, hero: _Hero) -> tuple[Vector, Vector]:
 
 
 def _arrange(obj: bpy.types.Object, template: str, call: Mapping[str, object], hero: _Hero,
-             around: bpy.types.Object) -> None:
+             around: bpy.types.Object, under: Sequence[bpy.types.Object]) -> None:
+    """Place the panels round the body and what is worn already. Each trouser leg goes round its own side of the body and
+    stays on it: round both legs it would start inside the other one, and close through it."""
     clearance = cast(float, call.get("clearance", 0.03))
     panels = _PANELS[template]
     if template == "skirt":
         count = cast(int, call.get("panels", 2))
         names = ["front", "back"] if count == 2 else [f"gore_{k}" for k in range(count)]
         panels = tuple((name, 2.0 * math.pi * k / count, 2.0 * math.pi / count, "hips") for k, name in enumerate(names))
-    for panel, side, span, kind in panels:
-        start, end = _axis(kind, hero)
-        _ = arrange(obj, panel, around=around, axis_from=start, axis_to=end, side=side, clearance=clearance,
-                    span=span, front=hero.front)
+    middle = np.array(hero.at("waist_L", "waist_R"))
+    left = np.array((hero.at("hip_L") - hero.at("hip_R")).normalized())
+    with ExitStack() as cleanup:
+        for panel, side, span, kind in panels:
+            start, end = _axis(kind, hero)
+            way = {"L": left, "R": -left}.get(kind[-1]) if kind.startswith("leg_") else None
+            solid = _solid([around, *under], middle, way)
+            cleanup.callback(_remove, solid)
+            _ = arrange(obj, panel, around=solid, axis_from=start, axis_to=end, side=side, clearance=clearance,
+                        span=span, front=hero.front)
+            if way is not None:
+                _keep_beside(obj, panel, middle, way)
+
+
+def _longer(garment: bpy.types.Object) -> float:
+    """How much longer than in the pattern the most stretched edge is, in usual edge lengths of the cloth. (As a share of
+    its own length the shortest edge stands out, and that one is not what a tangle stretches.)"""
+    mesh = cast(bpy.types.Mesh, garment.data)
+    flat = np.empty(len(mesh.vertices) * 2)
+    cast(bpy.types.Float2Attribute, mesh.attributes["pattern_co"]).data.foreach_get("vector", flat)
+    panel = np.empty(len(mesh.vertices), dtype=np.int32)
+    cast(bpy.types.IntAttribute, mesh.attributes["panel"]).data.foreach_get("value", panel)
+    pairs = np.empty(len(mesh.edges) * 2, dtype=np.int32)
+    mesh.edges.foreach_get("vertices", pairs)
+    a, b = pairs.reshape(-1, 2)[panel[pairs[::2]] == panel[pairs[1::2]]].T
+    co = _positions(garment)
+    rest = np.linalg.norm(flat.reshape(-1, 2)[a] - flat.reshape(-1, 2)[b], axis=1)
+    return float((np.linalg.norm(co[a] - co[b], axis=1) - rest).max() / np.median(rest))
+
+
+def _draped(obj: bpy.types.Object, torso: bpy.types.Object, under: Sequence[bpy.types.Object],
+            settle: Mapping[str, Any]) -> None:
+    """Drape the arranged garment. Seams that close fast can pull a panel through a limb, which leaves it stretched there
+    for good: then start again from the arrangement in finer steps, and keep the least stretched."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    start = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", start)
+    substeps, sew = cast(int, settle.get("substeps", 20)), cast(int, settle.get("sew_steps", 120))
+    best, least = start, math.inf
+    for finer, slower in ((1, 1), (2, 1), (2, 2), (4, 2)):
+        mesh.vertices.foreach_set("co", start)
+        mesh.update()
+        finest: dict[str, Any] = {**settle, "substeps": substeps * finer, "sew_steps": sew * slower}
+        _ = drape(obj, torso, colliders=under, layer=len(under), **finest)
+        if (longer := _longer(obj)) < least:
+            least = longer
+            best = np.empty_like(start)
+            mesh.vertices.foreach_get("co", best)
+        if least <= _TANGLED:
+            break
+    mesh.vertices.foreach_set("co", best)
+    mesh.update()
+
+
+def _solid(objects: Sequence[bpy.types.Object], middle: Floats, way: Floats | None) -> bpy.types.Object:
+    """The objects as they are shown, as one; with ``way``, only what of them lies that way from ``middle``."""
+    points: list[Floats] = []
+    faces: list[tuple[int, ...]] = []
+    for obj in objects:
+        co = _positions(obj)
+        first = sum(len(part) for part in points)
+        beside = np.ones(len(co), dtype=np.bool_) if way is None else (co - middle) @ way > 0.0
+        faces += [tuple(first + v for v in face.vertices) for face in cast(bpy.types.Mesh, obj.data).polygons
+                  if beside[list(face.vertices)].all()]
+        points.append(co)
+    mesh = bpy.data.meshes.new("_agent_outfit_solid")
+    mesh.from_pydata(np.concatenate(points).tolist(), [], faces)
+    made = bpy.data.objects.new(mesh.name, mesh)
+    cast(bpy.types.Scene, bpy.context.scene).collection.objects.link(made)
+    bpy.context.view_layer.update()
+    return made
+
+
+def _keep_beside(garment: bpy.types.Object, panel: str, middle: Floats, way: Floats) -> None:
+    """Fold back what of ``panel`` reaches over the body's middle, onto the plane between the legs."""
+    mesh = cast(bpy.types.Mesh, garment.data)
+    panels, _seams = pattern_of(garment)
+    ids = np.zeros(len(mesh.vertices), dtype=np.int32)
+    cast(bpy.types.IntAttribute, mesh.attributes["panel"]).data.foreach_get("value", ids)
+    matrix = np.array(cast(Any, garment.matrix_world), dtype=np.float64)
+    co = np.zeros(len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get("co", co)
+    world = co.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3]
+    beyond = _APART - (world - middle) @ way
+    beyond[(ids != [p.name for p in panels].index(panel)) | (beyond < 0.0)] = 0.0
+    world += beyond[:, None] * way
+    inverse = np.linalg.inv(matrix)
+    mesh.vertices.foreach_set("co", (world @ inverse[:3, :3].T + inverse[:3, 3]).ravel())
+    mesh.update()
 
 
 def _stand_in(hero: _Hero, keep: npt.NDArray[np.bool_], name: str) -> bpy.types.Object:
@@ -392,12 +488,13 @@ def _dress(hero: _Hero, torso: bpy.types.Object, calls: Mapping[str, Any],
         name = _garment_name(call, template)
         panels, seams = _MAKERS[template](**options)
         obj = build_pattern(panels, seams, edge_length=cast(float, call.get("edge_length", 0.02)), name=name)
-        _arrange(obj, template, call, hero, torso)
-        settle = dict(cast(Mapping[str, Any], call.get("drape", {})))
         worn = [bpy.data.objects[key] for key in cast(Sequence[str], call.get("over", ()))]
         under = [*worn, *garments.values()]
-        _ = drape(obj, torso, colliders=under, layer=len(under), **settle)
+        _arrange(obj, template, call, hero, torso, under)
+        settle = dict(cast(Mapping[str, Any], call.get("drape", {})))
+        _draped(obj, torso, under, settle)
         _ = weld_seams(obj)
+        _ = clear(obj, [torso, *under], gap=_GAP)
         _ = bind_to_avatar(obj, torso, hero.armature)
         garments[name] = obj
         made.append(obj)
@@ -413,6 +510,13 @@ def _dress(hero: _Hero, torso: bpy.types.Object, calls: Mapping[str, Any],
         _stamp_whole(obj, cast(str | None, call.get("part")))
         made.append(obj)
     return made
+
+
+def _worn(calls: Mapping[str, Any]) -> list[bpy.types.Object]:
+    """The garments worn already that the new ones go over, each once."""
+    names = [name for call in cast(list[Mapping[str, object]], calls["garments"])
+             for name in cast(Sequence[str], call.get("over", ()))]
+    return [bpy.data.objects[name] for name in dict.fromkeys(names)]
 
 
 def _detail(call: Mapping[str, object], hero: _Hero, torso: bpy.types.Object,
@@ -476,7 +580,10 @@ def fit(body: bpy.types.Object, spec: Mapping[str, Any]) -> dict[str, Any]:
       worn already, to go over) and ``drape`` (``agent.garment.drape`` arguments). Each is placed round the landmarks (sliders move them;
       the rig stays where it was built), draped, welded and skinned with ``bind_to_avatar``, on the
       body without its arms and hands where they reach beyond the torso (the shoulder caps kept),
-      so seams do not close through them. Sleeves are refused: ``agent.garment.arrange`` wraps a
+      so seams do not close through them. Where a body or a garment under it comes through, the cloth is pressed outward
+      (``agent.garment.clear``); and what clothes cover, the skin and the garments under them, is drawn in as far as it
+      would come through when the hero moves (``agent.garment.tuck``; ``agent.garment.untuck(body)`` puts the body back
+      once the clothes are gone). Sleeves are refused: ``agent.garment.arrange`` wraps a
       straight tube, which the base's bent arms and shoulder caps keep off the arm.
     - ``details``: a list of ``{"generator": one of DETAILS, "on": "body" or a garment's name,
       ...}``: the generator's arguments; each is bound to what it is on. A belt's height defaults
@@ -508,12 +615,19 @@ def fit(body: bpy.types.Object, spec: Mapping[str, Any]) -> dict[str, Any]:
     measured = measure(hero_obj)
     made: list[bpy.types.Object] = []
     with transaction(), ExitStack() as cleanup:
-        _ = outline_off(hero_obj, cleanup)
+        worn = _worn(calls)
+        for obj in (hero_obj, *worn):
+            if calls["garments"]:
+                _ = untuck(obj)  # what was drawn in for what it wore so far
+            _ = outline_off(obj, cleanup)
         _at_rest(hero_obj, cleanup)  # the landmarks where measure sized the garments
         hero = _Hero(hero_obj, armature, marks)
         torso = _stand_in(hero, ~_beyond(hero), "_agent_outfit_torso")
         cleanup.callback(_remove, torso)
         made = _dress(hero, torso, calls, measured)
+        if calls["garments"]:
+            sewn = [obj for obj in made if "agent_welded" in obj]
+            _ = tuck(hero_obj, [*worn, *sewn], gap=_TUCKED)
     return {"objects": [obj.name for obj in made],
             "parts": {obj.name: sorted(set(_part_names(obj).values())) for obj in made},
             "measurements": measured}

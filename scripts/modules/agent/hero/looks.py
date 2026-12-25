@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+# pyright: reportUnknownMemberType=false, reportUnknownArgumentType=false
+
 """
 How a drawn character is coloured: what its skin, hair, clothes and eyes look like in the light, in shadow and at their edge.
 
@@ -38,7 +40,11 @@ from .._numbers import number, shown
 from .._outline import outline_off
 from .._result import returns
 from ..eyes import of as eyes_of
-from ..image import _from_srgb, _to_srgb  # pyright: ignore[reportPrivateUsage]  (the colour transfer curves)
+from ..hairstyle import WIDTH
+from ..image import (  # the colour transfer curves
+    _from_srgb,  # pyright: ignore[reportPrivateUsage]
+    _to_srgb,  # pyright: ignore[reportPrivateUsage]
+)
 from ..normals import (
     _corner_normals,  # pyright: ignore[reportPrivateUsage]
     _corner_verts,  # pyright: ignore[reportPrivateUsage]
@@ -46,11 +52,15 @@ from ..normals import (
     _set_custom_normals,  # pyright: ignore[reportPrivateUsage]
     _slerp,  # pyright: ignore[reportPrivateUsage]
 )
-from ..style import _lab, _srgb  # pyright: ignore[reportPrivateUsage]  (sRGB to CIELAB and back)
-from ..hairstyle import WIDTH
+from ..style import (  # sRGB to CIELAB and back
+    _lab,  # pyright: ignore[reportPrivateUsage]
+    _srgb,  # pyright: ignore[reportPrivateUsage]
+)
 from ..toon import HAIR_ATTRIBUTE, settings_of
 from ..toon import setup as _toon_setup
-from .base import _landmarks_of  # pyright: ignore[reportPrivateUsage]  (the one landmark reader)
+from .base import (
+    _landmarks_of,  # pyright: ignore[reportPrivateUsage]  (the one landmark reader)
+)
 from .fit import (
     _at_rest,  # pyright: ignore[reportPrivateUsage]  (the pose a character was built in)
 )
@@ -99,9 +109,9 @@ _ROUND = 0.65  # how much of a lock's own shading gives way to the hair's as a w
 
 
 def _colour(value: object, arg: str) -> tuple[float, float, float]:
-    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence) or len(cast(Sequence[object], value)) not in (3, 4):
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence) or len(value) not in (3, 4):
         raise TypeError(f"{arg} must be a linear colour (r, g, b), not {shown(value)}")
-    red, green, blue = (number(part, arg, low=0.0, high=1.0) for part in cast(Sequence[object], value)[:3])
+    red, green, blue = (number(part, arg, low=0.0, high=1.0) for part in value[:3])
     return red, green, blue
 
 
@@ -112,6 +122,7 @@ def _turned(colour: Sequence[float], by: tuple[float, float, float, float]) -> F
     return np.asarray(_from_srgb(np.clip(_srgb(changed), 0.0, 1.0).astype(np.float32)), dtype=np.float64)
 
 
+@returns("base_color", "shadow_tint", "outline_color", "outline_width", "shadow_softness", "rim", "specular_size")
 def look(role: str, color: Sequence[float], *, height: float = _TALL) -> dict[str, Any]:
     """
     The shading of a surface: ``agent.toon.setup(obj, **look("CLOTH", (0.1, 0.2, 0.5)))``.

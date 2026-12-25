@@ -798,7 +798,10 @@ def build(
     from .hero.base import (
         _landmarks_of,  # pyright: ignore[reportPrivateUsage]  (the one landmark reader)
     )
-    from .hero.fit import _at_rest, _positions  # pyright: ignore[reportPrivateUsage]  (the pose it was built in)
+    from .hero.fit import (  # the pose it was built in
+        _at_rest,  # pyright: ignore[reportPrivateUsage]
+        _positions,  # pyright: ignore[reportPrivateUsage]
+    )
 
     if style not in STYLES:
         raise ValueError(f"style must be one of {', '.join(STYLES)}, not {shown(style)}")

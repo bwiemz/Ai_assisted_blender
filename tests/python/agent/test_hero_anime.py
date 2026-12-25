@@ -92,8 +92,8 @@ def gap(obj: bpy.types.Object, values: dict[str, float], side: str = "L") -> flo
     x = np.linspace(float(rest[rim, 0].min()), float(rest[rim, 0].max()), 9)[1:-1]
 
     def height(verts: npt.NDArray[np.int64]) -> Floats:
-        order = verts[np.argsort(at[verts, 0])]
-        return np.asarray(np.interp(x, at[order, 0], at[order, 2]), dtype=np.float64)
+        line = at[verts][np.argsort(at[verts, 0])]
+        return np.asarray(np.interp(x, line[:, 0], line[:, 2]), dtype=np.float64)
 
     return (height(upper) - height(lower)).max().item() / tall(rest[rim])
 

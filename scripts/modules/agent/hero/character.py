@@ -340,7 +340,8 @@ def base_character(*, name: str = "Hero", height: float = 1.65, style: str = "BA
     shape = _face_shape(face, style)
     if eye_color is not None and style != "ANIME":
         raise ValueError('eye_color colours an anime head\'s eyes: give style="ANIME" with it')
-    painted = None if style != "ANIME" else layered_texture(_EYE_SIZE, **({} if eye_color is None else {"color": eye_color}))
+    iris: dict[str, Any] = {} if eye_color is None else {"color": eye_color}
+    painted = None if style != "ANIME" else layered_texture(_EYE_SIZE, **iris)
     with transaction():
         obj, marks = _joined(_free_name(name), style, shape)
         mesh = cast(bpy.types.Mesh, obj.data)

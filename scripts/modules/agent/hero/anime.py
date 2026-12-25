@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 # The stubs give foreach_get/foreach_set an ndarray of unknown dtype:
-# pyright: reportUnknownMemberType=false
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
 """
 A head made for anime: large eye openings, a small mouth, a point of a nose, a pointed chin and simple ears.
