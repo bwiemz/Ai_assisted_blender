@@ -49,6 +49,7 @@ from ..terrain import (
 )
 from ._make import LANDSCAPE, all_or_nothing, keep
 from ._own import ANEW, LAYERS, LOCKS, PATH_OF, kept_list, meant
+from ._rules import laws
 from ._stack import Stack
 from ._there import (
     _away,
@@ -641,6 +642,8 @@ def regenerate(
     erosion: float | None = None,
     crags: float | None = None,
     density: float | None = None,
+    transition: float | str | None = None,
+    ecology: float | None = None,
     houses: int | None = None,
     house_style: str | None = None,
     regions: Mapping[str, npt.ArrayLike] | None = None,
@@ -665,8 +668,9 @@ def regenerate(
         old, metres; by default a third of the way to the middle.
     :param relief: How far MOUNTAINS, HILLS or a PLATEAU rise above the land round them, metres; by default what suits
         the size of the area.
-    :param erosion, crags, density, houses, house_style: As ``build`` has them; by default what the landscape was built
-        with.
+    :param erosion, crags, density, transition, ecology, houses, house_style: As ``build`` has them; by default what the
+        landscape was built with. With another ``transition`` (CLIMATE: as wide as the climate changes) or ``ecology`` the
+        area gets new colours as well; without an ``area`` the landscape has them from then on.
     :param regions, table: What it was built with, if it was: the landscape does not keep them.
     :return: What was done: the share of the land the ``area`` holds without what is locked, the ``highest`` point in
         it, how far the ground ``moved`` at most (metres), its ``biomes``, the ``plants`` ``removed`` and ``planted`` (by
@@ -688,6 +692,10 @@ def regenerate(
     worn = number(settings["erosion"] if erosion is None else erosion, "erosion", low=0.0, high=3.0)
     broken = number(settings["crags"] if crags is None else crags, "crags", low=0.0, high=3.0)
     thick = number(settings["density"] if density is None else density, "density", low=0.0, high=10.0)
+    if transition is not None:
+        settings["transition"] = None if transition == "CLIMATE" else number(transition, "transition", low=0.0, high=10_000.0)
+    if ecology is not None:
+        settings["ecology"] = number(ecology, "ecology", low=0.0, high=1.0)
     many = None if houses is None else whole(houses, "houses", low=0, high=200)
     style = style_named(settings["house_style"] if house_style is None else house_style)
     before = made_anew(home)
@@ -735,15 +743,13 @@ def regenerate(
     found = biomes_there(land, first, regions)
     if wish.biome is not None:
         _overlay(found, wish.biome, _wood(free, ease, start))
-    climate = settings["climate"]
 
     def covered(ground: Heightfield, loose: F32 | None) -> Cover:
-        return cover(ground, waters, climate=climate if isinstance(climate, str) else (float(climate[0]), float(climate[1])),
-                     biomes=settings["biomes"], regions=found or None, table=table, talus=loose, worn=ways.worn, seed=first)
+        return cover(ground, waters, **laws(settings), regions=found or None, table=table, talus=loose, worn=ways.worn, seed=first)
 
     laid = covered(hf, talus)
     share = np.zeros(free.shape, np.float32)
-    if wish.ground or wish.biome is not None:
+    if wish.ground or wish.biome is not None or transition is not None or ecology is not None:
         share = _smoothstep(0.0, 1.0, _away(~free, ease) / np.float32(ease))
     if wish.villages:
         trodden = were.clear | ways.clear | (were.worn > 0.0) | (ways.worn > 0.0) | (np.abs(hf.data - old.data) > 0.05)
@@ -767,7 +773,7 @@ def regenerate(
     regrown = free if wish.plants else free & were.clear & ~ways.clear
     cleared = free if wish.plants else free & (were.clear != ways.clear)
     planted = plant(hf, laid, waters, density=thick, keep_clear=ways.clear | mouths(land) | ~regrown,
-                    most=int(settings["most_plants"]), seed=start) if regrown.any() else []
+                    most=int(settings["most_plants"]), ecology=float(settings.get("ecology", 0.0)), seed=start) if regrown.any() else []
 
     with all_or_nothing():
         name = str(home[LANDSCAPE].get("name", home.name))
@@ -787,6 +793,8 @@ def regenerate(
     keep(home, *added, *growth.added)
     if not by_hand:
         home[LANDSCAPE]["shape"] = shape_of(terrain)
+    if area is None and (transition is not None or ecology is not None):
+        home[LANDSCAPE]["settings"] = json.dumps(settings)
     names = [what] if isinstance(what, str) else [str(each) for each in what]
     home[ANEW] = json.dumps([*before, {"what": names, "seed": start, "shapes": shapes, "locked": closed, "edge": ease, "biome": wish.biome}])
     drop_unused()

@@ -125,6 +125,8 @@ def make_land(
     biomes: Sequence[str] | None = None,
     regions: Mapping[str, npt.ArrayLike] | None = None,
     table: Mapping[str, Biome] | None = None,
+    transition: float | None = None,
+    ecology: float = 1.0,
     villages: int = 0,
     houses: int = 14,
     roads: int = 0,
@@ -216,7 +218,7 @@ def make_land(
                           places=plan.places or None, courses=plan.roads, seed=start)
         regions = {**plan.regions, **(regions or {})}
     land = cover(hf, waters, climate=climate, biomes=biomes, regions=regions, table=table, talus=talus, worn=ways.worn,
-                 seed=start)
+                 transition=transition, ecology=ecology, seed=start)
     return Land(hf, waters, land if seams is None else seams.tinted(land), ways)
 
 
@@ -282,6 +284,8 @@ def build(
     biomes: Sequence[str] | None = None,
     regions: Mapping[str, npt.ArrayLike] | None = None,
     table: Mapping[str, Biome] | None = None,
+    transition: float | None = None,
+    ecology: float = 1.0,
     caves: int = 0,
     cave_size: float | None = None,
     density: float = 1.0,
@@ -331,6 +335,12 @@ def build(
         among them.
     :param regions: Where a biome lies whatever else: a grid of 0 to 1, by biome.
     :param table: Biomes of your own by name (``biomes.Biome``), in place of ``BIOMES``.
+    :param transition: How wide one biome goes over into the next, metres (0: as cut with a knife); by default as wide as
+        the climate changes there, and as soft as a map's edges are.
+    :param ecology: How much what grows minds its place and its neighbours, 0 (not at all) to 1: between a desert and a
+        wood painted side by side lies what grows between them in nature; trees are shorter and fewer towards the cold
+        and on windy crests, old within a wood and young along its border; ferns stand in the shade, flowers in the
+        light, reeds in the shallows, boulders below the crags (``survey`` says how it came out).
     :param caves: How many caves to dig in the hillsides (0 to 8).
     :param cave_size: How far each reaches, metres; by default 60, or an eighth of ``size`` if less.
     :param density: Times the biomes' own number of plants, 0 (none) to 10.
@@ -373,8 +383,9 @@ def build(
     settings: dict[str, Any] = {
         "kind": kind, "size": size, "detail": detail, "relief": relief, "erosion": erosion, "crags": crags, "rivers": rivers,
         "lakes": lakes, "waterfalls": waterfalls, "sea_level": sea_level, "climate": climate, "biomes": biomes,
-        "caves": caves, "cave_size": cave_size, "density": density, "most_plants": most_plants, "villages": villages,
-        "houses": houses, "roads": roads, "house_style": house_style, "paths": paths, "seed": seed}
+        "transition": transition, "ecology": ecology, "caves": caves, "cave_size": cave_size, "density": density,
+        "most_plants": most_plants, "villages": villages, "houses": houses, "roads": roads, "house_style": house_style,
+        "paths": paths, "seed": seed}
     missing = [key for key, value in (("regions", regions), ("table", table), ("field", field)) if value is not None]
     began = time.perf_counter()
     level = str(detail).upper()
@@ -385,6 +396,7 @@ def build(
     holes = whole(caves, "caves", low=0, high=8)
     deep = None if cave_size is None else number(cave_size, "cave_size", low=5.0, high=2000.0)
     thick = number(density, "density", low=0.0, high=10.0)
+    rule = number(ecology, "ecology", low=0.0, high=1.0)
     most = whole(most_plants, "most_plants", low=0, high=5_000_000)
     walks = whole(paths, "paths", low=0, high=24)
     if export_dir is not None and engine not in ("UE5", "UNITY", "RAW16"):
@@ -405,8 +417,8 @@ def build(
     drawn = None if painted is None else read_map(painted, size)
     land = make_land(kind, size=size, cells=DETAIL[level], relief=relief, erosion=erosion, crags=crags, rivers=rivers,
                      lakes=lakes, waterfalls=waterfalls, sea_level=sea_level, climate=climate, biomes=biomes,
-                     regions=regions, table=table, villages=villages, houses=houses, roads=roads, field=field,
-                     painted=drawn, seams=seams, seed=seed)
+                     regions=regions, table=table, transition=transition, ecology=rule, villages=villages,
+                     houses=houses, roads=roads, field=field, painted=drawn, seams=seams, seed=seed)
     hf, waters = land.hf, land.waters
     origin = (0.0, 0.0) if seams is None else seams.origin
     across = max(hf.extent)
@@ -421,7 +433,8 @@ def build(
             terrain[ORIGIN] = origin
         dug, mouths = _dig(terrain, land, holes, min(60.0, across / 8.0) if deep is None else deep, seed, name, home, notes,
                            None if seams is None else seams.closed())
-        planted = plant(hf, land.cover, waters, density=thick, keep_clear=mouths | land.ways.clear, most=most, seed=seed)
+        planted = plant(hf, land.cover, waters, density=thick, keep_clear=mouths | land.ways.clear, most=most, ecology=rule,
+                        seed=seed)
         if planted:
             grown = bpy.data.collections.new(f"{name} Plants")
             home.children.link(grown)
@@ -632,6 +645,7 @@ def settings_of(landscape: str | bpy.types.Collection | bpy.types.Object | None 
     if raw is None:
         raise ValueError(f"{home.name!r} does not know its settings: it was built by an earlier version")
     found: dict[str, Any] = json.loads(raw)
+    _ = found.setdefault("ecology", 0.0)  # it was built before there were rules
     found["season"] = now()
     sun = next((obj for obj in home.all_objects if SUN in obj), None)
     if sun is not None:

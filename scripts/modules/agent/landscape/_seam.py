@@ -29,6 +29,7 @@ from ..parts import stamp
 from ..terrain import Heightfield, _fbm, _smoothstep
 from ._make import LANDSCAPE, on_grid
 from ._own import owned
+from ._rules import laws
 from ._there import _field, _Land, _terrain, biomes_there, looks_of, read_land, standing
 from ._tiles import OPPOSITE, SIDES, Frame, all_joined, frame_of, joined, strip
 from .biomes import BIOMES, Biome, Cover, cover
@@ -100,9 +101,8 @@ def _biomes_of(land: _Land) -> dict[str, F32]:
     settings = json.loads(land.home[LANDSCAPE].get("settings", "{}"))
     if not settings or "table" in land.home[LANDSCAPE].get("missing", ()):
         return {}
-    climate, first = settings["climate"], int(settings["seed"])
-    return cover(land.hf, land.waters, climate=climate if isinstance(climate, str) else (float(climate[0]), float(climate[1])),
-                 biomes=settings["biomes"], regions=biomes_there(land, first, None) or None,
+    first = int(settings["seed"])
+    return cover(land.hf, land.waters, **laws(settings), regions=biomes_there(land, first, None) or None,
                  worn=standing(land, [], first).worn, seed=first).weights
 
 

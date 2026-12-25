@@ -37,6 +37,10 @@ footbridges where they need them; ``walk`` tells where a character can walk, and
 
     agent.landscape.extend("EAST", "HILLS")
 
+``survey`` says which biomes meet that never do in nature and which plants stand where they cannot, and puts them right::
+
+    agent.landscape.survey(fix=True)["misplaced"]
+
 ``change`` builds it again with other settings; ``season`` and ``daylight`` set the time of the year and
 the day at once, and can be keyframed.
 
@@ -45,7 +49,7 @@ The steps are there to use alone, on grids (``terrain.Heightfield``) until the l
 - ``terrain.generate`` and ``terrain.erode`` shape the land; ``ground.crags`` breaks up its steeps.
 - ``rivers.carve`` works rivers, lakes and waterfalls into it; ``water.build`` makes their surfaces.
 - ``biomes.cover`` lays the biomes of a climate on it, or those you name; ``biomes.plant`` says what
-  stands where; ``plants.place`` puts it there.
+  stands where; ``plants.place`` puts it there. With ``ecology`` they mind their neighbours.
 - ``roads.settle`` lays out villages and roads and levels the land for them; ``roads.build`` makes them.
 - ``painted.sketch`` makes the land a map shows.
 - ``caves.dig`` digs a cave under it, or one that stands alone.
@@ -66,6 +70,7 @@ from . import (
     roads,
     seasons,
     sky,
+    surveying,
     tiling,
     walking,
     water,
@@ -94,6 +99,7 @@ from .rivers import carve
 from .roads import settle
 from .seasons import SEASONS
 from .sky import daylight, season
+from .surveying import survey
 from .tiling import extend, tiles
 from .walking import walk
 
@@ -146,6 +152,8 @@ __all__ = (
     "settings_of",
     "settle",
     "sky",
+    "survey",
+    "surveying",
     "tiles",
     "tiling",
     "unlock",

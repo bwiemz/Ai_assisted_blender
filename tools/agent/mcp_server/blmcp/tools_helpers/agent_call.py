@@ -55,6 +55,7 @@ _FUNCTIONS: frozenset[str] = frozenset((
     "landscape_lock",
     "landscape_path",
     "landscape_regenerate",
+    "landscape_survey",
     "landscape_walk",
     "library_search",
     "light",

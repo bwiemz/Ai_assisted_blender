@@ -60,6 +60,8 @@ def register(mcp: FastMCP) -> None:
         season: _Season | float | None = None,
         hour: float | None = None,
         density: float = 1.0,
+        ecology: float = 1.0,
+        transition: float | None = None,
         relief: float | None = None,
         sea_level: float | None = None,
         seed: int = 0,
@@ -92,7 +94,11 @@ def register(mcp: FastMCP) -> None:
         ``biomes``: use these instead of the climate's own, sharing the land evenly (AUTUMN,
         BLOSSOM, VOLCANIC, BADLANDS, MUSHROOM and CRYSTAL come only this way). ``relief``: metres
         from the lowest point (or the sea) to the highest. ISLANDS and COAST have a sea at height 0;
-        ``sea_level`` floods the others. ``density``: times the usual plants, 0 for none. ``replace``
+        ``sea_level`` floods the others. ``density``: times the usual plants, 0 for none.
+        ``ecology`` (0 to 1): plants mind their place and one another (old trees within a wood, young ones along its
+        border, ferns in the shade, reeds in the shallows), and between two biomes on the map that never meet in
+        nature lies what grows between them. ``transition``: metres one biome takes to go over into the next, 0 for a
+        cut edge; by default as the climate has it. ``replace``
         takes away the one landscape of that name you built before; if its ground was sculpted since, only
         with ``discard_edits``. ``sky``: a sun and sky, for a scene
         without light. ``export_dir``: also write a heightmap, a weight map per biome and the plants'
@@ -105,6 +111,7 @@ def register(mcp: FastMCP) -> None:
         return _as_dict(call_agent("landscape_build", {"kind": kind, "options": {
             "size": size, "detail": detail, "climate": climate, "biomes": cast("list[object] | None", biomes),
             "rivers": rivers, "lakes": lakes, "waterfalls": waterfalls, "caves": caves, "density": density,
+            "ecology": ecology, "transition": transition,
             "villages": villages, "roads": roads, "houses": houses, "house_style": house_style, "paths": paths,
             "painted": cast("list[object] | str | None", map), "season": season, "hour": hour,
             "relief": relief, "sea_level": sea_level, "seed": seed, "name": name, "replace": replace,
@@ -164,6 +171,8 @@ def register(mcp: FastMCP) -> None:
         edge: float | None = None,
         relief: float | None = None,
         density: float | None = None,
+        ecology: float | None = None,
+        transition: float | Literal["CLIMATE"] | None = None,
         houses: int | None = None,
         house_style: str | None = None,
     ) -> dict[str, Any]:
@@ -181,10 +190,13 @@ def register(mcp: FastMCP) -> None:
 
         Locked areas, waters, caves and the roads leading out of the area stay as they are, with the ground they
         lie on. ``seed``: a new one each time unless given. ``edge``: metres over which the new ground eases into
-        the old. ``relief``: metres MOUNTAINS, HILLS or a PLATEAU rise. ``name``: which landscape, if there are
+        the old. ``relief``: metres MOUNTAINS, HILLS or a PLATEAU rise. ``ecology`` and
+        ``transition``: as ``agent_landscape`` has them, for this area (PLANTS with no ``area``: for the whole land, on
+        the ground as it is). ``name``: which landscape, if there are
         several. Returns what was removed, made and ``kept``, and ``notes``.
         """
-        options = {"seed": seed, "edge": edge, "relief": relief, "density": density, "houses": houses, "house_style": house_style}
+        options = {"seed": seed, "edge": edge, "relief": relief, "density": density, "ecology": ecology, "transition": transition,
+                   "houses": houses, "house_style": house_style}
         return _as_dict(call_agent("landscape_regenerate", {
             "what": cast("list[object] | str", what), "area": cast("dict[str, object] | list[object] | str | None", area),
             "name": name, "options": {key: value for key, value in options.items() if value is not None}}))
@@ -207,6 +219,20 @@ def register(mcp: FastMCP) -> None:
         return _as_dict(call_agent("landscape_lock", {
             "area": cast("dict[str, object] | list[object] | str | None", area), "area_name": area_name, "unlock": unlock,
             "name": name}))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Look a Landscape's Plants Over", destructiveHint=False))
+    def agent_landscape_survey(fix: bool = False, name: str | None = None) -> dict[str, Any]:
+        """
+        Look over what lies and grows on a landscape. Call it after the ground was sculpted, layered or changed, and
+        before calling a landscape done.
+
+        Returns the share of the land each of the ``biomes`` holds; the ``borders`` where they meet: how long and wide,
+        metres, and whether the two meet in nature (``natural``); the ``woods``: the share of the land under trees, how
+        many, how high; the ``plants`` by kind; and what is ``misplaced``, by ``why`` (OFF_GROUND, WATER, STEEP, ROAD,
+        CLIMATE), how many and where the first are. ``fix``: put what stands in the air or in the ground back on it, and
+        take the other misplaced away. ``name``: which landscape, if there are several.
+        """
+        return _as_dict(call_agent("landscape_survey", {"fix": fix, "name": name}))
 
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Landscape Layers", destructiveHint=False))
     def agent_landscape_layer(

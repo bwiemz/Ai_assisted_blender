@@ -76,6 +76,7 @@ __all__ = (
     "landscape_lock",
     "landscape_path",
     "landscape_regenerate",
+    "landscape_survey",
     "landscape_walk",
     "library_search",
     "light",
@@ -859,6 +860,13 @@ def landscape_lock(area: Any, area_name: str | None, unlock: str | bool, name: s
     if area is not None:
         _ = landscape.lock(area, name=area_name, landscape=name)
     return {"locked": landscape.locks(name)}
+
+
+def landscape_survey(fix: bool, name: str | None) -> dict[str, Any]:
+    """``agent.landscape.survey``: what lies and grows on a landscape, looked over, and put right if asked."""
+    from . import landscape
+
+    return dict(landscape.survey(name, fix=fix))
 
 
 def landscape_layer(layer: str | None, what: str | None, area: Any, shape: Mapping[str, Any], changes: Mapping[str, Any],

@@ -82,7 +82,8 @@ initial_instructions: |
     * `agent_landscape_regenerate` - one mountain, wood or village of it anew, the rest untouched;
       `agent_landscape_lock` keeps what the person has approved; `agent_landscape_layer` shapes
       the ground in layers to turn off, weaken or take away later; `agent_landscape_extend` builds
-      another land at its side that runs on from it without a seam, for a larger world.
+      another land at its side that runs on from it without a seam, for a larger world;
+      `agent_landscape_survey` finds plants that stand where they cannot, and puts them right.
     * `agent_landscape_path` - footpaths over it to its caves, falls and summits or where you say;
       `agent_landscape_walk` - where a game's character can walk on it, and what is cut off.
     * `agent_landmark` - a castle, temple, lighthouse and more where it stands best in the land;

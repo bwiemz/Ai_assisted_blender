@@ -52,6 +52,7 @@ from ._footway import (
 from ._make import LANDSCAPE, add_object, all_or_nothing, keep
 from ._own import LAYERS, PATH, PATH_OF, PATHS, kept_list, landscapes, meant
 from ._routes import STEP, Country, Stop, Trail, fresh, lay_out
+from ._rules import laws
 from ._stack import Stack
 from ._there import (
     _co,
@@ -714,12 +715,9 @@ def _commit(land: _Land, hf: Heightfield, settings: Mapping[str, Any], *, laid: 
     planted, regrown, table = [], nowhere, BIOMES
     if known:
         found = biomes_there(land, first, None)
-        climate = settings["climate"]
 
         def covered(ground: Heightfield, lie: Ways) -> Cover:
-            return cover(ground, land.waters, climate=climate if isinstance(climate, str)
-                         else (float(climate[0]), float(climate[1])),
-                         biomes=settings["biomes"], regions=found or None, worn=lie.worn, seed=first)
+            return cover(ground, land.waters, **laws(settings), regions=found or None, worn=lie.worn, seed=first)
 
         lies = covered(hf, ways)
         table = lies.table
@@ -738,9 +736,12 @@ def _commit(land: _Land, hf: Heightfield, settings: Mapping[str, Any], *, laid: 
                 under = _shifted(base, lay, lain, at, share)
         if going:
             regrown = were.clear & ~ways.clear
-            planted = plant(hf, lies, land.waters, density=float(settings["density"]),
-                            keep_clear=ways.clear | mouths(land) | ~regrown,
-                            most=int(settings["most_plants"]), seed=first) if regrown.any() else []
+            rule = float(settings.get("ecology", 0.0))
+            shut = ways.clear | mouths(land)
+            if rule == 0.0:  # each grows by itself; else what comes there goes by the wood round it
+                shut |= ~regrown
+            planted = plant(hf, lies, land.waters, density=float(settings["density"]), keep_clear=shut,
+                            most=int(settings["most_plants"]), ecology=rule, seed=first) if regrown.any() else []
     else:
         notes.append("the ground keeps its colours: it was built with biomes of its own, which it does not keep")
     kept = _give_back(seen, looks, base, under, going, staying)

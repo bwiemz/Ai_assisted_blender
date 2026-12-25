@@ -355,7 +355,8 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_video_motion_load", "agent_video_motion_cancel",
                      "agent_landscape", "agent_landscape_change", "agent_cave", "agent_create",
                      "agent_landscape_regenerate", "agent_landscape_lock", "agent_landscape_layer",
-                     "agent_landscape_extend", "agent_landscape_path", "agent_landscape_walk", "agent_landmark", "agent_ruin",
+                     "agent_landscape_extend", "agent_landscape_path", "agent_landscape_walk", "agent_landscape_survey",
+                     "agent_landmark", "agent_ruin",
                      "agent_animal", "agent_film_strip", "agent_scene_map",
                      "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at",
                      "agent_furnish", "agent_light", "agent_weather", "agent_shots", "agent_take_shot", "agent_checkup",
@@ -444,6 +445,10 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
         checks.check(3.0 < layered[0].get("moved", 0.0) <= 4.5 and layered[1].get("moved") == layered[0].get("moved")
                      and [each["name"] for each in layered[2].get("layers", [])] == ["Knoll"] and layered[3].get("layers") == [],
                      f"agent_landscape_layer lays and removes (got {json.dumps(layered)[:500]})")
+        looked = json_of(await session.call_tool("agent_landscape_survey", {"fix": True}))
+        checks.check("SNOW" in looked.get("biomes", {}) and looked.get("woods", {}).get("trees", 0) > 0
+                     and isinstance(looked.get("fixed"), int),
+                     f"agent_landscape_survey looks it over (got {json.dumps(looked)[:400]})")
         walked = [json_of(await session.call_tool(tool, given)) for tool, given in (
             ("agent_landscape_path", {"to": [60, -60], "start": [-60, -50], "marks": False}), ("agent_landscape_path", {"count": 0}),
             ("agent_landscape_walk", {"start": [-60, -50], "to": [60, -60]}), ("agent_landscape_path", {"remove": True}))]
