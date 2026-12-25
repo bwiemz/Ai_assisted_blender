@@ -48,6 +48,7 @@ __all__ = (
     "build_node_tree",
     "checkpoint",
     "checkup",
+    "composition",
     "contact",
     "create",
     "critique_packet",
@@ -101,6 +102,7 @@ __all__ = (
     "shots",
     "snapshot",
     "take_shot",
+    "walk",
 )
 
 #: Largest contact sheet returned to a client, in pixels (keeps MCP messages small).
@@ -1037,6 +1039,43 @@ def shots(options: Mapping[str, Any] | None = None, picture: bool = True) -> dic
     kept: dict[str, Any] = {}
     drawn = _drawn("agent_shots_", lambda path: kept.update(angles.suggest(sheet=path, **(options or {}))))
     del kept["sheet"]
+    return {**kept, "png_base64": drawn}
+
+
+def composition(camera: str | None = None, subject: str | Sequence[str] | None = None, reframe: bool = False,
+                picture: bool = True) -> dict[str, Any]:
+    """
+    ``agent.composition.evaluate``, its sheet as ``png_base64``; with ``reframe`` the camera is turned to a better frame
+    first (``agent.composition.reframe``), and what that did is under ``reframed``.
+    """
+    from . import composition as judge
+
+    turned: dict[str, Any] = {}
+    if reframe:
+        turned = {"reframed": dict(judge.reframe(camera, subject=subject))}
+        del turned["reframed"]["faults"]  # those of the picture that is taken now are told
+    if not picture:
+        found = dict(judge.evaluate(camera, subject=subject))
+        del found["sheet"]
+        return {**turned, **found}
+    kept: dict[str, Any] = {}
+    drawn = _drawn("agent_composition_", lambda path: kept.update(judge.evaluate(camera, subject=subject, sheet=path)))
+    del kept["sheet"]
+    return {**turned, **kept, "png_base64": drawn}
+
+
+def walk(path: str | Sequence[Sequence[float]], options: Mapping[str, Any] | None = None,
+         picture: bool = False) -> dict[str, Any]:
+    """``agent.composition.walk``: what one sees along a path, with ``picture`` views on the way as ``png_base64``."""
+    from . import composition as judge
+
+    if not picture:
+        found = dict(judge.walk(path, **(options or {})))
+        del found["pictures"]
+        return found
+    kept: dict[str, Any] = {}
+    drawn = _drawn("agent_walk_", lambda to: kept.update(judge.walk(path, pictures=to, **(options or {}))))
+    del kept["pictures"]
     return {**kept, "png_base64": drawn}
 
 

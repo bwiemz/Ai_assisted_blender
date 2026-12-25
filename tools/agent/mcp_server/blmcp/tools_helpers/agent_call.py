@@ -28,6 +28,7 @@ _FUNCTIONS: frozenset[str] = frozenset((
     "build_node_tree",
     "checkpoint",
     "checkup",
+    "composition",
     "contact",
     "create",
     "critique_packet",
@@ -82,6 +83,7 @@ _FUNCTIONS: frozenset[str] = frozenset((
     "style_check",
     "take_shot",
     "toon_snapshot",
+    "walk",
 ))
 
 _JSON_SCALARS = (str, int, float, bool, type(None))

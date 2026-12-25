@@ -12,9 +12,10 @@ explicit verdicts on assets for BlenderAgent's label store; its Picture to 3D pa
 (``generate_panel``) makes models of pictures on this computer, one (``landscape_panel``) builds
 landscapes, the Create panel (``create_panel``) makes towns, buildings, furnished rooms, characters
 and more, Light & Camera (``light_camera_panel``) lights the scene in a mood and suggests camera
-angles, Check & Fix (``check_panel``) lists what is wrong with the models with a button to mend
-each, Materials (``materials_panel``) puts worn metal, mossy stone and the like on them with
-sliders, or makes one of a photo, the Recipes panel (``recipes_panel``) makes again what an agent
+angles, with what is wrong with the view under it (``composition_panel``), Check & Fix
+(``check_panel``) lists what is wrong with the models with a button to mend each, Materials
+(``materials_panel``) puts worn metal, mossy stone and the like on them with sliders, or makes one
+of a photo, the Recipes panel (``recipes_panel``) makes again what an agent
 made well, and in the Show the AI panel (``pointing_panel``) the person draws on the model to say
 which part they mean. The Chat tab (``chat_panel``) talks to the person's own Claude Code, which
 works in this Blender through the bridge.
@@ -46,7 +47,7 @@ from bpy.props import (
 )  # pylint: disable=import-error
 
 from . import mcp_to_blender_server
-from . import animal_panel, create_panel, generate_panel, landscape_panel
+from . import animal_panel, composition_panel, create_panel, generate_panel, landscape_panel
 from . import chat_panel, check_panel, labels_panel, light_camera_panel, materials_panel, pointing_panel, recipes_panel
 
 _PORT_MIN = 1024
@@ -383,6 +384,7 @@ _classes = (
     *create_panel.classes,
     *animal_panel.classes,
     *light_camera_panel.classes,
+    *composition_panel.classes,
     *check_panel.classes,
     *materials_panel.classes,
     *pointing_panel.classes,
@@ -440,6 +442,7 @@ def unregister() -> None:
     pointing_panel.unregister()
     materials_panel.unregister()
     check_panel.unregister()
+    composition_panel.unregister()
     light_camera_panel.unregister()
     animal_panel.unregister()
     create_panel.unregister()
