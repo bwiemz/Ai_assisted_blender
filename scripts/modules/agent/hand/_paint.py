@@ -61,6 +61,8 @@ INTO = ("AUTO", "TEXTURE", "VERTICES")
 _TILE = 1024  # texels: how much of a texture is worked on at once
 _CHECKED = 512  # texels: how finely it is checked that materials do not lie over each other in the UV map
 _BLEED = 4  # texels: how far colour goes past the edge of an island, against dark seams
+_NOISE_AT_ONCE = 1 << 15  # places, few enough to stay in the processor's cache
+_PRIMES = np.array((73856093, 19349663, 83492791), dtype=np.int64)
 _SKY_TILE = 128  # texels
 _MOST_UNWRAPPED = 150_000  # faces: a finer mesh without UVs is painted by its vertices
 
@@ -425,6 +427,11 @@ class _Ink:
     where: str | None
     seed: int
 
+    @property
+    def is_even(self) -> bool:
+        """Whether as much goes on everywhere."""
+        return self.where is None and self.grain <= 0.0
+
     def colour(self, spots: Floats) -> Floats:
         if self.line is None:
             return np.broadcast_to(self.colours[0], (len(spots), 3))
@@ -454,19 +461,22 @@ class _Ink:
 def noise_at(places: Floats, seed: int) -> Floats:
     """Smooth noise in space, 0 to 1: two layers, so that a stroke breaks up as dry paint does."""
     total = np.zeros(len(places))
-    for layer, weight in ((0, 0.65), (1, 0.35)):
-        at = places * 2.3 ** layer + 17.0 * (seed + layer)
-        cell = np.floor(at)
-        f = at - cell
-        f = f * f * (3.0 - 2.0 * f)
-        base = cell.astype(np.int64)
-        for corner in range(8):
-            step = np.array((corner & 1, corner >> 1 & 1, corner >> 2))
-            key = ((base + step) * np.array((73856093, 19349663, 83492791))).sum(axis=1) & 0xFFFFFFFF
-            key = ((key ^ (key >> 15)) * 0x2C1B3C6D) & 0xFFFFFFFF
-            key = ((key ^ (key >> 12)) * 0x297A2D39) & 0xFFFFFFFF
-            value = ((key ^ (key >> 15)) & 0xFFFF) / 65535.0
-            total += weight * value * np.prod(np.where(step == 1, f, 1.0 - f), axis=1)
+    for start in range(0, len(places), _NOISE_AT_ONCE):
+        part = slice(start, start + _NOISE_AT_ONCE)
+        for layer, weight in ((0, 0.65), (1, 0.35)):
+            at = places[part] * 2.3 ** layer + 17.0 * (seed + layer)
+            cell = np.floor(at)
+            f = at - cell
+            f = f * f * (3.0 - 2.0 * f)
+            shares = ((1.0 - f[:, 0], f[:, 0]), (1.0 - f[:, 1], f[:, 1]), (1.0 - f[:, 2], f[:, 2]))
+            first = cell.astype(np.int64) @ _PRIMES
+            for corner in range(8):
+                x, y, z = corner & 1, corner >> 1 & 1, corner >> 2
+                key = (first + int(_PRIMES @ (x, y, z))) & 0xFFFFFFFF
+                key = ((key ^ (key >> 15)) * 0x2C1B3C6D) & 0xFFFFFFFF
+                key = ((key ^ (key >> 12)) * 0x297A2D39) & 0xFFFFFFFF
+                value = ((key ^ (key >> 15)) & 0xFFFF) / 65535.0
+                total[part] += weight * value * (shares[0][x] * shares[1][y] * shares[2][z])
     return total
 
 
@@ -725,22 +735,27 @@ def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_
     texels = texels[chosen[triangle[texels]]]
     if not len(texels):
         return 0
-    pair = weights[2 * texels[:, None] + np.arange(2)].astype(np.float64)
-    share = np.column_stack([1.0 - pair[:, 0] - pair[:, 1], pair])
-    verts = surface.tris[here[triangle[texels]]]
-    world: Floats = np.einsum("nk,nkj->nj", share, surface.world[verts])
-    if cover is None and ink.line is None:
-        amount, spots = np.ones(len(world)), np.zeros((len(world), 2))  # one colour over all: where it shows does not matter
-    else:
-        amount, spots = _covered(work, obj, sides, cover, world, through=through, slack=2.5)
-    kept = amount > 1.0 / 512.0
-    if not kept.any():
-        return 0
-    if not kept.all():
-        texels, share, verts, world, spots, amount = texels[kept], share[kept], verts[kept], world[kept], spots[kept], amount[kept]
-    normals = np.einsum("nk,nkj->nj", share, surface.normals[surface.loops[here[triangle[texels]]]])
-    hollow = None if surface.hollow is None else np.einsum("nk,nk->n", share, surface.hollow[verts])
-    amount = amount * ink.share(world, normals, hollow)
+    everywhere = cover is None and ink.line is None  # one colour over all: where it shows does not matter
+    world = normals = spots = np.zeros((0, 3))
+    hollow = None
+    amount: Any = 1.0
+    if not (everywhere and ink.is_even):
+        pair = weights[2 * texels[:, None] + np.arange(2)].astype(np.float64)
+        share = np.column_stack([1.0 - pair[:, 0] - pair[:, 1], pair])
+        verts = surface.tris[here[triangle[texels]]]
+        world = np.einsum("nk,nkj->nj", share, surface.world[verts])
+        if not everywhere:
+            amount, spots = _covered(work, obj, sides, cover, world, through=through, slack=2.5)
+            kept = amount > 1.0 / 512.0
+            if not kept.any():
+                return 0
+            if not kept.all():
+                texels, share, verts, world, spots, amount = texels[kept], share[kept], verts[kept], world[kept], spots[kept], amount[kept]
+        if ink.where in {"UP", "DOWN", "SIDE"}:
+            normals = np.einsum("nk,nkj->nj", share, surface.normals[surface.loops[here[triangle[texels]]]])
+        if surface.hollow is not None:
+            hollow = np.einsum("nk,nk->n", share, surface.hollow[verts])
+    amount = np.broadcast_to(np.asarray(amount * ink.share(world, normals, hollow), dtype=np.float64), (len(texels),))
 
     rows, columns = np.divmod(texels, wide)
     r0, c0 = max(int(rows.min()) - _BLEED, 0), max(int(columns.min()) - _BLEED, 0)
@@ -752,7 +767,7 @@ def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_
 
     def colour_on(under: Floats) -> Floats:
         if ink.blend != "BLUR":
-            return _blended(under, ink.colour(spots)[:, :under.shape[1]], ink.blend)
+            return _blended(under, ink.colour(spots if len(spots) else under)[:, :under.shape[1]], ink.blend)
         source = part[..., :under.shape[1]].astype(np.float64) / (1.0 if part.dtype == np.float32 else 255.0)
         return _softened(encoded(source) if is_linear else source, (triangle >= 0).reshape(tall, wide)[r0:r1, c0:c1], max(1, round(radius)))[at]
 
@@ -849,15 +864,14 @@ def pixel_sizes(view: Any, depths: Floats) -> Floats | float:
 
 def _bleed(part: npt.NDArray[Any], painted: Bools, free: Bools) -> None:
     """Carry painted colour out over the empty texels beside it, in place."""
+    free = free & ~painted
+    most, least = slice(1, None), slice(None, -1)
     for _round in range(_BLEED):
-        for axis, step in ((0, 1), (0, -1), (1, 1), (1, -1)):
-            source, colours = np.roll(painted, step, axis=axis), np.roll(part, step, axis=axis)
-            edge = np.moveaxis(source, axis, 0)
-            edge[0 if step == 1 else -1] = False
-            take = source & free & ~painted
-            part[take] = colours[take]
-            painted |= take
-            free = free & ~take
+        for goal, source in (((most,), (least,)), ((least,), (most,)), ((slice(None), most), (slice(None), least)), ((slice(None), least), (slice(None), most))):
+            at = np.nonzero(painted[source] & free[goal])
+            part[goal][at] = part[source][at]
+            painted[goal][at] = True
+            free[goal][at] = False
 
 
 def _softened(values: Floats, covered: Bools, reach: int) -> Floats:
