@@ -36,7 +36,8 @@ rounding); `thick` pixels in all (default: as thick as it is wide); `back` 1 the
 ## block
 A solid from its outlines in two views: how to start a head, a torso, a boot, a rock. `outline` pixels all round in this view (front);
 `side` pixels all round in `side_view` (the name of a view from the right or left, had with the same `at` and `across`); `square` 0 round
-to 1 boxy across; `rows` 24 and `around` 24 rings and columns of faces; `smooth` false keeps corners; `name`; `colour`; `mirror`.
+to 1 boxy across; `rows` 24 and `around` 24 rings and columns of faces; `smooth` false keeps corners; `name`; `colour`; `mirror`: draw one
+half, from the middle round to the middle again, or a thing apart from it, such as a boot, to have two.
 
 ## revolve
 A form turned on an axis: vases, columns, domes, hats, wheels. `profile` pixels down one side; `axis` two pixels (default: straight down

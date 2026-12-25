@@ -27,6 +27,7 @@ import numpy.typing as npt
 from mathutils import Vector
 from mathutils.geometry import delaunay_2d_cdt
 
+from .._eye import View
 from .._numbers import number, shown, whole
 from ..schema import suggest
 from ..shapes.core import frames
@@ -540,6 +541,29 @@ def _spans(line: Floats, heights: Floats) -> tuple[Floats, Floats]:
     return 0.5 * (low + high), 0.5 * (high - low)
 
 
+def _completed(points: Floats, view: View, axes: str) -> Floats:
+    """An outline drawn on one side of the middle and up to it, with its other half when it is to be mirrored there."""
+    right = view.view_to_world[:3, 0]
+    if not any(abs(float(right["XYZ".index(axis)])) > 0.99 for axis in axes):
+        return points
+    middle = float(view.project(np.zeros((1, 3)))[0][0, 0])
+    away = points[:, 0] - middle
+    slack = max(2.0, 0.05 * float(np.abs(away).max()))
+    near = np.abs(away) <= slack
+    if near.sum() < 2 or near.all() or (away.min() < -slack and away.max() > slack):
+        return points
+    start = int(np.flatnonzero(near & ~np.roll(near, -1))[0])
+    turned, at_middle = np.roll(points, -start, axis=0), np.roll(near, -start)
+    end = int(np.flatnonzero(at_middle[1:])[0]) + 1
+    if not at_middle[end:].all():
+        return points  # it leaves the middle twice
+    half = turned[:end + 1].copy()
+    half[[0, -1], 0] = middle
+    other = half[-2:0:-1].copy()
+    other[:, 0] = 2.0 * middle - other[:, 0]
+    return np.concatenate([half, other])
+
+
 def block(work: Work, *, outline: object, side: object, side_view: str, square: float = 0.0, rows: int = 24, around: int = 24,
           smooth: bool = True, name: str = "Form", colour: object = None, mirror: object = None) -> dict[str, Any]:
     """A solid from its outlines in two views square to each other: rings from top to bottom, as wide as the one and as
@@ -550,9 +574,10 @@ def block(work: Work, *, outline: object, side: object, side_view: str, square: 
     if first.perspective or second.perspective or abs(float(turns[0][:, 2] @ turns[1][:, 2])) > 0.02 or float(up @ turns[1][:, 1]) < 0.999:
         raise ValueError("block needs two views without perspective, square to each other and both upright, such as 'front' and 'right': "
                          "'outline' in this one, 'side' in 'side_view'")
+    axes = work.mirror if mirror is None else symmetry(mirror)
     lines: list[Floats] = []
     for arg, given, view, turn in (("outline", outline, first, turns[0]), ("side", side, second, turns[1])):
-        points = path_arg(given, arg, least=3)
+        points = _completed(path_arg(given, arg, least=3), view, axes)
         places = place_at(view, smoothed(points, closed=True) if smooth else points, 1.0)
         lines.append(np.column_stack([places @ turn[:, 0], places @ up]))
     tops, lows = [float(line[:, 1].max()) for line in lines], [float(line[:, 1].min()) for line in lines]
@@ -582,7 +607,6 @@ def block(work: Work, *, outline: object, side: object, side_view: str, square: 
     build.fan([int(v) for v in table[-1]], tips[1], (0.12, 0.91, 0.2, 0.99))
     middle = np.concatenate(build.verts).mean(axis=0)
     size = np.ptp(np.concatenate(build.verts), axis=0)
-    axes = work.mirror if mirror is None else symmetry(mirror)
     axes = "".join(axis for axis in axes if abs(float(middle["XYZ".index(axis)])) > 0.35 * float(size["XYZ".index(axis)]))
     obj = _object(work, build, name, colour=colour, axes=axes)
     _soften(obj, 60.0)
@@ -879,8 +903,6 @@ def ridge(work: Work, *, skyline: object, away: object = None, width: float = 20
             raise ValueError("ridge needs 'on', the ground's name")
         on = found[0].name
     obj = work.named(on if on is not None else work.on)
-    if any(key.startswith("agent_landscape") or key == "agent_terrain" for key in obj.keys()):  # noqa: SIM118
-        raise ValueError(f"{obj.name!r} belongs to a landscape made by agent.landscape: change it there (landscape_change), or a copy")
     mesh = work.editable(obj)
     line, _along = resampled(smoothed(points), 3.0)
     if away is None:

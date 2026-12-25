@@ -72,11 +72,21 @@ class View:
 
     def project(self, points: Floats) -> tuple[Floats, Floats]:
         """World points' pixels, n x 2 (NaN behind the eye), and how far in front of the eye they are."""
-        near = points @ self.world_to_view[:3, :3].T + self.world_to_view[:3, 3]
-        clip = np.column_stack([near, np.ones(len(near))]) @ self.to_clip.T
-        w = np.where(clip[:, 3] > 1e-6, clip[:, 3], np.nan)
-        x, y = 0.5 + 0.5 * clip[:, 0] / w, 0.5 - 0.5 * clip[:, 1] / w
-        return np.column_stack([x * self.width, y * self.height]), -near[:, 2]
+        # Across, up, the divisor of both, and the depth, in one product.
+        rows = np.vstack([(self.to_clip @ self.world_to_view)[[0, 1, 3]], -self.world_to_view[2]])
+        found = points @ rows[:, :3].T
+        found += rows[:, 3]
+        w = found[:, 2]
+        w[w <= 1e-6] = np.nan
+        spots = found[:, :2]
+        spots /= w[:, None]
+        spots *= (0.5 * self.width, -0.5 * self.height)
+        spots += (0.5 * self.width, 0.5 * self.height)
+        return spots.copy(), found[:, 3].copy()
+
+    def depths(self, points: Floats) -> Floats:
+        """How far in front of the eye world points are."""
+        return -(points @ self.world_to_view[2, :3] + self.world_to_view[2, 3])
 
     def pixel_size(self, depth: float) -> float:
         """How many metres a pixel spans, ``depth`` metres away."""
@@ -307,9 +317,14 @@ class Sight:
         """How far in front of the eye the surface at each pixel is, infinite for none, H x W."""
         if self._depth is None:
             depth = np.full(self.part.shape, np.inf)
-            rows, columns = np.nonzero(self.part >= 0)
-            _part, _face, places, _normals = self.at(rows, columns)
-            depth[rows, columns] = self.view.project(places)[1]
+            flat = depth.ravel()
+            triangles, weights = self.triangle.reshape(-1), self.weights.reshape(-1, 2)
+            for k, here in by_part(self.part.reshape(-1)):
+                table, matrix = self.table(k), self.parts[k].matrix
+                each = self.view.depths(table.positions.astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3])
+                corners = each[table.verts[triangles[here]]]
+                b, c = weights[here, 0].astype(np.float64), weights[here, 1].astype(np.float64)
+                flat[here] = corners[:, 0] * (1.0 - b - c) + corners[:, 1] * b + corners[:, 2] * c
             self._depth = depth
         return self._depth
 

@@ -14,9 +14,11 @@ landscape, painting, judging.
 ## order
 - Reference first: give `look` a drawing or photo as `reference` ("OVER" to trace, "OUTLINE" to compare). It measures where the outlines
   part. Without one, decide in words before you start: height, heads tall, three colours, one motif, what is large, middle and small.
-- Block in with few simple forms (`add`, `form`, `draw`, `revolve`) at the right size and place. Clay only. Get the silhouette right
-  from two sides at right angles before anything else.
+- Block in with few simple forms at the right size and place, clay only: `block` for a head, a body, a shoe or a car, whose front and side
+  outlines you can both draw (it is right from two sides at once, with clean rings of faces); `draw` for limbs, `revolve` for round things,
+  `form` for a mass seen from one side, `add` for boxes and planes. Get the silhouette right from two sides before anything else.
 - Join and shape: `merge` FUSE what is one skin, `outline` its edges to the drawing, `move` large parts, then `sculpt`.
+  Where strokes left lumps, `surface` RELAX evens the faces out without flattening the form.
 - Look closer with `box` for each part, and work there: a face or a hand needs a view of its own, 600 pixels or more across it.
 - Detail last: `faces`, `edges`, thin forms on top (`onto`), then paint.
 - Work on copies of the same thing once: `mirror: "X"` for a body, a face, armour. Break the symmetry at the end, with hair, a strap, a pose.
@@ -33,6 +35,8 @@ landscape, painting, judging.
   head's width each, one eye's width or a little more apart. Nose and mouth are small and low; the nose is a point, not a bridge.
 - From the side: brow, a dip at the eyes, the nose's point, lips behind it, a clear chin. The cheek runs flat from eye to chin at
   three quarters; that line makes or breaks an anime face, so check it at az30 and az45 more often than from the front.
+- Start from one `block` of the whole skull and jaw, sockets as wide shallow dents. Paint eyes, brows and blush on one side with
+  `mirror: "X"`; an upper lash is one stroke whose `width` list swells in the middle ([3, 11, 14, 10, 2]).
 - Keep it smooth: large SMOOTH strokes, no lumps under the light from the side (`light`). Eyes, brows and mouth are painted or thin
   forms laid on, not carved.
 
@@ -64,7 +68,9 @@ landscape, painting, judging.
 - Ground first (`ridge` far, middle and near, each with its own skyline: long slopes, one main peak, lower ones beside it, never even
   waves), then cliffs (`draw`, `form`, `slice`), then trees and rocks (`scatter` in uneven groups: a big one, two middle, several small;
   leave clear ground between groups), then paths, then paint (`paint` with `where` UP for grass and snow, SIDE for rock).
-- Trees are a few clear balls of leaf on a visible trunk, dark below and light on top, not a cloud of noise.
+- Trees are a few clear balls of leaf on a visible trunk, dark below and light on top, not a cloud of noise. Make two or three kinds, and
+  shrubs: one tree repeated shows at once.
+- No bare flat ground: a low rise in the foreground, a change of colour every few metres, and the edge between path and grass broken by tufts.
 
 ## painting
 - Flat colours first, for the whole thing, and judge them together (`look` mode FLAT). Few hues: one leads, one supports, one small accent.

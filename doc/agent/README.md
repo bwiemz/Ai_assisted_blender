@@ -808,6 +808,38 @@ or Tripo tool call: a PreToolUse hook on `mcp__meshy__*` and `mcp__tripo__*`, in
 - **Updating it.** `install.sh` installs the gate once. After that, replacing it needs a
   terminal: `python3 tools/agent/spend/spend.py install`, from the source tree.
 
+### Working by hand
+
+Generators give what they were written for. For the rest, a model that can see can work as an artist
+does, with `agent.hand`: look, put a stroke where it belongs, look again. Over MCP these are
+`agent_hand_look`, `agent_hand_do`, `agent_hand_undo` and `agent_hand_guide`.
+
+```python
+front = agent.hand.look(view="front", at=(0, 0, 1.5), across=0.4)     # a picture with pixel numbers
+side = agent.hand.look(view="right", at=(0, 0, 1.5), across=0.4)
+agent.hand.do([                                                       # pixels of the front picture
+    {"do": "block", "outline": [[384, 150], [560, 330], [384, 620]], "side": [[300, 180], [540, 300], [330, 610]],
+     "side_view": side["view"], "mirror": "X", "name": "Head"},
+    {"do": "sculpt", "brush": "SMOOTH", "path": [[320, 400], [450, 400]], "width": 60, "on": "Head"},
+    {"do": "paint", "path": [[430, 372], [470, 360], [505, 376]], "width": [3, 12, 2], "colour": "#2a1c2e",
+     "mirror": "X", "on": "Head"},
+], view=front["view"])
+agent.hand.undo()                                                     # the whole call, exactly
+```
+
+- A view is kept under its name, so a pixel read off its picture means the same place in the next
+  call, whatever has been made since. `box` looks closer at a part, as a view of its own.
+- `do` takes up to 21 kinds of step and answers with the new picture from the same view.
+  `agent.hand.verbs()` lists them, and `agent.hand.guide()` says how to go about it, with topics
+  such as `character`, `hair`, `face`, `landscape`, `painting` and `judging`.
+- If a step fails, none of the call's steps stay.
+- `reference` lays a drawing or photo over the view and measures where the two outlines part.
+- Work that would be lost is refused, and the message says what to do instead: new faces on a mesh with shape
+  keys, or any change to what `agent.landscape` made and makes anew.
+
+The tools do not make the taste: how good the result is depends on the model, its patience and the
+reference it works from.
+
 ### The refinement loop
 
 The loop polishes one part (an `agent.parts` part) of an asset at a time:

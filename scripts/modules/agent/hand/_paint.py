@@ -355,6 +355,7 @@ class _Ink:
             share = np.linalg.norm(spots - start, axis=1) / max(float(np.linalg.norm(along)), 1e-9)
         else:
             share = (spots - start) @ along / max(float(along @ along), 1e-9)
+        share = np.nan_to_num(share, nan=0.0)  # what lies behind the viewer is like the start
         return np.column_stack([np.interp(share, self.shares, self.colours[:, k]) for k in range(3)])
 
     def share(self, places: Floats, normals: Floats, hollow: Floats | None) -> Floats | float:
@@ -630,7 +631,10 @@ def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_
     share = np.column_stack([1.0 - pair[:, 0] - pair[:, 1], pair])
     verts = surface.tris[here[triangle[texels]]]
     world: Floats = np.einsum("nk,nkj->nj", share, surface.world[verts])
-    amount, spots = _covered(work, obj, sides, cover, world, through=through, slack=2.5)
+    if cover is None and ink.line is None:
+        amount, spots = np.ones(len(world)), np.zeros((len(world), 2))  # one colour over all: where it shows does not matter
+    else:
+        amount, spots = _covered(work, obj, sides, cover, world, through=through, slack=2.5)
     kept = amount > 1.0 / 512.0
     if not kept.any():
         return 0

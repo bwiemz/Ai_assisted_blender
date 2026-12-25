@@ -22,6 +22,7 @@ import bpy
 import numpy as np
 from agent import hand, image
 from agent.hand import _eyes
+from agent.hand._work import history
 
 SIZE = 400
 
@@ -32,13 +33,14 @@ def empty() -> None:
     for group in (bpy.data.meshes, bpy.data.materials, bpy.data.images):
         for entry in list(group):
             group.remove(entry)
-    hand.history.clear()
+    history.clear()
     _eyes.forget()
 
 
 def ball(name: str = "Ball", at: tuple[float, float, float] = (0.0, 0.0, 0.0), radius: float = 1.0) -> bpy.types.Object:
     bpy.ops.mesh.primitive_uv_sphere_add(segments=64, ring_count=32, radius=radius, location=at)
     obj = bpy.context.object
+    assert obj is not None
     obj.name = name
     return obj
 
@@ -46,6 +48,7 @@ def ball(name: str = "Ball", at: tuple[float, float, float] = (0.0, 0.0, 0.0), r
 def plane(name: str = "Ground", size: float = 20.0, cuts: int = 80) -> bpy.types.Object:
     bpy.ops.mesh.primitive_grid_add(x_subdivisions=cuts, y_subdivisions=cuts, size=size)
     obj = bpy.context.object
+    assert obj is not None
     obj.name = name
     return obj
 
@@ -291,6 +294,14 @@ class Making(Case):
             np.testing.assert_allclose(high - low, (2.0, 1.0, 2.4), atol=0.05)
             np.testing.assert_allclose(0.5 * (high + low), (0.0, at, 0.0), atol=0.02)
             self.closed(name)
+        # Half of it, from the middle to the middle and with or without the way back along it, mirrored: the whole.
+        half = [[200 + 100 * math.sin(t), 200 - 120 * math.cos(t)] for t in np.linspace(0, math.pi, 16)]
+        for name, outline in (("Half", half), ("Closed", [*half, [200.0, 250.0], [200.0, 150.0]]), ("Back", half[::-1])):
+            front, side = self.canvas(), self.canvas(view="right")
+            _ = self.do({"do": "block", "outline": outline, "side": oval(50, 120), "side_view": side, "mirror": "X", "name": name}, view=front)
+            low, high = places(bpy.data.objects[name]).min(axis=0), places(bpy.data.objects[name]).max(axis=0)
+            np.testing.assert_allclose((*low, *high), (-1.0, -0.5, -1.2, 1.0, 0.5, 1.2), atol=0.05)
+            self.closed(name)
         with self.assertRaisesRegex(ValueError, "square to each other"):
             _ = self.do({"do": "block", "outline": oval(100, 120), "side": oval(50, 120), "side_view": self.canvas(view="back")}, view=self.canvas())
 
@@ -349,6 +360,25 @@ class Making(Case):
         spots, _depths = view.project(places(ground))
         near = np.abs(spots[:, 0] - 250) < 4
         self.assertAlmostEqual(float(spots[near, 1].min()), 120.0, delta=8.0)
+
+    def test_what_a_landscape_made_is_left_to_it(self) -> None:
+        """It would be made anew at the landscape's next change, and the work on it lost."""
+        ground = plane(size=60.0, cuts=20)
+        view = self.canvas()
+        home = bpy.data.collections.new("Landscape")
+        scene = bpy.context.scene
+        assert scene is not None
+        scene.collection.children.link(home)
+        home.objects.link(ground)
+        home["agent_landscape"] = {"name": "Landscape", "parts": [{"part": ground}]}
+        before = places(ground)
+        for step in ({"do": "sculpt", "path": [[180, 200], [220, 200]]}, {"do": "paint", "all": True, "colour": "#ff0000"},
+                     {"do": "ridge", "skyline": [[80, 190], [250, 120]], "away": 5}):
+            with self.subTest(step=step["do"]), self.assertRaisesRegex(ValueError, "part of a landscape"):
+                _ = self.do({**step, "on": "Ground"}, view=view)
+        np.testing.assert_array_equal(places(ground), before)
+        ball()  # one's own thing beside it can be worked on
+        _ = self.do({"do": "sculpt", "path": [[180, 200], [220, 200]], "on": "Ball"}, view=view)
 
 
 class Faces(Case):
@@ -569,7 +599,7 @@ class Together(Case):
                 with self.assertRaisesRegex(ValueError, "step 2 of 2"):
                     _ = self.do({"do": verb, **arguments}, {"do": "sculpt", "path": [[1, 1]], "brush": "NOPE"}, view=view)
                 self.assertEqual(state(), before)
-                self.assertEqual(len(hand.history), 0)
+                self.assertEqual(len(history), 0)
 
     def test_undo_through_a_replaced_mesh(self) -> None:
         """Steps on a mesh that a later step swapped for another are still taken back, in order."""
@@ -595,7 +625,7 @@ class Together(Case):
         view = self.canvas()
         for _k in range(10):
             _ = self.do({"do": "sculpt", "path": [[200, 200]], "on": "Ball"}, view=view)
-        self.assertEqual(len(hand.history), 8)
+        self.assertEqual(len(history), 8)
         with self.assertRaisesRegex(ValueError, "8"):
             _ = hand.undo(9)
 

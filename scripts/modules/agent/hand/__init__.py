@@ -43,7 +43,7 @@ import numpy as np
 from bpy.app.handlers import persistent
 
 from .. import image, snapshot
-from .._eye import see
+from .._eye import by_part, see
 from .._numbers import number, shown, whole
 from .._result import returns
 from ..schema import suggest
@@ -214,13 +214,13 @@ def _drawn(held: Held, picture: str | None, notes: list[str], marks: Sequence[An
     found: dict[str, Any] = {"view": held.name, "size": [view.width, view.height],
                              "metres_across": float(f"{view.pixel_size(held.focus_depth) * view.width:.4g}")}
     shows: dict[str, list[Any]] = {}
-    for k in np.unique(sight.part[covered]).tolist():
-        rows, columns = np.nonzero(sight.part == k)
+    for k, here in by_part(sight.part.reshape(-1)):
+        rows, columns = here // view.width, here % view.width
         name = sight.parts[k].owner.name
-        box = [int(columns.min()), int(rows.min()), int(columns.max()) + 1, int(rows.max()) + 1]
+        box = [int(columns.min()), int(rows[0]), int(columns.max()) + 1, int(rows[-1]) + 1]
         old = shows.get(name)
-        shows[name] = [box, len(rows)] if old is None else [
-            [min(old[0][0], box[0]), min(old[0][1], box[1]), max(old[0][2], box[2]), max(old[0][3], box[3])], old[1] + len(rows)]
+        shows[name] = [box, len(here)] if old is None else [
+            [min(old[0][0], box[0]), min(old[0][1], box[1]), max(old[0][2], box[2]), max(old[0][3], box[3])], old[1] + len(here)]
     order = sorted(shows, key=lambda name: -shows[name][1])
     found["shows"] = [{"name": name, "box": shows[name][0], "share": round(shows[name][1] / covered.size, 4)} for name in order[:40]]
     if len(order) > 40:

@@ -163,6 +163,8 @@ def _texels(source: bpy.types.Image, uv: Floats) -> Floats | None:
 def _colours(sight: Sight, rows: Any, columns: Any, part: Any, face: Any) -> Floats:
     """The base colour at pixels that show something, as displayed."""
     out = np.tile(_PLAIN, (len(rows), 1))
+    # Where each image shows and at which UVs: copies of a thing share it, so it is read once, at the end.
+    images: dict[str, tuple[bpy.types.Image, list[Any], list[Floats]]] = {}
     for k, here in by_part(part):
         table = sight.table(k)
         own = cast(_Skin, table.extra)
@@ -174,21 +176,25 @@ def _colours(sight: Sight, rows: Any, columns: Any, part: Any, face: Any) -> Flo
             paint, at = own.paints[index], slot == index
             colour: Any = paint.colour
             if paint.image is not None and paint.uv_map in own.uvs:
-                uv = np.einsum("nk,nkj->nj", weights[at], own.uvs[paint.uv_map][own.corners[triangle[at]]])
-                found = _texels(paint.image, uv)
-                colour = paint.colour if found is None else found
+                _image, spots, places = images.setdefault(paint.image.name_full, (paint.image, [], []))
+                spots.append(here[at])
+                places.append(np.einsum("nk,nkj->nj", weights[at], own.uvs[paint.uv_map][own.corners[triangle[at]]]))
             elif paint.attribute in own.attributes:
                 domain, values = own.attributes[paint.attribute]
                 index_of = own.corners[triangle[at]] if domain == 'CORNER' else table.verts[triangle[at]]
                 colour = np.einsum("nk,nkj->nj", weights[at], values[index_of][..., :3])
             out[here[at]] = colour
+    for source, spots, places in images.values():
+        found = _texels(source, np.concatenate(places))
+        if found is not None:
+            out[np.concatenate(spots)] = found
     return np.clip(out, 0.0, 1.0)
 
 
 # -- Shading --------------------------------------------------------------------------------------
 
 
-def blurred(values: Floats, reach: int) -> Floats:
+def blurred(values: npt.NDArray[Any], reach: int) -> npt.NDArray[Any]:
     """The mean of a square of pixels round each."""
     for axis in (0, 1):
         moved = np.moveaxis(values, axis, 0)
@@ -198,18 +204,29 @@ def blurred(values: Floats, reach: int) -> Floats:
     return values
 
 
-def _hollows(sight: Sight, covered: Bools, pixel: float) -> Floats:
-    """How far each pixel lies behind what is round it, 0 to 1: folds and joints darken, as in soft light."""
-    depth = np.where(covered, sight.depth, 0.0)
-    count = covered.astype(np.float64)
-    dark = np.zeros(depth.shape)
-    size = max(depth.shape)
-    for reach in (max(2, size // 160), max(4, size // 48)):
-        near = blurred(count, reach)
-        mean = blurred(depth, reach) / np.maximum(near, 1e-9)
-        behind = (depth - mean) / (pixel * reach)
-        dark += np.clip(behind, 0.0, 1.0) * np.clip(1.6 * near - 0.6, 0.0, 1.0)
-    return np.where(covered, np.clip(0.5 * dark, 0.0, 1.0), 0.0)
+def _hollows(sight: Sight, covered: Bools) -> Floats:
+    """How far each pixel lies behind what is on both sides of it, 0 to 1: folds and joints darken, as in soft light.
+    Only what is near counts, so that a tree casts no halo on the hills beyond it."""
+    size = max(covered.shape)
+    reaches = (max(2, size // 200), max(4, size // 64))
+    edge = reaches[-1]
+    depth = np.pad(np.where(covered, sight.depth, np.inf).astype(np.float32), edge, constant_values=np.inf)
+    tall, wide = covered.shape
+    here = depth[edge:edge + tall, edge:edge + wide]
+    pixel = np.float32(sight.view.pixel_size(1.0))
+    dark = np.zeros(covered.shape, dtype=np.float32)
+    with np.errstate(invalid="ignore"):
+        scale = 1.0 / (pixel * here) if sight.view.perspective else 1.0 / pixel
+        for reach in reaches:
+            slant = max(round(0.7 * reach), 1)
+            for x, y in ((reach, 0), (0, reach), (slant, slant), (slant, -slant)):
+                a = (here - depth[edge + y:edge + y + tall, edge + x:edge + x + wide]) * scale
+                b = (here - depth[edge - y:edge - y + tall, edge - x:edge - x + wide]) * scale
+                behind = (a + b) * np.float32(0.5 / reach)
+                near = (np.abs(a) < 7.0 * reach) & (np.abs(b) < 7.0 * reach)
+                dark += np.where(near, np.clip(behind, 0.0, 1.0), 0.0)
+    soft = blurred(dark, 1)
+    return np.where(covered, np.clip(0.2 * soft, 0.0, 1.0), 0.0)
 
 
 def _edges(sight: Sight, covered: Bools, pixel: float) -> Bools:
@@ -262,11 +279,13 @@ def draw(sight: Sight, mode: str, *, wire: bool, light: Sequence[float] | None =
         sky = np.clip(0.5 + 0.5 * facing[:, 2], 0.0, 1.0)
         # Clay is lit to show its form; colours are to be seen, so their shadows are light.
         shade = 0.2 + 0.62 * wrap ** 1.7 + 0.22 * sky if mode == "CLAY" else 0.42 + 0.5 * wrap ** 1.5 + 0.13 * sky
-        shade *= 1.0 - 0.55 * _hollows(sight, covered, pixel)[rows, columns]
+        shade *= 1.0 - 0.55 * _hollows(sight, covered)[rows, columns]
         colours = colours * np.clip(shade, 0.0, 1.15)[:, None]
     top[rows, columns, :3] = np.clip(colours, 0.0, 1.0)
     if mode != "FLAT":
-        top[_edges(sight, covered, pixel), :3] *= 0.4
+        ends = _edges(sight, covered, pixel)
+        crowd = blurred(ends.astype(np.float32), max(3, max(ends.shape) // 160))[ends]
+        top[ends, :3] *= 0.4 + 0.6 * np.clip(4.0 * crowd - 0.8, 0.0, 1.0)[:, None]  # fine things, such as grass, would go black
     if wire:
         faces = np.full(covered.shape, -1, dtype=np.int32)
         faces[rows, columns] = face

@@ -224,6 +224,15 @@ def replaced(old: bpy.types.Mesh, new: bpy.types.Mesh) -> None:
 # -- The work -------------------------------------------------------------------------------------
 
 
+def _of_a_landscape(obj: bpy.types.Object) -> bool:
+    """Whether ``agent.landscape`` made an object and will replace it."""
+    homes = [collection for collection in bpy.data.collections if "agent_landscape" in collection]
+    if not homes:
+        return False
+    from ..landscape._own import owned
+    return any(obj in owned(home)[0] for home in homes)
+
+
 @dataclass(eq=False)
 class Work:
     """One call of ``do``."""
@@ -327,6 +336,9 @@ class Work:
             raise ValueError(f"{obj.name!r} is in {obj.mode.replace('_', ' ').title()} Mode; switch to Object Mode first")
         if not obj.data.is_editable:
             raise ValueError(f"{obj.name!r}'s mesh is linked from another file and cannot be changed")
+        if _of_a_landscape(obj):
+            raise ValueError(f"{obj.name!r} is part of a landscape made by agent.landscape, which makes it anew at the next change: "
+                             "work there (agent.landscape.change), or on a copy")
         if obj.data.users > 1:
             self.note(f"{obj.data.users} objects share {obj.name!r}'s mesh: all of them change")
         self.journal.keep(obj.data)
