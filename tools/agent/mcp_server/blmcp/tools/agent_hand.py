@@ -37,7 +37,8 @@ def register(mcp: FastMCP) -> None:
             across: float | None = None, box: list[float] | None = None, stand: list[float] | None = None,
             toward: list[float] | str | None = None, lens: float = 50.0, size: int | list[int] = 768,
             mode: Literal["COLOUR", "CLAY", "FLAT", "TOON", "NORMAL", "SILHOUETTE"] = "COLOUR", wire: bool = False,
-            grid: bool = True, light: list[float] | None = None, reference: dict[str, Any] | str | None = None) -> list[Image | str]:
+            grid: bool = True, light: list[float] | None = None, reference: dict[str, Any] | str | None = None,
+            also: list[str] | None = None) -> list[Image | str]:
         """
         A picture to model, sculpt and paint in with agent_hand_do: pixel numbers along its edges, and
         a view that is kept, so that its pixels keep their meaning. Read agent_hand_guide first.
@@ -48,16 +49,18 @@ def register(mcp: FastMCP) -> None:
         bottom] looks closer at part of the view. stand and toward look with perspective, for
         landscapes. reference (a file's path, or {"path", "how": "OVER"|"OUTLINE"|"BESIDE", "fit":
         "FRAME"|"SUBJECT", "opacity", "crop"}) lays a picture to work from over it and measures where
-        the outlines part. Returns the picture, then JSON: "view", "shows" (what is where), "notes".
+        the outlines part. also: up to 4 more views drawn small beside it, such as ["right", "back"],
+        each with a name to work in ("also" in the answer). Returns the picture, then JSON: "view", "shows" (what is where), "notes".
         """
         return _answer(call_agent("hand_look", {"options": {
             "view": view, "objects": objects, "at": at, "across": across, "box": box, "stand": stand, "toward": toward,
-            "lens": lens, "size": size, "mode": mode, "wire": wire, "grid": grid, "light": light, "reference": reference}}))
+            "lens": lens, "size": size, "mode": mode, "wire": wire, "grid": grid, "light": light, "reference": reference,
+            "also": also}}))
 
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Work By Hand", readOnlyHint=False, destructiveHint=False),
               structured_output=False)
     def agent_hand_do(steps: list[dict[str, Any]], view: str | None = None, on: str | None = None, mirror: str | None = None,
-                      marks: bool = False) -> list[Image | str]:
+                      marks: bool = False, also: list[str] | None = None) -> list[Image | str]:
         """
         Model, sculpt, cut and paint at the pixels [x, y] of an agent_hand_look view, then see it again
         from there. All or nothing: if a step fails, the error names it and nothing is changed.
@@ -73,9 +76,10 @@ def register(mcp: FastMCP) -> None:
         "section": "LOCK", "ends": ["ROUND", "POINT"], "onto": "Head", "name": "Lock", "mirror": "X"}]
 
         view: default the latest. on: the object, where a step does not say. mirror: "X" does each
-        step on both sides. marks: draw where the steps went.
+        step on both sides. marks: draw where the steps went. also: other views to draw small beside the
+        picture, such as ["right", "back"]: a mistake there shows at once.
         """
-        return _answer(call_agent("hand_do", {"steps": steps, "options": {"view": view, "on": on, "mirror": mirror, "marks": marks}}))
+        return _answer(call_agent("hand_do", {"steps": steps, "options": {"view": view, "on": on, "mirror": mirror, "marks": marks, "also": also}}))
 
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Undo Hand Work", readOnlyHint=False, destructiveHint=True))
     def agent_hand_undo(count: int = 1) -> dict[str, Any]:

@@ -251,8 +251,8 @@ class Work:
     alone: bpy.types.Object | None = None
     #: What the view shows now: of everything (None) and of just one thing (its ``session_uid``).
     _sights: dict[int | None, Sight] = field(default_factory=dict[Any, Any])
-    #: The last answer of ``_paint``'s ``_farthest``: the sight and the thing it is of, and how far off that may be.
-    farthest: tuple[Sight, int, Floats] | None = None
+    #: The last answer of ``_paint``'s ``_reaches``: the sight, the thing and the pixels it is of, and how near and far that may be.
+    reaches: tuple[Sight, int, Bools | None, Floats | None, Floats] | None = None
 
     @property
     def view(self) -> Any:

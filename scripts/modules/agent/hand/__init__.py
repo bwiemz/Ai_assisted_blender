@@ -52,11 +52,13 @@ from ._coat import coat
 from ._compare import Reference, gaps, laid, over, reference_arg
 from ._eyes import Held
 from ._paint import BLENDS, keep_painted
-from ._picture import MODES, draw, line, rulers, skin
+from ._picture import MODES, draw, line, rulers, seen_colours, skin
 from ._sky import behind, sky
-from ._work import Journal, Work, history, symmetry
+from ._work import Journal, Work, history, point_arg, symmetry
 
 _KEPT = 8  # calls of ``do`` that can be undone
+_ALSO = 4  # views beside the first in one picture
+_GROUPED = 4  # copies of a thing named together in ``shows``
 
 #: Each step ``do`` takes, by the name to give as "do".
 VERBS: dict[str, Callable[..., dict[str, Any]]] = {
@@ -144,13 +146,13 @@ def _view_of(chosen: list[bpy.types.Object] | None, view: object, at: object, ac
     return _eyes.hold(_eyes.direct(towards, middle, radius, _size(size, square=True)[0], reach=reach), only, middle, (middle, radius))
 
 
-@returns("view", "size", "metres_across", "shows", "notes", "picture", optional=("reference",),
-         nested={"shows": ("name", "box", "share"), "reference": ("overlap", "mean_px", "largest")})
+@returns("view", "size", "metres_across", "shows", "notes", "picture", optional=("reference", "also"),
+         nested={"shows": ("name", "box", "share", "copies?"), "reference": ("overlap", "mean_px", "largest"), "also": ("view", "box")})
 def look(objects: str | Sequence[str] | None = None, view: str = "three_quarter", *, at: Sequence[float] | str | None = None,
          across: float | None = None, box: Sequence[float] | None = None, stand: Sequence[float] | None = None,
          toward: Sequence[float] | str | None = None, lens: float = 50.0, size: int | Sequence[int] = 768, mode: str = "COLOUR",
          wire: bool = False, grid: bool = True, light: Sequence[float] | None = None,
-         reference: str | Mapping[str, Any] | None = None, picture: str | None = None) -> dict[str, Any]:
+         reference: str | Mapping[str, Any] | None = None, also: str | Sequence[str] | None = None, picture: str | None = None) -> dict[str, Any]:
     """
     A picture to work in: its view is kept, so that ``do`` knows what its pixels are.
 
@@ -173,9 +175,12 @@ def look(objects: str | Sequence[str] | None = None, view: str = "three_quarter"
     :param reference: A picture to work from: its path, or {"path", "how": ``"OVER"`` | ``"OUTLINE"`` | ``"BESIDE"``,
         "fit": ``"FRAME"`` (the picture fills the view) | ``"SUBJECT"`` (its figure is brought over what is modelled),
         "opacity", "crop"}. The answer then says how well the two outlines agree and where they are furthest apart.
+    :param also: Up to four more views to draw beside it, half as large: ``"left"``, ``"back"``, ``"az45el20"`` of the same place
+        and width, or views had before. Each has a name of its own to work in.
     :param picture: Where to write the PNG; default a temporary file.
     :return: ``view``, the name for ``do``; ``size``; ``metres_across``; ``shows``, what is in the picture with the ``box``
-        it takes up and its ``share`` of the picture; ``notes``; ``picture``; ``reference``.
+        it takes up and its ``share`` of the picture (``copies``: how many copies of it are counted together); ``notes``;
+        ``picture``; ``reference``; ``also``, each view beside it with the ``box`` of the picture it is drawn in.
     """
     chosen = _objects(objects)
     if isinstance(cast(object, view), str) and view in _eyes.names():
@@ -197,7 +202,7 @@ def look(objects: str | Sequence[str] | None = None, view: str = "three_quarter"
         held = _eyes.hold(closer, held.only, focus)
     held.drawn = {"mode": _mode(mode), "wire": bool(wire), "grid": bool(grid), "light": None if light is None else _place_arg(light, "light"),
                   "reference": reference_arg(reference)}
-    return _drawn(held, picture, [])
+    return _drawn(held, picture, [], also=also)
 
 
 def _mode(value: object) -> str:
@@ -206,27 +211,110 @@ def _mode(value: object) -> str:
     return value.upper()
 
 
-def _drawn(held: Held, picture: str | None, notes: list[str], marks: Sequence[Any] = ()) -> dict[str, Any]:
-    """Draw a view as it was asked for, and say what is in it."""
-    view, how = held.view, held.drawn
-    sight = see(view, only=held.only, extra=skin)
-    mode = how.get("mode", "COLOUR")
-    covered = sight.part >= 0
+def _named(sight: Any) -> tuple[dict[int, str], dict[str, int]]:
+    """What each part that shows is called: many copies of one mesh, such as tufts of grass, by the first one's name; and how
+    many of them there are."""
+    showing = [int(k) for k in np.unique(sight.part[sight.part >= 0])]
+    owners: dict[int, bpy.types.Object] = {k: sight.parts[k].owner for k in showing}
+    same: dict[int, set[str]] = {}
+    for owner in owners.values():
+        if owner.data is not None:
+            same.setdefault(owner.data.session_uid, set()).add(owner.name)
+    first = {uid: min(names, key=lambda name: (len(name), name)) for uid, names in same.items() if len(names) >= _GROUPED}
+    out = {k: owner.name if owner.data is None else first.get(owner.data.session_uid, owner.name) for k, owner in owners.items()}
+    return out, {name: len(same[uid]) for uid, name in first.items()}
+
+
+def _beside(held: Held, also: object) -> list[Held]:
+    """The views to draw beside one: those had before by their names, others of the same place, as wide."""
+    if also is None:
+        return []
+    names = [also] if isinstance(also, str) else also
+    if not isinstance(names, (list, tuple)) or not 1 <= len(names) <= _ALSO:
+        raise ValueError(f"also must be one to {_ALSO} names of views, such as ['left', 'back'], not {shown(also)}")
+    half = max(64, (max(held.view.width, held.view.height) - 4) // 2)
+    only = held.only
+    out: list[Held] = []
+    kept = held.drawn.setdefault("beside", {})
+    for name in names:
+        if isinstance(name, str) and kept.get(name) in _eyes.names():
+            other = _eyes.held(kept[name])
+        elif isinstance(name, str) and name in _eyes.names():
+            other = _eyes.held(name)
+            seen = other.view
+            if max(seen.width, seen.height) > half:
+                other = _eyes.hold(_eyes.inner(seen, (0.0, 0.0, seen.width, seen.height), half), only, other.focus, other.sphere)
+        else:
+            chosen = None if only is None else [obj for obj in bpy.context.scene.objects if obj.session_uid in only]
+            wide = held.view.pixel_size(held.focus_depth) * held.view.width
+            other = _view_of(chosen, name, held.focus.tolist(), wide, None, None, 50.0, half)
+        kept[name] = other.name
+        other.only = only
+        other.drawn = {**held.drawn, "reference": None, "beside": {}}
+        out.append(other)
+    _ = _eyes.held(held.name)  # the latest is still the one worked in
+    return out
+
+
+def _with_beside(top: Any, others: Sequence[Held]) -> tuple[Any, list[dict[str, Any]]]:
+    """A picture with others at its right, two over each other, and where each of them is in it."""
+    tall = top.shape[0]
+    pictures = [_seen(other, see(other.view, only=other.only, extra=skin)) for other in others]
+    pictures = [rulers(small) if other.drawn.get("grid", True) else small for small, other in zip(pictures, others, strict=True)]
+    out, told, left = [top], list[dict[str, Any]](), top.shape[1] + 4
+    for start in range(0, len(pictures), 2):
+        pair = pictures[start:start + 2]
+        wide = max(small.shape[1] for small in pair)
+        column = np.empty((max(tall, sum(small.shape[0] + 4 for small in pair) - 4), 4 + wide, 4), dtype=top.dtype)
+        column[...] = (0.08, 0.08, 0.09, 1.0)
+        y = 0
+        for other, small in zip(others[start:start + 2], pair, strict=True):
+            column[y:y + small.shape[0], 4:4 + small.shape[1]] = small
+            told.append({"view": other.name, "box": [left, y, left + small.shape[1], y + small.shape[0]]})
+            y += small.shape[0] + 4
+        out.append(column)
+        left += wide + 4
+    lowest = max(part.shape[0] for part in out)
+    padded = []
+    for part in out:
+        full = np.zeros((lowest, part.shape[1], 4), dtype=top.dtype)
+        full[..., 3] = 1.0
+        full[:part.shape[0]] = part
+        padded.append(full)
+    return np.concatenate(padded, axis=1), told
+
+
+def _seen(held: Held, sight: Any) -> Any:
+    """A view's picture alone, its sky behind it."""
+    how = held.drawn
+    mode, covered = how.get("mode", "COLOUR"), sight.part >= 0
     top = _toon(held, covered) if mode == "TOON" and _has_toon(sight) else draw(sight, mode, wire=how.get("wire", False), light=how.get("light"))
     if mode in {"COLOUR", "FLAT", "TOON"}:
-        behind(top, view, covered)
+        behind(top, held.view, covered)
+    return top
+
+
+def _drawn(held: Held, picture: str | None, notes: list[str], marks: Sequence[Any] = (), also: object = None) -> dict[str, Any]:
+    """Draw a view as it was asked for, and say what is in it."""
+    view, how = held.view, held.drawn
+    others = _beside(held, also)
+    sight = see(view, only=held.only, extra=skin)
+    covered = sight.part >= 0
+    top = _seen(held, sight)
     found: dict[str, Any] = {"view": held.name, "size": [view.width, view.height],
                              "metres_across": float(f"{view.pixel_size(held.focus_depth) * view.width:.4g}")}
     shows: dict[str, list[Any]] = {}
+    named, copies = _named(sight)
     for k, here in by_part(sight.part.reshape(-1)):
         rows, columns = here // view.width, here % view.width
-        name = sight.parts[k].owner.name
+        name = named[k]
         box = [int(columns.min()), int(rows[0]), int(columns.max()) + 1, int(rows[-1]) + 1]
         old = shows.get(name)
         shows[name] = [box, len(here)] if old is None else [
             [min(old[0][0], box[0]), min(old[0][1], box[1]), max(old[0][2], box[2]), max(old[0][3], box[3])], old[1] + len(here)]
     order = sorted(shows, key=lambda name: -shows[name][1])
-    found["shows"] = [{"name": name, "box": shows[name][0], "share": round(shows[name][1] / covered.size, 4)} for name in order[:40]]
+    found["shows"] = [{"name": name, "box": shows[name][0], "share": round(shows[name][1] / covered.size, 4),
+                       **({"copies": copies[name]} if name in copies else {})} for name in order[:40]]
     if len(order) > 40:
         notes = [*notes, f"{len(order) - 40} smaller things show too"]
     if not order:
@@ -244,6 +332,8 @@ def _drawn(held: Held, picture: str | None, notes: list[str], marks: Sequence[An
         line(top, mark, 1.5, (1.0, 0.55, 0.1), 0.7)
     if how.get("grid", True):
         top = rulers(top, every=100 if max(view.width, view.height) <= 1200 else 200)
+    if others:
+        top, found["also"] = _with_beside(top, others)
     path = Path(picture) if picture is not None else _folder() / f"{held.name}.png"
     _ = image.write(path, top, origin="TOP")
     found["notes"], found["picture"] = notes, str(path)
@@ -295,8 +385,27 @@ def _toon(held: Held, covered: Any) -> Any:
 # -- Doing ----------------------------------------------------------------------------------------
 
 
-def _arguments(verb: str, step: Mapping[str, Any]) -> dict[str, Any]:
+def _picked(work: Work, value: Any, seen: list[Any]) -> Any:
+    """Colours given as ``{"at": [x, y]}``, what a thing is painted at a pixel, in the place of which they stand; ``seen``: the
+    look they are read from, once there is one."""
+    if isinstance(value, Mapping):
+        if set(cast("Mapping[str, Any]", value)) != {"at"}:
+            raise ValueError(f"a colour is '#rrggbb', [r, g, b] or {{'at': [x, y]}}, the colour at a pixel, not {shown(value)}")
+        spot = point_arg(cast("Mapping[str, Any]", value)["at"], "colour at")
+        if not seen:
+            seen.append(see(work.view, only=work.held.only, extra=skin))
+        found = seen_colours(seen[0], spot[None])[0]
+        if np.isnan(found).any():
+            raise ValueError(f"colour: nothing shows at the pixel [{spot[0]:g}, {spot[1]:g}] to take a colour from")
+        return found.tolist()
+    if isinstance(value, (list, tuple)):
+        return [_picked(work, entry, seen) for entry in cast("Sequence[Any]", value)]
+    return value
+
+
+def _arguments(work: Work, verb: str, step: Mapping[str, Any]) -> dict[str, Any]:
     """A step's arguments as its function takes them; ValueError for one it does not know."""
+    seen: list[Any] = []
     known = list(inspect.signature(VERBS[verb]).parameters)[1:]
     out: dict[str, Any] = {}
     for key, value in step.items():
@@ -308,7 +417,7 @@ def _arguments(verb: str, step: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError(f"{verb} has no {key!r}{suggest(str(key), names)}; it takes {', '.join(names)}")
         if name in out:
             raise ValueError(f"{key!r} is given twice")
-        out[name] = value
+        out[name] = _picked(work, value, seen) if name in {"colour", "colours"} else value
     return out
 
 
@@ -316,10 +425,11 @@ def _spelled(name: str) -> str:
     return {"everything": "all", "with_": "with"}.get(name, name)
 
 
-@returns("view", "size", "metres_across", "shows", "notes", "picture", "steps", "changed", "undoable", optional=("reference",),
-         nested={"shows": ("name", "box", "share"), "reference": ("overlap", "mean_px", "largest")})
+@returns("view", "size", "metres_across", "shows", "notes", "picture", "steps", "changed", "undoable", optional=("reference", "also"),
+         nested={"shows": ("name", "box", "share", "copies?"), "reference": ("overlap", "mean_px", "largest"), "also": ("view", "box")})
 def do(steps: Sequence[Mapping[str, Any]] | Mapping[str, Any], view: str | None = None, *, on: str | None = None,
-       mirror: str | None = None, marks: bool = False, draw: bool = True, picture: str | None = None) -> dict[str, Any]:
+       mirror: str | None = None, marks: bool = False, also: str | Sequence[str] | None = None, draw: bool = True,
+       picture: str | None = None) -> dict[str, Any]:
     """
     Do steps at the pixels of a view, in order, and look again from there. All or nothing: when one cannot be done, what
     was done before it is put back.
@@ -329,6 +439,7 @@ def do(steps: Sequence[Mapping[str, Any]] | Mapping[str, Any], view: str | None 
     :param on: The object to work on where a step does not say; default what is under its first pixel.
     :param mirror: Do each step on the other side too, across these axes of the object (``"X"``); a step may say its own.
     :param marks: Draw the lines the steps followed on the new picture.
+    :param also: As for ``look``: other views to draw beside the new picture, to see the form from all round at once.
     :param draw: False: no new picture (``picture`` is then ``""``).
     :return: As ``look``, with ``steps`` (what each did), ``changed`` (the names of what is new or different) and
         ``undoable`` (how many calls ``undo`` can take back).
@@ -353,7 +464,7 @@ def do(steps: Sequence[Mapping[str, Any]] | Mapping[str, Any], view: str | None 
                 raise ValueError(f"'do' must be one of {', '.join(VERBS)}, not {shown(verb)}{suggest(str(verb), VERBS)}")
             journal.steps.append(verb)
             work.alone = None
-            told.append({"do": verb, **VERBS[verb](work, **_arguments(verb, step))})
+            told.append({"do": verb, **VERBS[verb](work, **_arguments(work, verb, step))})
         except Exception as ex:
             history.remove(journal)
             _ = journal.put_back()
@@ -369,7 +480,7 @@ def do(steps: Sequence[Mapping[str, Any]] | Mapping[str, Any], view: str | None 
     while len(history) > _KEPT:
         history.pop(0).let_go()
     if draw:
-        found = _drawn(held, picture, work.notes, work.marks if marks else ())
+        found = _drawn(held, picture, work.notes, work.marks if marks else (), also)
     else:
         found = {"view": held.name, "size": [held.view.width, held.view.height],
                  "metres_across": float(f"{held.view.pixel_size(held.focus_depth) * held.view.width:.4g}"), "shows": [],

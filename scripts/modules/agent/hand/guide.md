@@ -8,8 +8,9 @@ place; `undo` takes a call back. What looks right comes from many small correcti
 3. Look at what came back. Better? Go on. Worse? `undo`, do not patch it.
 
 Never do ten things unseen. Never add detail to a form that is still wrong. Go round: a form is right only when it is right from
-the front, the side, the back and three quarters. Topics, each with `guide(topic)`: order, character, hair, face, clothes, props,
-landscape, painting, judging.
+the front, the side, the back and three quarters; `also: ["right", "back"]` draws those beside each picture, small, so that a mistake there shows at once.
+Things face the "front" view, toward -Y; "right" sees their left cheek. Pictures after `do` are drawn as the view was last looked at: CLAY while you shape,
+TOON or FLAT while you paint. Topics, each with `guide(topic)`: order, character, face, hair, creature, clothes, props, landscape, painting, finishing, judging.
 
 ## order
 - Reference first: give `look` a drawing or photo as `reference` ("OVER" to trace, "OUTLINE" to compare). It measures where the outlines
@@ -47,6 +48,20 @@ landscape, painting, judging.
 - Three sizes: a few large locks make the shape, middle ones break its edge, thin ones fall across. About 60 : 30 : 10. No two next to
   each other alike in length, width or curve: a row of equal spikes is the commonest mistake.
 - The outline of the hair is what one sees. Look at it as SILHOUETTE.
+
+## creature
+- Decide the pose first and draw its one long curve: from the nose over the back to the tail's tip. Then proportions: for a cute one the head is as large as the
+  body, the eyes low and far apart, the muzzle short, legs short; for a noble one a small head, a deep chest, a drawn-in belly, long legs.
+- `block` head and body, half an outline each with `mirror: "X"`. Muzzle: `draw` toward you (`path` with a third number, `width` and `thick` falling), a third of
+  the head wide. Neck, haunches (a flat BALL lying on the side), legs (`draw`, thicker at shoulder and hip, thin above the paw) and paws (a BALL longer than wide).
+  Ears: `form` of one ear, set a little back, its root well inside the skull; turn it with `place` `around` its root.
+- Tail, cheeks and chest fur are few large tongues, not hairs: `draw` with section ROUND, full in the middle and ending in a POINT, three to five that overlap and
+  fan out. FUSE each group (head with muzzle, cheeks and ears; body with neck and legs; the tail) with `cell` 4 and `smooth` 4, then RELAX, then `outline`
+  against the drawing from the front and the side. Keep head, body and tail apart until the end: easier to pose, paint and unwrap.
+- Check from the side before you paint: legs under the weight, a neck that comes out of the back and not the chest, a belly line that rises to the hip. Toes are two or
+  three short CREASE strokes; eyes, brows and nose as in `face`.
+- Coat: one colour, a lighter one underneath (muzzle, chest, belly, tail's tip), a darker one at the ends (ears, paws). Where two meet, a row of pointed teeth along the
+  fur, long and short, never a straight line or a blur. A few long strokes a little lighter and darker than the coat, `width` [2, 9, 2], that follow the form.
 
 ## clothes
 - Large quiet areas against small busy ones: detail belongs at collar, cuffs, belt, hem and one shoulder. Leave the rest plain.
@@ -91,7 +106,15 @@ landscape, painting, judging.
 - Then a `gradient` over each part, a tenth to a fifth lighter where it should be seen (face, chest) and darker and cooler at its ends (feet, hair roots, hem).
 - Then form: `paint` MULTIPLY with `where` CAVITY in a cool mid tone, `where` EDGE with SCREEN in a light warm one, both under 0.4 `opacity`.
 - Then lines and patterns by hand: seams, folds, a hair sheen as a broken band. Hard edges (`hardness` 1) for shapes, soft ones for blush.
+- Paint each side from a view that faces it. What you see at a slant smears when seen from elsewhere: `facing: 60` keeps a stroke or an area to what is turned to
+  you, and the next view, 60 degrees on, does the rest; take the same colours with `{"at": [x, y]}`. A band right round a form: the same height painted from
+  front, right, back and left, or `through` true from the front where front and back are alike.
 - `grain` 0.2 to 0.4 on stone, wood and ground takes the plastic look off. None on skin and metal.
+
+## finishing
+- A fused or sculpted form has far more faces than a game wants. When its shape is right, `surface` QUADS for what bends (a head 3,000 to 6,000 faces, a body 6,000 to
+  12,000, a tail 1,500) and REDUCE for what does not (a rock 200 to 800, a lantern 1,500 to 3,000); the paint stays. Look again: thin tips and creases suffer first.
+- Paint fine things after that, not before: a new mesh takes the old paint from a picture of the same size, and each time a little sharpness goes.
 
 ## judging
 - Shrink it: `look` at `size` 192. Can you tell what it is, and where to look first?

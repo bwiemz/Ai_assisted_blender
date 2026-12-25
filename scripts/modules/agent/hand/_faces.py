@@ -24,6 +24,7 @@ from .. import sculpt as _sculpt
 from .. import uv
 from .._numbers import number, shown, whole
 from .._strokes import inside
+from ..retopo import quad_remesh
 from ..schema import suggest
 from ._carry import carried, is_pictured
 from ._form import offset, take_over
@@ -47,7 +48,7 @@ Bools = npt.NDArray[np.bool_]
 
 FACE_OPS = ("EXTRUDE", "INSET", "DELETE", "FLIP", "SMOOTH", "FLAT", "COLOUR", "COVER", "SEPARATE", "DISSOLVE", "SUBDIVIDE", "SCALE")
 EDGE_OPS = ("BEVEL", "SHARP", "CREASE", "SEAM", "DISSOLVE", "LOOP", "FILL", "COLLAPSE", "CLEAR")
-SURFACE_OPS = ("SMOOTH", "FLAT", "SUBSURF", "SHELL", "MIRROR", "APPLY", "UNWRAP", "RELAX")
+SURFACE_OPS = ("SMOOTH", "FLAT", "SUBSURF", "SHELL", "MIRROR", "APPLY", "UNWRAP", "RELAX", "REDUCE", "QUADS")
 MERGE_OPS = ("JOIN", "FUSE", "CUT", "INTERSECT")
 
 
@@ -722,16 +723,21 @@ def slice_(work: Work, *, path: object, keep: str = "BOTH", close: bool = True, 
 
     _graph(work, obj, change)
     work.marks.append(points)
-    return {"on": obj.name, "faces_before": before, "faces": len(cast(bpy.types.Mesh, obj.data).polygons)}
+    left = len(cast(bpy.types.Mesh, obj.data).polygons)
+    if side != "BOTH" and left < 0.35 * before:
+        work.note(f"the slice took away {1.0 - left / max(before, 1):.0%} of the faces of {obj.name!r}: 'keep' is the side of the line as one "
+                  "goes along it from its first pixel to its second")
+    return {"on": obj.name, "faces_before": before, "faces": left}
 
 
 # -- Whole things ---------------------------------------------------------------------------------
 
 
 def surface(work: Work, *, op: str, on: str | None = None, at: object = None, angle: float = 40, levels: int = 2, thick: float = 4,
-            axis: str = "X", texture: int = 2048, times: int = 5) -> dict[str, Any]:
+            axis: str = "X", texture: int = 2048, times: int = 5, faces: int = 5000, mirror: object = None) -> dict[str, Any]:
     """The surface of a whole thing: SMOOTH or FLAT shading, a live SUBSURF, a SHELL's thickness, a live MIRROR, APPLY
-    what is live, UNWRAP it, or RELAX it (its lumps evened out)."""
+    what is live, UNWRAP it, RELAX it (its lumps evened out), or give it fewer faces: REDUCE to triangles that keep the
+    form, QUADS in even rows."""
     kind = _one_of(op, "op", SURFACE_OPS)
     if on is None and at is None and work.on is None:
         raise ValueError("surface needs 'on' (an object's name) or 'at' (a pixel on it)")
@@ -758,6 +764,10 @@ def surface(work: Work, *, op: str, on: str | None = None, at: object = None, an
         else:
             _ = lay_out(obj, size)
             mesh[LAID_OUT] = len(mesh.polygons)
+    elif kind in {"REDUCE", "QUADS"}:
+        many = whole(faces, "faces", low=8, high=1_000_000)
+        axes = work.mirror if mirror is None else symmetry(mirror)
+        _fewer(work, obj, many, quads=kind == "QUADS", alike="X" in axes)
     elif kind == "APPLY":
         if mesh.shape_keys is not None:
             raise ValueError(f"{obj.name!r} has shape keys, which applying modifiers would lose")
@@ -791,6 +801,51 @@ def surface(work: Work, *, op: str, on: str | None = None, at: object = None, an
     work.touch(obj)
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
     return {"on": obj.name, "faces": len(cast(bpy.types.Mesh, obj.data).polygons), "faces_shown": len(cast(bpy.types.Mesh, evaluated.data).polygons)}
+
+
+def _fewer(work: Work, obj: bpy.types.Object, many: int, *, quads: bool, alike: bool) -> None:
+    """Give an object about ``many`` faces, the same form and its paint; ``alike``: the same on both sides of its X axis."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    if mesh.shape_keys is not None:
+        raise ValueError(f"{obj.name!r} has shape keys, which a new mesh would lose")
+    mesh.calc_loop_triangles()
+    had = len(mesh.polygons) if quads else len(mesh.loop_triangles)
+    if had <= many:
+        raise ValueError(f"faces: {obj.name!r} has {had:,} {'faces' if quads else 'triangles'} already; ask for fewer")
+    # Of the mesh itself: what its modifiers add stays live.
+    bare = bpy.data.objects.new(".hand_fewer", mesh)
+    bpy.context.scene.collection.objects.link(bare)
+    made: bpy.types.Mesh | None = None
+    before: bpy.types.Mesh | None = None
+    try:
+        if quads:
+            found = quad_remesh(bare, many, symmetry_x=alike)
+            made = cast(bpy.types.Mesh, found.data)
+            bpy.data.objects.remove(found)
+        else:
+            fewer = cast(bpy.types.DecimateModifier, bare.modifiers.new("Fewer", 'DECIMATE'))
+            fewer.ratio = many / had
+            fewer.use_symmetry, fewer.symmetry_axis = alike, 'X'
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            made = bpy.data.meshes.new_from_object(bare.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph)
+        smooth = np.empty(len(mesh.polygons), dtype=np.bool_)
+        mesh.polygons.foreach_get("use_smooth", cast(Any, smooth))
+        if quads and smooth.any():
+            made.shade_smooth()
+        if is_pictured(mesh):
+            before = cast(bpy.types.Mesh, mesh.copy())
+        elif quads and mesh.color_attributes:
+            work.note(f"{obj.name!r} is a new mesh: the colours painted on its vertices are gone")
+    finally:
+        bpy.data.objects.remove(bare)
+    try:
+        take_over(work, mesh, made)
+        made[LAID_OUT] = 0
+        if before is not None:
+            carried(work, obj, before)
+    finally:
+        if before is not None:
+            bpy.data.meshes.remove(before)
 
 
 def _dropped(obj: bpy.types.Object, name: str) -> None:

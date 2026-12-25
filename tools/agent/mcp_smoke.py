@@ -291,10 +291,10 @@ async def check_hand(session: ClientSession, checks: Checks) -> None:
     checks.check(any(isinstance(c, ImageContent) for c in looked.content) and looked.structuredContent is None
                  and bool(seen.get("view")), f"agent_hand_look gives a picture and its view (got {text_of(looked)[:300]})")
     step = {"do": "add", "kind": "BALL", "at": [128, 128], "size": 100, "name": "HandBall"}
-    done = await session.call_tool("agent_hand_do", {"view": seen.get("view"), "steps": [step]})
+    done = await session.call_tool("agent_hand_do", {"view": seen.get("view"), "steps": [step], "also": ["right"]})
     told = {} if done.isError else json.loads(text_of(done))
-    checks.check(any(isinstance(c, ImageContent) for c in done.content) and told.get("steps", [{}])[0].get("made") == "HandBall",
-                 f"agent_hand_do adds a ball at a pixel and shows it (got {text_of(done)[:300]})")
+    checks.check(any(isinstance(c, ImageContent) for c in done.content) and told.get("steps", [{}])[0].get("made") == "HandBall"
+                 and len(told.get("also", [])) == 1, f"agent_hand_do adds a ball at a pixel and shows it from two sides (got {text_of(done)[:300]})")
     refused = await session.call_tool("agent_hand_do", {"view": seen.get("view"), "steps": [
         {"do": "add", "kind": "BALL", "at": [40, 40], "size": 20, "name": "HandLost"}, {"do": "sculp", "path": [[1, 1]]}]})
     names = result_of(json_of(await session.call_tool("execute_blender_code", {

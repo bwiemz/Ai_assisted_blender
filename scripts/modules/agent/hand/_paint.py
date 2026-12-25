@@ -22,7 +22,7 @@ import math
 import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import pairwise
 from typing import Any, TypeVar, cast
 
@@ -33,11 +33,12 @@ import numpy.typing as npt
 from bpy.app.handlers import persistent
 
 from .._images import keep
+from .._links import components
 from .._numbers import number, shown, whole
 from ..schema import suggest
 from ..uv import texel_density
 from ._layout import laid_flat, lay_out
-from ._picture import Paints, base_socket, blurred, encoded, paints_of
+from ._picture import JUMP, Paints, base_socket, blurred, encoded, goes_on, paints_of
 from ._pixels import PAINTED, read_part, write_part
 from ._sky import FAR, SKY, colour_runs, directions, painted_sky
 from ._work import (
@@ -65,6 +66,7 @@ INTO = ("AUTO", "TEXTURE", "VERTICES")
 TILE = 1024  # texels: how much of a texture is worked on at once
 _CHECKED = 512  # texels: how finely it is checked that materials do not lie over each other in the UV map
 _BLEED = 4  # texels: how far colour goes past the edge of an island, against dark seams
+_SLANT = 0.3  # the cosine under which a face is seen at a steep slant (over 72 degrees off)
 _AT_ONCE = 1 << 16  # texels: a piece of a tile, worked on by one processor
 _NOISE_AT_ONCE = 1 << 15  # places, few enough to stay in the processor's cache
 _PRIMES = np.array((73856093, 19349663, 83492791), dtype=np.uint32)
@@ -318,6 +320,10 @@ class _Cover:
     left: float
     top: float
     scale: float
+    #: How squarely a surface must face the viewer, as cosines: from where paint begins, and from where it is whole. None: any that shows.
+    facing: tuple[float, float] | None = None
+    #: The pixels of the view that may be painted; None: all.
+    keep: Bools | None = None
 
     def at(self, spots: Floats) -> Floats:
         """Between the values, 0 beyond them."""
@@ -590,32 +596,103 @@ def _surface(obj: bpy.types.Object, uv_maps: set[str], *, hollow: bool) -> _Surf
                     read(mesh.loop_triangles, "loops", np.int32, 3), slots, uvs, bent)
 
 
-def _farthest(work: Work, obj: bpy.types.Object) -> Floats:
-    """How far off an object may be at each pixel and still show there: minus infinity where it does not show."""
-    sight = work.sight
-    if work.farthest is not None and work.farthest[0] is sight and work.farthest[1] == obj.session_uid:
-        return work.farthest[2]
-    own = work.parts_of(obj)
-    farthest = np.where(own, sight.depth, -np.inf)
-    # Of the pixels round each: a texel at a thing's edge falls beside the last pixel that shows it.
+def _widened(depths: Floats) -> Floats:
+    """The furthest of the pixels round each: a texel at a thing's edge falls beside the last pixel that shows it."""
     for axis in (0, 1):
-        moved = np.moveaxis(farthest, axis, 0)
+        moved = np.moveaxis(depths, axis, 0)
         wider = moved.copy()
         wider[1:] = np.maximum(wider[1:], moved[:-1])
         wider[:-1] = np.maximum(wider[:-1], moved[1:])
-        farthest = np.moveaxis(wider, 0, axis)
-    work.farthest = (sight, obj.session_uid, farthest)
-    return farthest
+        depths = np.moveaxis(wider, 0, axis)
+    return depths
 
 
-def shows_at(work: Work, obj: bpy.types.Object, spots: Floats, depths: Floats, slack: Floats | float) -> Bools:
-    """Which places of an object, by where they are in the picture and how far off, are not hidden there."""
-    view, farthest = work.view, _farthest(work, obj)
+def _reaches(work: Work, obj: bpy.types.Object, keep: Bools | None) -> tuple[Floats | None, Floats]:
+    """How near and how far off an object may be at each pixel and still show there, at the pixels ``keep`` alone: the
+    farthest is minus infinity where it does not show. No nearest when all pixels count: nothing can be before what shows."""
+    sight, had = work.sight, work.reaches
+    if had is not None and had[0] is sight and had[1] == obj.session_uid and had[2] is keep:
+        return had[3], had[4]
+    own = work.parts_of(obj)
+    if keep is not None:
+        own &= keep
+    farthest = _widened(np.where(own, sight.depth, -np.inf))
+    nearest = None if keep is None else -_widened(np.where(own, -sight.depth, -np.inf))
+    work.reaches = (sight, obj.session_uid, keep, nearest, farthest)
+    return nearest, farthest
+
+
+def shows_at(work: Work, obj: bpy.types.Object, spots: Floats, depths: Floats, slack: Floats | float, keep: Bools | None = None) -> Bools:
+    """Which places of an object, by where they are in the picture and how far off, are not hidden there; ``keep``: at these
+    pixels alone, on what shows at them."""
+    view = work.view
+    nearest, farthest = _reaches(work, obj, keep)
     good = np.isfinite(spots).all(axis=1)
     at = np.floor(np.where(good[:, None], spots, 0.0)).astype(np.int64)
     good &= (at[:, 0] >= -1) & (at[:, 0] <= view.width) & (at[:, 1] >= -1) & (at[:, 1] <= view.height)
     rows, columns = np.clip(at[:, 1], 0, view.height - 1), np.clip(at[:, 0], 0, view.width - 1)
-    return good & (depths <= farthest[rows, columns] + slack)
+    good &= depths <= farthest[rows, columns] + slack
+    return good if nearest is None else good & (depths >= nearest[rows, columns] - slack)
+
+
+def _parts_run_over(work: Work, obj: bpy.types.Object, cover: _Cover, line: Floats) -> Bools | None:
+    """The pixels a stroke may paint: a cheek behind the muzzle that its line runs along is another part, and its width does not
+    spill on it, unless it covers most of that part (a leaf, a tuft). None: all."""
+    sight, view = work.sight, work.view
+    left, top, right, bottom = cover.box
+    room = 0.5 * max(right - left, bottom - top)
+    c0, r0 = max(math.floor(left - room), 0), max(math.floor(top - room), 0)
+    c1, r1 = min(math.ceil(right + room), view.width), min(math.ceil(bottom + room), view.height)
+    if c1 - c0 < 2 or r1 - r0 < 2:
+        return None
+    own = work.parts_of(obj)[r0:r1, c0:c1]
+    depth = np.where(own, sight.depth[r0:r1, c0:c1], 0.0)
+    pixel = pixel_sizes(view, depth)
+    index = np.arange(own.size).reshape(own.shape)
+    linked: list[Ints] = []
+    parted = False
+
+    def seen(at: Ints) -> tuple[Floats, Floats, Floats]:
+        rows, columns = np.divmod(at, own.shape[1])
+        _part, _face, places, normals = sight.at(rows + r0, columns + c0)
+        back = view.view_to_world[:3, 2]
+        return places, np.where((normals @ back)[:, None] < -0.2, -normals, normals), np.broadcast_to(pixel, own.shape)[rows, columns]
+
+    for axis in (0, 1):
+        here, far, at = np.moveaxis(own, axis, 0), np.moveaxis(depth, axis, 0), np.moveaxis(index, axis, 0)
+        size = np.moveaxis(np.broadcast_to(pixel, own.shape), axis, 0)
+        both = here[1:] & here[:-1]
+        jump = both & (np.abs(far[1:] - far[:-1]) > JUMP * np.minimum(size[1:], size[:-1]))
+        if jump.any():
+            (places, normals, fine), (others, theirs, _fine) = seen(at[1:][jump]), seen(at[:-1][jump])
+            apart = ~goes_on(places, normals, others, theirs, fine)
+            parted |= bool(apart.any())
+            rows, columns = np.nonzero(jump)
+            both[rows[apart], columns[apart]] = False
+        linked.append(np.column_stack([at[1:][both], at[:-1][both]]))
+    if not parted:
+        return None
+    labels = components(own.size, np.concatenate(linked))
+    rows, columns = np.nonzero(own)
+    mine = labels[index[rows, columns]]
+    under = cover.at((np.column_stack([columns, rows]) + np.array((c0 + 0.5, r0 + 0.5))).astype(np.float64)) > 0.25
+    many, covered = np.bincount(mine, minlength=own.size), np.bincount(mine[under], minlength=own.size)
+    at = np.floor(line).astype(np.int64) - np.array((c0, r0))
+    at = at[((at >= 0) & (at < (own.shape[1], own.shape[0]))).all(axis=1)]
+    at = at[own[at[:, 1], at[:, 0]]]
+    if not len(at):
+        return None  # drawn beside it: only its width is on it
+    good = 2 * covered >= np.maximum(many, 1)
+    good[labels[index[at[:, 1], at[:, 0]]]] = True
+    left_out = float((under & ~good[mine]).sum()) / max(int(under.sum()), 1)
+    if not left_out:
+        return None
+    if left_out > 0.2:
+        work.note(f"{left_out:.0%} of a stroke's width lay on parts of {obj.name!r} behind or before the one its line runs over, and was left out; "
+                  "'spill': true paints them too")
+    out = np.ones((view.height, view.width), dtype=np.bool_)
+    out[r0:r1, c0:c1] = good[labels].reshape(own.shape)
+    return out
 
 
 def _lay_on(work: Work, obj: bpy.types.Object, cover: _Cover | None, ink: _Ink, slots: list[_Slot], *, through: bool,
@@ -638,7 +715,11 @@ def _lay_on(work: Work, obj: bpy.types.Object, cover: _Cover | None, ink: _Ink, 
             a, b, c = (seen[surface.tris[:, k]] for k in range(3))
             square = side.handed * np.cross(b - a, c - a)
             to_eye = work.view.eye - a if work.view.perspective else np.broadcast_to(-work.view.direction, a.shape)
-            here &= np.einsum("nk,nk->n", square, to_eye) > 0.0
+            towards = np.einsum("nk,nk->n", square, to_eye)
+            here &= towards > 0.0
+            if side.plain and cover.facing is None:
+                _warn_of_slant(work, obj, cover, seen[surface.tris[here]].mean(axis=1), np.linalg.norm(square[here], axis=1),
+                               towards[here] / np.maximum(np.linalg.norm(to_eye[here], axis=1), 1e-12))
         chosen |= here
     done = 0
     together: dict[tuple[str, str], list[int]] = {}  # the materials that share an image
@@ -653,6 +734,19 @@ def _lay_on(work: Work, obj: bpy.types.Object, cover: _Cover | None, ink: _Ink, 
             done += _on_image(work, obj, surface, sides, cover, ink, slot.image, surface.uvs[slot.uv_map], chosen & mine, mine,
                               through=through, radius=radius)
     return done
+
+
+def _warn_of_slant(work: Work, obj: bpy.types.Object, cover: _Cover, middles: Floats, sizes: Floats, squarely: Floats) -> None:
+    """Say so when much of what is painted is seen edge-on: from other sides the paint is drawn out into streaks."""
+    at, depths = work.view.project(middles)
+    hit = np.flatnonzero(cover.at(np.where(np.isfinite(at), at, -1e6)) > 0.5)
+    hit = hit[shows_at(work, obj, at[hit], depths[hit], 2.5 * pixel_sizes(work.view, depths[hit]), cover.keep)]
+    if not len(hit):
+        return
+    share = float(sizes[hit][squarely[hit] < _SLANT * sizes[hit]].sum()) / max(float(sizes[hit].sum()), 1e-30)
+    if share > 0.4:
+        work.note(f"{share:.0%} of what was painted of {obj.name!r} is seen at a steep slant from here: from other sides the paint is drawn out long there. "
+                  "'facing': 60 keeps it to what is turned to you; paint the rest from a view that faces it")
 
 
 def _on_image(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_Side], cover: _Cover | None, ink: _Ink,
@@ -682,7 +776,7 @@ def _on_image(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[
 
 
 def _covered(work: Work, obj: bpy.types.Object, sides: list[_Side], cover: _Cover | None, world: Floats, *, through: bool,
-             slack: float, facing: Callable[[_Side, Floats], Bools] | None = None) -> tuple[Floats, Floats]:
+             slack: float, normals: Floats | None = None, facing: Callable[[_Side, Floats], Bools] | None = None) -> tuple[Floats, Floats]:
     """How much paint gets to places of an object, and the pixel each has it from: its own, or that of the place it mirrors."""
     amount, spots = np.zeros(len(world)), np.full((len(world), 2), np.nan)
     for side in sides:
@@ -696,7 +790,13 @@ def _covered(work: Work, obj: bpy.types.Object, sides: list[_Side], cover: _Cove
                 here = np.where(facing(side, seen), here, 0.0)
             near = np.flatnonzero(here > 1.0 / 512.0)
             behind = slack * side.slack * pixel_sizes(work.view, depths[near])
-            here[near[~shows_at(work, obj, at[near], depths[near], behind)]] = 0.0
+            here[near[~shows_at(work, obj, at[near], depths[near], behind, cover.keep)]] = 0.0
+            if cover.facing is not None:
+                assert normals is not None
+                near = np.flatnonzero(here > 1.0 / 512.0)
+                to_eye = work.view.eye - seen[near] if work.view.perspective else np.broadcast_to(-work.view.direction, (len(near), 3))
+                square = np.einsum("nk,nk->n", normals[near] @ side.turn, to_eye) / np.maximum(np.linalg.norm(to_eye, axis=1), 1e-12)
+                here[near] *= _eased((square - cover.facing[0]) / (cover.facing[1] - cover.facing[0]))
         more = here > amount
         amount[more], spots[more] = here[more], at[more]
     return amount, spots
@@ -731,7 +831,7 @@ def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_
     inside = inside[chosen[triangle[inside]]]
     everywhere = cover is None and ink.line is None  # one colour over all: where it shows does not matter
     if cover is not None and not through and len(inside):
-        _ = _farthest(work, obj)  # looked up by every piece
+        _ = _reaches(work, obj, cover.keep)  # looked up by every piece
 
     def reached(piece: slice) -> tuple[Ints, Floats, Floats]:
         """Which of these texels get paint, how much, and the pixels it has its colour by."""
@@ -745,12 +845,17 @@ def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_
             share[:, 0] = 1.0 - share[:, 1] - share[:, 2]
             verts = surface.tris[here[triangle[texels]]]
             world = np.einsum("nk,nkj->nj", share, surface.world[verts])
+            turned = cover is not None and cover.facing is not None
+            if turned:
+                normals = np.einsum("nk,nkj->nj", share, surface.normals[surface.loops[here[triangle[texels]]]])
+                normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
             if not everywhere:
-                amount, spots = _covered(work, obj, sides, cover, world, through=through, slack=2.5)
+                amount, spots = _covered(work, obj, sides, cover, world, through=through, slack=2.5, normals=normals)
                 kept = amount > 1.0 / 512.0
                 if not kept.all():
                     texels, share, verts, world, spots, amount = texels[kept], share[kept], verts[kept], world[kept], spots[kept], amount[kept]
-            if ink.where in {"UP", "DOWN", "SIDE"}:
+                    normals = normals[kept] if turned else normals
+            if ink.where in {"UP", "DOWN", "SIDE"} and not turned:
                 normals = np.einsum("nk,nkj->nj", share, surface.normals[surface.loops[here[triangle[texels]]]])
             if surface.hollow is not None:
                 hollow = np.einsum("nk,nk->n", share, surface.hollow[verts])
@@ -925,7 +1030,7 @@ def _on_vertices(work: Work, obj: bpy.types.Object, sides: list[_Side], cover: _
         return np.einsum("nk,nk->n", turned @ side.turn.T, to_eye) > -0.1 * np.linalg.norm(to_eye, axis=1)
 
     # A smoothed thing lies a little inside its own vertices.
-    amount, spots = _covered(work, obj, sides, cover, world, through=through, slack=4.0, facing=facing)
+    amount, spots = _covered(work, obj, sides, cover, world, through=through, slack=4.0, normals=turned, facing=facing)
     hollow = None
     if ink.where in {"CAVITY", "EDGE"}:
         edges = np.empty(2 * len(mesh.edges), dtype=np.int32)
@@ -991,7 +1096,8 @@ def _paint(work: Work, obj: bpy.types.Object | None, cover: _Cover | None, ink: 
             raise ValueError(f"nothing of {obj.name!r} was painted: its UV map lies over itself or has no room for some faces; "
                              "the step {'do': 'surface', 'op': 'UNWRAP'} lays it out anew and keeps its paint")
         raise ValueError(f"nothing of {obj.name!r} was painted: it does not show there"
-                         + ("" if ink.where is None else f", or nothing there is {ink.where.lower()}"))
+                         + ("" if ink.where is None else f", or nothing there is {ink.where.lower()}")
+                         + ("" if cover is None or cover.facing is None else ", or all of it is turned away further than 'facing'"))
     work.touch(obj, moved=False)
     into_ = slots[0].attribute if slots[0].image is None else slots[0].image.name
     return {"on": obj.name, "into": into_, "texels" if slots[0].image is not None else "vertices": changed}
@@ -1012,10 +1118,23 @@ def _inked(*, shares: Floats, colours: Floats, line: tuple[Floats, Floats] | Non
                 whole(seed, "seed", low=0, high=1_000_000))
 
 
+def _facing(cover: _Cover | None, value: float | None, *, through: bool, sky: bool) -> _Cover | None:
+    """A cover that goes only on what is turned at most so many degrees away from the viewer."""
+    if value is None:
+        return cover
+    degrees = number(value, "facing", low=5.0, high=90.0)
+    if cover is None or through:
+        raise ValueError("facing: only a stroke or an 'area' is painted from this side alone; 'all' and 'through' take every side")
+    if sky:
+        raise ValueError("facing: the sky has no sides; leave it out")
+    return replace(cover, facing=(math.cos(math.radians(degrees)), math.cos(math.radians(max(degrees - 15.0, 0.0)))))
+
+
 def paint(work: Work, *, colour: object = None, path: object = None, area: object = None, everything: bool = False,
           width: object = 30, hardness: float = 0.7, opacity: float = 1.0, pressure: object = None, taper: bool = False,
           blend: str = "MIX", grain: float = 0.0, grain_size: float | None = None, where: str | None = None,
-          dabs: float | None = None, through: bool = False, smooth: bool = True, softness: float = 2.0, into: str = "AUTO", texture: int = 2048,
+          dabs: float | None = None, facing: float | None = None, through: bool = False, spill: bool = False, smooth: bool = True,
+          softness: float = 2.0, into: str = "AUTO", texture: int = 2048,
           on: str | None = None, seed: int = 0, mirror: object = None) -> dict[str, Any]:
     """Paint a stroke, an area or all of a thing in one colour."""
     if sum(entry is not None for entry in (path, area)) + bool(everything) != 1:
@@ -1048,12 +1167,17 @@ def paint(work: Work, *, colour: object = None, path: object = None, area: objec
         if taper:
             radii *= np.sqrt(np.clip(4.0 * along * (1.0 - along), 0.0, 1.0)) * 0.95 + 0.05
         hard = number(hardness, "hardness", low=0.0, high=1.0)
+        work.marks.append(line)
         if dabs is None:
             cover = _stroke(line, np.maximum(radii, 0.05), hard, work.view)
+            inner = 0.5 * radii[:, None]  # what the middle half of its width runs over
+            line = np.concatenate([line, *(line + inner * way for way in ((1, 0), (-1, 0), (0, 1), (0, -1)))])
         else:
             spots, sizes = _dabbed(line, along, radii, number(dabs, "dabs", low=0.0, high=4.0), whole(seed, "seed", low=0, high=1_000_000))
             cover = _stroke(spots, np.maximum(sizes, 0.05), hard, work.view, joined=False)
-        work.marks.append(line)
+            line = spots
+        if obj is not None and not through and not spill:
+            cover = replace(cover, keep=_parts_run_over(work, obj, cover, line))
     elif area is not None:
         points = path_arg(area, "area", least=3)
         middle = points.mean(axis=0, keepdims=True)
@@ -1068,12 +1192,13 @@ def paint(work: Work, *, colour: object = None, path: object = None, area: objec
     grit = max(across, 6.0) / 5.0 * pixel if grain_size is None else number(grain_size, "grain_size", low=0.5, high=4000.0) * pixel
     ink = _inked(shares=np.zeros(1), colours=tone[None], line=None, round_=False, opacity=opacity, blend=mode, grain=grain,
                 grain_size=grit, where=where, seed=seed)
+    cover = _facing(cover, facing, through=bool(through), sky=obj is None)
     return _paint(work, obj, cover, ink, axes=work.mirror if mirror is None else symmetry(mirror), through=bool(through), into=into, texture=texture, radius=0.25 * across)
 
 
 def gradient(work: Work, *, start: object, to: object, colours: object, area: object = None, round: bool = False,
              opacity: float = 1.0, blend: str = "MIX", grain: float = 0.0, grain_size: float | None = None,
-             where: str | None = None, through: bool = True, smooth: bool = True, softness: float = 2.0, into: str = "AUTO",
+             where: str | None = None, facing: float | None = None, through: bool = True, smooth: bool = True, softness: float = 2.0, into: str = "AUTO",
              texture: int = 2048, on: str | None = None, seed: int = 0, mirror: object = None) -> dict[str, Any]:
     """Paint a run of colours from one pixel to another, over all of a thing or an area of it."""
     first, last = point_arg(start, "start"), point_arg(to, "to")
@@ -1097,4 +1222,5 @@ def gradient(work: Work, *, start: object, to: object, colours: object, area: ob
     if ink.blend == "BLUR":
         raise ValueError("blend: a gradient cannot BLUR; paint with it")
     work.marks.append(np.array([first, last]))
+    cover = _facing(cover, facing, through=False, sky=obj is None)
     return _paint(work, obj, cover, ink, axes=work.mirror if mirror is None else symmetry(mirror), through=bool(through) and area is None, into=into, texture=texture, radius=1.0)

@@ -11,8 +11,8 @@ model needs to point at it. Everything is drawn from the visibility buffer, on t
 
 from __future__ import annotations
 
-__all__ = ("MODES", "Paints", "base_socket", "colours_on", "disc", "draw", "encoded", "lay_over", "line", "outline_of", "paints_of",
-           "rulers", "skin")
+__all__ = ("JUMP", "MODES", "Paints", "base_socket", "colours_on", "disc", "draw", "encoded", "goes_on", "lay_over", "line", "outline_of",
+           "paints_of", "rulers", "seen_colours", "skin")
 
 import itertools
 import math
@@ -37,6 +37,8 @@ Picture = npt.NDArray[np.float32]
 #: colours alone, as painted), TOON (as ``agent.toon`` shades), NORMAL, SILHOUETTE.
 MODES = ("CLAY", "COLOUR", "FLAT", "TOON", "NORMAL", "SILHOUETTE")
 
+#: Pixels: neighbours whose depths are further apart than so many of them may be two things, one before the other.
+JUMP = 14.0
 BACKGROUND = (0.23, 0.24, 0.26)
 _PLAIN = np.array((0.8, 0.8, 0.8))
 
@@ -225,6 +227,21 @@ def _colours(sight: Sight, rows: Any, columns: Any, part: Any, face: Any) -> Flo
     return np.clip(out, 0.0, 1.0)
 
 
+def seen_colours(sight: Sight, spots: Floats) -> Floats:
+    """The base colour round pixels as displayed, NaN where nothing shows; ``sight``: seen with ``skin``."""
+    out = np.full((len(spots), 3), np.nan)
+    tall, wide = sight.part.shape
+    for k, spot in enumerate(np.floor(spots).astype(np.int64)):
+        x, y = spot.tolist()
+        if not (0 <= x < wide and 0 <= y < tall) or sight.part[y, x] < 0:
+            continue
+        rows, columns = np.nonzero(sight.part[max(y - 1, 0):y + 2, max(x - 1, 0):x + 2] == sight.part[y, x])
+        rows, columns = rows + max(y - 1, 0), columns + max(x - 1, 0)
+        part, face, _places, _normals = sight.at(rows, columns)
+        out[k] = np.median(_colours(sight, rows, columns, part, face), axis=0)
+    return out
+
+
 # -- Shading --------------------------------------------------------------------------------------
 
 
@@ -263,6 +280,14 @@ def _hollows(sight: Sight, covered: Bools) -> Floats:
     return np.where(covered, np.clip(0.2 * soft, 0.0, 1.0), 0.0)
 
 
+def goes_on(places: Floats, normals: Floats, others: Floats, their_normals: Floats, fine: Floats) -> Bools:
+    """Whether places beside each other in the picture, far apart in depth, lie on one surface all the same: one flat on the
+    other, or a flat thing seen at a slant. ``fine``: a pixel's size there."""
+    step = places - others
+    gap = np.maximum(np.abs(np.einsum("nk,nk->n", step, normals)), np.abs(np.einsum("nk,nk->n", step, their_normals)))
+    return (np.einsum("nk,nk->n", normals, their_normals) > 0.9) & (gap < 3.0 * fine)
+
+
 def _edges(sight: Sight, covered: Bools, places: Floats, normals: Floats) -> Bools:
     """Where one thing ends in front of another; ``places`` and ``normals`` are those of the covered pixels."""
     ids = sight.part
@@ -276,14 +301,10 @@ def _edges(sight: Sight, covered: Bools, places: Floats, normals: Floats) -> Boo
         a, b = np.moveaxis(ids, axis, 0), np.moveaxis(depth, axis, 0)
         c, k = np.moveaxis(pixel, axis, 0), np.moveaxis(index, axis, 0)
         fine = np.minimum(c[1:], c[:-1])
-        jump = (a[1:] != a[:-1]) | (np.abs(b[1:] - b[:-1]) > 14.0 * fine)
-        # Nothing ends where one lies flat on the other, or where a flat thing is seen at a slant.
+        jump = (a[1:] != a[:-1]) | (np.abs(b[1:] - b[:-1]) > JUMP * fine)
         both = np.nonzero(jump & (k[1:] >= 0) & (k[:-1] >= 0))
         one, other = k[1:][both], k[:-1][both]
-        step = places[one] - places[other]
-        gap = np.maximum(np.abs(np.einsum("nk,nk->n", step, normals[one])), np.abs(np.einsum("nk,nk->n", step, normals[other])))
-        flat = (np.einsum("nk,nk->n", normals[one], normals[other]) > 0.9) & (gap < 3.0 * fine[both])
-        jump[both] = ~flat
+        jump[both] = ~goes_on(places[one], normals[one], places[other], normals[other], fine[both])
         nearer = b[1:] < b[:-1]
         out = np.moveaxis(found, axis, 0)
         out[1:] |= jump & nearer

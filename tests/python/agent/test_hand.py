@@ -130,6 +130,37 @@ class Looking(Case):
         steps = np.unique(np.round(reds[reds[:, 0] - reds[:, 2] > 0.2] * 20.0), axis=0)
         self.assertLess(len(steps), 16)  # a few flat steps and the soft line between, not a run of shades
 
+    def test_other_views_beside(self) -> None:
+        """``also`` draws more views at its right, each kept under a name whose pixels are those of its own small picture."""
+        _ = ball()
+        told = hand.look(view="front", at=(0, 0, 0), across=2.0, size=SIZE, also=["left", "top", "back"])
+        pixels = shown(told)
+        half = (SIZE - 4) // 2
+        self.assertEqual(pixels.shape[:2], (SIZE, SIZE + 2 * (half + 4)))
+        self.assertEqual([entry["box"] for entry in told["also"]], [[SIZE + 4, 0, SIZE + 4 + half, half], [SIZE + 4, half + 4, SIZE + 4 + half, 2 * half + 4],
+                                                                   [SIZE + 8 + half, 0, SIZE + 8 + 2 * half, half]])
+        self.assertEqual(_eyes.held(None).name, told["view"])  # a step without a view works in the first
+        side = _eyes.held(told["also"][0]["view"]).view
+        self.assertEqual((side.width, side.height), (half, half))
+        self.assertGreater(float(side.direction[0]), 0.99)
+        again = hand.do([{"do": "add", "kind": "BALL", "at": [50, 50], "size": 20}], view=told["view"], also=["left", "top", "back"])
+        self.assertEqual([entry["view"] for entry in again["also"]], [entry["view"] for entry in told["also"]])
+        for wrong in ([], ["left"] * 5, 3):
+            with self.assertRaisesRegex(ValueError, "also"):
+                _ = hand.look(view="front", also=wrong)
+        with self.assertRaises(ValueError):
+            _ = hand.look(view="front", also=["lefty"])
+
+    def test_copies_are_named_together(self) -> None:
+        first = ball("Tuft", at=(-1, 0, 0), radius=0.1)
+        for k in range(5):
+            other = bpy.data.objects.new("Tuft", first.data)
+            other.location = (-0.6 + 0.4 * k, 0, 0)
+            bpy.context.collection.objects.link(other)
+        _ = ball("Alone", at=(0, 0, 1), radius=0.1)
+        told = hand.look(view="front", at=(0, 0, 0), across=4.0, size=SIZE)["shows"]
+        self.assertEqual([(entry["name"], entry.get("copies")) for entry in told], [("Tuft", 6), ("Alone", None)])
+
     def test_only_named_things_show(self) -> None:
         _ = ball("A"), ball("B", at=(3, 0, 0))
         self.assertEqual([entry["name"] for entry in hand.look("A", "front")["shows"]], ["A"])
@@ -513,6 +544,36 @@ class Faces(Case):
         for x, y, wanted in ((100, 200, (1, 0, 0)), (200, 200, (0, 1, 0)), (200, 120, (1, 0, 0)), (300, 200, (0, 0, 1))):
             np.testing.assert_allclose(top[y, x, :3], wanted, atol=0.03, err_msg=f"at {x}, {y}")
 
+    def test_smoothing_works_on_a_fine_mesh_too(self) -> None:
+        """The same stroke takes as much off a bump of a ball of 60,000 faces as off one of 4,000."""
+        left: list[float] = []
+        for levels in (1, 3):
+            empty()
+            obj = ball()
+            with bpy.context.temp_override(object=obj, active_object=obj):
+                bpy.ops.object.shade_smooth()
+            obj.modifiers.new("S", 'SUBSURF').levels = levels
+            view = self.canvas()
+            _ = self.do({"do": "surface", "op": "APPLY", "on": "Ball"},
+                        {"do": "sculpt", "brush": "DRAW", "path": [[200, 200]], "width": 30, "strength": 1}, view=view)
+            was = float(-places(obj)[:, 1].min())
+            _ = self.do({"do": "sculpt", "brush": "SMOOTH", "path": [[180, 200], [220, 200]], "width": 60, "strength": 1}, view=view)
+            left.append((float(-places(obj)[:, 1].min()) - 1.0) / (was - 1.0))
+        self.assertLess(max(left), 0.4)
+        self.assertLess(abs(left[1] - left[0]), 0.25)
+
+    def test_a_slice_says_when_it_took_most(self) -> None:
+        _ = ball()
+        view = self.canvas()
+        notes = self.do({"do": "slice", "path": [[230, 80], [230, 320]], "keep": "LEFT", "on": "Ball"}, view=view)["notes"]
+        self.assertIn("took away", " ".join(notes))
+        self.assertEqual(self.do({"do": "slice", "path": [[180, 320], [180, 80]], "keep": "RIGHT", "on": "Ball"}, view=self.fresh())["notes"], [])
+
+    def fresh(self) -> str:
+        empty()
+        _ = ball()
+        return self.canvas()
+
     def test_edges_and_slice(self) -> None:
         bpy.ops.mesh.primitive_cube_add(size=2.0)
         view = self.canvas()
@@ -594,6 +655,62 @@ class Painting(Case):
         np.testing.assert_allclose(self.colour_at(back, 200, 200), clean, atol=0.01)
         _ = self.do({"do": "paint", "path": [[200, 200]], "width": 60, "colour": "#ff0000", "hardness": 1.0, "through": True}, view=view)
         np.testing.assert_allclose(self.colour_at(back, 200, 200), (1.0, 0.0, 0.0), atol=0.03)
+
+    def test_a_stroke_stays_on_the_part_it_runs_over(self) -> None:
+        """Of one object, the ball in front is painted but not the one behind that the stroke's width reaches; a small part that lies
+        wholly under the stroke is painted too."""
+        near = {"x": 265, "y": 200}
+        for spill in (False, True):
+            with self.subTest(spill=spill):
+                empty()
+                _ = ball("Big"), ball("Front", at=(0.3, -2.5, 0), radius=0.5), ball("Bead", at=(0.84, -1.5, 0), radius=0.04)
+                view = self.canvas()
+                _ = self.do({"do": "merge", "op": "JOIN", "on": "Big", "with": ["Front", "Bead"]}, view=view)
+                step = {"do": "paint", "path": [[near["x"], near["y"]]], "width": 60, "colour": "#ff0000", "hardness": 1.0, "on": "Big"}
+                notes = self.do({**step, "spill": True} if spill else step, view=view)["notes"]
+                red = shown(hand.look(view=view, mode="FLAT", grid=False))
+                red = (red[..., 0] > 0.9) & (red[..., 1] < 0.2)
+                self.assertTrue(red[200, 270] and red[200, 284])
+                self.assertEqual(bool(red[190, 285]), spill)
+                self.assertEqual(any("'spill'" in note for note in notes), not spill)
+
+    def test_paint_only_on_what_faces_the_viewer(self) -> None:
+        _ = ball()
+        view = self.canvas()
+        whole_ball = [[90, 90], [310, 90], [310, 310], [90, 310]]
+        _ = self.do({"do": "paint", "area": whole_ball, "smooth": False, "colour": "#ff0000", "facing": 50}, view=view)
+        row = shown(hand.look(view=view, mode="FLAT", grid=False))[200, :, 1]
+        self.assertLess(float(row[200 + 50]), 0.05)  # 30 degrees round
+        self.assertGreater(float(row[200 + 82]), 0.7)  # 55 degrees
+        for wrong in ({"all": True}, {"path": [[200, 200]], "through": True}):
+            with self.assertRaisesRegex(ValueError, "facing"):
+                _ = self.do({"do": "paint", "colour": "#ff0000", "facing": 60, **wrong}, view=view)
+
+    def test_paint_drawn_out_is_told_of(self) -> None:
+        """A fill of ground seen at a slant streaks from above: the answer says so. One of a ball seen from the front does not."""
+        _ = plane()
+        flat = str(hand.look(view="az0el8", at=(0, 0, 0), across=4.0, size=SIZE)["view"])
+        fill = {"do": "paint", "area": [[100, 190], [300, 190], [300, 210], [100, 210]], "colour": "#ff0000"}
+        self.assertIn("slant", " ".join(self.do(fill, view=flat)["notes"]))
+        with self.assertRaisesRegex(ValueError, "facing"):
+            _ = self.do({**fill, "facing": 60}, view=flat)
+        self.assertEqual(self.do(fill, view=self.canvas(view="top"))["notes"], [])
+        empty()
+        _ = ball()
+        self.assertEqual(self.do({"do": "paint", "area": [[90, 90], [310, 90], [310, 310], [90, 310]], "colour": "#ff0000"}, view=self.canvas())["notes"], [])
+
+    def test_colour_from_a_pixel(self) -> None:
+        _ = ball("A", at=(-0.8, 0, 0), radius=0.5), ball("B", at=(0.8, 0, 0), radius=0.5)
+        view = self.canvas()
+        _ = self.do({"do": "paint", "on": "A", "all": True, "colour": "#3366cc"},
+                    {"do": "paint", "on": "B", "all": True, "colour": {"at": [120, 200]}}, view=view)
+        np.testing.assert_allclose(self.colour_at(view, 280, 200), (0.2, 0.4, 0.8), atol=0.02)
+        _ = self.do({"do": "gradient", "on": "B", "from": [240, 200], "to": [320, 200], "colours": [[0, "#ffffff"], [1, {"at": [120, 200]}]]}, view=view)
+        np.testing.assert_allclose(self.colour_at(view, 322, 200), (0.2, 0.4, 0.8), atol=0.06)
+        with self.assertRaisesRegex(ValueError, "nothing shows"):
+            _ = self.do({"do": "paint", "on": "B", "all": True, "colour": {"at": [5, 5]}}, view=view)
+        with self.assertRaisesRegex(ValueError, "'at'"):
+            _ = self.do({"do": "paint", "on": "B", "all": True, "colour": {"pixel": [120, 200]}}, view=view)
 
     def test_area_and_gradient(self) -> None:
         _ = ball()
@@ -753,6 +870,30 @@ class Painting(Case):
         _ = hand.undo(2)
         self.assertEqual(state(), was)
 
+    def test_fewer_faces_keep_form_and_paint(self) -> None:
+        for op, least, most in (("REDUCE", 1200, 1500), ("QUADS", 900, 2300)):
+            with self.subTest(op=op):
+                empty()
+                view = self.fused()
+                _ = self.do({"do": "paint", "path": [[140, 170], [180, 170]], "width": 20, "hardness": 1, "colour": "#0000ff", "on": "Head"}, view=view)
+                was, before = shown(hand.look(view=view, mode="SILHOUETTE", grid=False)), state()
+                told = self.do({"do": "surface", "op": op, "on": "Head", "faces": 1500}, view=view)
+                self.assertTrue(least <= told["steps"][0]["faces"] <= most, told["steps"])
+                self.assertEqual(sorted(obj.name for obj in bpy.data.objects if obj.users_collection), ["Head"])
+                now = shown(hand.look(view=view, mode="SILHOUETTE", grid=False))
+                self.assertLess(float((was[..., 0] != now[..., 0]).mean()), 0.004)
+                self.at(view, (160, 170, (0, 0, 1)), (160, 210, (0.878, 0.502, 0.188)), (290, 200, (1, 1, 1)))
+                with self.assertRaisesRegex(ValueError, "already"):
+                    _ = self.do({"do": "surface", "op": op, "on": "Head", "faces": 500_000}, view=view)
+                _ = hand.undo()
+                self.assertEqual(state(), before)
+
+    def test_a_remesh_keeps_paint(self) -> None:
+        view = self.fused()
+        _ = self.do({"do": "paint", "path": [[140, 170], [180, 170]], "width": 20, "hardness": 1, "colour": "#0000ff", "on": "Head"},
+                    {"do": "detail", "how": "REMESH", "on": "Head", "size": 4}, view=view)
+        self.at(view, (160, 170, (0, 0, 1)), (160, 210, (0.878, 0.502, 0.188)), (290, 200, (1, 1, 1)))
+
     def test_uvs_that_lie_over_each_other_are_told_of(self) -> None:
         """Somebody else's UV map is not replaced unasked: the message says which step does that."""
         view = self.canvas()
@@ -863,6 +1004,15 @@ class Placing(Case):
         told = self.do({"do": "place", "on": "A", "metres": [0, 0, -1], "copy": True, "name": "Twin"}, view=view)
         np.testing.assert_allclose(bpy.data.objects["Twin"].matrix_world.translation[:], (1.0, 0.0, 0.0), atol=0.02)
         self.assertIn("Twin", told["changed"])
+
+    def test_turning_round_a_pixel(self) -> None:
+        obj = ball(radius=0.5)
+        view = self.canvas()
+        _ = self.do({"do": "place", "on": "Ball", "turn": 90, "about": "VIEW", "around": [200, 250], "scale": 0.5}, view=view)
+        place = np.array(obj.matrix_world.translation)
+        np.testing.assert_allclose(np.abs(place[[0, 2]]), (0.25, 0.5), atol=0.03)
+        with self.assertRaisesRegex(ValueError, "around"):
+            _ = self.do({"do": "place", "on": "Ball", "around": [200, 250], "to": [200, 200], "rest": True}, view=view)
 
     def coated(self, **how: Any) -> tuple[dict[str, Any], bpy.types.Object]:
         """A ball, red on its left and blue on its right, with small leaves on it."""

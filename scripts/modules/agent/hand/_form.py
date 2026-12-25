@@ -22,8 +22,10 @@ import numpy.typing as npt
 from .. import sculpt as _sculpt
 from .._numbers import number, shown, whole
 from ..schema import suggest
+from ._carry import carried, is_pictured
 from ._picture import outline_of
 from ._work import (
+    LAID_OUT,
     Work,
     flips,
     path_arg,
@@ -88,9 +90,15 @@ def sculpt(work: Work, *, path: object, brush: str = "CLAY", width: float = 60, 
             raise ValueError(f"pressure has {len(given)} values for a path of {len(points)} pixels: give one for each")
         far = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1)))) if len(points) > 1 else np.zeros(1)
         pressures = np.interp(along, far / max(float(far[-1]), 1e-9), given)[good]
-    result = _sculpt.stroke(obj, kind, places[good].tolist(), 0.5 * across * work.view.pixel_size(depth),
-                            number(strength, "strength", low=0.0, high=10.0), pressure=None if pressures is None else pressures.tolist(),
-                            falloff=_choice(falloff, "falloff", _sculpt.FALLOFFS), symmetry=axes, invert=bool(invert))
+    radius, force = 0.5 * across * work.view.pixel_size(depth), number(strength, "strength", low=0.0, high=10.0)
+    soft = _choice(falloff, "falloff", _sculpt.FALLOFFS)
+    result = _sculpt.stroke(obj, kind, places[good].tolist(), radius, force, pressure=None if pressures is None else pressures.tolist(),
+                            falloff=soft, symmetry=axes, invert=bool(invert))
+    if kind == "SMOOTH" and not invert:
+        # One pass evens out what is an edge or two wide: on a fine mesh, as many as it takes to be felt over the brush.
+        for _round in range(_more_rounds(obj, radius)):
+            _ = _sculpt.stroke(obj, kind, places[good].tolist(), radius, force, pressure=None if pressures is None else pressures.tolist(),
+                               falloff=soft, symmetry=axes)
     if kind != "MASK":
         _coarse(work, obj, int(result["verts_moved"]))
     if "warning" in result:
@@ -101,6 +109,17 @@ def sculpt(work: Work, *, path: object, brush: str = "CLAY", width: float = 60, 
     work.marks.append(line[good])
     return {"on": obj.name, "vertices": int(result["verts_moved"]),
             "moved_px": round(float(result.get("max_displacement", 0.0)) / work.view.pixel_size(depth), 1)}
+
+
+def _more_rounds(obj: bpy.types.Object, radius: float) -> int:
+    """How many more passes a smoothing stroke of a radius takes, by how many edges long that is."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    areas = np.empty(len(mesh.polygons), dtype=np.float32)
+    mesh.polygons.foreach_get("area", cast(Any, areas))
+    if not len(areas):
+        return 0
+    edge = math.sqrt(max(float(np.median(areas)), 1e-20)) * float(np.cbrt(abs(obj.matrix_world.to_3x3().determinant())))
+    return min(int((radius / max(edge, 1e-12) / 7.0) ** 2 + 0.5) - 1, 14) if radius > 7.0 * edge else 0
 
 
 def offset(work: Work, obj: bpy.types.Object, wanted: Floats) -> int:
@@ -256,12 +275,20 @@ def detail(work: Work, *, how: str = "SUBDIVIDE", at: object = None, times: int 
         if mesh.shape_keys is not None:
             raise ValueError(f"{obj.name!r} has shape keys, which a new mesh would lose; use SUBDIVIDE on a copy")
         if kind == "REMESH":
-            if mesh.uv_layers or mesh.color_attributes:
-                work.note(f"REMESH made {obj.name!r} a new mesh: its UVs and painted colours are gone")
             box = np.ptp(work.world(obj, mesh), axis=0)
             if float(np.sum(box[[0, 1, 2]] * box[[1, 2, 0]])) * 2.0 / edge ** 2 > 8_000_000:
                 raise ValueError("size: that would make over 8 million faces; use a larger one, or LOCAL")
-            _sculpt.remesh(obj, edge)
+            before_ = cast(bpy.types.Mesh, mesh.copy()) if is_pictured(mesh) else None
+            if before_ is None and mesh.color_attributes:
+                work.note(f"REMESH made {obj.name!r} a new mesh: the colours painted on its vertices are gone")
+            try:
+                _sculpt.remesh(obj, edge)
+                cast(bpy.types.Mesh, obj.data)[LAID_OUT] = 0
+                if before_ is not None:
+                    carried(work, obj, before_)
+            finally:
+                if before_ is not None:
+                    bpy.data.meshes.remove(before_)
         else:
             if point is None:
                 raise ValueError("detail LOCAL needs 'at', the pixel to refine round")

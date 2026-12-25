@@ -107,7 +107,7 @@ def _copy(work: Work, obj: bpy.types.Object, name: str | None, *, own: bool) -> 
 
 
 def place(work: Work, *, on: object, to: object = None, start: object = None, rest: bool = False, nearer: float = 0.0,
-          turn: float = 0.0, about: str = "Z", tilt: bool = False, scale: object = None, metres: object = None,
+          turn: float = 0.0, about: str = "Z", around: object = None, tilt: bool = False, scale: object = None, metres: object = None,
           copy: bool = False, name: str | None = None) -> dict[str, Any]:
     """Move, turn and size things: ``to`` a pixel, or standing on what shows there (``rest``)."""
     found = named_things(work, on, "on")
@@ -122,6 +122,12 @@ def place(work: Work, *, on: object, to: object = None, start: object = None, re
         obj.name = name
     matrices = [obj.matrix_world.copy() for obj in found]
     pivot = sum((matrix.translation for matrix in matrices), start=Vector((0.0, 0.0, 0.0))) / len(found)
+    if around is not None:
+        if rest:
+            raise ValueError("around: what is put to rest on something turns on its own middle; do the turn in a step before")
+        hold = point_arg(around, "around")[None]
+        on_it = [place_ for place_ in (work.places(hold, obj)[0][0] for obj in found) if np.isfinite(place_).all()]
+        pivot = Vector((on_it[0] if on_it else work.on_plane(hold, float(work.view.project(np.array([pivot[:]]))[1][0]))[0]).tolist())
     change = Matrix.Identity(4)
     if scale is not None:
         listed = isinstance(scale, (Sequence, np.ndarray)) and not isinstance(scale, str)
