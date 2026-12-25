@@ -169,7 +169,7 @@ The MCP server adds these tools to the stock set:
 - `agent_pointed_at`: what the person selected, sees and has drawn on the model, as a picture and in
   names and face indices (see below)
 - `agent_spend_reserve`, `agent_spend_result` and `agent_spend_status`: paid generation, reserved
-  first (see below)
+  first (see below); only where the spend gate is installed, so not in a download
 - `agent_node_schema`, `agent_rna_schema` and `agent_build_node_tree`
 - `agent_checkpoint`
 - `agent_api_reference`

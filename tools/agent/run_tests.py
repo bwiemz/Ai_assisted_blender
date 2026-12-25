@@ -13,11 +13,12 @@ Run BlenderAgent's tests in the installed custom Blender, on Linux, Windows or m
 
 Four kinds: ``blender``, each ``tests/python/agent/test_*.py`` in a Blender of its own; ``tools``, the
 tests of the tools that need no Blender; ``app``, the triage web app's, with its installed venv; and
-``smoke``, the end-to-end test of the installed MCP server, alone because it times jobs. A pattern
-picks from the first kind only. ``--shard`` parts the first two.
+``smoke``, the end-to-end test of the installed MCP server. A pattern picks from the first kind only.
+``--shard`` parts the first two.
 
 Several run at once: ``--jobs`` or ``$BLENDER_AGENT_TEST_JOBS`` of them, else one per 4 threads and per
-6 GB of free memory. A test that is still running after ``--timeout`` seconds is stopped and failed.
+6 GB of free memory; then, one by one, those that time what they test, which others beside them would
+slow down. A test that is still running after ``--timeout`` seconds is stopped and failed.
 Logs go to ``$BLENDER_AGENT_ROOT/test-logs``. Exit code 0 only when all passed. On GitHub, what
 failed is also written on the run's page.
 """
@@ -116,6 +117,13 @@ def tests_of(kind: str, pattern: str = "test_*") -> list[Test]:
     if kind == "app":
         return [Test("test_app", (str(venv_python("triage")), str(SOURCE / "tools/agent/triage/test_app.py")))]
     return [Test("mcp_smoke", (str(venv_python("mcp_server")), str(SOURCE / "tools/agent/mcp_smoke.py")))]
+
+
+def is_timed(test: Test) -> bool:
+    """Whether a test holds the time something takes to a limit."""
+    path = TESTS / f"{test.name}.py"
+    text = path.read_text(encoding="utf-8") if test.command[0] == str(BLENDER) else ""
+    return "assertLess" in text and re.search(r"\btime\.(perf_counter|monotonic|time)\(", text) is not None
 
 
 def shard(tests: Sequence[Test], part: int, parts: int) -> list[Test]:
@@ -224,8 +232,10 @@ def main(args: Sequence[str] | None = None) -> int:
     pattern = chosen.pattern.removesuffix(".py") or "test_*"
     together = [test for kind in kinds if kind in ("blender", "tools") for test in tests_of(kind, pattern)]
     together = shard(together, *chosen.shard)
-    # The smoke test times jobs and bridges: nothing may run beside it.
-    alone = [test for kind in kinds if kind in ("app", "smoke") for test in tests_of(kind)]
+    timed = [test for test in together if is_timed(test)]
+    together = [test for test in together if test not in timed]
+    # The smoke test times jobs and bridges.
+    alone = timed + [test for kind in kinds if kind in ("app", "smoke") for test in tests_of(kind)]
     if not together and not alone:
         print(f"No test files match {pattern}", file=sys.stderr)
         return 2

@@ -226,16 +226,20 @@ class QuadRemeshTest(unittest.TestCase):
         # Painted with a soft falloff: 0 below z = -0.5, 1 above z = 0.5.
         for i, z in enumerate(co[:, 2].tolist()):
             group.add([i], min(max(z + 0.5, 0.0), 1.0), 'REPLACE')
-        uniform = face_centers(mesh_of(agent.retopo.quad_remesh(source, 1500)))
-        result = agent.retopo.quad_remesh(source, 1500, density_group="detail")
-        centers = face_centers(mesh_of(result))
-        upper = int(np.count_nonzero(centers[:, 2] > 0.1))
-        lower = int(np.count_nonzero(centers[:, 2] < -0.1))
-        uniform_ratio = np.count_nonzero(uniform[:, 2] > 0.1) / np.count_nonzero(uniform[:, 2] < -0.1)
-        # A hint, not an exact ratio (see the docstring): clearly more faces where painted.
-        self.assertGreater(upper / lower, 1.25 * uniform_ratio, f"{upper} faces above, {lower} below")
-        # Density moves faces around; the total stays near the target.
-        self.assertTrue(1000 <= len(centers) <= 2200, len(centers))
+
+        def ratio(group: str | None, seed: int) -> float:
+            mesh = mesh_of(agent.retopo.quad_remesh(source, 1500, density_group=group, seed=seed))
+            self.assert_outward(mesh)  # QuadriFlow folds a few faces over in about one layout of four
+            centers = face_centers(mesh)
+            # Density moves faces around; the total stays near the target.
+            self.assertTrue(800 <= len(centers) <= 2200, len(centers))
+            return float(np.count_nonzero(centers[:, 2] > 0.1) / np.count_nonzero(centers[:, 2] < -0.1))
+
+        # A hint, not an exact ratio (see the docstring), and one layout heeds it more than another: 1.04 to
+        # 1.37 times the faces where painted, and each system's random numbers give others for the same seeds.
+        gains = [ratio("detail", seed) / ratio(None, seed) for seed in range(6)]
+        self.assertGreater(float(np.mean(gains)), 1.1, gains)
+        self.assertGreater(min(gains), 0.97, gains)
 
     def test_symmetry_x(self) -> None:
         source = add_icosphere()

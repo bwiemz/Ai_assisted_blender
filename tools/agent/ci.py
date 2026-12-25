@@ -204,7 +204,13 @@ def scripts() -> None:
         (target / path).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(SOURCE / path, target / path)
     listed.write_text("".join(f"{path.as_posix()}\n" for path in wanted), encoding="utf-8", newline="\n")
+    settings_folder(INSTALL).mkdir(exist_ok=True)
     print(f"{len(wanted)} scripts put into {target}")
+
+
+def settings_folder(folder: Path) -> Path:
+    """Where a build keeps its settings when there is such a folder: with it, not among another Blender's."""
+    return resources(folder).parent / "portable"  # in the app itself on macOS, where the app is all there is
 
 
 def mirror(source: Path, target: Path, keep: Collection[str] = ()) -> None:
@@ -282,9 +288,11 @@ def package() -> None:
     """
     folder = packaged()
     shutil.rmtree(folder.parent, ignore_errors=True)
-    shutil.copytree(INSTALL, folder, symlinks=True)
-    shared = resources(folder).parent  # in the app itself on macOS, where the app is all there is
-    (shared / "portable").mkdir(exist_ok=True)
+    used = settings_folder(INSTALL)  # by the tests, say
+    shutil.copytree(INSTALL, folder, symlinks=True,
+                    ignore=lambda path, _: [used.name] if Path(path) == used.parent else [])
+    settings_folder(folder).mkdir()
+    shared = resources(folder).parent
     in_blender("tools/agent/agent_userprefs.py", install=folder, settings=True)
 
     target = shared / "mcp_server"

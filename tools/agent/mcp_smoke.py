@@ -21,6 +21,7 @@ import json
 import os
 import shlex
 import signal
+import site
 import socket
 import sqlite3
 import struct
@@ -32,6 +33,9 @@ import time
 from pathlib import Path
 from typing import Any, cast
 from unittest import mock
+
+if "BLENDER_AGENT_SERVER" in os.environ:  # as start.py does: on Windows a library there is found by a .pth file
+    site.addsitedir(str(Path(os.environ["BLENDER_AGENT_SERVER"]).parent / "packages"))
 
 from agent_paths import BLENDER, ROOT
 from blmcp.tools_helpers import bridge_process, child_process, jobs
@@ -163,8 +167,13 @@ async def run(port: int, checks: Checks, labels: str) -> None:
 
 async def check_encoder(session: ClientSession, checks: Checks, labels: str) -> None:
     """agent_encoder_scores: the cube's panels drawn in Blender, scored by the fake model (no weights)."""
-    found = json_of(await session.call_tool("agent_encoder_scores", {
-        "objects": ["Cube"], "views": ["front", "back"], "models": ["fake"]}))
+    asked = await session.call_tool("agent_encoder_scores", {
+        "objects": ["Cube"], "views": ["front", "back"], "models": ["fake"]})
+    if "BLENDER_AGENT_SERVER" in os.environ and not (ROOT / "install" / "critic" / "launch.py").is_file():
+        checks.check(asked.isError and "the critic is not installed" in text_of(asked),
+                     f"a download, which has no critic, says so (got {text_of(asked)[:200]})")
+        return
+    found = json_of(asked)
     scores = cast("dict[str, dict[str, float]]", found.get("scores") or {})
     checks.check(found.get("available") is True and set(scores.get("fake", {})) == {"front", "back"}
                  and found.get("advisory") == {"fake": True} and found.get("worst", {}).get("fake") in ("front", "back"),
@@ -244,7 +253,16 @@ async def check_critique(session: ClientSession, checks: Checks, labels: str) ->
 
 
 async def check_spend(session: ClientSession, checks: Checks, folder: str) -> None:
-    """The reservation step of paid generation, against a throwaway ledger: no paid call."""
+    """
+    The reservation step of paid generation, against a throwaway ledger: no paid call. A download has
+    no spend gate, so its server must not offer the step.
+    """
+    offered = [tool.name for tool in (await session.list_tools()).tools if tool.name.startswith("agent_spend_")]
+    if "BLENDER_AGENT_SERVER" in os.environ and not (ROOT / "install" / "spend").is_dir():
+        checks.check(offered == [], f"without the spend gate its tools are not offered (got {offered})")
+        return
+    checks.check(sorted(offered) == ["agent_spend_reserve", "agent_spend_result", "agent_spend_status"],
+                 f"with the spend gate its tools are offered (got {offered})")
     good, cut = f"{folder}/input.png", f"{folder}/cut.png"
     _ = json_of(await session.call_tool("execute_blender_code", {"code": (
         "import numpy as np\nfrom agent import image\n"
@@ -298,8 +316,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
         for name in ("agent_mesh_health", "agent_snapshot", "agent_node_schema", "agent_rna_schema",
                      "agent_build_node_tree", "agent_checkpoint", "agent_api_reference", "agent_qa_sheet",
                      "agent_reference_match", "agent_toon_snapshot", "agent_style_check", "agent_library_search",
-                     "agent_spend_reserve", "agent_spend_result", "agent_spend_status", "agent_diagnostic_sheet",
-                     "agent_encoder_scores", "agent_critique_packet", "agent_critique_submit",
+                     "agent_diagnostic_sheet", "agent_encoder_scores", "agent_critique_packet", "agent_critique_submit",
                      "agent_pairwise_packet", "agent_pairwise_resolve", "agent_loop_begin", "agent_loop_step",
                      "agent_loop_decide", "agent_loop_rebase", "agent_loop_take_regeneration",
                      "agent_loop_abandon", "agent_run", "agent_render", "agent_memory", "agent_contact",
@@ -921,7 +938,7 @@ def unit_busy_bridge_is_kept(checks: Checks) -> None:
                                          "BLENDER_AGENT_JOBS_DIR": runtime}), \
             socket.socket() as listener:
         listener.bind(("localhost", port))
-        listener.listen(0)  # Never accepted, as while the bridge's main thread runs long code.
+        listener.listen(1)  # Never accepted, as while the bridge's main thread runs long code. (0 is 128 on macOS.)
         queued: list[socket.socket] = []
         for _ in range(64):
             client = socket.socket()

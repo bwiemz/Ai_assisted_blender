@@ -71,9 +71,16 @@ _BOW = 0.03  # metres a straight run of rim edges may stray from the rim (a curv
 _TURN = math.cos(math.radians(45.0)) - 1e-6
 _STEP = 0.5  # metres between ray tests along an edge
 _REACH = 30.0  # metres round a grapple point its ground points are drawn from
-#: Metres: a vault's height this near either end of its range meets it (32-bit vertices' noise: a
-#: 1.3 m wall on a 0.7 m deck rises 1.3000001).
+#: Metres: a length this near a limit meets it (32-bit vertices' noise: a 1.3 m wall on a 0.7 m deck
+#: rises 1.3000001).
 _EVEN = 1e-4
+# Where the ray tests start from an edge, in metres: 5 cm out over the drop, 10 cm in over the top, 1 cm below
+# the edge, and a little along it. Levels are drawn to the centimetre, so none is a whole number of them: a ray
+# that ran along a wall would meet it or miss it as rounding has it, on one computer so and on another not.
+_OUT = 0.0513
+_IN = 0.0983
+_BELOW = 0.0107
+_ASIDE = 0.0019
 _POLE_WIDTH = 1.0  # a piece at most this wide (metres) ...
 _POLE_HEIGHT = 2.0  # ... and at least this tall is a pole
 #: Level directions a degree apart, in which a pole's width is measured.
@@ -267,7 +274,9 @@ class _Level:
             location, _normal, index, _distance = self.tree.ray_cast(start, Vector((0.0, 0.0, -1.0)))
             if location is None or index is None:
                 return None
-            if self.up[index] > _WALKABLE:
+            # Of a wall's top and the underside of the stone lying on it, which are one, either may be met first.
+            if self.up[index] > _WALKABLE or any(self.up[near] > _WALKABLE for _, _, near, _ in
+                                                 self.tree.find_nearest_range(location, _EVEN)):
                 return float(location[2])
             start = Vector((location[0], location[1], location[2] - 1e-4))
         return None
@@ -313,12 +322,13 @@ class _Rim:
     def samples(self) -> tuple[Floats, Floats]:
         """Points from start to end at most ``_STEP`` apart, and where to ray test each from: the
         same, but the two ends pulled 1 cm in, so a ray along the face at an end cannot graze it."""
-        count = max(2, math.ceil(self.length / _STEP) + 1)
+        count = max(2, math.ceil((self.length - _EVEN) / _STEP) + 1)
         points = self.start + np.linspace(0.0, 1.0, count)[:, None] * (self.end - self.start)
         heading = (self.end - self.start) / max(self.length, 1e-12)
-        inset = min(0.01, 0.25 * self.length)
-        probes = points.copy()
-        probes[0] += heading * inset
+        inset = min(0.01 + _ASIDE, 0.25 * self.length)
+        probes = points + heading * min(_ASIDE, 0.25 * self.length)
+        probes[0] = points[0] + heading * inset
+        probes[-1] = points[-1]
         probes[-1] -= heading * inset
         return points, probes
 
@@ -425,14 +435,14 @@ def _ledges(level: _Level, min_length: float, min_drop: float, clearance: float)
     for piece in level.pieces:
         for rim in _rims(piece):
             points, probes = rim.samples()
-            # 10 cm in over the top, lifted clear of a top that rises away from the edge.
-            lift = 0.1 * max(float(rim.top @ rim.out), 0.0) / max(float(rim.top[2]), 1e-6) + 0.01
-            passed = [level.free_above(p - rim.out * 0.1 + _UP * lift, clearance)
-                      and level.drop(p + rim.out * 0.05 - _UP * 0.01) >= min_drop for p in probes]
+            # In over the top, lifted clear of a top that rises away from the edge.
+            lift = _IN * max(float(rim.top @ rim.out), 0.0) / max(float(rim.top[2]), 1e-6) + _BELOW
+            passed = [level.free_above(p - rim.out * _IN + _UP * lift, clearance)
+                      and level.drop(p + rim.out * _OUT - _UP * _BELOW) >= min_drop for p in probes]
             for first, last in _runs(passed):
                 start, end = points[first], points[last]
                 length = float(np.linalg.norm(end - start))
-                if length > 0.0 and length >= min_length:
+                if length > 0.0 and length >= min_length - _EVEN:
                     found.append({"start": start.tolist(), "end": end.tolist(), "normal": rim.out.tolist(),
                                   "object": rim.owner})
     return found
@@ -576,9 +586,9 @@ def _pole(co: Floats) -> tuple[Floats, Floats] | None:
         return None
     ahead, side = _ACROSS[:, best], _ACROSS[:, best + 90]
     centre = ahead * 0.5 * float(first[best] + last[best]) + side * 0.5 * float(first[best + 90] + last[best + 90])
-    beside = centre + ahead * (0.5 * float(extent[best]) + 0.05)
+    beside = centre + ahead * (0.5 * float(extent[best]) + _OUT) + side * _ASIDE
     return (np.array((centre[0], centre[1], high[2])),
-            np.array((beside[0], beside[1], float(high[2]) - 0.01)))
+            np.array((beside[0], beside[1], float(high[2]) - _BELOW)))
 
 
 def _candidates(level: _Level, spacing: float) -> list[tuple[Floats, Floats, Floats]]:
@@ -596,13 +606,13 @@ def _candidates(level: _Level, spacing: float) -> list[tuple[Floats, Floats, Flo
             continue
         rims = _rims(piece)
         for point, out in _corners(piece, rims):
-            corners.append((point, out, point + out * 0.05 - _UP * 0.01))
+            corners.append((point, out, point + out * _OUT - _UP * _BELOW))
         for rim in rims:
             heading = (rim.end - rim.start) / max(rim.length, 1e-12)
             distance = 0.5 * spacing
-            while distance < rim.length - 1e-6:
+            while distance < rim.length - _EVEN:
                 point = rim.start + heading * distance
-                along.append((point, rim.out, point + rim.out * 0.05 - _UP * 0.01))
+                along.append((point, rim.out, point + rim.out * _OUT + heading * _ASIDE - _UP * _BELOW))
                 distance += 0.5 * spacing
     return poles + corners + along
 
@@ -650,7 +660,7 @@ def _grapple(level: _Level, height: float, apart: float, eye: float, count: int,
 
     def crowded(point: Floats) -> bool:
         x, y, z = cell(point)
-        return any(float(np.linalg.norm(point - other)) < apart - 1e-9
+        return any(float(np.linalg.norm(point - other)) < apart - _EVEN
                    for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)
                    for other in kept.get((x + dx, y + dy, z + dz), ()))
 
@@ -693,21 +703,22 @@ def _vaults(level: _Level, low: float, high: float, depth: float) -> list[dict[s
             depths: list[float] = []
             passed: list[bool] = []
             for p in probes:
-                rise = level.drop(p + rim.out * 0.05 - _UP * 0.01) + 0.01
-                inside = p - _UP * 0.05 - rim.out * 0.01
+                rise = level.drop(p + rim.out * _OUT - _UP * _BELOW) + _BELOW
+                inside = p - _UP * _OUT - rim.out * _BELOW
                 thick = math.inf
                 if level.tree is not None:
                     location, _normal, _index, distance = level.tree.ray_cast(
-                        Vector(inside.tolist()), Vector((-rim.out).tolist()), depth + 0.05)
+                        Vector(inside.tolist()), Vector((-rim.out).tolist()), depth + _OUT)
                     if location is not None and distance is not None:
-                        thick = float(distance) + 0.01
-                beyond = level.drop(p - rim.out * (thick + 0.05) - _UP * 0.01) + 0.01 if thick <= depth else 0.0
+                        thick = float(distance) + _BELOW
+                over = thick <= depth + _EVEN
+                beyond = level.drop(p - rim.out * (thick + _OUT) - _UP * _BELOW) + _BELOW if over else 0.0
                 rises.append(rise)
                 depths.append(thick)
-                passed.append(low - _EVEN <= rise <= high + _EVEN and thick <= depth and beyond >= low - _EVEN)
+                passed.append(low - _EVEN <= rise <= high + _EVEN and over and beyond >= low - _EVEN)
             for first, last in _runs(passed):
                 start, end = points[first], points[last]
-                if float(np.linalg.norm(end - start)) >= _VAULT_WIDTH:
+                if float(np.linalg.norm(end - start)) >= _VAULT_WIDTH - _EVEN:
                     found.append({"start": start.tolist(), "end": end.tolist(), "normal": rim.out.tolist(),
                                   "height": float(np.mean(rises[first:last + 1])),
                                   "depth": float(np.mean(depths[first:last + 1])), "object": rim.owner})

@@ -84,6 +84,7 @@ class Scripts(unittest.TestCase):
             self.assertEqual((target / "scripts/modules/agent/image.py").read_bytes(),
                              (ci.SOURCE / "scripts/modules/agent/image.py").read_bytes())
             self.assertFalse((target / "scripts/addons_core/bl_pkg/tests").exists())
+            self.assertTrue((target.parent / "portable").is_dir(), "its settings stay with it")
 
     def test_without_a_build(self) -> None:
         with mock.patch.object(ci, "INSTALL", Path("/nowhere")), self.assertRaisesRegex(SystemExit, "no build"):
@@ -92,6 +93,27 @@ class Scripts(unittest.TestCase):
 
 class Runner(unittest.TestCase):
     """Which tests run where, and what is said of them."""
+
+    def test_the_timed_run_alone(self) -> None:
+        timed = {test.name for kind in ("blender", "tools") for test in run_tests.tests_of(kind) if run_tests.is_timed(test)}
+        self.assertIn("test_mesh_maps", timed)
+        self.assertNotIn("test_mocap_retarget", timed)
+        self.assertNotIn("test_ci", timed)
+        ran: list[tuple[list[str], int]] = []
+
+        def note(tests: list[run_tests.Test], jobs: int, timeout: float) -> list[run_tests.Outcome]:
+            ran.append(([test.name for test in tests], jobs))
+            return [run_tests.Outcome(test, timeout) for test in tests]
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(run_tests, "run_all", note), \
+                mock.patch.object(run_tests, "LOGS", Path(folder)), mock.patch.object(run_tests, "BLENDER", Path(__file__)), \
+                mock.patch.dict(os.environ, {"GITHUB_ACTIONS": ""}), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run_tests.main(["test_m*", "--jobs", "3"]), 0)
+        (together, several), (alone, one) = ran
+        self.assertEqual((several, one), (3, 1))
+        self.assertIn("test_mesh_maps", alone)
+        self.assertIn("test_mocap_retarget", together)
+        self.assertEqual(set(alone), {name for name in timed if name.startswith("test_m")})
 
     def test_shards_hold_every_test_once(self) -> None:
         tests = run_tests.tests_of("blender")

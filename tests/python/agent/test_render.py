@@ -216,6 +216,17 @@ class DeviceTest(unittest.TestCase):
                 mock.patch.object(_cycles, "_has_kernels", return_value=False):
             self.assertEqual(_cycles.use_gpu(), "NONE")
 
+    def test_a_virtual_macs_gpu_is_left_alone(self) -> None:
+        given = mock.Mock()
+        for name, found in (("Apple Paravirtual device (GPU - 0 cores)", "NONE"), ("Apple M4 (GPU - 10 cores)", "METAL")):
+            listed = mock.Mock(type="METAL", use=False, meets_driver_requirement=True)
+            listed.name = name
+            given.get_devices_for_type.return_value = given.devices = [listed]
+            with mock.patch.object(_cycles, "_backends", return_value=["METAL"]), \
+                    mock.patch.object(_cycles, "preferences", return_value=given), \
+                    mock.patch.object(_cycles, "_has_kernels", return_value=True):
+                self.assertEqual(_cycles.use_gpu(), found)
+
     def test_unknown_backend(self) -> None:
         with self.assertRaises(ValueError) as caught:
             _ = agent.render.use_gpu("VOODOO")

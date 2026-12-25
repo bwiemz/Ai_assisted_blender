@@ -52,7 +52,7 @@ class CritiqueTest(unittest.TestCase):
     def setUp(self) -> None:
         _ = bpy.ops.wm.read_factory_settings(use_empty=True)
         self.tmp = tempfile.TemporaryDirectory()
-        self.folder = Path(self.tmp.name)
+        self.folder = Path(self.tmp.name).resolve()  # macOS: a link, /var to /private/var
         self.old = os.environ.get("BLENDER_AGENT_LABELS")
         os.environ["BLENDER_AGENT_LABELS"] = str(self.folder / "labels")
 
