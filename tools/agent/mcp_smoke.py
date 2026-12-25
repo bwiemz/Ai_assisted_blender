@@ -330,6 +330,14 @@ async def check_hand(session: ClientSession, checks: Checks) -> None:
     left_out = await session.call_tool("agent_hand_look", {"view": seen.get("view"), "without": ["HandB*"]})
     shows = [entry.get("name") for entry in json_of(left_out).get("shows", [])]
     checks.check(not left_out.isError and "HandBall" not in shows, f"agent_hand_look leaves out what it is told to (got {text_of(left_out)[:300]})")
+    dressed = await session.call_tool("agent_hand_do", {"view": seen.get("view"), "steps": [
+        {"do": "hair", "from": [[118, 82], [138, 82]], "tips": [[90, 150], [128, 160], [166, 150]], "onto": "HandBall", "name": "HandHair"},
+        {"do": "finish", "on": "HandHair", "kind": "HAIR"}, {"do": "light", "side": -30, "height": 40}]})
+    lit = await session.call_tool("agent_hand_look", {"view": seen.get("view"), "mode": "LIT", "grid": False})
+    shows = [entry.get("name") for entry in json_of(lit).get("shows", [])] if not lit.isError else []
+    checks.check(not dressed.isError and any(isinstance(c, ImageContent) for c in lit.content) and "HandHair" in shows,
+                 f"hair is laid, finished and seen in its light (got {text_of(dressed)[:300]}, {text_of(lit)[:200]})")
+    _ = await session.call_tool("agent_hand_undo", {})
     undone = json_of(await session.call_tool("agent_hand_undo", {}))
     names = result_of(json_of(await session.call_tool("execute_blender_code", {
         "code": "import bpy\nresult = {'names': [o.name for o in bpy.data.objects]}"}))).get("names", [])

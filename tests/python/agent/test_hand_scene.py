@@ -448,7 +448,9 @@ class Shaped(Case):
 class Hair(Case):
     """Locks that share their borders, so that the head does not show between them."""
 
-    TIPS: ClassVar = [[130, 220], [165, 250], [200, 235], [235, 250], [270, 220]]
+    TIPS: ClassVar[list[list[int]]] = [[130, 220], [165, 250], [200, 235], [235, 250], [270, 220]]
+
+    view: str = ""
 
     def fringe(self, **options: Any) -> dict[str, Any]:
         _ = ball("Head")
@@ -505,6 +507,8 @@ class Posed(unittest.TestCase):
 
     figure: ClassVar[bpy.types.Object]
     body: ClassVar[bpy.types.Object]
+    tall: ClassVar[float]
+    view: str = ""
 
     @classmethod
     @override
@@ -601,6 +605,7 @@ class Posed(unittest.TestCase):
         for vertex in worn.data.vertices:
             spot = worn.matrix_world @ vertex.co
             near, normal, _index, _far = tree.find_nearest(spot)
+            assert near is not None
             over.append((spot - near).dot(normal))
         for modifier in self.body.modifiers:
             modifier.show_viewport = True
