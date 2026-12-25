@@ -73,6 +73,10 @@ initial_instructions: |
   Make big things in one call:
     * `agent_generate_3d` - a picture to a textured 3D model on this computer, at no cost;
       `agent_generate_status` follows it and `agent_generate_load` brings it in.
+    * `agent_video_motion` - how somebody in a video moves, for any humanoid character; follow it with
+      `agent_video_motion_status`, look at its picture, then `agent_video_motion_load`.
+    * `agent_weather` - rain, storms, snow and fog over any scene, wet or white ground included; with
+      `frame` it changes over time. Do not build particles for it.
     * `agent_landscape` - mountains, canyons, islands and more, with rivers, waterfalls, lakes,
       caves and biomes full of plants; `agent_cave` digs a cave alone.
     * `agent_landscape_regenerate` - one mountain, wood or village of it anew, the rest untouched;

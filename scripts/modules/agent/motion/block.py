@@ -352,6 +352,8 @@ def block(armature: bpy.types.Object, keys: Sequence[Mapping[str, Any]], *, name
                 curve = bag.fcurves.new(_pose.bone_path(bone, prop), index=index)
                 curve.group = group
                 _write(curve, x, np.asarray(numbers, dtype=np.float64), marks, interpolation)
+        turned = [bone for bone, curves in values.items() if any(prop in _pose.ROTATION_PROPS for prop, _ in curves)]
+        _pose.free(bag, obj, turned, float(x[0]))
     except BaseException:
         bpy.data.actions.remove(action)
         raise

@@ -72,6 +72,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `reference` | Concept turnarounds: split a sheet into its views, render the model's silhouettes, and score the match per view (IoU, proportions, width per height band) with a red/cyan overlay |
 | `ingest` | Meshes from image-to-3D services (Meshy, Tripo): imported as one object, cleaned, stood upright at a known height, mirrored to symmetry, split into parts by colour, retopologized with their colour baked across, painted-in lighting taken out, and on to rigging and skinning in one call |
 | `generate` | Pictures to textured 3D models on this computer's own graphics card, in the background (below, "Pictures to 3D") |
+| `video_motion` | The movement of somebody in a video put on any humanoid character, on this computer and without markers (below, "Movement from a video") |
 | `hair` | Anime hair from guide curves: ribbons or clumps with the attributes a toon shader and a hair rig read, a check against the head, a bone chain per strand, and shading data: angel-ring UVs and texture, tip alpha and shadow masks |
 | `hairstyle` | A whole head of anime hair fitted to a character: loose, short, a ponytail, twin tails or bun, in locks that go in clumps and narrow to points, with a fringe, side locks and wisps |
 | `motion` | Keyframe animation from intent: pose assets (blended, mirrored), blocking with eases, anticipation, overshoot and holds, walk and run cycles and ready-made actions for any humanoid rig, follow-through on spring bones, and combat moves (attacks with startup, active and recovery frames, cancel windows and events, combos, root motion, animating on twos, smears and weapon trails) |
@@ -95,6 +96,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `lighting` | Twelve moods, from golden hour to horror and product shot, fitted to the subject, the room and the camera, and taken away again without a trace (below, "Light and camera") |
 | `shots` | Camera angles found for whatever the scene is about, as thumbnails to choose from (below, "Light and camera") |
 | `checkup` | Everything that is wrong with the models in plain words, from holes and faces inside out to floating objects and a wrong scale, each with its fix (below, "Check and fix") |
+| `weather` | Rain, thunderstorms, snow, blizzards and fog over any scene, with wet or white ground, all of it to be keyframed, and taken away again without a trace (below, "Weather") |
 | `materials` | Finished materials with settings to change: worn paint, rusty iron, mossy stone, wet wood, bricks, cloth and more, weathered as you like, or one made of a photo (below, "Materials") |
 | `recipes` | Sequences of steps that worked, kept under a name to be made again with other settings (below, "Recipes") |
 | `scenemap` | Where everything is, which places on floors, tables and shelves are free, and where a thing fits (below, "What is where, and what fits") |
@@ -153,6 +155,8 @@ The MCP server adds these tools to the stock set:
   `agent_loop_rebase` and `agent_loop_abandon`: the refinement loop (see below)
 - `agent_generate_3d`, `agent_generate_status`, `agent_generate_load` and `agent_generate_cancel`: pictures to
   3D models on this computer (see below)
+- `agent_video_motion`, `agent_video_motion_status`, `agent_video_motion_load` and `agent_video_motion_cancel`:
+  how somebody in a video moves, put on a character (see below)
 - `agent_landscape` (a whole landscape, of a kind or after a map), `agent_landscape_change` (its settings,
   season and hour), `agent_landscape_regenerate` (one part of it anew), `agent_landscape_lock` (what stays),
   `agent_landscape_layer` (the ground in layers), `agent_landscape_extend` (another beside it, without a seam)
@@ -164,6 +168,7 @@ The MCP server adds these tools to the stock set:
   `agent_create`; see below)
 - `agent_light`: lights the scene in a mood; `agent_shots`: camera angles for it on one sheet, and `agent_take_shot`
   takes one (see below)
+- `agent_weather`: makes it rain, storm, snow or fog over the scene, or changes its weather at a frame (see below)
 - `agent_checkup`: lists what is wrong with the models and mends it; `agent_material`: puts a finished material on
   things, makes one of a photo, or changes one (see below)
 - `agent_animal`: gives a four-legged model a skeleton, or makes a new animal, and has it walk or run (see below)
@@ -481,6 +486,51 @@ agent.generate.load(job)
 - Each generation is a folder in `~/BlenderAgent/generated`, with the model as made (`model.glb`),
   as finished (`model.blend`) and its logs.
 
+### Movement from a video
+
+`agent.video_motion` has a character move like somebody in a video: a clip from a phone is enough, without
+markers, a suit or a paid service, and the video never leaves this computer.
+[MediaPipe](https://github.com/google-ai-edge/mediapipe) follows 33 points of the body, in a program of its
+own beside Blender; `agent.mocap.landmarks` works out how each part turned, where the feet stood and where the
+person went, and `agent.mocap` puts that on the character, whatever its bones are called.
+
+**Setting it up, once.** It needs no graphics card: a 64-bit computer with Linux, Windows or macOS (Apple
+processors), and about 170 MB to download (400 MB on the disk, in `~/BlenderAgent/tracker`). In the 3D
+view's sidebar, Agent tab, open *Movement from a Video* and press *Set Up*; or in a terminal, from the source
+tree:
+
+```bash
+python3 scripts/modules/agent_tracker setup
+```
+
+Either shows the licence (Apache 2.0) to agree to before anything is downloaded; an agent cannot agree for you.
+Every package and model is pinned and checked by its sha256. It stays at MediaPipe 0.10.33, the last that
+sends no usage figures. `status` says what is there and `remove` deletes it.
+
+**Using it.** In the panel, pick a video and press *Follow the Movement*. When it is done, which takes about
+twice as long as the video plays, the panel shows some of its frames with what was followed drawn on them: look
+whether it is the right person. Then pick the character (or its rig) and press *Put on the Character*, or
+*Make a Stick Figure* to see the movement alone. That takes a moment and can be done again with other
+settings, each time in place of the last; *Earlier Videos* lists what was followed before. An agent calls
+`agent_video_motion`, `agent_video_motion_status` and `agent_video_motion_load`. From Python:
+
+```python
+job = agent.video_motion.start("/path/dance.mp4", who="LEFT")["job"]
+agent.video_motion.status(job)["progress"]
+agent.video_motion.load(job, "Hero", smoothing=0.6)
+```
+
+- **What films well**: the whole body in the picture, feet too, not too small; the camera on a stand or a
+  shelf; good light; clothes that show the arms and legs. Side on or at an angle is better than straight on.
+- **Several people**: `who` says whom to follow, by their place where it starts; `start` and `end` cut out a part.
+- **Feet** that stand are held to the floor and roll over it from heel to toe (`lock_feet`).
+- **`path`**: `SCALED` goes where the person went, `IN_PLACE` stays on the spot (for games, and loops), `NONE` holds the hips.
+- **`moving_camera`** for a camera that was carried or turned, **`speed`** for slow motion, and **`lens`** when walks
+  to and from the camera come out too long or short.
+- **Its limits**: one camera sees depth poorly, so what goes across the picture comes out best, and a limb behind the
+  body is guessed. Fingers and faces are not followed. Very quick strokes may need a key or two mended:
+  `agent.filmstrip` shows where.
+
 ### Landscapes
 
 `agent.landscape` builds a landscape in one call, in seconds, with nothing to download: land of a
@@ -681,6 +731,39 @@ lighting.clear()
 
 The exposure indoors is measured with a very small Cycles render, up to two seconds the first time. EEVEE shows less of
 the light that walls throw back, so a room lit by its window alone is darker in it.
+
+### Weather
+
+*Weather*, in the same sidebar, makes it overcast, rain, thunder, snow, blow a blizzard or turn foggy over whatever the
+scene is, a landscape, a town or your own models; *After the Rain* leaves the wet ground and breaks the clouds.
+
+- **What falls** is before the camera wherever it goes, slants with the wind, stops at roofs and splashes where it
+  lands. Rooms stay dry, and one sees it through their windows.
+- **The ground** under the open sky gets wet, darker and shinier, with puddles on what is level and rings in them; or
+  snow settles on it, on roofs, ledges and leaves, but not under them. Your own materials do this, without being changed
+  for good; lakes and rivers are ruffled.
+- **The sky** you have clouds over and its sun goes dim, at any hour and in any mood of *Light & Camera*; a scene that has
+  no sky gets one. Lightning strikes far off and lights everything for a moment.
+
+*Strength* sets it all; below it is each number of its own, with Blender's dots for keyframes beside them. To have a
+storm come up, choose *Clear* and press *Keyframe*, go to a later frame and click *Thunderstorm*: once there is one
+keyframe, each click makes another. Nothing is simulated, so any frame can be looked at first. After adding houses
+or materials press *Fit Again*. The cross takes all of it away.
+
+```python
+from agent import weather
+
+weather.make("RAIN", strength=0.8, wind=6, wind_from=300)   # degrees clockwise from north, which is Y
+weather.make("CLEAR", frame=1)
+weather.make("STORM", strength=0.9, frame=120)              # comes up over 120 frames
+weather.change({"puddles": 1.0, "fog": 0.0})                # single numbers, from weather.SETTINGS
+weather.refresh()                                           # after something was added or moved
+weather.clear()
+```
+
+The number of drops does not grow with the scene, and a town takes three seconds or so to fit. Fog renders slowest, the
+rest hardly slower than the scene itself. Things that move, and leaves, do not keep the rain off; materials linked from
+another file stay dry and are named, and characters that are drawn rather than lit keep the look they were drawn with.
 
 ### Characters
 

@@ -30,6 +30,7 @@ from .builder import (
     TwistSpec,
     add_chain,
     build_rig,
+    controls,
 )
 from .chains import CHAINS_FORMAT, export_chains
 from .face_shapes import (
@@ -93,6 +94,7 @@ __all__ = (
     "clear_colliders",
     "clear_springs",
     "cloth_mask",
+    "controls",
     "drive_view_correctives",
     "export_chains",
     "export_physics",
