@@ -101,7 +101,7 @@ which it goes over into what is round it; `rough` 0 to 1; `smooth` false keeps c
 
 ## rock
 Hew a `form` or `block` that has about the right outline into rock: blocks that lie in layers, with flat sides, ledges, worn beds and broken corners; what could not stand is left out. `on` one name or several; `size` 60 pixels, how large
-the blocks are (a cliff three to five of them high); `ledges` 0 tall columns to 1 low slabs; `strata` 0 to 1, how much hard and soft beds run on through all blocks at one height, as in a real cliff; `rough` 0 to 1, how uneven; `faces` in all; `seed`. Then `finish` ROCK, then `paint` with `where` UP for grass on its ledges.
+the middle blocks are: a cliff four to six of them high also gets gullies from its top to its foot, blocks twice as large on the buttresses between them and small ones in them, and keeps the outline you drew; `ledges` 0 tall columns to 1 low slabs; `strata` 0 to 1, how much hard and soft beds run on through all blocks at one height, as in a real cliff; `rough` 0 to 1, how uneven; `faces` in all; `seed`. Then `finish` ROCK, then `paint` with `where` UP for grass on its ledges.
 
 ## water
 Fill a hollow of a ground with water. `at` a pixel of its shore, not of its bottom; `rise` metres higher or lower than the ground is there (-0.5 leaves a bank); `colour` where it is shallow,
@@ -179,7 +179,8 @@ stone 1): a costume is shaded by its own form, or it is all blots. After the fla
 
 ## pose
 Pose a figure that has a skeleton; what it wears is tied to the skin under it and comes along, so dress it first (the skin under tight clothes is then left out, so it cannot come through; a skirt hangs from the hips and goes with a leg only as far as that swings). `stance` STAND, POISE, READY, WALK, CAST, LEAP, SIT or KNEEL; then `at` a pixel on a hand, a foot, the head or the
-hips and `to` the pixel it goes to, `nearer` pixels as well; `toward` a pixel the elbow or knee of that limb points at; `turn` parts by their motions, such as `{"forearm_l": ["flex", 40], "head": [["twist", 15], ["tilt", 5]]}`;
+hips and `to` the pixel it goes to, `nearer` pixels as well; `toward` a pixel the elbow or knee of that limb points at; for a hand `fingers` a pixel they point at and `palm` one it faces, each
+`[x, y]` or `[x, y, nearer]` seen from the wrist (a hand on the hip: `fingers` past the belly, `palm` on the body, `hands` RELAXED); `turn` parts by their motions, such as `{"forearm_l": ["flex", 40], "head": [["twist", 15], ["tilt", 5]]}`;
 `hands` OPEN, RELAXED, GRACEFUL, SPREAD, FIST, GRIP, POINT or PEACE, or `{"L": ..., "R": ...}`; `wear` names to tie, where it does not find them; `rest` true first puts it back as it was built; `on`.
 It tells where the joints are in the picture. What is posed can still be touched up as it is seen: `move`, `bend`, `outline`, `clear` and `sculpt` work where the picture shows it, on both sides with `mirror`.
 

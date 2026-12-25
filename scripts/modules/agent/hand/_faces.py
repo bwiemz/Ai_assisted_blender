@@ -286,6 +286,10 @@ def faces(work: Work, *, op: str, at: object = None, area: object = None, path: 
     axes = work.mirror if mirror is None else symmetry(mirror)
     if axes and not everything:
         chosen = _mirrored(mesh, chosen, axes)
+        if neat is not None:  # the halves need not be cut into the same faces: what the mirrored outline runs over, beside those
+            beside = np.ones(len(chosen), dtype=np.bool_) if through else _grown(mesh, chosen, 2, None)
+            for sign in flips(axes)[1:]:
+                chosen |= beside & _touched(work, obj, neat, through=True, sign=sign)
     picked = np.flatnonzero(chosen).tolist()
     pixel = _pixel(work, obj)
     reach = None if by is None else number(by, "by", low=-1e5, high=1e5) * pixel
@@ -467,10 +471,13 @@ def _of_faces(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: st
     return work.made(new)
 
 
-def _touched(work: Work, obj: bpy.types.Object, line: Floats, *, through: bool) -> Bools:
-    """The faces that have any part inside an outline, those that show there or all."""
+def _touched(work: Work, obj: bpy.types.Object, line: Floats, *, through: bool, sign: Floats | None = None) -> Bools:
+    """The faces that have any part inside an outline, those that show there or all. ``sign``: as if the thing were mirrored so."""
     mesh = cast(bpy.types.Mesh, obj.data)
     world = work.world(obj, mesh)
+    if sign is not None:
+        matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
+        world = (world - matrix[:3, 3]) @ np.linalg.inv(matrix[:3, :3]).T * sign @ matrix[:3, :3].T + matrix[:3, 3]
     spots, depths = work.view.project(world)
     within = inside(np.nan_to_num(spots, nan=-1e9), cast(Any, line))
     if not through:

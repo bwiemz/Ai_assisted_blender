@@ -16,6 +16,7 @@ import math
 import unittest
 from typing import Any, ClassVar, override
 
+import bmesh
 import bpy
 import numpy as np
 from agent import hand, hero, image, toon
@@ -322,6 +323,26 @@ class Ground(Case):
         self.assertGreater(min(alike[1]), max(alike[0]))
         self.assertGreater(float(np.mean(alike[1])), 1.6 * float(np.mean(alike[0])))
 
+    def test_ledges_are_cut_clean(self) -> None:
+        """No row of teeth along them: faces lie in one plane or meet sharply, before the mesh is given fewer of them."""
+        for seed in range(2):
+            with self.subTest(seed=seed):
+                empty()
+                mesh = self.hewn(seed=seed, size=40, strata=1.0, faces=200_000).data
+                graph = bmesh.new()
+                graph.from_mesh(mesh)
+                turned = np.degrees([edge.calc_face_angle(0.0) for edge in graph.edges if len(edge.link_faces) == 2])
+                graph.free()
+                self.assertLess(float(((turned > 8.0) & (turned < 60.0)).mean()), 0.28)
+
+    def test_a_cliff_has_buttresses_and_gullies(self) -> None:
+        """What stands out and what lies back does so from its foot to its top, not block by block."""
+        found = []
+        for seed in range(4):
+            empty()
+            found.append(float(np.nanstd(np.nanmean(self.front(self.hewn(seed=seed, size=30), np.linspace(-7.0, 6.0, 60)), axis=0))))
+        self.assertGreater(float(np.mean(found)), 0.54, found)
+
     def test_a_cliff_stands_on_a_broad_foot(self) -> None:
         for seed in range(6):
             with self.subTest(seed=seed):
@@ -554,6 +575,34 @@ class Ground(Case):
 class Finished(Case):
     """What things are made of, and the trims on them."""
 
+    def test_no_seam_shows_through_a_finish(self) -> None:
+        """What a finish paints goes on past the edges of the pieces it is laid out in, or the old colour shines through there."""
+        from agent.hand import _finish
+        view = self.canvas(across=0.6)
+        ring_ = [[200 + 90 * math.cos(k * math.pi / 12), 200 + 90 * math.sin(k * math.pi / 12)] for k in range(24)]
+        _ = self.do({"do": "form", "outline": ring_, "thick": 60, "name": "Gem", "colour": "#40d0c8"}, {"do": "finish", "on": "Gem", "kind": "GEM"}, view=view)
+        obj = bpy.data.objects["Gem"]
+        settings = toon.settings_of(obj)
+        assert settings is not None and isinstance(settings.base_color, str) and isinstance(settings.ilm, str)
+        for name, channels in ((settings.base_color, 3), (settings.ilm, 1)):
+            with self.subTest(picture=name):
+                image = bpy.data.images[name]
+                size = image.size[0]
+                values = np.empty(size * size * image.channels, dtype=np.float32)
+                image.pixels.foreach_get(values)
+                values = values.reshape(size, size, -1)[..., :channels]
+                covered = np.zeros((size, size), dtype=np.bool_)
+                covered.ravel()[_finish._laid(obj, obj.data.uv_layers.active.name, size).texels] = True
+                self.assertLess(float(covered.mean()), 0.99)
+                beside = np.zeros_like(covered)
+                nearest = np.full((size, size), 9.0)
+                for down, right in ((-1, -1), (-1, 1), (1, -1), (1, 1), (0, 1), (0, -1), (1, 0), (-1, 0)):
+                    there = np.roll(covered, (down, right), axis=(0, 1)) & ~covered
+                    beside |= there
+                    off = np.abs(np.roll(values, (down, right), axis=(0, 1)) - values).max(axis=2)
+                    nearest[there] = np.minimum(nearest[there], off[there])
+                self.assertLess(float(nearest[beside].max()), 0.12)
+
     def test_each_kind_has_its_own_look(self) -> None:
         from agent.hand._finish import KINDS
         view = self.canvas()
@@ -580,6 +629,14 @@ class Finished(Case):
             found[kind] = float(np.percentile(self.seen(view)[120:280, 120:280].min(axis=-1), 99.5))
             _ = self.do({"do": "remove", "on": kind}, view=view)
         self.assertGreater(found["METAL"], found["CLOTH"] + 0.15, found)
+
+    def test_a_thin_metal_rim_keeps_its_colour(self) -> None:
+        """The light on its two edges does not meet in its middle."""
+        view = self.canvas(across=0.2)  # a rim of 4 millimetres
+        _ = self.do({"do": "draw", "section": "FLAT", "path": [[60, 200], [340, 200]], "width": 9, "thick": 6, "name": "Rim", "colour": "#e0a030"},
+                    {"do": "finish", "on": "Rim", "kind": "METAL"}, view=view)
+        rim = self.seen(view, mode="FLAT")[198:203, 80:320]
+        self.assertLess(float(np.median(rim[..., 2])), 0.65)
 
     def test_the_shade_of_cloth_has_one_clean_border(self) -> None:
         """Small folds do not break it up; `even` 0 leaves the light as it falls."""
@@ -1016,6 +1073,34 @@ class Posed(unittest.TestCase):
         goal = [x + 20, y - 110]
         told = self.do({"do": "pose", "at": [x, y], "to": goal, "on": self.figure.name})["steps"][0]
         np.testing.assert_allclose(told["joints"]["hand_l"], goal, atol=14)  # the skin there is, its joint is a little behind
+
+    def test_a_hand_points_and_faces_where_it_is_told(self) -> None:
+        name = self.figure.name
+        joints = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": name})["steps"][0]["joints"]
+        bones = self.figure.pose.bones
+        for side, way in (("l", 1), ("r", -1)):
+            x, y = joints[f"hand_{side}"]
+            goal = [x + 30 * way, y - 90]
+            for fingers, palm in ([[goal[0] - 60 * way, goal[1] - 60], [goal[0], goal[1], 100]], [[goal[0], goal[1] - 100, 40], [goal[0] - 100 * way, goal[1]]]):
+                with self.subTest(side=side, fingers=fingers, palm=palm):
+                    told = self.do({"do": "pose", "at": [x, y], "to": goal, "toward": [goal[0] + 80 * way, goal[1] + 80], "fingers": fingers, "palm": palm, "on": name})["steps"][0]
+                    there = told["joints"][f"hand_{side}"]
+                    np.testing.assert_allclose(there, goal, atol=20)
+                    wrist, index, middle, pinky = (np.array((self.figure.matrix_world @ bones[f"{part}_{side}"].head)[:]) for part in ("hand", "index_01", "middle_01", "pinky_01"))
+                    _ = hand.undo()
+
+                    def toward(spot: list[int], there: Any = there) -> Any:  # right, up and out of a picture from the front
+                        way_ = np.array((spot[0] - there[0], -spot[2] if len(spot) > 2 else 0, there[1] - spot[1]), dtype=np.float64)
+                        return way_ / np.linalg.norm(way_)
+
+                    along = (middle - wrist) / np.linalg.norm(middle - wrist)
+                    self.assertGreater(float(along @ toward(fingers)), 0.99)
+                    faces = np.cross(index - pinky, along) * -way  # out of the palm
+                    self.assertGreater(float(faces @ toward(palm)), 0.0)
+                    level = toward(palm) - along * float(along @ toward(palm))
+                    self.assertGreater(float(faces @ level) / float(np.linalg.norm(faces) * np.linalg.norm(level)), 0.95)
+        with self.assertRaisesRegex(ValueError, "not on a hand"):
+            _ = self.do({"do": "pose", "at": joints["knee_l"], "fingers": [10, 10], "on": name})
 
     def test_a_posed_thing_is_moved_where_it_is_seen(self) -> None:
         """What hangs on a raised arm lies far from where it was made; a touch to it belongs where the picture shows it."""

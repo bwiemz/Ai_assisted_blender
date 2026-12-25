@@ -518,6 +518,24 @@ class Making(Case):
                 inside = [place for place in rim if 0.2 < abs(place[0]) < 0.75 and abs(place[2]) < 0.25]
                 self.assertEqual(inside, [])
 
+    def test_a_mirrored_cover_is_whole_where_the_sides_are_cut_otherwise(self) -> None:
+        """Large faces on one side and small ones on the other: the cover ends at the outline on both."""
+        across = np.concatenate([np.linspace(-1.0, 0.0, 9)[:-1], np.linspace(0.0, 1.0, 24)])
+        up = np.linspace(-1.0, 1.0, 12)
+        wide = len(across)
+        mesh = bpy.data.meshes.new("Sheet")
+        mesh.from_pydata([(x, 0.0, z) for z in up for x in across], [],
+                         [(row * wide + k, row * wide + k + 1, (row + 1) * wide + k + 1, (row + 1) * wide + k) for row in range(len(up) - 1) for k in range(wide - 1)])
+        bpy.context.collection.objects.link(bpy.data.objects.new("Sheet", mesh))
+        view = self.canvas()
+        for name, area in (("left", [[118, 150], [186, 166], [170, 262]]), ("right", [[282, 150], [214, 166], [230, 262]])):
+            with self.subTest(drawn_on=name):
+                _ = self.do({"do": "faces", "op": "COVER", "area": area, "through": True, "by": 2, "on": "Sheet", "name": name, "mirror": "X"}, view=view)
+                faces = bpy.data.objects[name].data.polygons
+                sides = [sum(face.area for face in faces if (face.center[0] < 0.0) == left) for left in (True, False)]
+                self.assertGreater(min(sides), 0.05)
+                self.assertAlmostEqual(sides[0] / sides[1], 1.0, delta=0.02)
+
     def test_poly_and_weld(self) -> None:
         view = self.canvas()
         _ = self.do({"do": "poly", "points": [[100, 100], [200, 100], [200, 200], [100, 200]], "name": "Quad"}, view=view)
@@ -1266,6 +1284,18 @@ class Placing(Case):
         self.assertGreaterEqual(got["made"], 25)
         made = bpy.data.collections[got["collection"]].objects
         self.assertTrue(all(abs(obj.matrix_world.translation.z) < 0.15 for obj in made), [obj.matrix_world.translation.z for obj in made])
+
+    def test_scatter_says_where_there_is_ground(self) -> None:
+        _ = plane()
+        _ = ball("Stone", at=(0, 0, 50), radius=0.1)
+        view = str(hand.look(view="top", at=(0, 0, 0), across=40.0, size=SIZE)["view"])
+        step = {"do": "scatter", "what": "Stone", "area": [[10, 10], [40, 10], [40, 40], [10, 40]], "on": "Ground"}
+        with self.assertRaisesRegex(ValueError, r"no 'Ground' that is FLAT in that area .* nearest is at \[\d+, \d+\]") as caught:
+            _ = self.do({**step, "where": "FLAT"}, view=view)
+        x, y = (int(text) for text in str(caught.exception).rsplit("[", 1)[1].split("]")[0].split(","))
+        _ = self.do({**step, "where": "FLAT", "count": 1, "area": [[x - 3, y - 3], [x + 3, y - 3], [x + 3, y + 3], [x - 3, y + 3]]}, view=view)
+        with self.assertRaisesRegex(ValueError, "in the whole picture"):
+            _ = self.do({**step, "where": "STEEP"}, view=view)
 
     def test_remove(self) -> None:
         _ = ball("A"), ball("B")

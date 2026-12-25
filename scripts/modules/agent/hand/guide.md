@@ -64,6 +64,9 @@ painting, finishing, judging. Name things so that one name with a star means a g
   fringe down past the jaw. A layer that starts lower than the crown looks like a lid: all of them start at the parting.
 - After the pose: hair hangs. Where the head leans, `bend` each large lock back by the same angle, so that it falls straight down; then `clear` the hair `of` the sleeves and the jacket, and a skirt
   or coat of the thighs. A lock that cuts through a sleeve looks like a torn sleeve.
+- Hands carry the pose. Say where they look, not how they turn: `at` the wrist, `to` where it goes, `toward` for the elbow, `fingers` and `palm`, then `hands`. A hand on the hip has its `fingers`
+  forward past the belly and its `palm` on the body, the wrist a palm's depth `nearer` than the hip, and is looked at from the side too, or its fingers sink in. Locks in front end above the chest, or they hide what is worn there.
+- A bent elbow or knee is round as rubber until its bone shows: seen from the side it bends to, `move` its outer corner out by a third of the limb's width, `width` twice the limb, `through`.
 - Long hair hangs behind the arms: from the "right", `move` what reaches the shoulders back by a hand's breadth, or it cuts through them when the figure is posed.
 - Large, middle and small locks about 60 : 30 : 10. A row of equal spikes is the commonest mistake, single threads the next.
 - The outline of the hair is what one sees. Look at it as SILHOUETTE.
@@ -114,8 +117,9 @@ The order that works, each step looked at in LIT before the next:
 2. `land`: a lake's bed 4 to 6 metres down with coves and a tongue of land, never an oval; low hills behind; knolls near by. Then `sky`, `light` (from the side, 35 to 45 up, so that every rock has
    a bright and a dark side; `haze`; `vivid` 0.1 to 0.25) and `cloud`.
 3. Cliffs as frame: one tall at a side, cut by the picture's edge, another lower across from it, each a `form` with an uneven stepped outline; behind them two to four pale pillars or mountains, bluer the
-   farther. Then `rock`, `size` a third to a fifth of the cliff's height, `ledges` 0.3, `strata` 0.6: try four or five `seed`s in CLAY and keep the one with the best outline, and `finish` ROCK (`edges` 0.4 for the far ones).
-4. `water`, `at` a pixel of the shore; foam finds what you put into it afterwards. A `fall` from a ledge, where it catches the light, and a thin one far off.
+   farther. Then `rock`, `size` a quarter to a sixth of the cliff's height, `ledges` 0.3, `strata` 0.6: try four or five `seed`s in CLAY and keep the one with the best outline, and `finish` ROCK (`edges` 0.4 for the far ones).
+4. `water`, `at` a pixel of the shore; foam finds what you put into it afterwards. A `fall` needs a source: hew the cliff as two or three forms
+   of other heights that stand side by side (`rock` each, its own `size` and `seed`), JOIN them, and start its path back in the notch between them, higher than its lip. A thin one far off.
 5. One landmark, off the middle, against the bright sky, a quarter to a third of the picture high, darker or lighter than what is behind it. Give it a view of its own to build it in (`stand` the same, a long lens):
    hewn blocks with gaps, three sizes, one part broken, steps at its foot; `finish` ROCK for stone, METAL for inlays, GLOW for signs, and a core in facets of four tones with thin white lines along their edges.
    Behind a ring of separate stones a plain dark slab, or the sky shows as slivers between them.

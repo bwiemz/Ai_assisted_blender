@@ -25,6 +25,8 @@ from ._eyes import things, visible
 from ._work import Work, path_arg, point_arg, resampled
 
 Floats = npt.NDArray[np.float64]
+Ints = npt.NDArray[np.int64]
+Bools = npt.NDArray[np.bool_]
 
 _MOST_COPIES = 5000
 _GONE = ".hand_gone"
@@ -246,17 +248,26 @@ def scatter(work: Work, *, what: object, area: object = None, path: object = Non
         for point in line:
             within |= np.hypot(*(spots - point).T) <= reach
         work.marks.append(line)
-    rows, columns = rows[within], columns[within]
-    part, _face, places, normals = work.sight.at(rows, columns)
-    own = {k for k, entry in enumerate(work.sight.parts) if entry.owner in sources or entry.source in sources}
-    good = ~np.isin(part, list(own))
-    if where is not None:
-        if not isinstance(cast(object, where), str) or where.upper() not in {"FLAT", "STEEP"}:
-            raise ValueError(f"where must be FLAT or STEEP, not {shown(where)}")
-        good &= (normals[:, 2] > 0.8) if where.upper() == "FLAT" else (normals[:, 2] < 0.75)
+    if where is not None and (not isinstance(cast(object, where), str) or where.upper() not in {"FLAT", "STEEP"}):
+        raise ValueError(f"where must be FLAT or STEEP, not {shown(where)}")
+    own = [k for k, entry in enumerate(work.sight.parts) if entry.owner in sources or entry.source in sources]
+
+    def fit(rows_: Ints, columns_: Ints) -> tuple[Bools, Floats, Floats]:
+        part, _face, places_, normals_ = work.sight.at(rows_, columns_)
+        good = ~np.isin(part, own)
+        if where is not None:
+            good &= (normals_[:, 2] > 0.8) if where.upper() == "FLAT" else (normals_[:, 2] < 0.75)
+        return good, places_, normals_
+
+    good, places, normals = fit(rows[within], columns[within])
     places, normals = places[good], normals[good]
     if not len(places):
-        raise ValueError("there is nothing in that area to scatter on")
+        ground_ = f"{'ground' if ground is None else repr(ground.name)}{'' if where is None else f' that is {where.upper()}'}"
+        else_ = np.flatnonzero(fit(rows, columns)[0]) if len(rows) else np.zeros(0, dtype=np.int64)
+        if not len(else_):
+            raise ValueError(f"there is no {ground_} in the whole picture to scatter on")
+        nearest = spots[else_[np.linalg.norm(spots[else_] - line.mean(axis=0), axis=1).argmin()]]
+        raise ValueError(f"there is no {ground_} in that area to scatter on; the nearest is at [{nearest[0]:.0f}, {nearest[1]:.0f}]")
     # As many per square metre near and far: a pixel far off is more ground, and more still seen at a slant.
     depth = view.project(places)[1]
     toward = (view.eye - places) if view.perspective else np.broadcast_to(-view.direction, places.shape)

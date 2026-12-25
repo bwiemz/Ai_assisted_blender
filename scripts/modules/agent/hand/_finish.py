@@ -38,7 +38,7 @@ from ..schema import suggest
 from ..snapshot import SKIP_ATTRIBUTE
 from ._cel import LINE, look_again, one_picture
 from ._eyes import things, visible
-from ._paint import in_pieces, noise_at, used_elsewhere
+from ._paint import bleed, in_pieces, noise_at, used_elsewhere
 from ._picture import encoded, paints_of
 from ._pixels import PAINTED, read_part, write_part
 from ._work import CAST_ON, HEWN, Work, box_of, check_colour, linear
@@ -190,11 +190,12 @@ def _near_by(found: list[bpy.types.Object], reach: float) -> Surface | None:
     return Surface(np.concatenate(spots), np.concatenate(triangles)) if spots else None
 
 
-def _is_open(obj: bpy.types.Object) -> bool:
+def _is_open(obj: bpy.types.Object, share: float = 0.0) -> bool:
+    """Whether more than a share of a thing's edges have a face on one side only."""
     mesh = cast(bpy.types.Mesh, obj.data)
     edges = np.empty(len(mesh.loops), dtype=np.int32)
     mesh.loops.foreach_get("edge_index", edges)
-    return bool((np.bincount(edges, minlength=len(mesh.edges)) == 1).any())
+    return int((np.bincount(edges, minlength=len(mesh.edges)) == 1).sum()) > share * len(mesh.edges)
 
 
 def _hidden(laid: _Laid, around: Surface, reach: float) -> Floats32:
@@ -685,6 +686,8 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
     cracks = _ends(laid.obj, ridges=True, rock=True, folds=True) if rock and much > 0.0 else None
     whole = max(float(span.max()), 1e-6)
     width = max(0.035 * slab if rock else 0.0035 * min(1.0, max(laid.obj.dimensions[:]) / 0.12), (3.0 if rock else 1.5) * _texel(laid))
+    if look.metal > 0.0 and (thick := _thickness(laid.obj)) > 0.0:  # on a thin rim, light from both its edges would meet
+        width = min(width, max(0.16 * thick, 0.75 * _texel(laid)))
 
     # A lock has its own light on its ridge, whichever way it is shaded.
     plain = laid.normals if head[2] is None else _laid(laid.obj, laid.uv_map, size, plain=True).normals
@@ -733,18 +736,45 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
         new[texels, :3] = np.round(values) if scale == 255.0 else values
 
     _ = in_pieces(len(here), colour)
-    write_part(image, 0, 0, new.reshape(pixels.shape))
+    new = new.reshape(pixels.shape)
+    _bled(new, np.bincount(laid.texels, minlength=size * size).reshape(size, size) > 0)
+    write_part(image, 0, 0, new)
     image[PAINTED] = True
     # Of each texel of the masks, the share that is of this kind.
     rows, columns = np.divmod(laid.texels, size)
     spots = (rows * small // size) * small + columns * small // size
-    count = np.maximum(np.bincount(spots, minlength=small * small), 1)
+    count = np.bincount(spots, minlength=small * small)
+    covered = (count > 0).reshape(small, small)
+    count = np.maximum(count, 1)
     where = (np.bincount(spots, here, small * small) / count).reshape(small, small).astype(np.float32)
     shining = gloss * where
     if look.metal <= 0.0 and name != "GEM":  # the same shine is much louder on something dark
-        light = np.bincount(spots, new[laid.texels, :3].astype(np.float32) @ np.array((0.3, 0.6, 0.1), dtype=np.float32) / scale, small * small) / count
+        light = np.bincount(spots, new[rows, columns, :3].astype(np.float32) @ np.array((0.3, 0.6, 0.1), dtype=np.float32) / scale, small * small) / count
         shining = shining * (0.2 + 0.8 * light.reshape(small, small)).astype(np.float32)
+    for picture in (shining, where):
+        _bled(picture[..., None], covered)
     return shining, hidden * much, where, small
+
+
+def _bled(picture: npt.NDArray[Any], covered: Bools) -> None:
+    """Carry the colours of a picture out over the edges of its pieces, in place: else what was there before shows along each seam."""
+    bleed(picture, covered.copy(), ~covered)
+
+
+def _thickness(obj: bpy.types.Object) -> float:
+    """About how many metres thick a thing is, by its volume and its surface: as thick as a rod, twice as thick as a plate. 0 of a sheet."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    if _is_open(obj, 0.05):
+        return 0.0
+    mesh.calc_loop_triangles()
+    corners, places = np.empty(3 * len(mesh.loop_triangles), dtype=np.int32), np.empty(3 * len(mesh.vertices), dtype=np.float32)
+    mesh.loop_triangles.foreach_get("vertices", cast(Any, corners))
+    mesh.vertices.foreach_get("co", cast(Any, places))
+    a, b, c = (places.reshape(-1, 3).astype(np.float64)[corners.reshape(-1, 3)[:, k]] for k in range(3))
+    across = np.cross(b - a, c - a)
+    area = 0.5 * float(np.linalg.norm(across, axis=1).sum())
+    scale = float(np.prod(np.abs(np.array(obj.matrix_world.to_scale()[:])))) ** (1.0 / 3.0)
+    return 4.0 * scale * abs(float(np.einsum("nk,nk->", a - a.mean(axis=0), across))) / 6.0 / max(area, 1e-12)
 
 
 def _texel(laid: _Laid) -> float:

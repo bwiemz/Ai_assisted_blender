@@ -59,6 +59,7 @@ HANDS: dict[str, tuple[tuple[float, float, float], tuple[float, float, float], t
 }
 _UNDER = "under clothes"  # the vertex group and the modifier of the skin that is left out
 _SWING = ((15.0, 60.0), (0.35, 1.0))  # degrees that a leg swings, and the share of a skirt that goes with it
+_WRIST = 75.0  # degrees that a wrist bends
 _THUMB = ("thumb", "index", "middle", "ring", "pinky")
 
 
@@ -767,6 +768,38 @@ def _pointed(figure: _Figure, limb: tuple[str, str, str], toward: Callable[[Vect
     figure.turned(rotations)
 
 
+def _along(figure: _Figure, side: str, hand: str) -> Vector:
+    """Which way a hand points now: from its wrist to the root of its middle finger."""
+    finger = figure.rig.ch.bone(f"middle_{side}_1")
+    if finger is not None:
+        return (figure.at(finger) - figure.at(hand)).normalized()
+    return figure.way(hand) @ figure.rig.rest_rotation(hand).inverted() @ figure.skeleton.direction(_pose.bones(figure.obj)[hand])
+
+
+def _faced(figure: _Figure, side: str, hand: str, fingers: Callable[[Vector], Vector] | None, palm: Callable[[Vector], Vector] | None) -> None:
+    """Turn a hand about its wrist until its fingers point at a place, and its palm faces another as far as they let it."""
+    built, wrist, along = figure.rig.rest_rotation(hand), figure.at(hand), _along(figure, side, hand)
+    turn = figure.way(hand) @ built.inverted()
+    if fingers is not None and (way := fingers(wrist) - wrist).length > 1e-6:
+        turn = along.rotation_difference(way) @ turn
+        along = way.normalized()
+    normal = figure.skeleton.palm("_" + side)
+    if palm is not None and normal is not None:
+        faces, wanted = turn @ normal, palm(wrist) - wrist
+        faces, wanted = faces - along * faces.dot(along), wanted - along * wanted.dot(along)
+        if faces.length > 1e-6 and wanted.length > 1e-6:
+            turn = Quaternion(along, math.copysign(faces.angle(wanted), _pose.cross(faces, wanted).dot(along))) @ turn
+    figure.turned({hand: turn @ built})
+
+
+def _spot(value: object, arg: str) -> tuple[Floats, float]:
+    """A pixel, and how many pixels nearer to the viewer: [x, y] or [x, y, nearer]."""
+    if isinstance(value, (Sequence, np.ndarray)) and not isinstance(value, str) and len(value) == 3:
+        entries = cast("Sequence[object]", value)
+        return point_arg(entries[:2], arg), number(entries[2], arg, low=-1e5, high=1e5)
+    return point_arg(value, arg), 0.0
+
+
 def _held_by(work: Work, figure: _Figure, spot: Floats) -> str:
     """The bone that carries the place a pixel shows."""
     obj = work.target(spot[None], edit=False)
@@ -784,7 +817,7 @@ def _held_by(work: Work, figure: _Figure, spot: Floats) -> str:
     return figure.rig.head
 
 
-def _dragged(work: Work, figure: _Figure, at: Floats, to: object, nearer: float, toward: object) -> str:
+def _dragged(work: Work, figure: _Figure, at: Floats, to: object, nearer: float, toward: object, fingers: object, palm: object) -> str:
     """Take hold of the figure at a pixel and pull that place to another."""
     here = figure.obj.matrix_world
     back = here.inverted()
@@ -805,6 +838,22 @@ def _dragged(work: Work, figure: _Figure, at: Floats, to: object, nearer: float,
     feet = {s: figure.at(leg.foot) for s, leg in rig.legs.items()}
     limb: tuple[str, str, str] | None = None
     level = False
+
+    def aimed(value: object, arg: str) -> Callable[[Vector], Vector]:
+        """Where a pixel is that something at a place is to look to: as far off as that place."""
+        aim, ahead = _spot(value, arg)
+
+        def of(middle: Vector) -> Vector:
+            far = float(work.view.project(np.array([(here @ middle)[:]]))[1][0])
+            return back @ Vector(work.on_plane(aim[None], far - work.view.pixel_size(far) * ahead)[0].tolist())
+
+        return of
+
+    points = None if fingers is None else aimed(fingers, "fingers")
+    faces = None if palm is None else aimed(palm, "palm")
+    bends = None if toward is None else aimed(toward, "toward")
+    if (points or faces) and kind not in {"hand", *FINGERS}:
+        raise ValueError(f"{'fingers' if points else 'palm'}: 'at' is on the {kind}, not on a hand")
     if kind == "hips":
         kept = {leg.foot: figure.way(leg.foot) for leg in rig.legs.values()}
         figure.turned({rig.hips: figure.way(rig.hips)}, {rig.hips: figure.at(rig.hips) + goal - start})
@@ -816,7 +865,14 @@ def _dragged(work: Work, figure: _Figure, at: Floats, to: object, nearer: float,
     elif kind in {"hand", *FINGERS}:
         arm = rig.arms[side]
         limb = arm.upper, arm.fore, arm.hand
-        _limb(figure, limb, arm.hand, figure.matrices[arm.hand].inverted() @ start, goal, -rig.forward - rig.up, level=False)
+        grip = figure.matrices[arm.hand].inverted() @ start
+        level = points is not None or faces is not None
+        for _round in range(4 if level else 1):  # as the arm goes, what the hand looks to is seen from elsewhere
+            if level:
+                _faced(figure, side, arm.hand, points, faces)
+            _limb(figure, limb, arm.hand, grip, goal, -rig.forward - rig.up, level=level)
+            if level and bends is not None:
+                _pointed(figure, limb, bends, level=True)
     elif kind in {"upperarm", "forearm", "clavicle"}:
         _swung(figure, [rig.arms[side].upper], held, offset, goal)
     elif kind in {"thigh", "calf"}:
@@ -825,30 +881,30 @@ def _dragged(work: Work, figure: _Figure, at: Floats, to: object, nearer: float,
         _swung(figure, [*rig.neck, rig.head], held, offset, goal)
     else:
         _swung(figure, [name for name in rig.spine if name != rig.hips], held, offset, goal)
-    if toward is not None:
+    if bends is not None:
         if limb is None:
             raise ValueError("toward: where the elbow or the knee points is for a hand or a foot; 'at' is on neither")
-        aimed = point_arg(toward, "toward")
-
-        def of(middle: Vector) -> Vector:
-            far = float(work.view.project(np.array([(here @ middle)[:]]))[1][0])
-            return back @ Vector(work.on_plane(aimed[None], far)[0].tolist())
-
-        _pointed(figure, limb, of, level=level)
+        _pointed(figure, limb, bends, level=level)
+    if limb is not None and (points or faces):
+        wrist = figure.at(limb[2])
+        bent = math.degrees((wrist - figure.at(limb[1])).angle(_along(figure, side, limb[2]), 0.0))
+        if bent > _WRIST:
+            work.note(f"the wrist bends {bent:.0f} degrees, and one goes about {_WRIST:.0f}: point the elbow elsewhere with 'toward', or the fingers more along the arm")
     short = (figure.matrices[held] @ offset - goal).length if limb is not None or kind == "hips" else 0.0
     if short > 0.03 * rig.length:
         work.note(f"the {kind} reaches {(here.to_3x3() @ Vector((short, 0.0, 0.0))).length / pixel:.0f} pixels short: move the body too, or 'nearer'")
     return slot
 
 
-def pose(work: Work, *, at: object = None, to: object = None, nearer: float = 0.0, toward: object = None, turn: object = None,
-         hands: object = None, stance: str | None = None, wear: object = None, rest: bool = False, on: str | None = None) -> dict[str, Any]:
+def pose(work: Work, *, at: object = None, to: object = None, nearer: float = 0.0, toward: object = None, fingers: object = None, palm: object = None,
+         turn: object = None, hands: object = None, stance: str | None = None, wear: object = None, rest: bool = False, on: str | None = None) -> dict[str, Any]:
     """Pose a figure that has a skeleton: stand it so, pull a hand, a foot, the head or the hips to a pixel, turn parts, bend fingers."""
     if all(entry is None for entry in (at, turn, hands, stance, wear)) and not rest:
         raise ValueError("pose takes a 'stance', 'at' and 'to' to pull a part, 'turn', 'hands', 'wear' to tie what it wears, or 'rest'")
-    if at is None and (to is not None or toward is not None):
+    aims = to is not None or toward is not None or fingers is not None or palm is not None
+    if at is None and aims:
         raise ValueError("at: give the pixel on the figure to take hold of")
-    if at is not None and to is None and toward is None and not nearer:
+    if at is not None and not aims and not nearer:
         raise ValueError("to: give the pixel that the place at 'at' goes to")
     spot = None if at is None else point_arg(at, "at")
     pull = number(nearer, "nearer", low=-1e5, high=1e5)
@@ -886,7 +942,7 @@ def pose(work: Work, *, at: object = None, to: object = None, nearer: float = 0.
         if rest or stands is not None or turn is not None:
             _put(armature, figure)
             work.moved()
-        told["part"] = _dragged(work, figure, spot, to, pull, toward)
+        told["part"] = _dragged(work, figure, spot, to, pull, toward, fingers, palm)
     if tied and built:
         _hung(figure, tied)
     _put(armature, figure)
