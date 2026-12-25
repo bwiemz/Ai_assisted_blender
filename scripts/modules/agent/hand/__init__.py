@@ -48,6 +48,7 @@ from .._numbers import number, shown, whole
 from .._result import returns
 from ..schema import suggest
 from . import _eyes, _faces, _form, _make, _paint, _place
+from ._coat import coat
 from ._compare import Reference, gaps, laid, over, reference_arg
 from ._eyes import Held
 from ._paint import BLENDS, keep_painted
@@ -64,7 +65,7 @@ VERBS: dict[str, Callable[..., dict[str, Any]]] = {
     "poly": _make.poly, "ridge": _make.ridge,
     "faces": _faces.faces, "edges": _faces.edges, "slice": _faces.slice_, "surface": _faces.surface, "merge": _faces.merge,
     "paint": _paint.paint, "gradient": _paint.gradient, "sky": sky,
-    "place": _place.place, "scatter": _place.scatter, "remove": _place.remove,
+    "place": _place.place, "scatter": _place.scatter, "coat": coat, "remove": _place.remove,
 }
 #: Names a step may use for an argument that cannot, or need not, be spelled so in Python.
 _ALIASES = {"all": "everything", "from": "start", "with": "with_", "color": "colour", "colors": "colours"}

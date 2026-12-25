@@ -73,8 +73,9 @@ landscape, painting, judging.
 - Ground first (`ridge` far, middle and near, each with its own skyline: long slopes, one main peak, lower ones beside it, never even
   waves), then cliffs (`draw`, `form`, `slice`), then trees and rocks (`scatter` in uneven groups: a big one, two middle, several small;
   leave clear ground between groups), then paths, then paint (`paint` with `where` UP for grass and snow, SIDE for rock).
-- Trees are a few clear balls of leaf on a visible trunk, dark below and light on top, not a cloud of noise. Make two or three kinds, and
-  shrubs: one tree repeated shows at once.
+- Trees are a few clear balls of leaf on a visible trunk, dark below and light on top, not a cloud of noise. Join five to eight balls of three sizes, `gradient`
+  over all of them at once from dark blue-green at the bottom to yellow-green on top, draw one spray of five to seven leaves with `poly`, and `coat` the crown
+  with 500 to 900 of it. Then JOIN crown, leaves and trunk. Make two or three kinds, and shrubs: one tree repeated shows at once.
 - No bare flat ground: a low rise in the foreground, a change of colour every few metres, and the edge between path and grass broken by tufts.
 
 ## painting

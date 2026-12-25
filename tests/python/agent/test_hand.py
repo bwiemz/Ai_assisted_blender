@@ -757,6 +757,78 @@ class Placing(Case):
         np.testing.assert_allclose(bpy.data.objects["Twin"].matrix_world.translation[:], (1.0, 0.0, 0.0), atol=0.02)
         self.assertIn("Twin", told["changed"])
 
+    def coated(self, **how: Any) -> tuple[dict[str, Any], bpy.types.Object]:
+        """A ball, red on its left and blue on its right, with small leaves on it."""
+        view = self.canvas()
+        _ = self.do({"do": "poly", "points": [[200, 40], [210, 25], [200, 10], [190, 25]], "name": "Leaf", "colour": "#00ff00"}, view=view)
+        if "Ball" not in bpy.data.objects:
+            _ = ball()
+        _ = self.do({"do": "gradient", "on": "Ball", "from": [199, 200], "to": [201, 200], "smooth": False, "colours": ["#ff0000", "#0000ff"]}, view=view)
+        told = self.do({"do": "coat", "what": "Leaf", "on": "Ball", "count": 200, "vary": 0, **how}, view=view)["steps"][0]
+        return told, bpy.data.objects[told["made"]]
+
+    def test_coat_lies_on_the_form_and_is_lit_as_it(self) -> None:
+        told, obj = self.coated(tilt=0.3)
+        self.assertEqual((told["copies"], told["faces"]), (200, 200))
+        mesh = obj.data
+        places = np.array([obj.matrix_world @ vertex.co for vertex in mesh.vertices]).reshape(200, 4, 3)
+        middle = np.array(bpy.data.objects["Ball"].matrix_world.translation)
+        away = np.linalg.norm(places - middle, axis=2)
+        self.assertLess(np.abs(away.min(axis=1) - 1.0).max(), 0.02)  # every one is rooted on the ball
+        self.assertGreater(away.max(axis=1).min(), 1.005)  # and lifts its tip off it
+        roots = places[np.arange(200), away.argmin(axis=1)] - middle
+        apart = np.linalg.norm(roots[:, None] - roots[None], axis=2) + 9.0 * np.eye(200)
+        self.assertGreater(apart.min(), 0.8 * told["metres_apart"])
+        self.assertLess(apart.min(axis=1).max(), 0.45)  # no bare patches
+        # Each corner's normal is the ball's there, not the leaf's.
+        corners = np.array([tuple(entry.vector) for entry in mesh.corner_normals])
+        verts = np.array([loop.vertex_index for loop in mesh.loops])
+        round_ = (places.reshape(-1, 3) - middle) / np.linalg.norm(places.reshape(-1, 3) - middle, axis=1, keepdims=True)
+        self.assertGreater(float(np.einsum("nk,nk->n", corners, round_[verts]).min()), 0.97)
+
+    def test_coat_takes_the_paint_of_the_form(self) -> None:
+        obj = self.coated()[1]
+        _ = self.do({"do": "remove", "on": ["Ball", "Leaf"]}, view=self.canvas())
+        seen = shown(hand.look(view=self.canvas(), mode="FLAT", grid=False))
+        covered = seen[..., :3].max(axis=2) > 0.9
+        self.assertGreater(int(covered.sum()), 5000)
+        left, right = seen[:, :180][covered[:, :180]], seen[:, 220:][covered[:, 220:]]
+        self.assertGreater(float(np.median(left[:, 0])), 0.9)
+        self.assertLess(float(np.median(left[:, 2])), 0.1)
+        self.assertGreater(float(np.median(right[:, 2])), 0.9)
+        self.assertEqual(obj.data.materials[0].name, "Ball paint")
+
+    def test_coat_where_and_which_way(self) -> None:
+        obj = self.coated(toward="DOWN", turn=0, tilt=0, where="SIDE", colours="OWN", shade=0)[1]
+        places = np.array([obj.matrix_world @ vertex.co for vertex in obj.data.vertices]).reshape(-1, 4, 3)
+        away = np.linalg.norm(places, axis=2)
+        roots, tips = places[:, 0], places[:, 2]
+        self.assertLess(float(np.abs(away[:, 0] - 1.0).max()), 0.02)
+        self.assertLess(float((tips - roots)[:, 2].max()), 0.0)
+        self.assertLess(float(np.abs(roots[:, 2]).max()), 0.7)
+        self.assertEqual([entry.name for entry in obj.data.materials], ["Leaf paint"])
+        _ = self.do({"do": "remove", "on": [obj.name, "Leaf"]}, view=self.canvas())
+        obj = self.coated(area=[[200, 100], [300, 100], [300, 300], [200, 300]])[1]
+        front = np.array([obj.matrix_world @ vertex.co for vertex in obj.data.vertices]).reshape(-1, 4, 3)[:, 0]
+        self.assertGreater(float(front[:, 0].min()), -0.02)
+        self.assertLess(float(front[:, 1].max()), 0.1)  # only what shows
+
+    def test_coat_joined_to_its_form_stays_lit_as_it(self) -> None:
+        obj = self.coated()[1]
+        before = np.array([tuple(entry.vector) for entry in obj.data.corner_normals])
+        _ = self.do({"do": "merge", "op": "JOIN", "on": "Ball", "with": [obj.name]}, view=self.canvas())
+        after = np.array([tuple(entry.vector) for entry in bpy.data.objects["Ball"].data.corner_normals])[-len(before):]
+        self.assertGreater(float(np.einsum("nk,nk->n", before, after).min()), 0.999)
+
+    def test_coat_refuses(self) -> None:
+        _ = ball(), plane()
+        view = self.canvas()
+        for step, said in (({"what": "Ball"}, "is the form that is covered"), ({"what": "Ground", "where": "TOP"}, "where must be"),
+                           ({"what": "Ground", "colours": "RED"}, "colours must be"), ({"what": "Ground", "toward": "LEFT"}, "toward must be"),
+                           ({"what": "Nothing"}, "no object 'Nothing'"), ({"what": "Ground", "path": [[1, 1]], "area": [[1, 1], [2, 2], [1, 2]]}, "neither")):
+            with self.subTest(said=said), self.assertRaisesRegex(ValueError, said):
+                _ = self.do({"do": "coat", "on": "Ball", **step}, view=view)
+
     def test_scatter_stands_on_the_ground(self) -> None:
         _ = plane()
         _ = ball("Stone", at=(0, 0, 50), radius=0.1)
@@ -797,6 +869,7 @@ EVERY: dict[str, dict[str, Any]] = {
     "gradient": {"from": [200, 100], "to": [200, 300], "colours": ["#ffffff", "#000000"], "on": "Ball"},
     "place": {"on": "Ball", "to": [120, 120], "turn": 30, "about": "Z"},
     "scatter": {"what": "Box", "area": [[20, 180], [380, 180], [380, 380], [20, 380]], "count": 5, "on": "Ground"},
+    "coat": {"what": "Box", "on": "Ball", "count": 20, "size": 0.2},
     "remove": {"on": "Ball"},
 }
 

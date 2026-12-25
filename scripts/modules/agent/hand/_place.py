@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-__all__ = ("place", "remove", "scatter", "taken_out")
+__all__ = ("apart_from", "named_things", "place", "remove", "scatter", "size_range", "taken_out")
 
 import math
 from collections.abc import Sequence
@@ -59,7 +59,7 @@ def taken_out(work: Work, obj: bpy.types.Object) -> None:
     work.moved()
 
 
-def _named(work: Work, value: object, arg: str) -> list[bpy.types.Object]:
+def named_things(work: Work, value: object, arg: str) -> list[bpy.types.Object]:
     names = [value] if isinstance(value, str) else value
     if not isinstance(names, (list, tuple)) or not names:
         raise TypeError(f"{arg} must be an object's name, or several, not {shown(value)}")
@@ -68,7 +68,7 @@ def _named(work: Work, value: object, arg: str) -> list[bpy.types.Object]:
 
 def remove(work: Work, *, on: object) -> dict[str, Any]:
     """Take things out of the scene."""
-    found = _named(work, on, "on")
+    found = named_things(work, on, "on")
     names = [obj.name for obj in found]
     for obj in found:
         taken_out(work, obj)
@@ -110,7 +110,7 @@ def place(work: Work, *, on: object, to: object = None, start: object = None, re
           turn: float = 0.0, about: str = "Z", tilt: bool = False, scale: object = None, metres: object = None,
           copy: bool = False, name: str | None = None) -> dict[str, Any]:
     """Move, turn and size things: ``to`` a pixel, or standing on what shows there (``rest``)."""
-    found = _named(work, on, "on")
+    found = named_things(work, on, "on")
     if copy:
         found = [_copy(work, obj, name if len(found) == 1 else None, own=True) for obj in found]
         bpy.context.view_layer.update()
@@ -190,11 +190,44 @@ def _under(work: Work, goal: Floats, others: frozenset[int]) -> tuple[Floats, Fl
     return places[0], normals[0]
 
 
+def apart_from(places: Floats, many: int, gap: float) -> npt.NDArray[np.int64]:
+    """The first ``many`` of some places that are ``gap`` from all taken before them."""
+    taken: list[int] = []
+    if gap <= 0.0:
+        return np.arange(min(many, len(places)))
+    cells: dict[tuple[int, int, int], list[int]] = {}
+    square = gap * gap
+    keys = np.floor(places / gap).astype(np.int64).tolist()
+    points = places.tolist()
+    for k, ((a, b, c), (x, y, z)) in enumerate(zip(keys, points, strict=True)):
+        free = True
+        for i in (a - 1, a, a + 1):
+            for j in (b - 1, b, b + 1):
+                for m in (c - 1, c, c + 1):
+                    for other in cells.get((i, j, m), ()):
+                        p, q, r = points[other]
+                        if (p - x) ** 2 + (q - y) ** 2 + (r - z) ** 2 < square:
+                            free = False
+                            break
+                    if not free:
+                        break
+                if not free:
+                    break
+            if not free:
+                break
+        if free:
+            taken.append(k)
+            cells.setdefault((a, b, c), []).append(k)
+            if len(taken) == many:
+                break
+    return np.array(taken, dtype=np.int64)
+
+
 def scatter(work: Work, *, what: object, area: object = None, path: object = None, width: float = 60, count: int = 20,
             apart: float | None = None, size: object = (0.8, 1.2), turn: float = 180, tilt: float = 0.0, sink: float = 0.0,
             where: str | None = None, on: str | None = None, seed: int = 0) -> dict[str, Any]:
     """Copies of things over what shows in an area, or along a stroke; they share their meshes."""
-    sources = _named(work, what, "what")
+    sources = named_things(work, what, "what")
     if (area is None) == (path is None):
         raise ValueError("scatter needs 'area' (an outline) or 'path' (a stroke)")
     many = whole(count, "count", low=1, high=_MOST_COPIES)
@@ -235,22 +268,10 @@ def scatter(work: Work, *, what: object, area: object = None, path: object = Non
     ground_area = float(spread.sum())
     gap = 0.6 * math.sqrt(ground_area / many) if apart is None else number(apart, "apart", low=0.0, high=1e5)
     tries = rng.choice(len(places), size=min(12 * many, 60_000), p=spread / spread.sum())
-    taken: list[int] = []
-    cells: dict[tuple[int, int, int], list[int]] = {}
-    for k in tries.tolist():
-        point = places[k]
-        key = tuple(np.floor(point / max(gap, 1e-9)).astype(np.int64).tolist()) if gap > 0.0 else (0, 0, 0)
-        near = [other for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1)
-                for other in cells.get((key[0] + x, key[1] + y, key[2] + z), ())] if gap > 0.0 else []
-        if any(float(np.linalg.norm(places[other] - point)) < gap for other in near):
-            continue
-        taken.append(k)
-        cells.setdefault(cast(Any, key), []).append(k)
-        if len(taken) == many:
-            break
+    taken = tries[apart_from(places[tries], many, gap)].tolist()
     if len(taken) < many:
         work.note(f"there was room for {len(taken)} of {many}, {gap:.3g} m apart; give a smaller 'apart' for more")
-    low, high = _range(size, "size")
+    low, high = size_range(size, "size")
     lean = number(tilt, "tilt", low=0.0, high=1.0)
     deep = number(sink, "sink", low=-1e4, high=1e4)
     swing = math.radians(number(turn, "turn", low=0.0, high=360.0))
@@ -279,7 +300,7 @@ def scatter(work: Work, *, what: object, area: object = None, path: object = Non
     return {"made": len(taken), "collection": collection.name, "metres_apart": round(gap, 3)}
 
 
-def _range(value: object, arg: str) -> tuple[float, float]:
+def size_range(value: object, arg: str) -> tuple[float, float]:
     if isinstance(value, (list, tuple)):
         if len(value) != 2:
             raise ValueError(f"{arg} must be one number, or [least, most]")

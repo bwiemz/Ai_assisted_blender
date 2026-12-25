@@ -103,5 +103,12 @@ Move, turn and size things. `on` one name or several; `to` a pixel its middle go
 Copies of things over the ground that shows. `what` names; `area` an outline or `path` a stroke of `width`; `count` 20; `apart` metres; `size` [0.8, 1.2];
 `turn` 180 at random; `tilt` 0 upright to 1 square to the ground; `sink` metres; `where` FLAT or STEEP; `on` the ground; `seed`. Near and far get as many per square metre.
 
+## coat
+Many copies of a small thing all over a form, as one mesh shaded as the form is: leaves on a crown, feathers, fur, scales, shingles, petals. `what` names (draw it
+large and flat with `poly` or `form`, its root down); `on` the form, all of it, or an `area` or `path` (with `width`) of it; `count` 300; `size` [0.8, 1.2]; `tilt` 0 flat on it
+to 1 standing; `toward` UP, DOWN or `[dx, dy]` in the picture, else every way; `turn` degrees at random; `where` UP, DOWN or SIDE; `apart` metres; `lift` pixels;
+`colours` FORM (each takes the form's paint where it grows: paint the form first) or OWN; `vary` 0.3, how far off it takes it from; `shade` 1 lit as the form, 0 each as
+itself; `through`; `name`; `seed`.
+
 ## remove
 Take things out of the scene. `on` one name or several.
