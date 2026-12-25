@@ -5265,6 +5265,39 @@ static void slim_flush_uvs(ParamHandle *phandle,
 }
 
 /**
+ * Unwrap the charts the solver could not (some with faces that have no area, say) by their angles.
+ * Left as they are, all of a chart would lie on one point.
+ */
+static void slim_unwrap_failed(ParamHandle *phandle,
+                               slim::MatrixTransfer *mt,
+                               int *count_changed,
+                               int *count_failed)
+{
+  for (int i = 0; i < phandle->ncharts; i++) {
+    if (mt->charts[i].succeeded) {
+      continue;
+    }
+    PChart *chart = phandle->charts[i];
+    const bool use_abf = true;
+    p_chart_lscm_begin(chart, false, use_abf, false);
+    const bool result = p_chart_lscm_solve(phandle, chart);
+    if (result && chart->single_pin) {
+      p_chart_rotate_fit_aabb(chart);
+      p_chart_lscm_transform_single_pin(chart);
+    }
+    p_chart_lscm_end(chart);
+    if (result) {
+      if (count_changed) {
+        (*count_changed)++;
+      }
+      if (count_failed) {
+        (*count_failed)--;
+      }
+    }
+  }
+}
+
+/**
  * Cleanup memory.
  */
 static void slim_free_matrix_transfer(ParamHandle *phandle)
@@ -5345,6 +5378,7 @@ void uv_parametrizer_slim_solve(ParamHandle *phandle,
   mt->parametrize();
 
   slim_flush_uvs(phandle, mt, count_changed, count_failed);
+  slim_unwrap_failed(phandle, mt, count_changed, count_failed);
   slim_free_matrix_transfer(phandle);
 #else
   UNUSED_VARS(phandle, slim_options, use_original_bounds, count_changed, count_failed);

@@ -25,19 +25,23 @@ __all__ = (
     "cut_to_discs",
     "distortion",
     "edge_visibility",
+    "flat_patches",
     "folded",
     "graph",
     "island_p95",
     "lengthen",
     "mend",
     "part",
+    "projected",
     "prune_slits",
     "split_candidates",
+    "squeezed",
     "standing",
     "stretch",
     "unwrap_trials",
 )
 
+import heapq
 import math
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
@@ -628,6 +632,12 @@ def split_candidates(mesh_graph: Graph, seams: Bools, faces: Ints, weights: Floa
     return found
 
 
+#: A patch with less of the surface than this joins a neighbour, where it faces nearly its way: this much less than the
+#: patch's own faces (cosine).
+_SMALL_PATCH = 0.02
+_LENIENT = 0.25
+
+
 def lengthen(mesh_graph: Graph, seams: Bools, faces: Ints, weights: Floats) -> list[int] | None:
     """
     A slit lengthening one island's (``faces``, a disc) boundary into it, as mesh edges: the
@@ -654,6 +664,82 @@ def lengthen(mesh_graph: Graph, seams: Bools, faces: Ints, weights: Floats) -> l
         a, b = int(surface.sides[side, 0]), int(surface.sides[side, 1])
         point = a if b == point else b
     return sorted(path)
+
+
+def flat_patches(mesh_graph: Graph, keep: Bools, degrees: float) -> Bools:
+    """
+    The edges parting ``mesh_graph`` into patches that each face one way: no face turned further than about ``degrees``
+    from its patch's middle, so that a patch laid flat hardly folds. Patches do not reach over the ``keep`` edges.
+    A patch grows from its largest face, the faces nearest its own direction first; small ones left between others
+    join the neighbour they share most of their border with, when it faces nearly their way.
+    """
+    limit = math.cos(math.radians(degrees))
+    inner = np.flatnonzero(mesh_graph.interior(keep))
+    beside: list[list[tuple[int, float]]] = [[] for _ in mesh_graph.starts]
+    for (a, b), length in zip(mesh_graph.edge_faces[inner].tolist(), mesh_graph.lengths[inner].tolist(), strict=True):
+        beside[a].append((b, length))
+        beside[b].append((a, length))
+    normals, areas = mesh_graph.normals, mesh_graph.areas
+    flat = ~normals.any(axis=1)  # without area: they go with any patch
+    label = np.full(len(areas), -1, dtype=np.int64)
+    axes: list[Floats] = []
+
+    def fits(face: int, axis: Floats) -> float:
+        size = float(np.linalg.norm(axis))
+        return 1.0 if flat[face] or size <= 0.0 else float(normals[face] @ axis) / size
+
+    for start in np.argsort(-areas, kind="stable").tolist():
+        if label[start] >= 0:
+            continue
+        patch = len(axes)
+        axis = np.zeros(3)
+        waiting = [(0.0, start)]
+        while waiting:
+            _turned, face = heapq.heappop(waiting)
+            if label[face] >= 0 or (axis.any() and fits(face, axis) < limit):
+                continue
+            label[face] = patch
+            axis = axis + normals[face] * areas[face]
+            for other, _length in beside[face]:
+                if label[other] < 0:
+                    heapq.heappush(waiting, (-fits(other, axis), other))
+        axes.append(axis)
+
+    size = np.bincount(label, weights=areas, minlength=len(axes))
+    small = size < _SMALL_PATCH * areas.sum()
+    for patch in np.argsort(size, kind="stable").tolist():
+        if not small[patch]:
+            continue
+        shared: dict[int, float] = {}
+        members = np.flatnonzero(label == patch).tolist()
+        for face in members:
+            for other, length in beside[face]:
+                if label[other] != patch:
+                    shared[int(label[other])] = shared.get(int(label[other]), 0.0) + length
+        for other in sorted(shared, key=lambda k: (-shared[k], k)):
+            if all(fits(face, axes[other]) >= limit - _LENIENT for face in members):
+                label[label == patch] = other
+                axes[other] = axes[other] + axes[patch]
+                break
+    border = keep.copy()
+    border[inner] |= label[mesh_graph.edge_faces[inner, 0]] != label[mesh_graph.edge_faces[inner, 1]]
+    return border
+
+
+def projected(mesh_graph: Graph, labels: Ints) -> Floats:
+    """Each chart (``labels``) seen from where it faces, as UVs (corners x 2, in world units)."""
+    count = int(labels.max()) + 1 if len(labels) else 0
+    axis = np.stack([np.bincount(labels, weights=mesh_graph.normals[:, k] * mesh_graph.areas, minlength=count)
+                     for k in range(3)], axis=1)
+    length = np.linalg.norm(axis, axis=1)
+    axis = np.where(length[:, None] > 0.0, axis / np.maximum(length, 1e-30)[:, None], (0.0, 0.0, 1.0))
+    beside = np.where(np.abs(axis[:, 2:]) < 0.9, (0.0, 0.0, 1.0), (0.0, 1.0, 0.0))
+    right = np.cross(beside, axis)
+    right /= np.linalg.norm(right, axis=1)[:, None]
+    up = np.cross(axis, right)
+    chart = labels[mesh_graph.face_of]
+    points = mesh_graph.positions[mesh_graph.corner_verts]
+    return np.stack([np.einsum("ij,ij->i", points, along[chart]) for along in (right, up)], axis=1)
 
 
 def charts(mesh_graph: Graph, seams: Bools) -> Ints:
@@ -704,6 +790,25 @@ def folded(mesh_graph: Graph, uvs: Floats, labels: Ints, seams: Bools, which: Se
     return result
 
 
+def squeezed(mesh_graph: Graph, uvs: Floats, labels: Ints) -> Bools:
+    """
+    Per chart (``labels``), whether part of it has next to no room in ``uvs``: over 2 % of its surface under 1 % of the
+    UV area it would have at the chart's own density. An unwrap that went wrong stretches a few faces over nearly all
+    of its island: what is painted on the others is lost. (Faces without area in the mesh need none.)
+    """
+    count = int(labels.max()) + 1 if len(labels) else 0
+    signed = _orient(*(uvs[mesh_graph.tris[:, corner]] for corner in range(3)))
+    uv_area = np.bincount(mesh_graph.face_of[mesh_graph.tris[:, 0]], weights=np.abs(signed) * 0.5,
+                          minlength=len(mesh_graph.starts))
+    uv_area[~np.isfinite(uv_area)] = 0.0
+    areas = np.where(mesh_graph.areas > 1e-12, mesh_graph.areas, 0.0)
+    total = np.bincount(labels, weights=uv_area, minlength=count)
+    surface = np.bincount(labels, weights=areas, minlength=count)
+    due = areas * np.divide(total, surface, out=np.zeros(count), where=surface > 0.0)[labels]
+    lost = np.bincount(labels, weights=np.where(uv_area <= 0.01 * due, areas, 0.0), minlength=count)
+    return lost > 0.02 * surface
+
+
 def _orient(p: Floats, q: Floats, r: Floats) -> Floats:
     return (q[..., 0] - p[..., 0]) * (r[..., 1] - p[..., 1]) - (q[..., 1] - p[..., 1]) * (r[..., 0] - p[..., 0])
 
@@ -711,10 +816,12 @@ def _orient(p: Floats, q: Floats, r: Floats) -> Floats:
 def standing(mesh_graph: Graph, uvs: Floats, labels: Ints, seams: Bools) -> tuple[Floats, Bools]:
     """
     How each chart (``labels``) lies in ``uvs``: the 95th percentile of its area distortion,
-    weighted by world area (0 without a face of area in both), and whether it is ``folded``.
+    weighted by world area (0 without a face of area in both), and whether it is of no use: ``folded`` or
+    ``squeezed``.
     """
     area, _angle, valid = distortion(mesh_graph, uvs, labels)
-    return island_p95(mesh_graph, area, valid, labels), folded(mesh_graph, uvs, labels, seams)
+    useless = folded(mesh_graph, uvs, labels, seams) | squeezed(mesh_graph, uvs, labels)
+    return island_p95(mesh_graph, area, valid, labels), useless
 
 
 def island_p95(mesh_graph: Graph, area: Floats, valid: Bools, islands: Ints) -> Floats:

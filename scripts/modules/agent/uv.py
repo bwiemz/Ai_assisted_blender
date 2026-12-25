@@ -30,6 +30,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from ._links import by_label
 from ._numbers import MOST_INT, finite, shown
 from ._result import returns
 from ._seams import (
@@ -41,12 +42,15 @@ from ._seams import (
     charts,
     cut_to_discs,
     edge_visibility,
+    flat_patches,
     folded,
     island_p95,
     lengthen,
     mend,
     part,
+    projected,
     split_candidates,
+    squeezed,
     standing,
     unwrap_trials,
 )
@@ -1184,6 +1188,11 @@ _QUICK_FACES = 500
 _SHORTLIST = 2
 #: Cuts made beyond ``iterations``, only in islands that still overlap themselves.
 _MENDS = 8
+#: With ``lay_flat``, how far a face may be turned from the middle of its patch, in degrees: further
+#: only where that lies flat; at the last every face alone.
+_TURNS = (75.0, 50.0, 30.0, 15.0, 0.0)
+#: The most stretch (95th percentile) of a patch that is laid as it is seen.
+_MOST_SEEN = 1.0
 
 
 def _small_creases(mesh_graph: Graph, creases: npt.NDArray[np.bool_], most: int) -> npt.NDArray[np.bool_]:
@@ -1278,12 +1287,65 @@ def _best_cut(piece: Part, seams: npt.NDArray[np.bool_], keep: npt.NDArray[np.bo
     return done[rest[0][1]][1] if rest else None
 
 
+def _lay_flat(mesh_graph: Graph, seams: npt.NDArray[np.bool_], keep: npt.NDArray[np.bool_], weights: Floats,
+              method: str) -> tuple[npt.NDArray[np.bool_], Floats, Ints]:
+    """
+    ``auto_seams``'s last step with ``lay_flat``: every island unwrapped by itself (in a whole mesh's unwrap, one that
+    goes wrong leaves the others no room), and those lying over themselves, or part of which has no room, parted into
+    patches that face one way: smaller ones where those do not lie flat either.
+
+    :return: The seams then, the UVs, the islands side by side at one scale, and each face's island.
+    """
+    seams = seams.copy()
+    uvs = np.zeros((len(mesh_graph.corner_verts), 2))
+    waiting = by_label(charts(mesh_graph, seams))
+    for turn in (None, *_TURNS):
+        bad: list[Ints] = []
+        for faces in waiting:
+            piece = part(mesh_graph, faces)
+            own = seams[piece.edges]
+            if turn is not None:
+                patches = flat_patches(piece.graph, keep[piece.edges], turn)
+                # An edge with one face here borders another island: that seam stays.
+                own = np.where(piece.graph.face_count != 2, own, cut_to_discs(piece.graph, patches, weights[piece.edges]))
+                seams[piece.edges] = own
+            labels = charts(piece.graph, own)
+            laid = unwrap_trials(piece.graph, [own], method)[0]
+            useless = standing(piece.graph, laid, labels, own)[1]
+            if useless.any():  # one that folds as it is spread out can still lie well as it is seen
+                seen = projected(piece.graph, labels)
+                p95, hidden = standing(piece.graph, seen, labels, own)
+                better = useless & ~hidden & (p95 < _MOST_SEEN)
+                laid = np.where(better[labels[piece.graph.face_of], None], seen, laid)
+                useless &= ~better
+            uvs[piece.corners] = laid
+            # A face alone cannot be parted further.
+            bad.extend(piece.faces[among] for among in by_label(labels) if useless[labels[among[0]]] and len(among) > 1)
+        waiting = bad
+        if not waiting:
+            break
+
+    labels = charts(mesh_graph, seams)
+    corners = by_label(labels[mesh_graph.face_of])
+    surface = np.bincount(labels, weights=mesh_graph.areas)
+    a, b, c = (uvs[mesh_graph.tris[:, corner]] for corner in range(3))
+    flat = 0.5 * np.abs((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0]))
+    room = np.bincount(labels[mesh_graph.face_of[mesh_graph.tris[:, 0]]], weights=flat, minlength=len(surface))
+    x = 0.0
+    for island, among in enumerate(corners):
+        scale = math.sqrt(surface[island] / room[island]) if surface[island] > 0.0 and room[island] > 0.0 else 1.0
+        at = (uvs[among] - uvs[among].min(axis=0)) * scale
+        uvs[among] = at + (x, 0.0)
+        x += float(at[:, 0].max()) * 1.01
+    return seams, uvs / max(x, float(uvs.max()), 1e-12), labels
+
+
 @returns("islands", "seam_edges", "stretch", "angle", "seam_visibility_mean", "edge_visibility_mean", "iterations",
          "met", optional=("warning",), nested={"stretch": SUMMARY_KEYS, "angle": SUMMARY_KEYS})
 def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: float = 60.0, max_islands: int = 64,
                hide: bool = True, keep_existing: bool = False, uv_map: str | None = None,
                method: str = "MINIMUM_STRETCH", iterations: int = 40,
-               visibility: Sequence[float] | Floats | None = None) -> dict[str, Any]:
+               visibility: Sequence[float] | Floats | None = None, lay_flat: bool = False) -> dict[str, Any]:
     """
     Cut seams on ``obj``'s mesh until its unwrap stretches each island's area by at most
     ``max_stretch`` (the 95th percentile of its faces' area distortion, weighted by world area:
@@ -1323,7 +1385,9 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
     It stops when every island meets the target (``met``), or, with ``met`` false and a
     ``warning``, at ``max_islands`` islands, after ``iterations`` cuts (and up to 8 more, unless
     that is 0, in islands that still overlap themselves), or when no cut betters an island over
-    the target; the warning also counts islands left overlapping themselves. Area
+    the target; the warning also counts islands left overlapping themselves. With ``lay_flat``
+    these are parted at the end into patches that lie flat, however many islands that makes: what
+    a texture baked onto the mesh needs, where every face must have a place of its own. Area
     distortion is ``|log2(r / R)|`` per face (r its UV to world area ratio, R its island's): 0.08
     is about 6 %. World space: the object's scale counts.
 
@@ -1345,6 +1409,8 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
     rounds = _whole("iterations", iterations, 0)
     unwrap_method = _choice("method", method, UNWRAP_METHODS)
     given = _visibility(visibility, len(mesh.edges)) if visibility is not None else None
+    if not isinstance(lay_flat, bool):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        raise TypeError(f"lay_flat must be True or False, not {shown(lay_flat)}")  # pyright: ignore[reportUnreachable]
     _object_mode(obj)
     name = _seam_uv_map(mesh, uv_map)
 
@@ -1439,13 +1505,22 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
                 break
         if not measured or steps != FULL_ITERATIONS:
             uvs, islands = unwrapper.unwrap(seams)
+        if lay_flat:
+            kept = existing.copy()
+            kept[two] |= mesh_graph.materials[f0[two]] != mesh_graph.materials[f1[two]]
+            seams, uvs, islands = _lay_flat(mesh_graph, seams, kept, weights, unwrap_method)
+            warning = None
     area, angle, valid = _face_distortion(mesh_graph, uvs, islands)
     count = int(islands.max()) + 1 if len(islands) else 0
     if warning is None and (left := int((island_p95(mesh_graph, area, valid, islands) > target).sum())):
         warning = f"{left} islands are over max_stretch in the final unwrap"
     if (overlaps := int(folded(mesh_graph, uvs, islands, seams).sum())):
         warning = "; ".join(filter(None, (warning, f"{overlaps} islands overlap themselves")))
+    if (lost := int(squeezed(mesh_graph, uvs, islands).sum())):
+        warning = "; ".join(filter(None, (warning, f"part of {lost} islands has no room")))
     _write_uvs(mesh, name, uvs)
+    if lay_flat:
+        _ = pack([obj], name)
     mesh.edges.foreach_set("use_seam", seams)
     report: dict[str, Any] = {
         "islands": count,
