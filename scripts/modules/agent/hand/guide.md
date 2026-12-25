@@ -37,12 +37,12 @@ painting, finishing, judging. Name things so that one name with a star means a g
   Shares that worked: `turn` the pelvis `tilt` -4, spine_01 3, spine_03 7, the head -9; the hips 8 pixels over the standing foot and 6 up in a picture 1.8 m across, until that leg is straight. A foot's `flex` lowers its toes, `abduct` swings them out, `twist`
   only rolls it; heel up, the ball bends back as far as the foot goes down. Then look from the "right" whether both soles are on one line.
   Livelier: the free foot a foot's length back and out, its heel up (`to` 26 pixels aside and 12 up in a picture 1.8 m across, `nearer` -50), the knee `toward` the viewer.
-  Two legs that slant the same way look like stilts, and knees that touch look knock-kneed. Between the two: the free foot a little out from under its own hip (33 pixels aside of it there, `nearer` -20, its toes `flex`
+  Two legs that slant the same way look like stilts, and knees that touch look knock-kneed. A foot that points at the viewer is a stub: turn its toes 25 degrees off that line. Between the two: the free foot a little out from under its own hip (33 pixels aside of it there, `nearer` -20, its toes `flex`
   -41 and the ball 41) and its knee pulled 70 pixels `toward` the standing leg and to the viewer. Show the figure on some ground: without a shadow under its soles any figure hangs in the air. A hand that offers something reads best open and
   low before the hip, `palm` up; a staff stands on the ground beside
   the feet, a hand's breadth further out than the hip, and is held with `holds` at the height of the ribs, the elbow `toward` a place below and behind: so the arm bends by a third to a half, and not like a hose. Any other
   is posed before it is dressed: weight on one leg, the hips tipped down to the free side and the shoulders the other way, the free knee `bend` a little and that foot set out
-  and forward, elbows never straight, wrists and fingers curved. Straight parallel legs and level shoulders look like a doll.
+  and forward, elbows never straight, wrists and fingers curved. Straight parallel legs and level shoulders look like a doll, and so does a head that tilts alone: hips 14 degrees one way, waist and chest 9 and 11 the other, the head only 6.
 - Hands carry the pose. Say where they look, not how they turn: `at` the wrist, `to` where it goes, `toward` for the elbow, `fingers` and `palm`, then `hands`. A hand on the hip has its `fingers`
   forward past the belly and its `palm` on the body, the wrist a palm's depth `nearer` than the hip, and is looked at from the side too, or its fingers sink in. Locks in front frame what is worn on the chest and leave it free.
 - A bent elbow or knee is round as rubber until its bone shows. Look square at the bend and `reshape` its outer edge: the back of the upper arm and the under side of the forearm run on nearly straight, and the point lies
@@ -120,7 +120,7 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - What lies close (bodice, sleeves, gloves, stockings) is `faces` COVER: an `area` over the limb with `through`, lifted 3 to 6 mm. What
   hangs is `cloth` with `folds` (cape, coat tails, sash) or `revolve` with `pleats` (skirt), its folds modelled, not painted on.
 - A coat tail falls a hand's breadth straight down from the belt before it spreads, and a sash or a belt lies over where it begins: one that leaves the waist at once in a straight line is a plank.
-- A long glove or gauntlet ends a hand's breadth below the elbow, no wider than the arm and 4 millimetres: nearer, its mouth hides the joint once the arm bends, and the arm looks broken. One tapered piece to the wrist, with its rims: a cuff, a band and a bracelet one behind the other cut a forearm into short pieces.
+- A long glove or gauntlet leaves a hand's breadth of bare forearm below the elbow, no wider than the arm and 4 millimetres, its mouth flared by 10 at most: nearer to the elbow or wider, it hides the joint once the arm bends, and the arm looks like a hose in a pipe; much shorter, it is a mere wristband. Its colours are painted on one tapered piece: a cuff, a band and a bracelet one behind the other cut a forearm short.
 - What sits on a forearm or a shin (sleeve, cuff, rims, stone) is tied as one `stiff` piece, and ends two fingers' breadth short of the wrist: over the wrist it tears as the hand bends. A sleeve's hem and an armband lie on the arm; a ring with air round it reads as a hoop.
 - A cuff ends in a wide flare or a clean ring. A point drawn out at the elbow looks like a second thumb.
 - What goes round (belt, cuffs, hems, collar, choker, garter) is a `band`: one line across the thing. Every hem and cuff gets one, in the accent colour, thin.

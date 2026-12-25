@@ -909,6 +909,11 @@ def revolve(work: Work, *, profile: object, axis: object = None, sides: int = 32
     if signed.max() > 1.0 and signed.min() < -1.0:
         raise ValueError("profile crosses the axis: draw only one side of the form")
     away = np.abs(signed)
+    if len(line) > len(points):  # a soft line swings out past its points: next to nothing on a vase, twice its width on a pole
+        drawn = np.abs((points - ends[0]) @ np.array((-way[1], way[0])))
+        each = (len(line) - 1) // (len(points) - 1)
+        low, high = np.repeat(np.minimum(drawn[:-1], drawn[1:]), each), np.repeat(np.maximum(drawn[:-1], drawn[1:]), each)
+        away[:-1] = np.clip(away[:-1], 0.9 * low, 1.1 * high)
     marks = np.linspace(along.min(), along.max(), 9)
     spots = ends[0] + marks[:, None] * way
     leans = _leaning(work, spots, marks, depth if isinstance(depth, str) else None) if depth is None or isinstance(depth, str) else None

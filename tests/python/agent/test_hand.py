@@ -502,6 +502,13 @@ class Making(Case):
             found = places(bpy.data.objects[name])
             np.testing.assert_allclose(0.5 * (found.min(axis=0) + found.max(axis=0)), (0.0, 3.0, 0.0), atol=0.02)
 
+    def test_a_long_thin_turned_form_is_as_thick_as_drawn(self) -> None:
+        """A pole with a point: the soft line past the short step at its point does not swing out over the long one."""
+        _ = self.do({"do": "revolve", "profile": [[200, 380], [203, 373], [203.4, 100], [203.4, 20]], "axis": [[200, 20], [200, 380]], "name": "Pole"}, view=self.canvas())
+        spots = places(bpy.data.objects["Pole"])
+        self.assertLess(float(np.linalg.norm(spots[:, :2], axis=1).max()), 0.034 * 1.15)
+        self.closed("Pole")
+
     def test_a_pleated_skirt(self) -> None:
         """As many folds as asked for, none at the waist and as deep as asked at the hem."""
         _ = self.do({"do": "revolve", "profile": [[240, 120], [270, 200], [300, 280]], "axis": [[200, 100], [200, 300]],
