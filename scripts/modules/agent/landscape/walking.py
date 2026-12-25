@@ -174,9 +174,9 @@ def _beside(mask: Mask) -> Mask:
 
 
 @returns("collection", "start", "reachable", "area", "places", "route", "cut_off", "notes", "seconds", nested={
-    "places": ("name", "what", "at", "reached", "distance", "climb", "minutes"),
+    "places": ("name", "what", "at", "reached", "distance?", "climb?", "minutes?"),
     "route": ("from", "to", "points", "distance", "climb", "minutes", "steepest"),
-                                                                                                               "cut_off": ("at", "area", "why", "trap")})
+    "cut_off": ("at", "area", "why", "trap")})
 def walk(
     start: Place | None = None,
     to: Place | None = None,
@@ -199,8 +199,8 @@ def walk(
         one; False takes the attribute away again.
     :param landscape: Its collection, its name or an object of it; by default the only one there is.
     :return: ``reachable``: the share of the ground fit to walk on that can be come to, and its ``area``, square metres. The
-        ``places`` worth going to: whether each is ``reached``, how far it is, the metres of ``climb`` and the ``minutes`` it
-        takes on foot. The ``route`` to ``to``. The largest stretches ``cut_off``: where, how large, whether STEEP ground or
+        ``places`` worth going to: whether each is ``reached``, and if so how far it is, the metres of ``climb`` and the
+        ``minutes`` it takes on foot. The ``route`` to ``to``. The largest stretches ``cut_off``: where, how large, whether STEEP ground or
         WATER is ``why``, and whether each is a ``trap``: one can slide down into it, and not come back.
     :raises ValueError: For a place there is not, or one nobody can stand at.
     """
