@@ -8,7 +8,8 @@ Child processes that end with this MCP server, even when it is killed outright.
 On Linux each child gets a parent-death signal (SIGTERM). That signal goes to the child when the
 *thread* that started it ends, not the process, so every child is started from one thread that
 lives as long as the server. On Windows the children are in a job object that ends them once its
-last handle, the server's, is gone. macOS has neither: there a child outlives a killed server.
+last handle, the server's, is gone. macOS has neither: there the bridge watches for it itself (its
+``--parent``), and a job outlives a killed server.
 """
 
 __all__ = (

@@ -32,6 +32,10 @@ jobs:
       - uses: ./.github/actions/agent-setup
       - name: Style
         run: tools/agent/lint.sh
+      - name: The MCP server's packages, for its types
+        run: uv sync --quiet --frozen --no-install-project --project tools/agent/mcp_server
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ env.BLENDER_AGENT_ROOT }}/install/mcp_server/.venv
       - name: Types
         run: tools/agent/typecheck.sh
       - name: What the tools' tests need

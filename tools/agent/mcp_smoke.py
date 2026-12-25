@@ -34,7 +34,7 @@ from typing import Any, cast
 from unittest import mock
 
 from agent_paths import BLENDER, ROOT
-from blmcp.tools_helpers import bridge_process, jobs
+from blmcp.tools_helpers import bridge_process, child_process, jobs
 from blmcp.tools_helpers.blender_cli import ERROR_PREFIX, RESULT_PREFIX, run_blender_cli
 from blmcp.tools_helpers.connection import token_path
 from mcp import ClientSession, StdioServerParameters
@@ -46,6 +46,7 @@ SERVER = [sys.executable, "-I", os.environ["BLENDER_AGENT_SERVER"]] if "BLENDER_
     str(ROOT / "install" / "mcp_server" / ".venv" / "bin" / "blender-agent-mcp")]
 CRITIC_WORKER = Path(__file__).resolve().parent / "critic" / "worker.py"
 RESERVED_PORTS = {9876, 9877}
+WINDOWS = os.name == "nt"
 
 
 def free_port() -> int:
@@ -684,21 +685,30 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
 
 def bridge_pids(port: int) -> list[int]:
     """The processes running an Agent MCP Bridge on ``port`` (by command line)."""
-    found = subprocess.run(["pgrep", "-f", f"agent_bridge.* --port {port:d}$"],
-                           capture_output=True, text=True, check=False)
+    if WINDOWS:
+        command = ["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"Name='blender.exe'\" "
+                   + f"| Where-Object CommandLine -Match 'agent_bridge.* --port {port:d}( |$)' | ForEach-Object ProcessId"]
+    else:
+        command = ["pgrep", "-f", f"agent_bridge.* --port {port:d}( |$)"]
+    found = subprocess.run(command, capture_output=True, text=True, check=False)
     return [int(pid) for pid in found.stdout.split()]
+
+
+def kill(pid: int) -> None:
+    """End a process outright."""
+    os.kill(pid, signal.SIGTERM if WINDOWS else signal.SIGKILL)  # which is outright there
 
 
 def gone(pid: int, timeout: float) -> bool:
     """Wait up to ``timeout`` seconds for ``pid`` to end (a zombie counts as ended)."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        try:
-            state = Path(f"/proc/{pid:d}/stat").read_text().rsplit(")", 1)[1].split()[0]
-        except (OSError, IndexError):
+        if not child_process.running(pid):
             return True
-        if state == "Z":
-            return True
+        if not WINDOWS:
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
+            if state.stdout.startswith("Z"):
+                return True
         time.sleep(0.2)
     return False
 
@@ -743,7 +753,7 @@ async def run_autostart_kill9(port: int, checks: Checks) -> None:
             _ = await session.call_tool("execute_blender_code", {"code": "result = 1"})
             status = json_of(await session.call_tool("agent_bridge", {"action": "status"}))
             child = status.get("pid")
-            os.kill(int(status["server_pid"]), signal.SIGKILL)
+            kill(int(status["server_pid"]))
             await asyncio.sleep(0.5)
     except Exception as ex:  # noqa: BLE001 (the session breaks when its server dies; that is the point)
         print(f"     (session ended: {type(ex).__name__})")
@@ -983,7 +993,7 @@ def unit_prune_keeps_other_servers_jobs(checks: Checks) -> None:
         other = subprocess.Popen(["sleep", "60"])
         dead = subprocess.Popen(["true"])
         _ = dead.wait()
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        boot = jobs._boot_id()  # pyright: ignore[reportPrivateUsage]
         day_ago = time.time() - 2 * 86400
         for name, owner, when in (("job_0000000a", other.pid, time.time() - 3600),
                                   ("job_0000000b", dead.pid, day_ago),
@@ -1208,11 +1218,14 @@ def unit_documentation_search(checks: Checks) -> None:
 
 
 def run_units(checks: Checks) -> None:
-    for unit in (unit_tools_call_known_functions, unit_encoder_plan, unit_busy_bridge_is_kept,
-                 unit_job_result_survives_exit_code, unit_prune_keeps_other_servers_jobs,
-                 unit_script_error_lines_are_read, unit_exit_stops_queued_jobs, unit_relative_jobs_dir,
-                 unit_status_answers_while_bridge_starts, unit_failed_spawn_keeps_job_limit,
-                 unit_documentation_search):
+    units = [unit_tools_call_known_functions, unit_encoder_plan, unit_documentation_search]
+    if WINDOWS:
+        print("left out: the checks whose stand-in for Blender is a shell script")
+    else:
+        units += [unit_busy_bridge_is_kept, unit_job_result_survives_exit_code, unit_prune_keeps_other_servers_jobs,
+                  unit_script_error_lines_are_read, unit_exit_stops_queued_jobs, unit_relative_jobs_dir,
+                  unit_status_answers_while_bridge_starts, unit_failed_spawn_keeps_job_limit]
+    for unit in units:
         print(unit.__name__)
         unit(checks)
 
@@ -1252,7 +1265,8 @@ def raw_request(port: int, request: dict[str, Any]) -> dict[str, Any]:
 def check_token(port: int, checks: Checks) -> None:
     path = token_path(port)
     mode = path.stat().st_mode & 0o777 if path.exists() else None
-    checks.check(mode == 0o600, f"the session token file is readable by this user only (mode {mode and oct(mode)})")
+    checks.check(WINDOWS or mode == 0o600,
+                 f"the session token file is readable by this user only (mode {mode and oct(mode)})")
     code = {"type": "execute", "code": "result = {'ran': True}", "strict_json": True}
     for label, extra in (("no token", {}), ("a wrong token", {"token": "x" * 43})):
         response = raw_request(port, {**code, **extra})
@@ -1264,6 +1278,10 @@ def check_token(port: int, checks: Checks) -> None:
 
 def stop_bridge(bridge: subprocess.Popen[bytes]) -> None:
     """Ctrl+C, as a user stops it, so the bridge removes its token; kill it if that fails."""
+    if WINDOWS:  # only a console can send it there
+        bridge.kill()
+        _ = bridge.wait(timeout=10)
+        return
     bridge.send_signal(signal.SIGINT)
     try:
         _ = bridge.wait(timeout=10)
@@ -1291,7 +1309,7 @@ def main() -> int:
             check_token(port, checks)
         finally:
             stop_bridge(bridge)
-    checks.check(not token_path(port).exists(), "the token file is removed when the bridge stops")
+    checks.check(WINDOWS or not token_path(port).exists(), "the token file is removed when the bridge stops")
     for scenario in (run_autostart, run_autostart_kill9, run_autostart_off, run_for_cli_without_bridge,
                      run_jobs, run_jobs_queue):
         port = free_port()
@@ -1300,7 +1318,7 @@ def main() -> int:
             asyncio.run(scenario(port, checks))
         finally:
             for pid in bridge_pids(port):  # Never leave a bridge behind, whatever failed.
-                os.kill(pid, signal.SIGKILL)
+                kill(pid)
     if checks.failures:
         print(f"{len(checks.failures)} failed")
         return 1
