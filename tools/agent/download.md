@@ -15,7 +15,7 @@ It keeps its settings in its own `portable` folder and leaves any Blender you al
 
 - **Linux** (x86-64, a 2024 or newer distribution: it needs glibc 2.39): unpack the `.tar.xz`, then run `blender`.
 
-The panels are in the 3D view's sidebar (press N), under *Agent*.
+The panels are in the 3D view's sidebar (press N), under *Agent*. **New here?** The [first steps](https://github.com/bwiemz/Ai_assisted_blender/blob/main/doc/agent/guide.md) go from a first building to a picture of a whole scene.
 
 ## Use it with Claude
 

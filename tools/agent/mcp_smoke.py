@@ -355,11 +355,13 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_video_motion_load", "agent_video_motion_cancel",
                      "agent_landscape", "agent_landscape_change", "agent_cave", "agent_create",
                      "agent_landscape_regenerate", "agent_landscape_lock", "agent_landscape_layer",
-                     "agent_landscape_extend",
+                     "agent_landscape_extend", "agent_landscape_path", "agent_landscape_walk", "agent_landscape_survey",
+                     "agent_landmark", "agent_ruin", "agent_formation",
                      "agent_animal", "agent_film_strip", "agent_scene_map",
                      "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at",
-                     "agent_furnish", "agent_light", "agent_weather", "agent_break", "agent_break_export", "agent_shots", "agent_take_shot", "agent_checkup",
-                     "agent_material"):
+                     "agent_furnish", "agent_light", "agent_weather", "agent_shots", "agent_take_shot", "agent_composition",
+                     "agent_walk", "agent_checkup", "agent_material", "agent_styles", "agent_sync", "agent_town_district",
+                     "agent_break", "agent_break_export"):
             checks.check(name in tools, f"tool {name} registered")
         # What OpenAI's clients take: Codex shortens larger schemas, and passes structured results on
         # without the pictures beside them.
@@ -444,6 +446,18 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
         checks.check(3.0 < layered[0].get("moved", 0.0) <= 4.5 and layered[1].get("moved") == layered[0].get("moved")
                      and [each["name"] for each in layered[2].get("layers", [])] == ["Knoll"] and layered[3].get("layers") == [],
                      f"agent_landscape_layer lays and removes (got {json.dumps(layered)[:500]})")
+        looked = json_of(await session.call_tool("agent_landscape_survey", {"fix": True}))
+        checks.check("SNOW" in looked.get("biomes", {}) and looked.get("woods", {}).get("trees", 0) > 0
+                     and isinstance(looked.get("fixed"), int),
+                     f"agent_landscape_survey looks it over (got {json.dumps(looked)[:400]})")
+        walked = [json_of(await session.call_tool(tool, given)) for tool, given in (
+            ("agent_landscape_path", {"to": [60, -60], "start": [-60, -50], "marks": False}), ("agent_landscape_path", {"count": 0}),
+            ("agent_landscape_walk", {"start": [-60, -50], "to": [60, -60]}), ("agent_landscape_path", {"remove": True}))]
+        route: dict[str, Any] = walked[2].get("route") or {}
+        checks.check(walked[0].get("paths", [{}])[0].get("length", 0.0) > 100.0 and len(walked[1].get("paths", [])) == 1
+                     and route.get("distance", 0.0) > 100.0 and walked[3].get("removed") == 1
+                     and walked[3].get("paths") == [],
+                     f"agent_landscape_path and _walk go over it (got {json.dumps(walked)[:500]})")
         winter = json_of(await session.call_tool("agent_landscape_change", {
             "name": "Smoke Land", "settings": {"season": "WINTER"}}))
         again = json_of(await session.call_tool("agent_landscape_change", {
@@ -456,10 +470,28 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
         more = json_of(await session.call_tool("agent_landscape_extend", {"side": "EAST", "settings": {"rivers": 0}}))
         checks.check(more.get("at") == [200.0, 0.0, 0.0] and more.get("joins") == {"WEST": "Smoke Land"},
                      f"agent_landscape_extend runs on from it (got {json.dumps(more)[:300]})")
+        best = json_of(await session.call_tool("agent_landmark", {"kind": "OBELISK", "only_sites": 2, "landscape": "Smoke Land"}))
+        stands = json_of(await session.call_tool("agent_landmark", {"kind": "OBELISK", "landscape": "Smoke Land"}))
+        checks.check(best["sites"][0]["at"] == stands["at"][:2] and stands["object"] == "Obelisk" and stands["layer"] == "Obelisk Ground",
+                     f"agent_landmark stands on the best of its places (got {json.dumps([best, stands])[:400]})")
+        fell = json_of(await session.call_tool("agent_ruin", {"object_name": "Obelisk", "amount": 0.6}))
+        again = json_of(await session.call_tool("agent_ruin", {"object_name": "Obelisk", "amount": 0.0, "overgrown": 0.0}))
+        checks.check("Obelisk Rubble" in fell["about"] and again["about"] == [], f"agent_ruin and back (got {json.dumps([fell, again])[:300]})")
+        best = json_of(await session.call_tool("agent_formation", {"kind": "TOR", "only_sites": 2, "landscape": "Smoke Land"}))
+        stands = json_of(await session.call_tool("agent_formation", {"kind": "TOR", "landscape": "Smoke Land", "weathered": 0.7}))
+        checks.check(best["sites"][0]["at"] == stands["at"][:2] and stands["object"] == "Tor" and stands["faces"] > 1000,
+                     f"agent_formation stands on the best of its places (got {json.dumps([best, stands])[:400]})")
+        several = json_of(await session.call_tool("agent_formation", {"count": 2, "size": 0.6, "landscape": "Smoke Land"}))
+        again = json_of(await session.call_tool("agent_formation", {"settle": "Tor"}))
+        checks.check(len(several["formations"]) == 2 and again["faces"] == stands["faces"],
+                     f"agent_formation fills a land and settles one (got {json.dumps([several, again])[:400]})")
         cave = json_of(await session.call_tool("agent_cave", {"size": 20, "chambers": 2, "tunnel": 1.5}))
         checks.check(len(cave.get("mouths", [])) == 1, f"agent_cave digs (got {json.dumps(cave)[:300]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nfrom agent import landscape\nlandscape.remove('Smoke Land')\nlandscape.remove('Smoke Land X1 Y0')\n"
+            "bpy.data.objects.remove(bpy.data.objects['Obelisk'])\n"
+            "rocks = [o for o in bpy.data.objects if 'agent_rooted_in' in o]\n"
+            "bpy.data.batch_remove([*rocks, *(plant for o in rocks for plant in o.children_recursive)])\n"
             "for o in [o for o in bpy.data.objects if o.name.startswith('Cave')]:\n    bpy.data.objects.remove(o)\n"
             "result = {}")}))
         kinds = json_of(await session.call_tool("agent_create", {}))
@@ -473,6 +505,26 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      f"agent_create makes a rock and changes it (got {json.dumps(rock)[:300]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nbpy.data.objects.remove(bpy.data.objects['Smoke Rock'])\nresult = {}")}))
+        styles = [style.get("name") for style in json_of(await session.call_tool("agent_styles", {})).get("styles", [])]
+        checks.check("NORDIC" in styles, f"agent_styles lists the ready-made ones (got {styles})")
+        own = json_of(await session.call_tool("agent_styles", {
+            "name": "Smoke Town", "style": {"based_on": "NORDIC", "colours": {"wall": "#202020"}}, "where": "FILE"}))
+        checks.check(own.get("name") == "Smoke Town" and own.get("where") == "FILE",
+                     f"agent_styles keeps one written out (got {json.dumps(own)[:300]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "from agent import themes\nthemes.remove('Smoke Town')\nresult = {}")}))
+        _ = json_of(await session.call_tool("agent_create", {"kind": "TOWN", "name": "Smoke Town", "at": [900, 0, 0], "settings": {
+            "districts": "VILLAGE", "length": 170, "depth": 130, "variety": 2, "style": "COTTAGE", "floors_most": 2,
+            "tree": "NONE", "lamps": False}}))
+        parts = json_of(await session.call_tool("agent_town_district", {})).get("districts", [])
+        homes = next((each["name"] for each in parts if each["kind"] == "HOMES"), "Homes")
+        parts = json_of(await session.call_tool("agent_town_district", {"district": homes, "kind": "MARKET"}))
+        made: dict[str, Any] = parts.get("made") or {}
+        checks.check(made.get("kind") == "MARKET" and len(parts.get("districts", [])) > 1,
+                     f"agent_town_district lists a town's parts and makes one anew (got {json.dumps(parts)[:300]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nfrom agent import create\n"
+            "bpy.data.batch_remove(create.pieces_of(bpy.data.objects['Smoke Town']))\nresult = {}")}))
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bmesh\nimport bpy\nbm = bmesh.new()\nbmesh.ops.create_icosphere(bm, subdivisions=3, radius=0.5)\n"
             "bm.faces.ensure_lookup_table()\nbmesh.ops.delete(bm, geom=[bm.faces[0]], context='FACES_ONLY')\n"
@@ -484,6 +536,13 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
         checks.check([item["code"] for item in faults.get("findings", []) if item["code"] == "HOLES"] == ["HOLES"]
                      and "HOLES" not in [item["code"] for item in mended.get("findings", [])],
                      f"agent_checkup finds a hole and closes it (got {json.dumps(faults)[:300]}, {json.dumps(mended)[:300]})")
+        there = {"folder": str(Path(labels) / "unreal"), "name": "Smoke"}
+        first = json_of(await session.call_tool("agent_sync", there))
+        again = json_of(await session.call_tool("agent_sync", {}))
+        held = json_of(await session.call_tool("agent_sync", {"action": "STATUS"}))
+        checks.check(first.get("failed") == {} and first["written"] and not again["written"]
+                     and Path(first["script"]).is_file() and held["holds"]["models"] == len(first["sent"]["models"]) > 0,
+                     f"agent_sync sends the scene for Unreal, then nothing (got {json.dumps([first, again, held])[:900]})")
         looks = json_of(await session.call_tool("agent_material", {}))
         stone = json_of(await session.call_tool("agent_material", {
             "kind": "MOSSY_STONE", "settings": {"cracks": 0.2}, "objects": ["Holed Ball"]}))
@@ -507,6 +566,14 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
         checks.check(bool(taken.get("camera")) and done.get("mood") == "PRODUCT"
                      and any(isinstance(c, ImageContent) for c in lit.content),
                      f"agent_light lights the shot that was taken (got {text_of(lit)[:300]})")
+        judged = await session.call_tool("agent_composition", {"subject": "Cube"})
+        view = described(judged)
+        checks.check(any(isinstance(c, ImageContent) for c in judged.content) and view.get("subject") == "Cube"
+                     and view.get("score", 0) > 50,
+                     f"agent_composition judges the shot that was taken (got {text_of(judged)[:300]})")
+        way = json_of(await session.call_tool("agent_walk", {"path": [[-60, -9, 0], [60, -9, 0]], "watch": "Cube"}))
+        checks.check(way.get("length") == 120.0 and way["landmarks"][0]["object"] == "Cube",
+                     f"agent_walk goes past the cube (got {json.dumps(way)[:300]})")
         cleared = json_of(await session.call_tool("agent_light", {"mood": "NONE"}))
         kinds = json_of(await session.call_tool("agent_weather", {}))
         rain = await session.call_tool("agent_weather", {"kind": "RAIN", "strength": 0.5, "settings": {"puddles": 1.0}})

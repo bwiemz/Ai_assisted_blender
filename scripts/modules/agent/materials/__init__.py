@@ -55,8 +55,7 @@ from .._materials import (
 )
 from .._numbers import number, shown, whole
 from .._result import returns
-from .._settings import checked
-from .._things import Value
+from .._settings import Value, checked
 from ..landscape._make import Nodes, all_or_nothing
 from ..schema import suggest
 from ._kinds import SWITCHES, kind_group
@@ -200,7 +199,7 @@ def _wire(material: bpy.types.Material, record: dict[str, Any]) -> None:
             # What lies over it hides its glow, its fuzz and what is seen through it.
             cut = f"Bare {name}"
             if last != LOOK and cut in nodes:
-                wanted[cut, "Value"], wanted[_SHADER, name] = (last, "Cover"), (cut, "Value")
+                wanted[cut, "Value"], wanted[_SHADER, name] = (last, "Cover"), (cut, "Result")
             else:
                 wanted[_SHADER, name] = (LOOK, name)
     ours = {LOOK, *LAYERS, EDGES, HOLLOWS, RELIEF, _SHADER} | {node.name for node in nodes

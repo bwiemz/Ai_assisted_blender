@@ -798,14 +798,21 @@ def _wrote(result: object, path: Path) -> None:
         raise RuntimeError(f"the exporter did not write {path.name!r} ({result})")
 
 
+def _selecting(objects: Sequence[bpy.types.Object]) -> contextlib.AbstractContextManager[object]:
+    """The context's selection said outright: it is otherwise the window's scene's, which is another one than the
+    scene exported when that was overridden, and the exporters would write an empty file."""
+    return bpy.context.temp_override(selected_objects=list(objects))
+
+
 def _write(session: _Session, target: str, path: Path, objects: Sequence[bpy.types.Object], *, animate: bool = False,
            static: bool = True, triangulate: bool = True) -> None:
     settings = EXPORT_SETTINGS[target]
     session.select(objects)
     if settings["format"] == "GLTF":
-        _wrote(bpy.ops.export_scene.gltf(filepath=str(path), use_selection=True, export_animations=animate,
-                                         export_animation_mode='ACTIVE_ACTIONS', export_force_sampling=True,
-                                         **settings["gltf"]), path)
+        with _selecting(objects):
+            _wrote(bpy.ops.export_scene.gltf(filepath=str(path), use_selection=True, export_animations=animate,
+                                             export_animation_mode='ACTIVE_ACTIONS', export_force_sampling=True,
+                                             **settings["gltf"]), path)
         return
     options = dict(settings["fbx"])
     if session.toon:
@@ -818,7 +825,7 @@ def _write(session: _Session, target: str, path: Path, objects: Sequence[bpy.typ
         options["use_triangles"] = False
     types = cast(Any, {obj.type for obj in objects})  # the operator's enum set: object types
     unit = session.unit_bones if session.unit_bones is not None and session.unit_bones[0] in objects else None
-    with contextlib.nullcontext() if unit is None else unit_bones_scaled(*unit):
+    with _selecting(objects), contextlib.nullcontext() if unit is None else unit_bones_scaled(*unit):
         _wrote(bpy.ops.export_scene.fbx(filepath=str(path), use_selection=True, object_types=types,
                                         bake_anim=animate, bake_anim_use_all_bones=True,
                                         bake_anim_use_nla_strips=False, bake_anim_use_all_actions=False,

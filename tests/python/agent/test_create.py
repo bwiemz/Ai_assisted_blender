@@ -20,19 +20,33 @@ from typing import Any, override
 import addon_utils
 import bpy
 import numpy as np
-from agent import _mcp, building, city, create, garment, interior
-from agent._things import THINGS
+from agent import (
+    _mcp,
+    building,
+    city,
+    create,
+    garment,
+    geology,
+    interior,
+    landmarks,
+    themes,
+)
+from agent._things import DISTRICTS, THINGS
 from agent.landscape import plants
 
 #: Settings that make each kind quick, and one change to it.
 QUICK: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
     "TOWN": ({"length": 90.0, "depth": 80.0, "variety": 3}, {"style": "MODERN"}),
     "BUILDING": ({"floors": 2}, {"floors": 4, "roof": "GABLE"}),
+    "MODULAR_BUILDING": ({"floors": 2}, {"floors": 3, "roof": "GABLE"}),
+    "BUILDING_KIT": ({"style": "COTTAGE"}, {"style": "GOTHIC"}),
+    "LANDMARK": ({"kind": "OBELISK"}, {"size": 2.0}),
     "ROOF": ({}, {"kind": "GABLE", "width": 7.0}),
     "STAIRS": ({}, {"kind": "SPIRAL"}),
     "ARCH": ({}, {"kind": "POINTED"}),
     "TREE": ({"kind": "CACTUS"}, {"kind": "CRYSTAL"}),
     "ROCK": ({}, {"seed": 3}),
+    "FORMATION": ({"kind": "MUSHROOM_ROCK", "detail": 0.3}, {"kind": "COLUMNS", "size": 0.5}),
     "RAILING": ({}, {"height": 1.4}),
     "BRIDGE": ({}, {"width": 5.0}),
     "TRACK": ({}, {"gauge": 1.0}),
@@ -69,9 +83,16 @@ class TableTest(unittest.TestCase):
     def test_the_written_out_choices_are_the_builders_own(self) -> None:
         # The table is read as Blender starts, without the builders, so their names are written out in it.
         choices = {kind: {s.key: set(s.choices) for s in thing.settings} for kind, thing in THINGS.items()}
-        self.assertEqual(choices["BUILDING"]["style"], set(building.STYLES))
-        self.assertEqual(choices["TOWN"]["style"], {"MIXED", *building.STYLES})
+        styles = {*building.STYLES, *themes.THEMES}
+        for kind in ("BUILDING", "MODULAR_BUILDING", "BUILDING_KIT"):
+            self.assertEqual(choices[kind]["style"], styles)
+        self.assertEqual(choices["LANDMARK"]["kind"], set(landmarks.KINDS))
+        self.assertEqual(choices["TOWN"]["style"], {"MIXED", *styles})
         self.assertEqual(choices["TOWN"]["layout"], set(city.TOWN_LAYOUTS))
+        self.assertEqual(choices["TOWN"]["districts"], {"NONE", *city.PLANS})
+        self.assertEqual(DISTRICTS, tuple(city.DISTRICTS))
+        self.assertEqual(choices["FORMATION"]["kind"], set(geology.KINDS))
+        self.assertEqual(choices["FORMATION"]["stone"], {"AUTO", *geology.STONES, "LAND"})
         self.assertEqual(choices["TOWN"]["tree"], {"NONE", *plants.TREES})
         self.assertEqual(choices["BUILDING"]["roof"], set(building.ROOF_KINDS))
         self.assertEqual(choices["ROOF"]["kind"], {"PAGODA", *building.ROOF_KINDS} - {"FLAT"})
@@ -129,7 +150,7 @@ class MakeTest(Clean):
                 self.assertEqual(again["settings"], {**made["settings"], **other})
                 self.assertEqual(create.settings(obj), again["settings"])
                 np.testing.assert_allclose(obj.matrix_world, place, atol=1e-6)
-                if kind in {"ROOM", "HOME", "FURNITURE"}:  # other things are in it: those, and nothing of the last
+                if kind in {"ROOM", "HOME", "FURNITURE", "MODULAR_BUILDING", "BUILDING_KIT"}:  # other things are in it: those, and nothing of the last
                     self.assertEqual(set(bpy.data.objects), set(create.pieces_of(obj)))
                     self.assertTrue(all(mesh.users for mesh in [*bpy.data.meshes, *bpy.data.lights]))
                 elif kind != "TOWN":  # its ground may stay the same
@@ -177,6 +198,20 @@ class MakeTest(Clean):
             _ = create.change(obj, {"roof": "MANSARD"})  # only on a rectangle
         self.assertEqual((blocks(), create._mark(obj)), (before, mark))
         self.assertEqual(create.settings(obj)["roof"], "HIP")
+
+    def test_things_are_named_as_they_are_returned(self) -> None:
+        house = create.make("BUILDING", {"floors": 2}, at=(0, 0, 0))
+        self.assertEqual(create.change(house["object"], {"floors": 3})["settings"]["floors"], 3)
+        self.assertEqual(create.settings(house["object"])["floors"], 3)
+        self.assertEqual([obj.name for obj in create.pieces_of(house["object"])], [house["object"]])
+        path = bpy.data.objects.new("Path", bpy.data.curves.new("Path", 'CURVE'))
+        path.data.splines.new('POLY').points.add(1)
+        path.data.splines[0].points[1].co = (4.0, 0.0, 0.0, 1.0)
+        bpy.context.scene.collection.objects.link(path)
+        self.assertEqual(create.make("RAILING", on="Path")["on"], "Path")
+        for call in (lambda: create.change("Gone"), lambda: create.make("RAILING", on="Gone")):
+            with self.assertRaisesRegex(ValueError, "no object 'Gone'"):
+                _ = call()
 
     def test_what_is_wrong_is_said(self) -> None:
         for kind, given, message in (("BUILDING", {"flors": 3}, "floors"), ("BUILDING", {"floors": 0}, "floors"),
