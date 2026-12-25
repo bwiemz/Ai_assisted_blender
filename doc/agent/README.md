@@ -917,7 +917,9 @@ agent.hand.undo()                                                     # the whol
 
 - A view is kept under its name, so a pixel read off its picture means the same place in the next
   call, whatever has been made since. `box` looks closer at a part, as a view of its own.
-- `do` takes up to 21 kinds of step and answers with the new picture from the same view.
+- `do` takes 23 kinds of step and answers with the new picture from the same view: draw, block in,
+  sculpt, cut and join faces, paint, paint the sky, place, scatter, and `coat` a form with leaves,
+  feathers, scales or shingles that take its shading and colours.
   `agent.hand.verbs()` lists them, and `agent.hand.guide()` says how to go about it, with topics
   such as `character`, `hair`, `face`, `landscape`, `painting` and `judging`.
 - If a step fails, none of the call's steps stay.
