@@ -41,9 +41,10 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
 
+from agent_paths import BLENDER
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from mcp_smoke import BLENDER, SERVER, bridge_pids, free_port, gone, json_of, text_of
+from mcp_smoke import SERVER, bridge_pids, free_port, gone, json_of, text_of
 
 TOOLS = Path(__file__).resolve().parent
 #: Character name -> the generator's GLB in the assets folder.

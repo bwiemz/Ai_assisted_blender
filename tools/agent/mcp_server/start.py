@@ -39,7 +39,7 @@ def main() -> None:
         return
     import blmcp
 
-    blmcp.main()
+    _ = blmcp.main()
 
 
 if __name__ == "__main__":

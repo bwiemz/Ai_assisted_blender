@@ -112,6 +112,11 @@ def json_of(result: CallToolResult) -> dict[str, Any]:
     return cast("dict[str, Any]", json.loads(text_of(result)))
 
 
+def described(result: CallToolResult) -> dict[str, Any]:
+    """The JSON beside the pictures in a tool's answer, or an empty dict when the tool failed."""
+    return {} if result.isError else cast("dict[str, Any]", json.loads(text_of(result)))
+
+
 def make_ledger(folder: str) -> None:
     """
     Create a throwaway spend ledger in ``folder``: the server's tools never create one, since
@@ -336,7 +341,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
         ran = await session.call_tool("agent_run", {"views": ["front"], "size": 64, "code": (
             "import bpy\nbpy.ops.mesh.primitive_plane_add(location=(3, 0, 0))\n"
             "bpy.context.active_object.name = 'RunPlane'\nresult = {'made': 'RunPlane'}")})
-        ran_notes = json.loads(text_of(ran)) if not ran.isError else {}
+        ran_notes = described(ran)
         ran_images = [c for c in ran.content if isinstance(c, ImageContent)]
         checks.check(ran_notes.get("objects") == ["RunPlane"] and len(ran_images) == 1
                      and ran_notes.get("health", {}).get("RunPlane", {}).get("boundary_edges") == 4
@@ -433,12 +438,12 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
         checks.check("HORROR" in moods.get("moods", {}) and moods.get("current") is None,
                      f"agent_light lists the moods (got {json.dumps(moods)[:200]})")
         sheet = await session.call_tool("agent_shots", {"subject": "Cube", "count": 2})
-        found = {} if sheet.isError else json.loads(text_of(sheet))
+        found = described(sheet)
         checks.check(any(isinstance(c, ImageContent) for c in sheet.content) and len(found.get("shots", [])) == 2,
                      f"agent_shots shows two angles of the cube (got {text_of(sheet)[:300]})")
         taken = json_of(await session.call_tool("agent_take_shot", {"shot": 1}))
         lit = await session.call_tool("agent_light", {"mood": "PRODUCT", "subject": "Cube"})
-        done = {} if lit.isError else json.loads(text_of(lit))
+        done = described(lit)
         checks.check(bool(taken.get("camera")) and done.get("mood") == "PRODUCT"
                      and any(isinstance(c, ImageContent) for c in lit.content),
                      f"agent_light lights the shot that was taken (got {text_of(lit)[:300]})")
@@ -454,8 +459,8 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
             "bpy.data.batch_remove([*made.all_objects, made, bpy.data.objects['Smoke Plan'], "
             f"bpy.data.objects[{taken.get('camera')!r}]])\nresult = {{}}")}))
         plan = await session.call_tool("agent_scene_map", {"size": 400})
-        where = {} if plan.isError else json.loads(text_of(plan))
-        cube = next((item for item in where.get("items", []) if item["name"] == "Cube"), {})
+        where = described(plan)
+        cube = result_of({"result": next((item for item in where.get("items", []) if item["name"] == "Cube"), None)})
         checks.check(any(isinstance(c, ImageContent) for c in plan.content) and cube.get("size") == [2.0, 2.0, 2.0]
                      and bool(where.get("floors")), f"agent_scene_map shows and lists the cube (got {text_of(plan)[:300]})")
         beside = json_of(await session.call_tool("agent_find_space", {"size": [1, 1, 1], "near": "Cube"}))
@@ -497,7 +502,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
             "    a, b = corners[min(k // 10, 3)], corners[min(k // 10, 3) + 1]\n    t = k / 10 - min(k // 10, 3)\n"
             "    point.co = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, 1)\nresult = {}")}))
         pointed = await session.call_tool("agent_pointed_at", {"size": 400})
-        notes = {} if pointed.isError else json.loads(text_of(pointed))
+        notes = described(pointed)
         checks.check(any(isinstance(c, ImageContent) for c in pointed.content)
                      and [note["kind"] for note in notes.get("notes", [])] == ["CIRCLE"]
                      and notes["notes"][0]["on"][0]["object"] == "Cube",
@@ -1148,7 +1153,7 @@ def unit_tools_call_known_functions(checks: Checks) -> None:
     there = {node.name for node in ast.parse(bridge_side.read_text(encoding="utf-8")).body
              if isinstance(node, ast.FunctionDef)}
     allowed = agent_call._FUNCTIONS  # pyright: ignore[reportPrivateUsage]
-    checks.check(bool(called) and called == allowed,
+    checks.check(bool(called) and not called ^ allowed,
                  f"the {len(called)} functions tools call are those allowed (differing: {sorted(called ^ allowed)})")
     checks.check(called <= there, f"agent._mcp has them all (missing: {sorted(called - there)})")
 
@@ -1180,8 +1185,7 @@ def unit_documentation_search(checks: Checks) -> None:
 
     def paths_of(query: str) -> list[object]:
         hits = rst_doc_search.search(query, "api", 20, 0)["hits"]
-        assert isinstance(hits, list)
-        return [hit["path"] for hit in hits]
+        return [hit["path"] for hit in cast("list[dict[str, object]]", hits)]
 
     with tempfile.TemporaryDirectory() as folder:
         api = Path(folder, "api")
@@ -1190,7 +1194,7 @@ def unit_documentation_search(checks: Checks) -> None:
         page = Path(api, "bpy.ops.object.rst")
         _ = page.write_text("Ops\n===\n\nBake to objects, not a mesh_thing.\n", encoding="utf-8")
         parsed: list[str] = []
-        parse = rst_parse_docs._rst_to_doctree
+        parse = rst_parse_docs._rst_to_doctree  # pyright: ignore[reportPrivateUsage]
 
         def counted(text: str, filename: str = "<input>", *, strict: bool = False) -> object:
             parsed.append(Path(filename).name)
@@ -1203,18 +1207,19 @@ def unit_documentation_search(checks: Checks) -> None:
             checks.check(paths_of("how to bake") == ["api/bpy.ops.object.rst"], "stop words are left out of a query")
             checks.check(paths_of("OBJECT smooths") == ["api/bpy.types.Mesh.rst"], "any case, in any order")
             first = list(parsed)
-            rst_parse_docs._PARAGRAPH_SECTION_CACHE.clear()  # What a new server starts with.
+            # What a new server starts with.
+            rst_parse_docs._PARAGRAPH_SECTION_CACHE.clear()  # pyright: ignore[reportPrivateUsage]
             checks.check(paths_of("mesh") == ["api/bpy.types.Mesh.rst"] and parsed == first,
                          f"parsed pages are kept on disk (parsed {parsed})")
             _ = page.write_text("Ops\n===\n\nJoin a mesh.\n", encoding="utf-8")
             os.utime(page, (1.0, 1.0))
             checks.check("api/bpy.ops.object.rst" in paths_of("mesh"), "a changed page is parsed again")
             Path(folder, "pages.sqlite").unlink()
-            rst_parse_docs._PAGES.__init__()
+            rst_parse_docs._PAGES.__init__()  # pyright: ignore[reportPrivateUsage]
             Path(folder, "pages.sqlite").mkdir()  # Cannot be opened.
-            rst_parse_docs._PARAGRAPH_SECTION_CACHE.clear()
+            rst_parse_docs._PARAGRAPH_SECTION_CACHE.clear()  # pyright: ignore[reportPrivateUsage]
             checks.check(len(paths_of("mesh")) == 2, "searches work without the file")
-        rst_parse_docs._PAGES.__init__()
+        rst_parse_docs._PAGES.__init__()  # pyright: ignore[reportPrivateUsage]
 
 
 def run_units(checks: Checks) -> None:

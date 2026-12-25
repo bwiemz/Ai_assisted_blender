@@ -74,7 +74,7 @@ if sys.platform == "win32":
         return cast(int, job)
 
     def _start(command: list[str], options: dict[str, Any]) -> subprocess.Popen[bytes]:
-        proc: subprocess.Popen[bytes] = subprocess.Popen(command, **options)
+        proc = cast("subprocess.Popen[bytes]", subprocess.Popen(command, **options))
         # Not checked: it fails for a child that has ended already.
         _kernel.AssignProcessToJobObject(_children(), int(cast(Any, proc)._handle))
         return proc

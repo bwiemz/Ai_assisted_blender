@@ -8,6 +8,11 @@
     "blmcp/tools/agent_critique.py",
     "blmcp/tools/agent_loop.py",
     "blmcp/tools_helpers/agent_call.py",
+    "blmcp/tools_helpers/bridge_process.py",
+    "blmcp/tools_helpers/child_process.py",
+    "blmcp/tools_helpers/environment.py",
+    "blmcp/tools_helpers/jobs.py",
+    "start.py",
     "../mcp_smoke.py",
     "../validate_gap4_mcp.py",
     "../test_validate_gap4_mcp.py"
