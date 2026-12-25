@@ -26,7 +26,7 @@ A form swept along a line: limbs, locks of hair, horns, ribbons, branches, cable
 `width` one number or several spread along it; `thick` towards the viewer, likewise (default from `section`); `section` ROUND, FLAT (a strap), LOCK
 (a lock of hair, full in front and hollow behind), BLADE, RIBBON (one sheet; `curl` bends it across); `ends` ROUND, POINT, FLAT or OPEN, or two
 of them; `onto` true or a name lays it on what shows there, `lift` off it; `lean` turns it about its line, in degrees, one or several;
-`depth` a name or a pixel to be as far off as; `steps`, `sides`; `smooth` false keeps corners; `name`; `colour`; `mirror`.
+`depth` a name or a pixel to be as far off as, `nearer` pixels from there; `steps`, `sides`; `smooth` false keeps corners; `name`; `colour`; `mirror`.
 
 ## form
 A solid from its outline. `outline` pixels all round; `profile` ROUND (blown up like a cushion) or FLAT (a plate, `rim` pixels of
@@ -41,7 +41,8 @@ half, from the middle round to the middle again, or a thing apart from it, such 
 
 ## revolve
 A form turned on an axis: vases, columns, domes, hats, wheels. `profile` pixels down one side; `axis` two pixels (default: straight down
-from the profile's innermost); `sides` 32; `deep` 0.6 squashes it front to back; `close` the ends; `smooth`; `nearer`; `depth`; `name`; `colour`; `mirror`.
+from the profile's innermost); `sides` 32; `deep` 0.6 squashes it front to back; `close` the ends; `pleats` how many folds round it, for a skirt
+or a cape, `fold` pixels deep at the far end; `smooth`; `nearer`; `depth` (default: the middle of what shows on the axis, so that it goes round it); `name`; `colour`; `mirror`.
 
 ## add
 A simple solid, square to the world. `kind` BALL (even squares: good to sculpt), BOX, CYLINDER, CONE, PLANE, RING; `at` a pixel; `size` pixels,
@@ -58,7 +59,8 @@ pixel of the ground to be as far as; `width` pixels from foot to foot; `sharp` 0
 ## faces
 Work on faces. Choose them with `at` pixels, `area` an outline, `path` a stroke of `width` 20, or `all` true; then `grow` rings more
 (or fewer, below 0), or `like` FLAT (all that lie flat with them) or ISLAND (all joined to them); `through` takes the hidden ones too.
-`op` EXTRUDE (`by` pixels out, or `to` a pixel; `times`, `scale` of the new end; `each` face by itself), INSET (`by`), SCALE (`scale`), DELETE, SEPARATE (`name`),
+`op` EXTRUDE (`by` pixels out, or `to` a pixel; `times`, `scale` of the new end; `each` face by itself), INSET (`by`), SCALE (`scale`), DELETE,
+COVER (a new sheet over them, `by` 4 pixels off, `name`, `colour`: a sleeve, a stocking, a bodice; then `surface` SHELL for its thickness), SEPARATE (`name`),
 DISSOLVE, SUBDIVIDE (`times`), SMOOTH, FLAT, FLIP, COLOUR (`colour`); `on`; `mirror`.
 
 ## edges

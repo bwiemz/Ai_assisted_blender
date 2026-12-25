@@ -189,6 +189,12 @@ def _depth(work: Work, points: Floats, depth: object) -> float:
     return work.depth_near(point_arg(depth, "depth")[None])
 
 
+def _depth_round(work: Work, axis: Floats) -> float:
+    """How far off to turn something on an axis: through the middle of what shows along it, so that it goes round it."""
+    found = work.parts_at(axis)
+    return work.held.focus_depth if not found else _depth(work, axis, work.sight.parts[max(set(found), key=found.count)].owner.name)
+
+
 def _per_point(value: object, arg: str, count: int, default: float, *, low: float, high: float) -> Floats:
     """One number for all points, or some spread evenly over them."""
     if value is None:
@@ -224,14 +230,15 @@ def _section(kind: str, sides: int) -> tuple[Floats, bool]:
 
 
 def draw(work: Work, *, path: object, width: object = 40, thick: object = None, section: str = "ROUND", ends: object = "ROUND",
-         name: str = "Form", onto: object = None, lift: float | None = None, depth: object = None, lean: object = None,
-         sides: int | None = None, steps: int | None = None, smooth: bool = True, curl: float = 0.0, colour: object = None,
+         name: str = "Form", onto: object = None, lift: float | None = None, depth: object = None, nearer: float = 0.0,
+         lean: object = None, sides: int | None = None, steps: int | None = None, smooth: bool = True, curl: float = 0.0, colour: object = None,
          mirror: object = None) -> dict[str, Any]:
     """A form along a line: ``width`` across (one number, or several along it), ``thick`` towards the viewer."""
     kind = _one_of(section, "section", SECTIONS)
-    flat, nearer = _nearer(cast("Sequence[Any]", path), "path")
+    flat, ahead = _nearer(cast("Sequence[Any]", path), "path")
+    ahead = ahead + number(nearer, "nearer", low=-1e5, high=1e5)
     points = path_arg(flat, "path", least=2)
-    if (np.linalg.norm(np.diff(points, axis=0), axis=1) + np.abs(np.diff(nearer)) < 1e-6).any():
+    if (np.linalg.norm(np.diff(points, axis=0), axis=1) + np.abs(np.diff(ahead)) < 1e-6).any():
         raise ValueError("path has the same pixel twice in a row")
     count = len(points)
     half = 0.5 * _per_point(width, "width", count, 40.0, low=0.0, high=8000.0)
@@ -244,7 +251,7 @@ def draw(work: Work, *, path: object, width: object = 40, thick: object = None, 
     first, last = (_one_of(entry, "ends", ENDS) for entry in caps)
 
     # Everything runs along one soft line.
-    every = np.column_stack([points, nearer, half, deep, turn])
+    every = np.column_stack([points, ahead, half, deep, turn])
     if smooth and count > 2:
         soft = smoothed(every[:, :3])
         at = np.concatenate([np.linspace(k, k + 1, 8, endpoint=False) for k in range(count - 1)] + [np.array([count - 1.0])])
@@ -255,7 +262,7 @@ def draw(work: Work, *, path: object, width: object = 40, thick: object = None, 
     along = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(every[:, :3], axis=0), axis=1))))
     at = np.linspace(0.0, along[-1], pieces + 1)
     every = np.column_stack([np.interp(at, along, every[:, k]) for k in range(6)])
-    spots, nearer, half, deep, turn = every[:, :2], every[:, 2], every[:, 3], every[:, 4], every[:, 5]
+    spots, ahead, half, deep, turn = every[:, :2], every[:, 2], every[:, 3], every[:, 4], every[:, 5]
 
     toward = -work.view.direction
     up = np.broadcast_to(toward, (len(spots), 3)).copy()
@@ -272,12 +279,12 @@ def draw(work: Work, *, path: object, width: object = 40, thick: object = None, 
         up /= np.maximum(np.linalg.norm(up, axis=1, keepdims=True), 1e-9)
         size = work.view.pixel_size(float(np.median(depths)))
         raised = 0.5 * deep if lift is None else np.full(len(spots), number(lift, "lift", low=-1e4, high=1e4))
-        line = line + up * (size * (raised + nearer))[:, None]
+        line = line + up * (size * (raised + ahead))[:, None]
     else:
         far = _depth(work, points, depth)
         size = work.view.pixel_size(far)
         # Nearer the viewer along the way it is seen, so that it stays under its own line.
-        line = work.on_plane(spots, far - size * nearer)
+        line = work.on_plane(spots, far - size * ahead)
         if lift is not None:
             line = line + toward * size * number(lift, "lift", low=-1e4, high=1e4)
     tangent, _normal, _arc = frames(line, closed=False, up=None)
@@ -615,11 +622,14 @@ def block(work: Work, *, outline: object, side: object, side_view: str, square: 
 
 
 def revolve(work: Work, *, profile: object, axis: object = None, sides: int = 32, deep: float = 1.0, name: str = "Form",
-            depth: object = None, nearer: float = 0.0, smooth: bool = True, close: bool = True, colour: object = None,
-            mirror: object = None) -> dict[str, Any]:
+            depth: object = None, nearer: float = 0.0, smooth: bool = True, close: bool = True, pleats: int = 0,
+            fold: float | None = None, colour: object = None, mirror: object = None) -> dict[str, Any]:
     """A form turned on an axis from the line of its side: vases, columns, domes, skirts, hats, wheels."""
     points = path_arg(profile, "profile", least=2)
     round_ = whole(sides, "sides", low=3, high=1024)
+    many = whole(pleats, "pleats", low=0, high=128)
+    if many:  # a row of faces' corners on each crest and in each valley
+        round_ = 2 * many * max(2, math.ceil(round_ / (2 * many)))
     if axis is None:
         start = np.array((points[0, 0] if abs(points[0, 0] - points[-1, 0]) < 1.0 else points[:, 0].min(), points[0, 1]))
         ends = np.array([start, start + (0.0, 100.0)])
@@ -634,7 +644,7 @@ def revolve(work: Work, *, profile: object, axis: object = None, sides: int = 32
     if signed.max() > 1.0 and signed.min() < -1.0:
         raise ValueError("profile crosses the axis: draw only one side of the form")
     away = np.abs(signed)
-    far = _depth(work, points, depth)
+    far = _depth(work, points, depth) if depth is not None else _depth_round(work, ends[0] + np.linspace(along.min(), along.max(), 9)[:, None] * way)
     size = work.view.pixel_size(far)
     base = work.on_plane(ends[:1], far - size * number(nearer, "nearer", low=-1e5, high=1e5))[0]
     ahead = work.step(way, far)[0]
@@ -645,18 +655,23 @@ def revolve(work: Work, *, profile: object, axis: object = None, sides: int = 32
     squash = number(deep, "deep", low=0.0, high=100.0)
     build = _Build()
     rows: list[Any] = []
-    for step, reach in zip(along, away, strict=True):
+    gone = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(np.column_stack([along, away]), axis=0), axis=1))))
+    # Cloth held at its start: the folds open towards the end, crests out and valleys in.
+    waves = np.abs(2.0 * ((turn * many / (2.0 * math.pi)) % 1.0) - 1.0) if many else np.zeros(round_)
+    deepest = 0.18 * float(away.max()) if fold is None else number(fold, "fold", low=0.0, high=1e4)
+    folds = deepest * np.power(gone / max(float(gone[-1]), 1e-9), 0.8)
+    for step, reach, inward in zip(along, away, folds, strict=True):
         middle = base + ahead * step * size
         if reach < 0.75:
             rows.append(np.full(round_, build.add(middle)))
         else:
             circle = np.cos(turn)[:, None] * side + squash * np.sin(turn)[:, None] * toward
-            rows.append(build.add(middle + reach * size * circle) + np.arange(round_))
+            out = reach - np.minimum(inward, 0.9 * reach) * waves
+            rows.append(build.add(middle + size * out[:, None] * circle) + np.arange(round_))
     table = np.array(rows)
     if signed.sum() * 1.0 == 0.0:
         raise ValueError("profile lies on the axis")
     table = np.column_stack([table, table[:, 0]])
-    gone = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(np.column_stack([along, away]), axis=0), axis=1))))
     box = (0.02, 0.22, 0.98, 0.98)
     build.grid(table[:, ::-1], box, along=gone / gone[-1])
     if close:

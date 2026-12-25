@@ -403,6 +403,10 @@ class Work:
             return float(np.median(self.view.project(places[good])[1]))
         return self.held.focus_depth
 
+    def parts_at(self, points: Floats) -> list[int]:
+        """The parts of the view's sight that show at pixels."""
+        return [part for part in self._near(points, None, 2).tolist() if part >= 0]
+
     def on_plane(self, points: Floats, depth: float) -> Floats:
         return place_at(self.view, points, depth)
 

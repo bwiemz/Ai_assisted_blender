@@ -305,6 +305,28 @@ class Making(Case):
         with self.assertRaisesRegex(ValueError, "square to each other"):
             _ = self.do({"do": "block", "outline": oval(100, 120), "side": oval(50, 120), "side_view": self.canvas(view="back")}, view=self.canvas())
 
+    def test_turned_forms_go_round_what_is_there(self) -> None:
+        """Not round its front: a belt and a wider ring on a ball behind the view's middle share its axis."""
+        _ = ball(at=(0.0, 3.0, 0.0), radius=0.8)
+        view = self.canvas()
+        for name, x in (("Belt", 285), ("Ring", 310)):
+            _ = self.do({"do": "revolve", "profile": [[x, 190], [x, 210]], "axis": [[200, 100], [200, 300]], "close": False, "name": name}, view=view)
+            found = places(bpy.data.objects[name])
+            np.testing.assert_allclose(0.5 * (found.min(axis=0) + found.max(axis=0)), (0.0, 3.0, 0.0), atol=0.02)
+
+    def test_a_pleated_skirt(self) -> None:
+        """As many folds as asked for, none at the waist and as deep as asked at the hem."""
+        _ = self.do({"do": "revolve", "profile": [[240, 120], [270, 200], [300, 280]], "axis": [[200, 100], [200, 300]], "close": False,
+                     "pleats": 12, "fold": 20, "smooth": False, "name": "Skirt"}, view=self.canvas())
+        spots = places(bpy.data.objects["Skirt"])
+        away = np.linalg.norm(spots[:, :2], axis=1)
+        waist, hem = spots[:, 2] > 0.79, spots[:, 2] < -0.79
+        np.testing.assert_allclose(away[waist], 0.4, atol=0.01)
+        self.assertAlmostEqual(float(away[hem].max()), 1.0, delta=0.01)
+        self.assertAlmostEqual(float(away[hem].min()), 0.8, delta=0.01)
+        ring = away[hem][np.argsort(np.arctan2(spots[hem, 1], spots[hem, 0]))]
+        self.assertEqual(int(((ring > np.roll(ring, 1)) & (ring > np.roll(ring, -1))).sum()), 12)
+
     def test_what_is_named_is_not_hidden(self) -> None:
         """A line laid onto a named thing follows it where something else is in front."""
         _ = ball("Skull")
@@ -389,6 +411,48 @@ class Faces(Case):
         obj = bpy.data.objects["Cube"]
         self.assertAlmostEqual(float(places(obj)[:, 1].min()), -1.0, places=2)
         self.assertEqual(len(obj.data.polygons), 10)
+
+    def test_cover_and_separate(self) -> None:
+        """A sheet laid over a band of a ball keeps its distance all round, and what is below stays."""
+        obj = ball()
+        view = self.canvas()  # 100 pixels to the metre
+        before, count = places(obj), len(obj.data.polygons)
+        band = [[80, 160], [320, 160], [320, 240], [80, 240]]
+        told = self.do({"do": "faces", "op": "COVER", "area": band, "through": True, "by": 5, "on": "Ball", "name": "Belt", "colour": "#203060"},
+                       view=view)
+        self.assertIn("Belt", told["changed"])
+        belt = bpy.data.objects["Belt"]
+        away = np.linalg.norm(places(belt), axis=1)
+        np.testing.assert_allclose(away, 1.05, atol=0.004)
+        self.assertLess(float(places(belt)[:, 1].min()), -1.0)
+        self.assertGreater(float(places(belt)[:, 1].max()), 1.0)
+        np.testing.assert_array_equal(places(obj), before)
+        self.assertEqual([entry.name for entry in belt.data.materials], ["Belt"])
+        _ = hand.undo()
+        self.assertNotIn("Belt", bpy.data.objects)
+
+        _ = self.do({"do": "faces", "op": "SEPARATE", "area": band, "through": True, "on": "Ball", "name": "Middle"}, view=view)
+        middle = bpy.data.objects["Middle"]
+        self.assertEqual(len(middle.data.polygons) + len(obj.data.polygons), count)
+        self.assertLess(float(np.abs(places(middle)[:, 2]).max()), 0.5)
+        _ = hand.undo()
+        np.testing.assert_array_equal(places(obj), before)
+
+    def test_joined_parts_share_a_texture(self) -> None:
+        """Plain parts that become one object need one texture, not one each, and a stroke on one is on no other."""
+        view = self.canvas()
+        for k, (x, colour) in enumerate(((100, "#ff0000"), (200, "#ff0000"), (300, "#0000ff"))):
+            _ = self.do({"do": "draw", "path": [[x, 100], [x, 300]], "width": 50, "name": f"Lock{k}", "colour": colour}, view=view)
+        _ = self.do({"do": "merge", "op": "JOIN", "on": "Lock0", "with": ["Lock1", "Lock2"]}, view=view)
+        obj = bpy.data.objects["Lock0"]
+        self.assertEqual(len(obj.data.materials), 2)  # the two red ones are one
+        before = len(bpy.data.images)
+        _ = self.do({"do": "paint", "path": [[200, 180], [200, 220]], "width": 30, "hardness": 1, "colour": "#00ff00", "texture": 1024,
+                     "on": "Lock0"}, view=view)
+        self.assertEqual(len(bpy.data.images), before + 1)
+        top = shown(hand.look(view=view, mode="FLAT", grid=False))
+        for x, y, wanted in ((100, 200, (1, 0, 0)), (200, 200, (0, 1, 0)), (200, 120, (1, 0, 0)), (300, 200, (0, 0, 1))):
+            np.testing.assert_allclose(top[y, x, :3], wanted, atol=0.03, err_msg=f"at {x}, {y}")
 
     def test_edges_and_slice(self) -> None:
         bpy.ops.mesh.primitive_cube_add(size=2.0)

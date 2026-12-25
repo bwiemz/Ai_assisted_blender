@@ -34,7 +34,7 @@ from ._work import Work, check_colour, flips, linear, path_arg, resampled, symme
 Floats = npt.NDArray[np.float64]
 Bools = npt.NDArray[np.bool_]
 
-FACE_OPS = ("EXTRUDE", "INSET", "DELETE", "FLIP", "SMOOTH", "FLAT", "COLOUR", "SEPARATE", "DISSOLVE", "SUBDIVIDE", "SCALE")
+FACE_OPS = ("EXTRUDE", "INSET", "DELETE", "FLIP", "SMOOTH", "FLAT", "COLOUR", "COVER", "SEPARATE", "DISSOLVE", "SUBDIVIDE", "SCALE")
 EDGE_OPS = ("BEVEL", "SHARP", "CREASE", "SEAM", "DISSOLVE", "LOOP", "FILL", "COLLAPSE", "CLEAR")
 SURFACE_OPS = ("SMOOTH", "FLAT", "SUBSURF", "SHELL", "MIRROR", "APPLY", "UNWRAP", "RELAX")
 MERGE_OPS = ("JOIN", "FUSE", "CUT", "INTERSECT")
@@ -252,7 +252,7 @@ def faces(work: Work, *, op: str, at: object = None, area: object = None, path: 
           width: float = 20, by: float | None = None, times: int = 1, scale: float | None = None, grow: int = 0,
           like: str | None = None, through: bool = False, each: bool = False, to: object = None, colour: object = None,
           name: str | None = None, on: str | None = None, mirror: object = None) -> dict[str, Any]:
-    """Work on faces: EXTRUDE, INSET, DELETE, SEPARATE, COLOUR and so on."""
+    """Work on faces: EXTRUDE, INSET, DELETE, COVER, SEPARATE, COLOUR and so on."""
     kind = _one_of(op, "op", FACE_OPS)
     group = None if like is None else _one_of(like, "like", ("ISLAND", "FLAT"))
     first = at if at is not None else area if area is not None else path
@@ -281,6 +281,9 @@ def faces(work: Work, *, op: str, at: object = None, area: object = None, path: 
         return result
     if kind == "SEPARATE":
         result["made"] = _separated(work, obj, picked, name)
+        return result
+    if kind == "COVER":
+        result["made"] = _cover(work, obj, picked, 4.0 * pixel if reach is None else reach, name, colour)
         return result
 
     way: Any = None
@@ -409,32 +412,51 @@ def _coloured(work: Work, obj: bpy.types.Object, picked: Sequence[int], colour: 
     return name
 
 
-def _separated(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: str | None) -> str:
-    """Move faces to an object of their own."""
-    mesh = cast(bpy.types.Mesh, obj.data)
-    if len(picked) == len(mesh.polygons):
-        raise ValueError(f"these are all the faces of {obj.name!r}: there is nothing to separate them from")
-    made = cast(bpy.types.Mesh, mesh.copy())
-    made.name = name or f"{obj.name} part"
+def _of_faces(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: str, lift: float = 0.0) -> bpy.types.Object:
+    """An object of its own with a copy of some faces, moved outwards by ``lift``."""
+    made = cast(bpy.types.Mesh, cast(bpy.types.Mesh, obj.data).copy())
+    made.name = name
+    new = bpy.data.objects.new(name, made)
+    if made.shape_keys is not None:
+        new.shape_key_clear()
     keep = set(picked)
-    for data, drop in ((made, [k for k in range(len(mesh.polygons)) if k not in keep]), (None, list(picked))):
-        if data is None:
-            _graph(work, obj, lambda graph, drop=drop: bmesh.ops.delete(graph, geom=[graph.faces[k] for k in drop], context='FACES'))
-            continue
-        graph = bmesh.new()
-        try:
-            graph.from_mesh(data)
-            graph.faces.ensure_lookup_table()
-            _ = bmesh.ops.delete(graph, geom=[graph.faces[k] for k in drop], context='FACES')
-            graph.to_mesh(data)
-        finally:
-            graph.free()
-    new = bpy.data.objects.new(made.name, made)
+    graph = bmesh.new()
+    try:
+        graph.from_mesh(made)
+        if lift:
+            # Square to each face, by as much as its corners need: folds and ends keep their distance.
+            steps = [vert.normal * (lift * min(vert.calc_shell_factor(), 2.0)) for vert in graph.verts]
+            for vert, step in zip(graph.verts, steps, strict=True):
+                vert.co += step
+        _ = bmesh.ops.delete(graph, geom=cast(Any, [face for face in graph.faces if face.index not in keep]), context='FACES')
+        graph.to_mesh(made)
+    finally:
+        graph.free()
+    made.update()
     new.matrix_world = obj.matrix_world.copy()
     collection = bpy.context.collection
     assert collection is not None
     collection.objects.link(new)
-    return work.made(new).name
+    return work.made(new)
+
+
+def _cover(work: Work, obj: bpy.types.Object, picked: Sequence[int], lift: float, name: str | None, colour: object) -> str:
+    """Lay a new sheet over faces, ``lift`` off them, such as a sleeve over an arm; what is below stays."""
+    new = _of_faces(work, obj, picked, name or f"{obj.name} cover", lift)
+    if colour is not None:
+        mesh = cast(bpy.types.Mesh, new.data)
+        mesh.materials.clear()
+        mesh.materials.append(new_material(work, new.name, check_colour(colour)))
+    return new.name
+
+
+def _separated(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: str | None) -> str:
+    """Move faces to an object of their own."""
+    if len(picked) == len(cast(bpy.types.Mesh, obj.data).polygons):
+        raise ValueError(f"these are all the faces of {obj.name!r}: there is nothing to separate them from")
+    new = _of_faces(work, obj, picked, name or f"{obj.name} part")
+    _graph(work, obj, lambda graph: bmesh.ops.delete(graph, geom=[graph.faces[k] for k in picked], context='FACES'))
+    return new.name
 
 
 def edges(work: Work, *, op: str, path: object = None, sharp: float | None = None, everything: bool = False, near: float = 8,
@@ -675,33 +697,39 @@ def merge(work: Work, *, op: str, on: str, with_: object, cell: float | None = N
         raise ValueError(f"{obj.name!r} has shape keys, which a new mesh would lose")
     depsgraph = bpy.context.evaluated_depsgraph_get()
     if kind in {"JOIN", "FUSE"}:
+        parts: list[bpy.types.Mesh] = []
         graph = bmesh.new()
         try:
-            graph.from_mesh(mesh)
             for other in others:
                 part = bpy.data.meshes.new_from_object(other.evaluated_get(depsgraph), depsgraph=depsgraph)
-                try:
-                    part.transform(obj.matrix_world.inverted() @ other.matrix_world)
-                    if (obj.matrix_world.inverted() @ other.matrix_world).determinant() < 0.0:
-                        part.flip_normals()
-                    slots = np.zeros(len(part.polygons), dtype=np.int32)
-                    part.polygons.foreach_get("material_index", slots)
-                    table = []
-                    for material in part.materials:
-                        found = next((k for k, entry in enumerate(mesh.materials) if entry == material), None)
-                        if found is None:
-                            mesh.materials.append(material)
-                            found = len(mesh.materials) - 1
-                        table.append(found)
-                    if table:
-                        part.polygons.foreach_set("material_index", np.array(table, dtype=np.int32)[np.clip(slots, 0, len(table) - 1)])
-                    _same_uv_name(part, mesh)
-                    graph.from_mesh(part)
-                finally:
-                    bpy.data.meshes.remove(part)
+                parts.append(part)
+                part.transform(obj.matrix_world.inverted() @ other.matrix_world)
+                if (obj.matrix_world.inverted() @ other.matrix_world).determinant() < 0.0:
+                    part.flip_normals()
+            apart = _laid_apart(obj, parts) if kind == "JOIN" else set[int]()
+            graph.from_mesh(mesh)
+            looks = [_plain_look(entry) if mesh.as_pointer() in apart else None for entry in mesh.materials]
+            for part in parts:
+                slots = np.zeros(len(part.polygons), dtype=np.int32)
+                part.polygons.foreach_get("material_index", slots)
+                table: list[int] = []
+                for material in part.materials:
+                    look = _plain_look(material) if part.as_pointer() in apart else None
+                    found = next((k for k, entry in enumerate(mesh.materials) if entry == material or (look is not None and look == looks[k])), None)
+                    if found is None:
+                        mesh.materials.append(material)
+                        looks.append(look)
+                        found = len(looks) - 1
+                    table.append(found)
+                if table:
+                    part.polygons.foreach_set("material_index", np.array(table, dtype=np.int32)[np.clip(slots, 0, len(table) - 1)])
+                _same_uv_name(part, mesh)
+                graph.from_mesh(part)
             graph.to_mesh(mesh)
         finally:
             graph.free()
+            for part in parts:
+                bpy.data.meshes.remove(part)
         mesh.update()
         if kind == "FUSE":
             edge = (5.0 if cell is None else number(cell, "cell", low=0.5, high=1000.0)) * _pixel(work, obj)
@@ -739,6 +767,46 @@ def merge(work: Work, *, op: str, on: str, with_: object, cell: float | None = N
             taken_out(work, other)
     work.touch(obj)
     return {"on": obj.name, "faces": len(cast(bpy.types.Mesh, obj.data).polygons), "with": [] if keep else names}
+
+
+def _plain_look(material: bpy.types.Material | None) -> tuple[object, ...] | None:
+    """What a material of one colour looks like, to know another like it; None for any other material."""
+    tree = None if material is None else material.node_tree
+    if tree is None or sorted(node.type for node in tree.nodes) != ['BSDF_PRINCIPLED', 'OUTPUT_MATERIAL']:
+        return None
+    shader = next(node for node in tree.nodes if node.type == 'BSDF_PRINCIPLED')
+    out: list[object] = []
+    for socket in shader.inputs:
+        value: Any = getattr(socket, "default_value", None)
+        if isinstance(value, float):
+            value = round(value, 5)
+        elif value is not None and hasattr(value, "__len__") and not isinstance(value, str):
+            value = tuple(round(float(v), 5) for v in value)
+        out.append(value)
+    return tuple(out)
+
+
+def _laid_apart(obj: bpy.types.Object, parts: Sequence[bpy.types.Mesh]) -> set[int]:
+    """Before parts become one object: give the UVs of those that no texture is painted for places of their own, so that
+    one texture can serve them all. Which meshes these are, by address."""
+    own = cast(bpy.types.Mesh, obj.data)
+    plain = [mesh for mesh in (own, *parts) if len(mesh.uv_layers) and len(mesh.polygons)
+             and all(_plain_look(material) is not None for material in mesh.materials)]
+    if len(plain) < 2:
+        return set()
+    holders: list[bpy.types.Object] = []
+    try:
+        for mesh in plain:
+            if mesh != own:
+                holders.append(bpy.data.objects.new(".hand_part", mesh))
+                holders[-1].matrix_world = obj.matrix_world.copy()
+        _ = uv.pack([*([obj] if own in plain else []), *holders], texture_size=2048, margin_px=6, keep_density=False)
+    except ValueError:  # too many islands for one texture: each keeps its own
+        return set()
+    finally:
+        for holder in holders:
+            bpy.data.objects.remove(holder)
+    return {mesh.as_pointer() for mesh in plain}
 
 
 def _same_uv_name(part: bpy.types.Mesh, mesh: bpy.types.Mesh) -> None:

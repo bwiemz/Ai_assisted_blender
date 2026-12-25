@@ -50,6 +50,8 @@ landscape, painting, judging.
 
 ## clothes
 - Large quiet areas against small busy ones: detail belongs at collar, cuffs, belt, hem and one shoulder. Leave the rest plain.
+- What lies close (bodice, sleeves, gloves, stockings) is `faces` COVER: an `area` over the limb with `through`, lifted 3 to 6 mm. What
+  hangs (skirt, coat, cape) is `revolve` or `block` from the waist or shoulder, then pulled into folds with `move` and CREASE.
 - Every edge has thickness: `surface` SHELL, or a trim drawn along it (section FLAT, `onto`). Trims, buckles and seams make it look made.
 - Cloth falls from where it is held (shoulder, elbow, belt): few folds, long and tapering, each a pair of a sharp ridge and a soft valley.
 - Repeat one motif in three sizes. Put one thing on one side only.

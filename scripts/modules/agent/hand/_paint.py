@@ -56,6 +56,7 @@ WHERE = ("UP", "DOWN", "SIDE", "CAVITY", "EDGE")
 INTO = ("AUTO", "TEXTURE", "VERTICES")
 
 _TILE = 1024  # texels: how much of a texture is worked on at once
+_CHECKED = 512  # texels: how finely it is checked that materials do not lie over each other in the UV map
 _BLEED = 4  # texels: how far colour goes past the edge of an island, against dark seams
 _MOST_UNWRAPPED = 150_000  # faces: a finer mesh without UVs is painted by its vertices
 
@@ -154,14 +155,19 @@ def _linked(work: Work, material: bpy.types.Material, node: Any) -> None:
     work.journal.ways.append(back)
 
 
-def _with_image(work: Work, obj: bpy.types.Object, index: int, paints: Paints, size: int, uv_map: str) -> bpy.types.Image:
+def _new_image(work: Work, obj: bpy.types.Object, size: int, colour: Floats) -> bpy.types.Image:
+    image = bpy.data.images.new(f"{obj.name}_paint", size, size, alpha=False)
+    work.journal.made.append(image)
+    value = np.array([*np.round(255.0 * colour), 255.0]).astype(np.uint8)
+    write_part(image, 0, 0, np.broadcast_to(value, (size, size, 4)))
+    return image
+
+
+def _with_image(work: Work, obj: bpy.types.Object, index: int, image: bpy.types.Image, uv_map: str) -> None:
+    """Let an image give one of an object's materials its colour."""
     material = own_material(work, obj, index)
     tree = material.node_tree
     assert tree is not None
-    image = bpy.data.images.new(f"{obj.name}_paint", size, size, alpha=False)
-    work.journal.made.append(image)
-    colour = np.array([*np.round(255.0 * paints.colour), 255.0]).astype(np.uint8)
-    write_part(image, 0, 0, np.broadcast_to(colour, (size, size, 4)))
     node = tree.nodes.new("ShaderNodeTexImage")
     cast(Any, node).image = image
     if len(cast(bpy.types.Mesh, obj.data).uv_layers) > 1:
@@ -169,6 +175,31 @@ def _with_image(work: Work, obj: bpy.types.Object, index: int, paints: Paints, s
         cast(Any, way).uv_map = uv_map
         _ = tree.links.new(way.outputs["UV"], node.inputs["Vector"])
     _linked(work, material, node)
+
+
+def _shared_image(work: Work, obj: bpy.types.Object, paints: list[Paints], plain: list[int], size: int, uv_map: str) -> bpy.types.Image | None:
+    """One image for all the plain materials of an object, each part of it in its own colour; None where they lie over
+    each other in the UV map, and so cannot share."""
+    surface = _surface(obj, {uv_map}, hollow=False)
+    slots = np.clip(surface.slots, 0, len(paints) - 1)
+    places = surface.uvs[uv_map][surface.loops]
+    ours = np.isin(slots, plain)
+    if not ours.any() or places[ours].min() < -1e-3 or places[ours].max() > 1.001:
+        return None
+    taken = np.zeros(_CHECKED * _CHECKED, dtype=np.bool_)
+    for index in plain:
+        if (slots == index).any():
+            here = _laid_flat(places[slots == index] * np.float32(_CHECKED), _CHECKED, _CHECKED)[0] >= 0
+            if (here & taken).sum() > 2:
+                return None
+            taken |= here
+    image = _new_image(work, obj, size, paints[plain[0]].colour)
+    for index in plain:
+        _with_image(work, obj, index, image, uv_map)
+        mine = slots == index
+        if mine.any() and not np.allclose(paints[index].colour, paints[plain[0]].colour):
+            ink = _Ink(np.zeros(1), paints[index].colour[None], None, False, 1.0, "MIX", 0.0, 1.0, None, 0)
+            _ = _on_image(work, obj, surface, [], None, ink, image, surface.uvs[uv_map], mine, ours, through=True, radius=1.0)
     return image
 
 
@@ -224,10 +255,15 @@ def _slots(work: Work, obj: bpy.types.Object, into: str, size: int) -> list[_Slo
         work.note(f"{obj.name!r} had no UVs: it was unwrapped by itself for a {size} pixel texture")
     active = next((layer.name for layer in mesh.uv_layers if layer.active_render), mesh.uv_layers[0].name)
     out: list[_Slot] = []
+    plain = [index for index, entry in enumerate(paints) if entry.image is None]
+    shared = _shared_image(work, obj, paints, plain, size, active) if len(plain) > 1 else None
     for index, entry in enumerate(paints):
         image, name = entry.image, entry.uv_map if entry.uv_map and mesh.uv_layers.get(entry.uv_map) is not None else active
         if image is None:
-            image = _with_image(work, obj, index, entry, size, name)
+            image = shared
+            if image is None:
+                image = _new_image(work, obj, size, entry.colour)
+                _with_image(work, obj, index, image, name)
         elif image.library is not None:
             raise ValueError(f"image {image.name!r} is linked from another file and cannot be painted")
         out.append(_Slot(index, image, name, None))
@@ -536,9 +572,14 @@ def _lay_on(work: Work, obj: bpy.types.Object, cover: _Cover | None, ink: _Ink, 
             here &= np.einsum("nk,nk->n", square, to_eye) > 0.0
         chosen |= here
     done = 0
+    together: dict[tuple[str, str], list[int]] = {}  # the materials that share an image
     for slot in slots:
         assert slot.image is not None and slot.uv_map is not None
-        mine = (np.clip(surface.slots, 0, len(slots) - 1) == slot.index) if len(slots) > 1 else np.ones(len(chosen), np.bool_)
+        together.setdefault((slot.image.name_full, slot.uv_map), []).append(slot.index)
+    for indices in together.values():
+        slot = slots[indices[0]]
+        assert slot.image is not None and slot.uv_map is not None
+        mine = np.isin(np.clip(surface.slots, 0, len(slots) - 1), indices) if len(slots) > 1 else np.ones(len(chosen), np.bool_)
         if (chosen & mine).any():
             done += _on_image(work, obj, surface, sides, cover, ink, slot.image, surface.uvs[slot.uv_map], chosen & mine, mine,
                               through=through, radius=radius)
@@ -558,6 +599,21 @@ def _uv_mesh(places: npt.NDArray[np.float32]) -> bpy.types.Mesh:
     mesh.loops.foreach_set("vertex_index", np.arange(3 * count, dtype=np.int32))
     mesh.polygons.foreach_set("loop_start", np.arange(0, 3 * count, 3, dtype=np.int32))
     return mesh
+
+
+def _laid_flat(places: npt.NDArray[np.float32], wide: int, tall: int) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]:
+    """Which triangle of a UV map (T x 3 x 2, in texels) is on each texel, -1 for none, and its weights there."""
+    flat = _uv_mesh(places)
+    triangle, weights = np.full(wide * tall, -1, dtype=np.int32), np.zeros(2 * wide * tall, dtype=np.float32)
+    depth = np.full(wide * tall, np.inf, dtype=np.float32)
+    try:
+        clip = np.diag((2.0 / wide, 2.0 / tall, 1.0, 1.0))
+        clip[0, 3] = clip[1, 3] = -1.0
+        _ = _agent.raster_view(flat, clip.ravel().tolist(), wide, tall, "BUFFERS", depth_buffer=depth, tri_buffer=triangle,
+                               bary_buffer=weights)
+    finally:
+        bpy.data.meshes.remove(flat)
+    return triangle, weights
 
 
 def _on_image(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_Side], cover: _Cover | None, ink: _Ink,
@@ -612,17 +668,7 @@ def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_
              radius: float) -> int:
     x0, y0, x1, y1 = tile
     wide, tall = x1 - x0, y1 - y0
-    flat = _uv_mesh(places - np.array((x0, y0), dtype=np.float32))
-    triangle, weights = np.full(wide * tall, -1, dtype=np.int32), np.zeros(2 * wide * tall, dtype=np.float32)
-    depth = np.full(wide * tall, np.inf, dtype=np.float32)
-    try:
-        clip = np.diag((2.0 / wide, 2.0 / tall, 1.0, 1.0))
-        clip[0, 3] = clip[1, 3] = -1.0
-        _ = _agent.raster_view(flat, clip.ravel().tolist(), wide, tall, "BUFFERS", depth_buffer=depth, tri_buffer=triangle,
-                               bary_buffer=weights)
-    finally:
-        bpy.data.meshes.remove(flat)
-    del depth
+    triangle, weights = _laid_flat(places - np.array((x0, y0), dtype=np.float32), wide, tall)
     texels = np.flatnonzero(triangle >= 0)
     texels = texels[chosen[triangle[texels]]]
     if not len(texels):
