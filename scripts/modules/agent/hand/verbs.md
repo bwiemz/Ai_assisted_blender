@@ -119,12 +119,13 @@ in a render; `texture` 4096. It shows in views with perspective. Then `paint` an
 
 ## gradient
 A run of colours over all of a thing, or an `area` of it. `from`, `to` pixels; `colours` two or more, or `[share, colour]` pairs; `round` true runs
-outwards from `from`; and `opacity`, `blend`, `grain`, `grain_size`, `where`, `facing` (with `area`), `through` (true here), `smooth`, `softness`, `into`, `texture`, `on`, `mirror`, `seed` as for paint.
+outwards from `from`; and `opacity`, `blend`, `grain`, `grain_size`, `where`, `facing` (with `area`), `through` (true here, unless there is an `area`), `smooth`, `softness`, `into`, `texture`, `on`, `mirror`, `seed` as for paint.
 
 ## toon
 The toon look as part of the things themselves: a material with two bands of light and a drawn outline, in the file, in a render and for a game engine. Until then, TOON is only a way
 of looking. `on` one name or several (`"*"` is everything); `width` pixels of the outline (default 2 mm on a person); `line` its colour; `shadow` what shadows are tinted with; `soft` 0 to 1, the
-edge between light and shadow; `rim` 0 to 1, a light rim; `off` true takes it away. You can paint on afterwards. `texture` 2048, for a thing of several colours, which needs them in one picture.
+edge between light and shadow; `rim` 0 to 1, a light rim; `off` true takes it away. You can paint on afterwards. A thing of several colours gets them in one picture: `texture` is its width, by
+default as wide as those it had, or fit for its size.
 
 ## place
 Move, turn and size things. `on` one name or several; `to` a pixel its middle goes to (or what is at `from` does), staying as far off as it was; `rest` true

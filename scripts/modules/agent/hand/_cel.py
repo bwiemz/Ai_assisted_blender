@@ -10,6 +10,7 @@ from __future__ import annotations
 
 __all__ = ("toon",)
 
+import math
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -17,8 +18,8 @@ import bpy
 import numpy as np
 
 from .._numbers import number, whole
+from ._carry import carried
 from ._eyes import things
-from ._paint import textured
 from ._picture import paints_of
 from ._work import Work, check_colour, linear
 
@@ -26,15 +27,17 @@ if TYPE_CHECKING:
     from ..toon import ToonSettings
 
 _LINE = 0.002  # metres: the outline of a person-sized thing
+_TEXEL = 0.0005  # metres: what a pixel of a new picture covers, unless that takes more than 2048 of them
+_MOST = 800_000  # faces that are laid out in a picture
 
 
 def toon(work: Work, *, on: object, width: float | None = None, line: object = None, shadow: object = None, soft: float | None = None,
-         rim: float | None = None, off: bool = False, texture: int = 2048) -> dict[str, Any]:
+         rim: float | None = None, off: bool = False, texture: int | None = None) -> dict[str, Any]:
     """Two bands of light and an outline, as materials and a modifier of the things themselves (``agent.toon.setup``)."""
     from .. import toon as _toon
 
     found = things(on, "on")
-    size = whole(texture, "texture", low=64, high=8192)
+    size = None if texture is None else whole(texture, "texture", low=64, high=8192)
     given: dict[str, Any] = {}
     if soft is not None:
         given["shadow_softness"] = 0.5 * number(soft, "soft", low=0.0, high=1.0)
@@ -64,11 +67,7 @@ def toon(work: Work, *, on: object, width: float | None = None, line: object = N
         if before is None:
             looks = [paints_of(slot.material) for slot in obj.material_slots]
             if any(look.attribute is not None for look in looks) or len({(look.image, tuple(look.colour)) for look in looks}) > 1:
-                pictures = textured(work, obj, size)
-                if len(pictures) > 1:
-                    raise ValueError(f"on: {obj.name!r} is painted on {len(pictures)} pictures, and the toon look takes one: SEPARATE "
-                                     "its parts, or paint it anew after 'surface' UNWRAP")
-                settings["base_color"] = next(iter(pictures)).name
+                settings["base_color"] = _one_picture(work, obj, mesh, size)
         if thick is not None:
             middle = work.view.project(_middle(obj))[1]
             settings["outline_width"] = thick * work.view.pixel_size(float(middle[0]))
@@ -81,8 +80,31 @@ def toon(work: Work, *, on: object, width: float | None = None, line: object = N
         done.append(obj.name)
     if not done:
         raise ValueError("on: none of these has the toon look")
+    scene = bpy.context.scene
+    if not off and scene is not None and not any(entry.type == 'LIGHT' for entry in scene.objects):
+        work.note("the scene has no light: in a render everything is in shadow until there is a sun")
     return {"on": done, "outline_mm": round(1000.0 * max((settings.outline_width for settings in map(_toon.settings_of, found)
                                                           if settings is not None), default=0.0), 2)}
+
+
+def _one_picture(work: Work, obj: bpy.types.Object, mesh: bpy.types.Mesh, size: int | None) -> str:
+    """All of a thing's colours, of its materials, pictures and vertices, in one new picture: its name."""
+    if len(mesh.polygons) > _MOST:
+        raise ValueError(f"on: {obj.name!r} has {len(mesh.polygons):,} faces in several colours, too many to lay out in a picture: "
+                         "'surface' REDUCE it first")
+    if size is None and not any(paints_of(slot.material).image is not None for slot in obj.material_slots):
+        wide, deep, high = obj.dimensions[:]
+        side = math.sqrt(2.0 * (wide * deep + deep * high + high * wide)) / _TEXEL
+        size = 2 ** min(max(math.ceil(math.log2(max(side, 1.0))), 8), 11)
+    before, told = cast(bpy.types.Mesh, mesh.copy()), len(work.notes)
+    try:
+        carried(work, obj, before, size)
+    finally:
+        bpy.data.meshes.remove(before)
+        del work.notes[told:]  # of materials that the toon look takes the place of
+    image = paints_of(obj.material_slots[0].material).image
+    assert image is not None
+    return image.name
 
 
 def _middle(obj: bpy.types.Object) -> Any:

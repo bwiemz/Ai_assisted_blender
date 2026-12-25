@@ -16,7 +16,7 @@ is read, kept for undoing and written (``_agent.image_read`` and ``image_write``
 from __future__ import annotations
 
 __all__ = ("BLENDS", "TILE", "bleed", "filled", "gradient", "keep_painted", "new_image", "new_material", "noise_at", "own_material", "paint", "pixel_sizes",
-           "shows_at", "textured", "with_image")
+           "shows_at", "with_image")
 
 import math
 import os
@@ -261,17 +261,6 @@ def _is_torn(obj: bpy.types.Object) -> bool:
         return True
     covered = int((laid_flat(places.astype(np.float32) * np.float32(_CHECKED), _CHECKED, _CHECKED)[0] >= 0).sum())
     return float(room.sum()) * _CHECKED ** 2 > 1.03 * covered + 200.0
-
-
-def textured(work: Work, obj: bpy.types.Object, size: int) -> set[bpy.types.Image]:
-    """The pictures that hold all of a thing's colours, made and filled where it had none."""
-    mesh = work.editable(obj)
-    named = [paints_of(slot.material).attribute for slot in obj.material_slots]
-    if any(name is not None for name in named):
-        raise ValueError(f"on: {obj.name!r} is painted by its vertices, and the toon look needs a picture: paint it with 'into': 'TEXTURE'")
-    found = {slot.image for slot in _slots(work, obj, "TEXTURE", size) if slot.image is not None}
-    mesh.update()
-    return found
 
 
 def _slots(work: Work, obj: bpy.types.Object, into: str, size: int) -> list[_Slot]:
@@ -1232,7 +1221,7 @@ def paint(work: Work, *, colour: object = None, path: object = None, area: objec
 
 def gradient(work: Work, *, start: object, to: object, colours: object, area: object = None, round: bool = False,
              opacity: float = 1.0, blend: str = "MIX", grain: float = 0.0, grain_size: float | None = None,
-             where: str | None = None, facing: float | None = None, through: bool = True, smooth: bool = True, softness: float = 2.0, into: str = "AUTO",
+             where: str | None = None, facing: float | None = None, through: bool | None = None, smooth: bool = True, softness: float = 2.0, into: str = "AUTO",
              texture: int = 2048, on: str | None = None, seed: int = 0, mirror: object = None) -> dict[str, Any]:
     """Paint a run of colours from one pixel to another, over all of a thing or an area of it."""
     first, last = point_arg(start, "start"), point_arg(to, "to")
@@ -1256,5 +1245,6 @@ def gradient(work: Work, *, start: object, to: object, colours: object, area: ob
     if ink.blend == "BLUR":
         raise ValueError("blend: a gradient cannot BLUR; paint with it")
     work.marks.append(np.array([first, last]))
-    cover = _facing(cover, facing, through=False, sky=obj is None)
-    return _paint(work, obj, cover, ink, axes=work.mirror if mirror is None else symmetry(mirror), through=bool(through) and area is None, into=into, texture=texture, radius=1.0)
+    deep = area is None if through is None else bool(through)  # over all of a thing, but only on what shows of an area
+    cover = _facing(cover, facing, through=deep, sky=obj is None)
+    return _paint(work, obj, cover, ink, axes=work.mirror if mirror is None else symmetry(mirror), through=deep, into=into, texture=texture, radius=1.0)

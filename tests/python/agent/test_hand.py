@@ -753,6 +753,19 @@ class Painting(Case):
         np.testing.assert_allclose(self.colour_at(view, 200, 200), (0.0, 1.0, 0.0), atol=0.03)
         self.assertLess(float(self.colour_at(view, 150, 200)[1]), 0.9)
 
+    def test_a_gradient_in_an_area_goes_through_when_told(self) -> None:
+        for through, back in ((None, False), (True, True), (False, False)):
+            with self.subTest(through=through):
+                obj = ball(f"Ball{through}")
+                view = self.canvas()
+                told = {} if through is None else {"through": through}
+                _ = self.do({"do": "paint", "all": True, "colour": "#0000ff", "on": obj.name},
+                            {"do": "gradient", "area": [[60, 150], [340, 150], [340, 250], [60, 250]], "from": [100, 200], "to": [300, 200],
+                             "colours": ["#ff0000", "#ff0000"], "on": obj.name, **told}, view=view)
+                self.assertGreater(self.colour_at(view, 200, 200)[0], 0.8)
+                self.assertEqual(self.colour_at(self.canvas(view="back"), 200, 200)[0] > 0.8, back)
+                bpy.data.objects.remove(obj)
+
     def test_another_things_material_is_left_alone(self) -> None:
         """Painting one of two things that share a material gives the painted one its own."""
         a, b = ball("A", at=(-1.0, 0, 0), radius=0.5), ball("B", at=(1.0, 0, 0), radius=0.5)
@@ -1298,6 +1311,36 @@ class Dressing(Case):
         with self.assertRaisesRegex(ValueError, "'to'"):
             _ = self.do({"do": "bend", "at": [240, 200], "from": [240, 290]}, view=view)
 
+    def test_what_goes_on_from_a_limb_swings_with_it(self) -> None:
+        view = self.canvas()
+        _ = self.do({"do": "draw", "path": [[240, 100], [240, 300]], "width": 24, "name": "Arm", "steps": 60, "mirror": "X"},
+                    {"do": "draw", "path": [[240, 298], [246, 330]], "width": 20, "name": "Hand", "mirror": "X"},
+                    {"do": "draw", "path": [[247, 328], [252, 350]], "width": 6, "name": "Finger", "mirror": "X"},
+                    {"do": "add", "kind": "BALL", "at": [330, 320], "size": 20, "name": "Bag"}, view=view)
+        before = {name: places(bpy.data.objects[name]) for name in ("Hand", "Finger", "Bag")}
+        # The finger named before the hand it is on; and a bag that hangs beside the arm, not on it.
+        told = self.do({"do": "bend", "at": [240, 200], "from": [240, 280], "to": [320, 200], "on": "Arm", "with": ["Finger", "Hand", "Bag"]}, view=view)
+        self.assertEqual(told["steps"][0]["on"], ["Arm", "Finger", "Hand"])
+        self.assertTrue(any("'Bag' stayed" in note for note in told["notes"]), told["notes"])
+        for name in ("Hand", "Finger"):
+            old, now = before[name], places(bpy.data.objects[name])
+            right = old[:, 0] > 0.0
+            self.assertLess(np.abs(now[~right] - old[~right]).max(), 1e-5, name)
+            wanted = np.column_stack([0.4 - old[right][:, 2], old[right][:, 1], old[right][:, 0] - 0.4])
+            self.assertLess(np.abs(now[right] - wanted).max(), 1e-3, name)
+
+    def test_the_other_boot_stays(self) -> None:
+        """Two legs that all but touch, in one mesh: the boots, one mesh too, go each with its own."""
+        view = self.canvas()
+        _ = self.do({"do": "draw", "path": [[216, 100], [216, 300]], "width": 24, "name": "Leg", "steps": 60, "mirror": "X"},
+                    {"do": "draw", "path": [[215, 280], [217, 330]], "width": 29, "name": "Boot", "mirror": "X"}, view=view)
+        old = places(bpy.data.objects["Boot"])
+        told = self.do({"do": "bend", "at": [216, 200], "from": [216, 270], "turn": 30, "about": "X", "on": "Leg", "with": "Boot"}, view=view)
+        self.assertEqual(told["steps"][0]["on"], ["Leg", "Boot"])
+        gone = np.linalg.norm(places(bpy.data.objects["Boot"]) - old, axis=1)
+        self.assertLess(gone[old[:, 0] < 0.0].max(), 1e-5)
+        self.assertGreater(gone[old[:, 0] > 0.0].min(), 0.2)
+
     def test_the_toon_look_stays_with_the_thing(self) -> None:
         from agent import toon
         _, _ = ball("One", at=(-0.8, 0.0, 0.0), radius=0.5), ball("Two", at=(0.8, 0.0, 0.0), radius=0.5)
@@ -1351,6 +1394,22 @@ class Dressing(Case):
         _ = self.do({"do": "toon", "on": "*", "off": True}, view=view)
         self.assertIsNone(toon.settings_of(bpy.data.objects["Plain"]))
         _ = hand.undo(2)
+        self.assertEqual(state(), before)
+
+
+    def test_toon_of_what_is_painted_by_its_vertices(self) -> None:
+        from agent import toon
+        _ = ball()
+        view = self.canvas()
+        _ = self.do({"do": "gradient", "on": "Ball", "from": [120, 200], "to": [280, 200], "colours": ["#c02020", "#2020c0"], "into": "VERTICES"}, view=view)
+        before, flat = state(), shown(hand.look(view=view, mode="FLAT", grid=False))
+        told = self.do({"do": "toon", "on": "Ball"}, view=view)
+        self.assertTrue(any("no light" in note for note in told["notes"]), told["notes"])
+        settings = toon.settings_of(bpy.data.objects["Ball"])
+        assert settings is not None
+        self.assertIsInstance(settings.base_color, str)
+        self.assertLess(np.abs(shown(hand.look(view=view, mode="FLAT", grid=False)) - flat)[130:270, 130:270].max(), 0.04)
+        _ = hand.undo()
         self.assertEqual(state(), before)
 
 

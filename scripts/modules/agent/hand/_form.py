@@ -12,6 +12,7 @@ __all__ = ("bend", "detail", "move", "outline", "sculpt")
 
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 import _agent
@@ -204,14 +205,56 @@ def _pieces(mesh: bpy.types.Mesh, moving: npt.NDArray[np.bool_]) -> npt.NDArray[
     return components(len(moving), pairs[moving[pairs].all(axis=1)])
 
 
-def _along(label: npt.NDArray[np.int64], moving: npt.NDArray[np.bool_], world: Floats, box: tuple[Floats, Floats]) -> npt.NDArray[np.bool_]:
-    """Of the vertices past a joint, those of the pieces that sit on the limb: a sleeve, a glove, its fingers."""
-    past = np.flatnonzero(moving)
-    if not len(past):
-        return moving
-    kinds, index = np.unique(label[past], return_inverse=True)
-    middles = np.column_stack([np.bincount(index, world[past, k]) for k in range(3)]) / np.bincount(index)[:, None]
-    return moving & np.isin(label, kinds[((middles > box[0]) & (middles < box[1])).all(axis=1)])
+def _middles(label: npt.NDArray[np.int64], there: npt.NDArray[np.int64], world: Floats) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], Floats]:
+    """The pieces some vertices are of, which one each is of, and the middle of each piece."""
+    kinds, index = np.unique(label[there], return_inverse=True)
+    return kinds, index, np.column_stack([np.bincount(index, world[there, k]) for k in range(3)]) / np.bincount(index)[:, None]
+
+
+@dataclass(frozen=True)
+class _Limb:
+    """What swings round a joint: which way it runs from there, how far and how thick it is, and where the thing's other
+    limbs are (the other arm), beside it."""
+
+    pivot: Floats
+    way: Floats
+    thick: float
+    end: float
+    others: Floats
+
+    @classmethod
+    def of(cls, pivot: Floats, held: Floats, label: npt.NDArray[np.int64], past: npt.NDArray[np.bool_], world: Floats) -> _Limb:
+        there = np.flatnonzero(past)
+        mine = label[there[int(np.linalg.norm(world[there] - held, axis=1).argmin())]]
+        places = world[past & (label == mine)] - pivot
+        way = places.mean(axis=0) / max(float(np.linalg.norm(places.mean(axis=0))), 1e-12)
+        thick = float(np.linalg.norm(places - (places @ way)[:, None] * way, axis=1).max())
+        kinds, _index, middles = _middles(label, there, world)
+        middles = middles[kinds != mine] - pivot
+        beside = middles - (middles @ way)[:, None] * way
+        return cls(pivot, way, thick, float((places @ way).max()), beside[np.linalg.norm(beside, axis=1) > 1.5 * thick])
+
+    def with_(self, label: npt.NDArray[np.int64], past: npt.NDArray[np.bool_], world: Floats) -> tuple[npt.NDArray[np.bool_], _Limb]:
+        """Which vertices past the joint are of pieces that sit on the limb or go on from its end, a sleeve or a hand, and the
+        limb with those."""
+        there = np.flatnonzero(past)
+        if not len(there):
+            return past, self
+        kinds, index, middles = _middles(label, there, world)
+        middles = middles - self.pivot
+        along = (world[there] - self.pivot) @ self.way
+        first, last = np.full(len(kinds), np.inf), np.full(len(kinds), -np.inf)
+        np.minimum.at(first, index, along)
+        np.maximum.at(last, index, along)
+        aside = middles - (middles @ self.way)[:, None] * self.way
+        beside = np.linalg.norm(aside, axis=1)
+        ours = (np.linalg.norm(aside[:, None] - self.others, axis=2) > beside[:, None]).all(axis=1)
+        taken, end = np.zeros(len(kinds), dtype=np.bool_), self.end
+        for kind in np.argsort(first):  # one after the other, as fingers follow a hand
+            further = max(0.5 * float(first[kind] + last[kind]) - self.end, 0.0)  # past its end it may run off to a side
+            if ours[kind] and first[kind] <= end + 0.1 * self.end and beside[kind] <= 2.5 * self.thick + 0.5 * further:
+                taken[kind], end = True, max(end, float(last[kind]))
+        return past & np.isin(label, kinds[taken]), replace(self, end=end)
 
 
 def bend(work: Work, *, at: object, start: object, to: object = None, turn: float | None = None, about: str = "VIEW",
@@ -256,26 +299,34 @@ def bend(work: Work, *, at: object, start: object, to: object = None, turn: floa
     past = shares(world) > 0.0
     if not past.any():
         raise ValueError(f"nothing of {obj.name!r} lies past the joint")
-    label, there = _pieces(mesh, past), np.flatnonzero(past)
-    own = world[past & (label == label[there[int(np.linalg.norm(world[there] - held, axis=1).argmin())]])]
-    low, high = own.min(axis=0), own.max(axis=0)
-    room = 0.1 * float(np.linalg.norm(high - low))
-    swung = 0
+    swinging = _Limb.of(pivot, held, _pieces(mesh, past), past, world)
+    for _round in range(2):  # in whichever order they are named
+        for thing in others:
+            mesh = work.editable(thing)
+            world = work.world(thing, mesh)
+            past = shares(world) > 0.0
+            swinging = swinging.with_(_pieces(mesh, past), past, world)[1]
+    swung, went = 0, list[str]()
     for thing in (obj, *others):
         mesh = work.editable(thing)
 
         def pull(world: Floats, mesh: bpy.types.Mesh = mesh) -> tuple[Floats, Floats]:
             share = shares(world)
-            moving = _along(_pieces(mesh, share > 0.0), share > 0.0, world, (low - room, high + room))
+            moving = swinging.with_(_pieces(mesh, share > 0.0), share > 0.0, world)[0]
             turned = angle * share
             arm = world - pivot
             cos, sin = np.cos(turned)[:, None], np.sin(turned)[:, None]
             swing = arm * cos + np.cross(way, arm) * sin + way * (arm @ way)[:, None] * (1.0 - cos)
             return swing - arm, moving.astype(np.float64)
 
-        swung += offset(work, thing, _pulled(work, thing, axes, pull))
+        count = offset(work, thing, _pulled(work, thing, axes, pull))
+        if count:
+            swung += count
+            went.append(thing.name)
+        else:
+            work.note(f"with: {thing.name!r} stayed as it was: nothing of it is on this limb past the joint")
     work.marks.append(np.array([joint, first]))
-    return {"on": [obj.name, *(other.name for other in others)], "vertices": swung, "degrees": round(math.degrees(angle), 1)}
+    return {"on": went, "vertices": swung, "degrees": round(math.degrees(angle), 1)}
 
 
 def _across(work: Work, obj: bpy.types.Object, joint: Floats, limb: Floats) -> float:
