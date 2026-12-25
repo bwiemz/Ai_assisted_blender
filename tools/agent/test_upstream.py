@@ -39,9 +39,11 @@ class Case(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
         self.blender, self.ours = self.folder / "blender", self.folder / "ours"
-        # Nobody's settings, and no GitHub.
+        # Nobody's settings, no GitHub, and no tidying that goes on in the background when Git is done: it would
+        # still write to the folder as it is deleted.
         self.enterContext(mock.patch.dict(os.environ, {
-            **IDENTITY, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}))
+            **IDENTITY, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false"}))
         for name in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY"):
             os.environ.pop(name, None)
 
