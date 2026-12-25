@@ -1163,6 +1163,29 @@ class Finished(Case):
         self.assertAlmostEqual(int((row > 0.7).sum()), 12, delta=4)
 
 
+class Pictured(Case):
+    def test_a_picture_with_room_for_a_face_alone_says_so(self) -> None:
+        """The toon look of a face looks all its pictures up by the face's own UV map, where the rest of the body has no room."""
+        from agent import toon
+
+        obj = ball("Head")
+        mesh = obj.data
+        layer = mesh.uv_layers.new(name="Face", do_init=False)
+        spots = np.array([mesh.vertices[loop.vertex_index].co[:] for loop in mesh.loops])
+        face = np.array([mesh.polygons[k].center.z > 0.2 and mesh.polygons[k].center.y < 0.0 for k in range(len(mesh.polygons))])
+        mine = np.repeat(face, [polygon.loop_total for polygon in mesh.polygons])
+        layer.uv.foreach_set("vector", np.where(mine[:, None], 0.5 + 0.45 * spots[:, [0, 2]], 0.0).astype(np.float32).ravel())
+        group = obj.vertex_groups.new(name="face")
+        group.add([vertex.index for vertex in mesh.vertices if vertex.co.z > 0.2], 1.0, 'REPLACE')
+        shadows = bpy.data.images.new("Shadows", 16, 16, float_buffer=True)
+        _ = toon.setup(obj, base_color=(0.9, 0.7, 0.6, 1.0), sdf=shadows.name, uv_map="Face", face_group="face")
+        view = self.canvas()
+        told = self.do({"do": "paint", "on": "Head", "path": [[190, 150], [210, 150]], "width": 20, "colour": "#ff0000"}, view=view)
+        self.assertGreater(told["steps"][0]["texels"], 0)
+        with self.assertRaisesRegex(ValueError, "'Face', which has room for a part of it alone.*COVER"):
+            _ = self.do({"do": "paint", "on": "Head", "path": [[190, 250], [210, 250]], "width": 20, "colour": "#ff0000"}, view=view)
+
+
 class Shaped(Case):
     """Lines that are moved, cloth drawn taut, thin locks."""
 
@@ -1388,6 +1411,19 @@ class Clear(Case):
         waist = before[:, 2] > before[:, 2].max() - 0.05
         out = np.einsum("nk,nk->n", moved[waist, :2], before[waist, :2]) / np.linalg.norm(before[waist, :2], axis=1)
         self.assertGreater(float(out.min()), 0.0)
+
+    def test_the_far_rim_of_a_cuff_does_not_go_through_the_sleeve(self) -> None:
+        """A cuff runs into its sleeve on one side alone. Its rim over the open end of the sleeve is clear, though its way out leads into it."""
+        _ = self.do({"do": "revolve", "profile": [[240, 300], [270, 200]], "axis": [[200, 300], [200, 200]], "sides": 64, "close": False, "name": "Sleeve"}, view=self.canvas())
+        _ = self.do({"do": "revolve", "profile": [[260, 260], [272, 235], [285, 200], [297, 170], [305, 150]], "axis": [[205, 260], [205, 150]], "sides": 64, "close": False,
+                     "depth": "Sleeve", "name": "Cuff"}, view=self.canvas())
+        cuff = bpy.data.objects["Cuff"]
+        before = places(cuff)
+        told = self.do({"do": "clear", "on": "Cuff", "of": "Sleeve", "lift": 1, "deep": 200}, view=self.canvas())["steps"][0]
+        moved = np.linalg.norm(places(cuff) - before, axis=1)
+        self.assertEqual(told["pieces"], 1)
+        self.assertGreater(float(moved.max()), 0.01)
+        self.assertLess(float(moved.max()), 0.15)
 
     def test_what_does_not_meet_stays(self) -> None:
         _ = ball("Puff")
@@ -1634,6 +1670,109 @@ class Posed(unittest.TestCase):
         _ = self.do({"do": "pose", "turn": {"calf_l": ["flex", 60]}, "on": self.figure.name})
         parted = np.abs(off() - before)
         self.assertLess(float(np.percentile(parted, 95)), 0.003 * self.tall)  # tied by the skin alone, 0.0064
+
+    def test_a_hand_takes_hold_of_a_pole(self) -> None:
+        name = self.figure.name
+        joints = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": name})["steps"][0]["joints"]
+        x, y = joints["hand_l"]
+        goal = [x + 24, y - 60]
+        _ = self.do({"do": "revolve", "profile": [[goal[0] + 3.5, 60], [goal[0] + 3.5, 560]], "axis": [[goal[0], 60], [goal[0], 560]], "nearer": 70, "sides": 24, "name": "Pole"})
+        pole = bpy.data.objects["Pole"]
+        before, middle = places(pole), places(pole).mean(axis=0)
+        told = self.do({"do": "pose", "at": [x, y], "to": goal, "holds": "Pole", "toward": [x + 60, y + 80], "on": name})
+        step = told["steps"][0]
+        self.assertEqual(set(step["touching"]), {"thumb", "index", "middle", "ring", "pinky"}, told["notes"])
+        self.assertIsNone(pole.find_armature())  # what is held is not worn
+        np.testing.assert_allclose(places(pole), before, atol=1e-6)
+        bones = self.figure.pose.bones
+        spots = {part: np.array((self.figure.matrix_world @ bones[f"{part}_l"].tail)[:])[:2] - middle[:2] for part in ("index_03", "middle_03", "ring_03", "thumb_03")}
+        palm = np.array((self.figure.matrix_world @ bones["middle_01_l"].head)[:])[:2] - middle[:2]
+        for part, spot in spots.items():
+            self.assertLess(float(np.linalg.norm(spot)), 0.024 * self.tall, part)
+        for part in ("index_03", "middle_03", "ring_03"):  # round it, to the other side
+            self.assertLess(float(spots[part] @ palm) / float(np.linalg.norm(spots[part]) * np.linalg.norm(palm)), 0.6, part)
+        _ = hand.undo()
+        for wrong, why in (({"at": [x, y], "holds": "Pole", "fingers": [10, 10]}, "holds"), ({"holds": "Pole"}, "at"), ({"at": joints["knee_l"], "holds": "Pole"}, "hand")):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, why):
+                _ = self.do({"do": "pose", **wrong, "on": name})
+
+    def test_what_is_stiff_keeps_its_shape_at_a_joint(self) -> None:
+        """A cuff of metal or stiff leather does not bend with the elbow in it, whether it is made stiff as it is tied or later."""
+        name = self.figure.name
+        joints = self.do({"do": "pose", "rest": True, "on": name})["steps"][0]["joints"]
+        _ = hand.undo()
+        a, b = (np.array(joints[part], dtype=np.float64) for part in ("elbow_l", "hand_l"))
+        along = (b - a) / np.linalg.norm(b - a)
+        aside = np.array([-along[1], along[0]]) * 30.0
+        bent = {"do": "pose", "turn": {"forearm_l": ["flex", 80]}, "on": name}
+
+        def spans() -> Any:
+            shown_ = bpy.data.objects["Cuff"].evaluated_get(bpy.context.evaluated_depsgraph_get())
+            spots = np.array([(shown_.matrix_world @ vertex.co)[:] for vertex in shown_.data.vertices])[::7]
+            return np.linalg.norm(spots[:, None] - spots[None], axis=2)
+
+        for how in ("soft", "at once", "later"):
+            with self.subTest(how=how):
+                _ = self.do({"do": "band", "path": [(a - aside).tolist(), (a + aside).tolist()], "width": 60, "on": self.body.name, "lift": 4, "name": "Cuff"})
+                before = spans()
+                if how == "later":
+                    _ = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "wear": "Cuff", "on": name})
+                _ = self.do(bent if how == "soft" else {**bent, "stiff": "Cuff"})
+                self.assertEqual(bpy.data.objects["Cuff"].find_armature(), self.figure)
+                change = float(np.abs(spans() - before).max()) / self.tall
+                (self.assertGreater if how == "soft" else self.assertLess)(change, 0.01 if how == "soft" else 1e-4)
+                _ = hand.undo(3 if how == "later" else 2)
+
+    def test_a_stiff_cuff_and_its_rim_are_one_piece(self) -> None:
+        """Each for itself, the two would go with two bones and part; on the other arm the same things go with that one."""
+        name = self.figure.name
+        joints = self.do({"do": "pose", "rest": True, "on": name})["steps"][0]["joints"]
+        _ = hand.undo()
+        a, b = (np.array(joints[part], dtype=np.float64) for part in ("elbow_l", "hand_l"))
+        along = (b - a) / np.linalg.norm(b - a)
+        aside = np.array([-along[1], along[0]]) * 30.0
+
+        def band(at: Any, what: str) -> dict[str, Any]:
+            return {"do": "band", "path": [(at - aside).tolist(), (at + aside).tolist()], "width": 16, "on": self.body.name, "lift": 4, "name": what, "mirror": "X"}
+
+        def spots(what: str) -> Any:
+            shown_ = bpy.data.objects[what].evaluated_get(bpy.context.evaluated_depsgraph_get())
+            return np.array([(shown_.matrix_world @ vertex.co)[:] for vertex in shown_.data.vertices])[::5]
+
+        _ = self.do(band(a - 22.0 * along, "Upper"), band(a + 22.0 * along, "Lower"))
+        left = [spots(what)[:, 0] > 0.0 for what in ("Upper", "Lower")]
+        self.assertTrue(all(0 < side.sum() < len(side) for side in left))
+
+        def apart(side: int) -> Any:
+            here, there = (spots(what)[own if side else ~own] for what, own in zip(("Upper", "Lower"), left, strict=True))
+            return np.linalg.norm(here[:, None] - there[None], axis=2)
+
+        before = apart(0), apart(1)
+        for stiff, parts in ((["Upper", "Lower"], True), ([["Upper", "Lower"]], False)):
+            with self.subTest(stiff=stiff):
+                _ = self.do({"do": "pose", "turn": {"forearm_l": ["flex", 80], "forearm_r": ["flex", 50]}, "stiff": stiff, "on": name})
+                for side in (1, 0):
+                    change = float(np.abs(apart(side) - before[side]).max()) / self.tall
+                    (self.assertGreater if parts else self.assertLess)(change, 0.005 if parts else 1e-4)
+                _ = hand.undo()
+
+    def test_what_is_tied_forgets_the_bones_it_had(self) -> None:
+        """A sheet laid over a tied glove comes with that one's weights: added to its own, it would follow both."""
+        joints = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": self.figure.name})["steps"][0]["joints"]
+        _ = self.do({"do": "add", "kind": "BOX", "at": joints["hand_l"], "size": 30, "nearer": 20, "name": "Cube"})
+        cube = bpy.data.objects["Cube"]
+        cube.vertex_groups.new(name="thigh_r").add(range(len(cube.data.vertices)), 0.75, 'REPLACE')
+
+        def shares() -> Any:
+            return [{cube.vertex_groups[entry.group].name: round(entry.weight, 3) for entry in vertex.groups if entry.weight > 0.0} for vertex in cube.data.vertices]
+
+        before = shares()
+        _ = self.do({"do": "pose", "turn": {"thigh_r": ["flex", 40]}, "wear": "Cube", "on": self.figure.name})
+        for entry in shares():
+            self.assertNotIn("thigh_r", entry)
+            self.assertAlmostEqual(sum(entry.values()), 1.0, places=2)
+        _ = hand.undo()
+        self.assertEqual(shares(), before)
 
     def test_under_a_jaw_it_is_dark(self) -> None:
         """The map of a face's shadow is made for light from the side; with the light above, what lies under the jaw is in the shade."""

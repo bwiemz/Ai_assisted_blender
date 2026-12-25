@@ -41,6 +41,8 @@ from ..skin import (
     _Skeleton as Skeleton,  # pyright: ignore[reportPrivateUsage]  (the one reader of anatomical motions)
 )
 from ._eyes import things, visible
+from ._grip import FINGERS as _LONG
+from ._grip import Hand, Held, seen
 from ._work import Work, box_of, point_arg
 
 Floats = npt.NDArray[np.float64]
@@ -215,8 +217,8 @@ class _Worn:
     lent: Callable[[Floats], Floats] | None = None  #: its weights, by those of that thing
 
 
-def _tie(work: Work, armature: bpy.types.Object, wear: object) -> list[_Worn]:
-    """Tie things to a skeleton by the skin under them, or by what they lie on: those that were."""
+def _tie(work: Work, armature: bpy.types.Object, wear: object, stiff: Sequence[bpy.types.Object]) -> list[_Worn]:
+    """Tie things to a skeleton by the skin under them, or by what they lie on: those that were. Some stay stiff."""
     bodies = [obj for obj in visible() if obj.type == 'MESH' and obj.find_armature() == armature]
     if not bodies:
         raise ValueError(f"nothing is tied to {armature.name!r}: agent.skin.bind ties a body to its skeleton")
@@ -254,7 +256,7 @@ def _tie(work: Work, armature: bpy.types.Object, wear: object) -> list[_Worn]:
     tied: dict[int, _Worn] = {}
     for k in order:
         carrier = None if under[k] < 0 else (over[under[k]], tied[under[k]])
-        tied[k] = _tie_one(work, meshes[k], armature, names, surface, weights, tall, top, arms, shifts, carrier)
+        tied[k] = _tie_one(work, meshes[k], armature, names, surface, weights, tall, top, arms, shifts, meshes[k] in stiff, carrier)
     _swells(armature, body, list(tied.values()))
     if over:
         crown = weights[:, _below(armature, names[top], names)].sum(axis=1) > 0.5 if top >= 0 else np.zeros(len(now), dtype=np.bool_)
@@ -384,10 +386,15 @@ def _hangs_on(obj: bpy.types.Object, armature: bpy.types.Object) -> bool:
     return False
 
 
-def _weights_of(obj: bpy.types.Object, names: Sequence[str]) -> Floats:
-    """A row for each vertex, a column for each bone; every row's sum is 1."""
+def _raw_weights(obj: bpy.types.Object, names: Sequence[str]) -> Floats:
+    """A row for each vertex, a column for each bone, as they are."""
     columns = {group.index: names.index(group.name) for group in obj.vertex_groups if group.name in names}
-    table = np.asarray(_weights.matrix(cast(bpy.types.Mesh, obj.data), columns, len(names)), dtype=np.float64)
+    return np.asarray(_weights.matrix(cast(bpy.types.Mesh, obj.data), columns, len(names)), dtype=np.float64)
+
+
+def _weights_of(obj: bpy.types.Object, names: Sequence[str]) -> Floats:
+    """The same with every row's sum 1."""
+    table = _raw_weights(obj, names)
     return table / np.maximum(table.sum(axis=1, keepdims=True), 1e-12)
 
 
@@ -520,18 +527,99 @@ def _as_one(values: Floats, label: Ints, small: npt.NDArray[np.bool_]) -> Floats
     return np.where(small[:, None], (mean / np.maximum(np.bincount(label), 1)[:, None])[label], values)
 
 
+def _of_one_bone(weights: Floats, label: Ints) -> Floats:
+    """Each piece with the one bone that has most of it."""
+    sums = np.zeros((int(label.max(initial=-1)) + 1, weights.shape[1]))
+    np.add.at(sums, label, weights)
+    out = np.zeros_like(weights)
+    out[np.arange(len(weights)), sums.argmax(axis=1)[label]] = 1.0
+    return out
+
+
+def _stiffened(work: Work, armature: bpy.types.Object, stiff: Sequence[bpy.types.Object]) -> None:
+    """Make things that are tied already stiff."""
+    names = [bone.name for bone in cast(bpy.types.Armature, armature.data).bones if bone.use_deform]
+    for obj in stiff:
+        mesh = work.editable(obj)
+        before = _raw_weights(obj, names)
+        _reassigned(obj, names, _of_one_bone(before, components(len(mesh.vertices), _ends_of(mesh))))
+        work.journal.ways.append(lambda obj=obj, before=before: _reassigned(obj, names, before))
+        _unswollen(work, mesh)
+        work.touch(obj)
+
+
+def _stiff_sets(value: object) -> list[list[bpy.types.Object]]:
+    """The things that stay stiff: each for itself, or those of a list in the list together."""
+    if value is None:
+        return []
+    out: list[list[bpy.types.Object]] = []
+    for entry in cast("Sequence[object]", value) if isinstance(value, (list, tuple)) else [value]:
+        found = [obj for obj in things(entry, "stiff") if isinstance(obj.data, bpy.types.Mesh)]
+        out += [found] if isinstance(entry, (list, tuple)) else [[obj] for obj in found]
+    return out
+
+
+def _as_one_piece(work: Work, armature: bpy.types.Object, group: Sequence[bpy.types.Object]) -> None:
+    """Let stiff things that lie at one place go with the same bone, that of most of them: a cuff, its rim and the sleeve in it."""
+    names = [bone.name for bone in cast(bpy.types.Armature, armature.data).bones if bone.use_deform]
+    parts: list[tuple[int, Ints, Floats, Floats, Floats]] = []  # whose, which places, the box round them, and what they go with
+    tables: list[Floats] = []
+    for k, obj in enumerate(group):
+        mesh = work.editable(obj)
+        places, table = work.world(obj, mesh), _raw_weights(obj, names)
+        label = components(len(places), _ends_of(mesh))
+        tables.append(table)
+        for piece in np.unique(label).tolist():
+            mine = np.flatnonzero(label == piece)
+            parts.append((k, mine, places[mine].min(axis=0), places[mine].max(axis=0), table[mine].mean(axis=0) * float(np.ptp(places[mine], axis=0).max())))
+    low, high = (np.array([part[k] for part in parts]).reshape(-1, 3) for k in (2, 3))
+    slack = 0.05 * float((high - low).max(initial=0.0))
+    first, second = np.nonzero(((low[:, None] <= high[None] + slack) & (low[None] <= high[:, None] + slack)).all(axis=2))
+    place = components(len(parts), np.column_stack([first, second]).astype(np.int64))
+    for spot in np.unique(place).tolist():
+        near = [parts[k] for k in np.flatnonzero(place == spot).tolist()]
+        bone = int(np.sum([part[4] for part in near], axis=0).argmax())
+        for k, mine, *_rest in near:
+            tables[k][mine] = np.eye(len(names))[bone]
+    for obj, table in zip(group, tables, strict=True):
+        before = _raw_weights(obj, names)
+        _reassigned(obj, names, table)
+        work.journal.ways.append(lambda obj=obj, before=before: _reassigned(obj, names, before))
+        work.touch(obj)
+
+
+def _ends_of(mesh: bpy.types.Mesh) -> Ints:
+    ends = np.empty(2 * len(mesh.edges), dtype=np.int32)
+    mesh.edges.foreach_get("vertices", cast(Any, ends))
+    return ends.reshape(-1, 2).astype(np.int64)
+
+
+def _unswollen(work: Work, mesh: bpy.types.Mesh) -> None:
+    """Take away the shapes that a bent joint gives a mesh: those that a driver turns up."""
+    shapes = mesh.shape_keys
+    if shapes is None or shapes.animation_data is None:
+        return
+    driven = {entry.data_path for entry in shapes.animation_data.drivers}
+    here = np.empty(3 * len(mesh.vertices), dtype=np.float32)
+    cast(Any, shapes.reference_key).points.foreach_get("co", here)
+    for block in shapes.key_blocks[1:]:
+        if block.path_from_id("value") in driven:
+            points, there = cast(Any, block.points), np.empty_like(here)
+            points.foreach_get("co", there)
+            points.foreach_set("co", here)
+            work.journal.ways.append(lambda points=points, there=there: points.foreach_set("co", there))
+
+
 def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, names: Sequence[str], surface: Surface, weights: Floats,
-             tall: float, top: int, arms: Sequence[tuple[Ints, Surface]], shifts: Floats,
+             tall: float, top: int, arms: Sequence[tuple[Ints, Surface]], shifts: Floats, stiff: bool = False,
              carrier: tuple[Surface, _Worn] | None = None) -> _Worn:
-    """Tie one thing. ``carrier``: the thing it lies on, which is tied."""
+    """Tie one thing. ``stiff``: each piece of it goes with one bone. ``carrier``: the thing it lies on, which is tied."""
     mesh = work.editable(obj)
     world = work.world(obj, mesh)
     hits = surface.nearest(world)
     corners, shares = surface.weights(hits)
     mine = np.einsum("nk,nkb->nb", shares, weights[corners])
-    ends = np.empty(2 * len(mesh.edges), dtype=np.int32)
-    mesh.edges.foreach_get("vertices", cast(Any, ends))
-    links = ends.reshape(-1, 2).astype(np.int64)
+    links = _ends_of(mesh)
     highest = world[:, 2] >= world[:, 2].max() - 0.1 * float(np.ptp(world[:, 2]))
     borrowed: Callable[[Floats], Floats] | None = None
     if carrier is not None:
@@ -576,6 +664,8 @@ def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, name
         mine = _as_one(mine, *small)
         free_ = np.where(small[1][:, None], 1.0, loose)
         off = _as_one(away[:, None], *small)[:, 0] / tall
+    if stiff:
+        mine, off, free_ = _of_one_bone(mine, components(len(world), links)), np.zeros(len(world)), np.ones((len(world), 1))
     mine /= np.maximum(mine.sum(axis=1, keepdims=True), 1e-12)
     # Four bones a place, as game engines take them, for what hangs free. What lies on the skin has the skin's own weights, up to
     # eight: with others it bends otherwise, and the skin comes through. Each bone fades out before the next takes its turn.
@@ -594,8 +684,9 @@ def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, name
         rest = np.linalg.solve(mixed[:, :, :3], (world - mixed[:, :, 3])[:, :, None])[:, :, 0]
         back = np.linalg.inv(np.array(cast(Any, obj.matrix_world), dtype=np.float64))
         mesh.vertices.foreach_set("co", cast(Any, (rest @ back[:3, :3].T + back[:3, 3]).astype(np.float32).ravel()))
-    used = np.flatnonzero(kept.any(axis=0))
     had = {group.name for group in obj.vertex_groups}
+    before = _raw_weights(obj, names) if had else None  # a sheet laid over something that was tied has that one's: those go
+    used = np.flatnonzero(kept.any(axis=0) | np.array([name in had for name in names]))
     groups = [obj.vertex_groups.get(names[k]) or obj.vertex_groups.new(name=names[k]) for k in used.tolist()]
     _weights.assign(obj, groups, kept[:, used])
     parent, kind, inverse, place = obj.parent, obj.parent_type, obj.matrix_parent_inverse.copy(), obj.matrix_world.copy()
@@ -606,6 +697,8 @@ def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, name
         for group in list(obj.vertex_groups):
             if group.name not in had:
                 obj.vertex_groups.remove(group)
+        if before is not None:
+            _reassigned(obj, [name for name in names if name in had], before[:, [k for k, name in enumerate(names) if name in had]])
         obj.parent, obj.parent_type, obj.matrix_parent_inverse = parent, kind, inverse
         obj.matrix_world = place
 
@@ -984,15 +1077,159 @@ def _dragged(work: Work, figure: _Figure, at: Floats, to: object, nearer: float,
     return slot
 
 
+def _joined(surfaces: Sequence[Surface]) -> Surface:
+    first = np.cumsum([0, *(len(surface.positions) for surface in surfaces)])
+    return Surface(np.concatenate([surface.positions for surface in surfaces]),
+                   np.concatenate([surface.triangles + start for surface, start in zip(surfaces, first, strict=False)]))
+
+
+def _hand_of(work: Work, figure: _Figure, side: str) -> Hand:
+    """A hand of a figure as it was built, with the skin and the glove on it, in the armature's space."""
+    bones, ch = _pose.bones(figure.obj), figure.rig.ch
+    slots = {"hand": figure.rig.arms[side].hand}
+    slots |= {f"{finger}_{joint}": bone for finger in ("thumb", *_LONG) for joint in (1, 2, 3)
+              if (bone := ch.bone(f"{finger}_{side}_{joint}")) is not None and bone in bones}
+    palm = figure.skeleton.palm("_" + side)
+    if palm is None:
+        raise ValueError("holds: this figure's hand has no finger bones")
+    back = np.array(figure.obj.matrix_world.inverted(), dtype=np.float64)
+    names = [bone.name for bone in cast(bpy.types.Armature, figure.obj.data).bones if bone.use_deform]
+    skin: dict[str, list[Floats]] = {slot: [] for slot in slots}
+    for obj in visible():
+        if obj.type != 'MESH' or obj.find_armature() != figure.obj:
+            continue
+        weights = _weights_of(obj, names)
+        most = np.where(weights.max(axis=1) > 0.4, weights.argmax(axis=1), -1)
+        places = None
+        for slot, bone in slots.items():
+            own = most == names.index(bone) if bone in names else np.zeros(len(most), dtype=np.bool_)
+            if own.any():
+                if places is None:
+                    places = work.world(obj, cast(bpy.types.Mesh, obj.data)) @ back[:3, :3].T + back[:3, 3]
+                skin[slot].append(places[own])
+    return Hand({slot: bones[bone].head_local for slot, bone in slots.items()},
+                {finger: bones[slots[f"{finger}_3"]].tail_local for finger in ("thumb", *_LONG) if f"{finger}_3" in slots}, palm,
+                lambda slot: figure.skeleton.axis(bones[slots[slot]], "curl"), {slot: np.concatenate(own) for slot, own in skin.items() if own})
+
+
+def _spot_on(work: Work, thing: Surface, pixel: Floats) -> Floats | None:
+    """Where a thing is behind a pixel, whatever is before it."""
+    ring = np.array([[0.0, 0.0], *([r * math.cos(a), r * math.sin(a)] for r in (3.0, 6.0) for a in np.linspace(0.0, 2.0 * math.pi, 8, endpoint=False))])
+    depth = float(np.nanmedian(work.view.project(thing.positions)[1]))
+    near, far = work.on_plane(pixel + ring, 0.5 * depth), work.on_plane(pixel + ring, depth)
+    ways = (far - near) / np.linalg.norm(far - near, axis=1, keepdims=True)
+    start = near - ways * 0.45 * depth
+    hit, away = thing.cast(start, ways)
+    met = np.flatnonzero(hit >= 0)
+    return None if not len(met) else start[met[0]] + ways[met[0]] * away[met[0]]
+
+
+def _bends_of(figure: _Figure, limb: tuple[str, str, str], along: Vector) -> tuple[float, float]:
+    """How far a wrist bends, and how far the hand is turned about its own length, in degrees, from how the arm was built."""
+    _upper, lower, end = limb
+    built = figure.rig.rest_rotation(lower).inverted() @ figure.rig.rest_rotation(end)
+    now = built.inverted() @ (figure.way(lower).inverted() @ figure.way(end))
+    axis = figure.rig.rest_rotation(end).inverted() @ along
+    share = Vector((now.x, now.y, now.z)).dot(axis)
+    twist = Quaternion((now.w, *(axis * share))) if abs(now.w) + abs(share) > 1e-9 else Quaternion()
+    twist.normalize()
+    swing = now @ twist.inverted()
+    return tuple(math.degrees(min(q.angle, 2.0 * math.pi - q.angle)) for q in (swing, twist))  # pyright: ignore[reportReturnType]
+
+
+def _gripped(work: Work, figure: _Figure, side: str, holds: object, to: Floats | None, toward: object) -> list[str]:
+    """Bring a hand to a thing, its palm against it, and close its fingers round it: those that touch."""
+    here, back = figure.obj.matrix_world, figure.obj.matrix_world.inverted()
+    meshes = [(obj, obj.data) for obj in things(holds, "holds") if isinstance(obj.data, bpy.types.Mesh) and len(obj.data.polygons)]
+    if not meshes:
+        raise ValueError("holds: name the mesh that the hand takes hold of")
+    world = _joined([Surface.of(mesh, posed(work, obj, mesh)[0]) for obj, mesh in meshes])
+    arm = figure.rig.arms[side]
+    limb = arm.upper, arm.fore, arm.hand
+    hand = _hand_of(work, figure, side)
+    built = figure.rig.rest_rotation(arm.hand)
+    if to is None:
+        middle = figure.matrices[arm.hand] @ figure.rig.rest[arm.hand].inverted() @ Vector((hand.root + hand.palm * 0.2 * hand.length).tolist())
+        place = world.nearest(np.array([(here @ middle)[:]])).location[0]
+    else:
+        found = _spot_on(work, world, to)
+        if found is None:
+            raise ValueError(f"to: {meshes[0][0].name!r} is not at [{to[0]:g}, {to[1]:g}]; give a pixel on it, where the hand is to hold it")
+        place = found
+        work.marks.append(np.stack([to, to]))
+    matrix = np.array(back, dtype=np.float64)
+    thing = Surface(world.positions @ matrix[:3, :3].T + matrix[:3, 3], world.triangles)
+    held = Held.at(thing, matrix[:3, :3] @ place + matrix[:3, 3], 0.36 * hand.length)
+    spot, across = hand.onto(held.radius)
+    rod = Vector(across.tolist())
+    offset = Vector((spot - hand.wrist).tolist())
+    axis = figure.way(arm.hand) @ built.inverted() @ rod if held.axis is None else Vector(held.axis.tolist())
+    middle, along = Vector(held.middle.tolist()), Vector(hand.along.tolist())
+    aim: Callable[[Vector], Vector] | None = None
+    if toward is not None:
+        at, ahead = _spot(toward, "toward")
+
+        def there(elbow: Vector) -> Vector:
+            far = float(work.view.project(np.array([(here @ elbow)[:]]))[1][0])
+            return back @ Vector(work.on_plane(at[None], far - work.view.pixel_size(far) * ahead)[0].tolist())
+
+        aim = there
+
+    before = dict(figure.bases)
+
+    def tried(sign: float, roll: float, sunk: float = 0.0) -> float:
+        """Hold it so, turned about its length by some degrees; how hard that is on the arm."""
+        figure.bases = dict(before)
+        figure.turned({})
+        turn = Quaternion(axis, math.radians(roll)) @ rod.rotation_difference(axis * sign)
+        wrist = middle - turn @ (offset + Vector(hand.palm.tolist()) * sunk)
+        figure.turned({arm.hand: turn @ built})
+        _limb(figure, limb, arm.hand, Vector(), wrist, -figure.rig.forward - figure.rig.up, level=True)
+        if aim is not None:
+            _pointed(figure, limb, aim, level=True)
+        swing, twist = _bends_of(figure, limb, along)
+        return (swing / 40.0) ** 2 + (twist / 75.0) ** 2 + ((figure.at(arm.hand) - wrist).length / (0.1 * hand.length)) ** 2
+
+    _cost, sign, roll = min((tried(sign, roll), sign, roll) for sign in (1.0, -1.0) for roll in range(0, 360, 30))
+    for step in (12.0, 5.0):
+        _cost, roll = min((tried(sign, roll + k * step), roll + k * step) for k in (-2, -1, 0, 1, 2))
+    # Against the palm: neither in it nor off it.
+    sunk = 0.0
+    for _round in range(4):
+        _ = tried(sign, roll, sunk)
+        deep = hand.sunk(seen(thing, figure.matrices[arm.hand] @ figure.rig.rest[arm.hand].inverted()))
+        if abs(deep) < 0.002 * hand.length:
+            break
+        sunk += min(max(deep, -0.1 * hand.length), 0.1 * hand.length)
+    moves, touching = hand.closed(seen(thing, figure.matrices[arm.hand] @ figure.rig.rest[arm.hand].inverted()), held.radius)
+    for name, turns in moves.items():
+        finger, joint = name.split("_")
+        bone = figure.rig.ch.bone(f"{finger}_{side}_{joint}")
+        if bone is not None:
+            figure.set(bone, [(Vector(about.tolist()), degrees) for about, degrees in turns])
+    figure.turned({})
+    swing, _twist = _bends_of(figure, limb, along)
+    if swing > _WRIST:
+        work.note(f"the wrist bends {swing:.0f} degrees to hold it, and one goes about {_WRIST:.0f}: hold it elsewhere, or point the elbow with 'toward'")
+    goal = middle - figure.way(arm.hand) @ built.inverted() @ (offset + Vector(hand.palm.tolist()) * sunk)
+    if (figure.at(arm.hand) - goal).length > 0.05 * hand.length:
+        work.note("the arm is too short to reach that: turn or move the body, or bring the thing nearer")
+    elif len(touching) < 3:
+        work.note(f"only {', '.join(touching) or 'the palm'} touches it: it may be too thick or too thin for this hand")
+    return touching
+
+
 def pose(work: Work, *, at: object = None, to: object = None, nearer: float = 0.0, toward: object = None, fingers: object = None, palm: object = None,
-         turn: object = None, hands: object = None, stance: str | None = None, wear: object = None, rest: bool = False, on: str | None = None) -> dict[str, Any]:
+         holds: object = None, turn: object = None, hands: object = None, stance: str | None = None, wear: object = None, stiff: object = None, rest: bool = False, on: str | None = None) -> dict[str, Any]:
     """Pose a figure that has a skeleton: stand it so, pull a hand, a foot, the head or the hips to a pixel, turn parts, bend fingers."""
-    if all(entry is None for entry in (at, turn, hands, stance, wear)) and not rest:
+    if all(entry is None for entry in (at, turn, hands, stance, wear, stiff)) and not rest:
         raise ValueError("pose takes a 'stance', 'at' and 'to' to pull a part, 'turn', 'hands', 'wear' to tie what it wears, or 'rest'")
     aims = to is not None or toward is not None or fingers is not None or palm is not None
     if at is None and aims:
         raise ValueError("at: give the pixel on the figure to take hold of")
-    if at is not None and not aims and not nearer:
+    if holds is not None and (at is None or fingers is not None or palm is not None or nearer):
+        raise ValueError("holds: give 'at', the hand, and 'to', where on the thing it takes hold; the hand turns by itself, without 'fingers', 'palm' and 'nearer'")
+    if at is not None and not aims and not nearer and holds is None:
         raise ValueError("to: give the pixel that the place at 'at' goes to")
     spot = None if at is None else point_arg(at, "at")
     pull = number(nearer, "nearer", low=-1e5, high=1e5)
@@ -1011,8 +1248,14 @@ def pose(work: Work, *, at: object = None, to: object = None, nearer: float = 0.
     armature = _figure(work, on, spot)
     work.alone = None
     _freed(work, armature)
-    tied = _tie(work, armature, wear)
-    if tied:
+    sets = _stiff_sets(stiff)
+    hard = [obj for group in sets for obj in group]
+    _stiffened(work, armature, [obj for obj in hard if obj.find_armature() == armature])
+    tied = _tie(work, armature, [] if wear is None and holds is not None else wear, hard)  # what a hand holds is not worn
+    for group in sets:
+        if len(group) > 1:
+            _as_one_piece(work, armature, group)
+    if tied or hard:
         work.moved()
     figure = _Figure(armature)
     built = all(np.allclose(np.array(base), np.eye(4), atol=0.02) for base in figure.bases.values())  # but for what solving it leaves
@@ -1030,7 +1273,14 @@ def pose(work: Work, *, at: object = None, to: object = None, nearer: float = 0.
         if rest or stands is not None or turn is not None:
             _put(armature, figure)
             work.moved()
-        told["part"] = _dragged(work, figure, spot, to, pull, toward, fingers, palm)
+        if holds is None:
+            told["part"] = _dragged(work, figure, spot, to, pull, toward, fingers, palm)
+        else:
+            told["part"] = slot = figure.slot_of(_joint_at(work, figure, spot) or _held_by(work, figure, spot))
+            side = next((s for s in ("l", "r") if slot.endswith("_" + s) or f"_{s}_" in slot), "")
+            if slot.split("_")[0] not in {"hand", "forearm", *FINGERS} or side not in figure.rig.arms:
+                raise ValueError(f"holds: 'at' is on the {slot.split('_')[0]}, not on a hand")
+            told["touching"] = _gripped(work, figure, side, holds, None if to is None else point_arg(to, "to"), toward)
     if tied and built:
         _hung(figure, tied)
     _put(armature, figure)

@@ -265,17 +265,32 @@ def with_vertices(work: Work, obj: bpy.types.Object, colours: list[Paints], name
     return attribute.name
 
 
+def _active_uv(obj: bpy.types.Object) -> str:
+    """The UV map that pictures are looked up by, unless a material names another."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    return next((layer.name for layer in mesh.uv_layers if layer.active_render), mesh.uv_layers[0].name)
+
+
+def _rooms(obj: bpy.types.Object, uv_map: str) -> tuple[Floats, Floats, Floats]:
+    """Where the triangles lie in a UV map, how much room each has there, and how large each is in the world."""
+    surface = _surface(obj, {uv_map}, hollow=False)
+    places = surface.uvs[uv_map][surface.loops].astype(np.float64)
+    a, b = places[:, 1] - places[:, 0], places[:, 2] - places[:, 0]
+    corners = surface.world[surface.tris]
+    size = 0.5 * np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
+    return places, 0.5 * np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]), size
+
+
+def _for_a_part(obj: bpy.types.Object, uv_map: str) -> bool:
+    """Whether a UV map has no room at all for much of a thing."""
+    _places, room, size = _rooms(obj, uv_map)
+    return float(size[room < 1e-3 * float(room.sum()) / max(float(size.sum()), 1e-30) * size].sum()) > 0.1 * float(size.sum())
+
+
 def _is_torn(obj: bpy.types.Object) -> bool:
     """Whether some faces have no room of their own in the UV map, which cuts and bevels leave, or all of them together have
     hardly any, as what was parted from something large."""
-    mesh = cast(bpy.types.Mesh, obj.data)
-    active = next((layer.name for layer in mesh.uv_layers if layer.active_render), mesh.uv_layers[0].name)
-    surface = _surface(obj, {active}, hollow=False)
-    places = surface.uvs[active][surface.loops].astype(np.float64)
-    a, b = places[:, 1] - places[:, 0], places[:, 2] - places[:, 0]
-    room = 0.5 * np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0])
-    corners = surface.world[surface.tris]
-    size = 0.5 * np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
+    places, room, size = _rooms(obj, _active_uv(obj))
     dense = room / np.maximum(size, 1e-30)
     if float(size[dense < 0.01 * float(np.median(dense))].sum()) > 0.002 * float(size.sum()):
         return True
@@ -1078,11 +1093,16 @@ def bleed(part: npt.NDArray[Any], painted: Bools, free: Bools) -> None:
     """Carry painted colour out over the empty texels beside it, in place."""
     tall, wide = painted.shape
     reached = painted.copy()  # what is at most that far from painted texels: only there is anything to do
-    for along in (reached, reached.T):
-        for _round in range(_BLEED):
-            was = along.copy()
-            along[1:] |= was[:-1]
-            along[:-1] |= was[1:]
+    left, by = _BLEED, 1
+    while left:  # by 1, 2 and 1 again is by 4
+        by = min(by, left)
+        was = reached.copy()
+        reached[by:] |= was[:-by]
+        reached[:-by] |= was[by:]
+        was = reached.copy()
+        reached[:, by:] |= was[:, :-by]
+        reached[:, :-by] |= was[:, by:]
+        left, by = left - by, 2 * by
     rows, columns = np.nonzero(reached & free & ~painted)
     # With a border, a texel beside each: never painted beyond the edge.
     done = np.zeros((tall + 2, wide + 2), dtype=np.bool_)
@@ -1211,6 +1231,11 @@ def _paint(work: Work, obj: bpy.types.Object | None, cover: Cover | None, ink: I
         if slots[0].image is not None and _is_torn(obj):
             raise ValueError(f"nothing of {obj.name!r} was painted: its UV map lies over itself or has no room for some faces; "
                              "the step {'do': 'surface', 'op': 'UNWRAP'} lays it out anew and keeps its paint")
+        laid = slots[0].uv_map
+        if laid is not None and laid != _active_uv(obj) and _for_a_part(obj, laid):
+            raise Missed(f"nothing of {obj.name!r} was painted: its picture is laid out by the UV map {laid!r}, which has room for a part of it alone "
+                         "(a face has its shadows there); lay a sheet of the same colour over what you want to paint and paint that, with the step "
+                         "{'do': 'faces', 'op': 'COVER', 'by': 0.3}, which ends where clothes cover it")
         raise Missed(f"nothing of {obj.name!r} was painted: it does not show there" + ("" if ink.where is None else f", or nothing there is {ink.where.lower()}"))
     work.touch(obj, moved=False)
     into_ = slots[0].attribute if slots[0].image is None else slots[0].image.name

@@ -39,12 +39,15 @@ painting, finishing, judging. Name things so that one name with a star means a g
   Livelier: the free foot a foot's length back and out, its heel up (`to` 26 pixels aside and 12 up in a picture 1.8 m across, `nearer` -50), the knee `toward` the viewer.
   Two legs that slant the same way look like stilts, and knees that touch look knock-kneed. Between the two: the free foot a little out from under its own hip (33 pixels aside of it there, `nearer` -20, its toes `flex`
   -41 and the ball 41) and its knee pulled 70 pixels `toward` the standing leg and to the viewer. Show the figure on some ground: without a shadow under its soles any figure hangs in the air. A hand that offers something reads best open and
-  low before the hip, `palm` up; an arm that holds a staff is nearly straight, for a sharp elbow at the mouth of a glove looks broken. Any other
+  low before the hip, `palm` up; a staff stands on the ground beside
+  the feet, a hand's breadth further out than the hip, and is held with `holds` at the height of the ribs, the elbow `toward` a place below and behind: so the arm bends by a third to a half, and not like a hose. Any other
   is posed before it is dressed: weight on one leg, the hips tipped down to the free side and the shoulders the other way, the free knee `bend` a little and that foot set out
   and forward, elbows never straight, wrists and fingers curved. Straight parallel legs and level shoulders look like a doll.
 - Hands carry the pose. Say where they look, not how they turn: `at` the wrist, `to` where it goes, `toward` for the elbow, `fingers` and `palm`, then `hands`. A hand on the hip has its `fingers`
   forward past the belly and its `palm` on the body, the wrist a palm's depth `nearer` than the hip, and is looked at from the side too, or its fingers sink in. Locks in front frame what is worn on the chest and leave it free.
-- A bent elbow or knee is round as rubber until its bone shows: seen from the side it bends to, `move` its outer corner out by a third of the limb's width, `width` twice the limb, `through`.
+- A bent elbow or knee is round as rubber until its bone shows. Look square at the bend and `reshape` its outer edge: the back of the upper arm and the under side of the forearm run on nearly straight, and the point lies
+  just inside of where the two would meet; the inner edge is given as `stay`. A soft red (opacity 0.35) on the point and none of the hair's shadows on it make it skin.
+- A hand for gloves is slim: the palm as long as the middle finger, fingers that taper to a soft point, and a thumb that reaches the middle of the index finger's first bone, or it cannot close over a hilt. What it holds is as thick as two of its fingers, no more.
 - Shoulders are not balls stuck on: start the arm well inside the chest, FUSE it with the torso, or cover the joint with a sleeve or a pauldron.
 - An arm is no pipe: it swells below the shoulder and again below the elbow, is narrow just above the elbow and at the wrist, and its two sides swell at different heights. A leg likewise: the calf's outer side is fullest higher
   than its inner one. Small `move`s of 2 to 4 millimetres from the front are enough.
@@ -118,6 +121,7 @@ painting, finishing, judging. Name things so that one name with a star means a g
   hangs is `cloth` with `folds` (cape, coat tails, sash) or `revolve` with `pleats` (skirt), its folds modelled, not painted on.
 - A coat tail falls a hand's breadth straight down from the belt before it spreads, and a sash or a belt lies over where it begins: one that leaves the waist at once in a straight line is a plank.
 - A long glove or gauntlet ends a hand's breadth below the elbow, no wider than the arm and 4 millimetres: nearer, its mouth hides the joint once the arm bends, and the arm looks broken.
+- What sits on a forearm or a shin (sleeve, cuff, rims, stone) is tied as one `stiff` piece, and ends two fingers' breadth short of the wrist: over the wrist it tears as the hand bends. A sleeve's hem and an armband lie on the arm; a ring with air round it reads as a hoop.
 - A cuff ends in a wide flare or a clean ring. A point drawn out at the elbow looks like a second thumb.
 - What goes round (belt, cuffs, hems, collar, choker, garter) is a `band`: one line across the thing. Every hem and cuff gets one, in the accent colour, thin.
 - Every edge has thickness: `surface` SHELL. Along every open edge a `trim` in the accent metal, 3 to 6 mm wide; that alone makes a costume look made. Then two or three
@@ -126,7 +130,7 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - Cloth falls from where it is held (shoulder, elbow, belt): few folds, long and tapering, each a pair of a sharp ridge and a soft valley.
 - What hangs in front (a cravat, a bow, a brooch) keeps the depth of the cloth it is fixed to: look from `az60` too, for from the front a bow that floats a hand's breadth away looks right.
 - A shoe is a `block` from the "top" by its sole, with its side from the "right"; a sole and a heel are two more. A boot's shaft is a third `block`, from the front and the side, FUSEd with the shoe: stacked tubes never look like one boot. Emblems, stars and seams are painted on, in the trims' colour.
-- Boots and gloves are read by their parts: a sole and a heel of another tone, a toe cap, a cuff that fits the arm.
+- Boots and gloves are read by their parts: a sole and a heel of another tone, a toe cap, a cuff that fits the arm. The under side of a sole is lighter than its edge and a heel ends in a small metal tip, or a raised foot is one dark slab from behind.
 - Repeat one motif in three sizes. Put one thing on one side only.
 
 ## props

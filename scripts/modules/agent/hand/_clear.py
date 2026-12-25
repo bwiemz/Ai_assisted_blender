@@ -178,9 +178,14 @@ def _needed(places: Floats, out: Floats, wall: _Wall, off: float, far: float) ->
 
 def _inside(places: Floats, out: Floats, wall: _Wall, off: float, far: float) -> Floats:
     """How far places that are in the wall have to go to be out of it, the first time: what is wide goes round things and between
-    them, a skirt round the hips and over the thighs, and must not come out past the next of them."""
+    them, a skirt round the hips and over the thighs, and must not come out past the next of them. A place that is clear of the wall
+    stays, even if its way out leads through it: the far rim of a cuff does not go through the arm."""
     hit, along = wall.surface.cast(places - off * out, out, reach=far + off)
     leaves = (hit >= 0) & (np.einsum("nk,nk->n", wall.surface.normals(np.maximum(hit, 0)), out) > 0.05)
+    near = wall.surface.nearest(places, reach=far)
+    above = np.einsum("nk,nk->n", places - near.location, wall.surface.normals(np.maximum(near.triangle, 0)))
+    # Behind the wall it looks straight at its back; off the open end of a sleeve it looks at the edge.
+    leaves &= (near.triangle >= 0) & ((near.distance < off) | (above < -0.5 * near.distance))
     return np.where(leaves, np.where(leaves, along, 0.0) + wall.shell[np.maximum(hit, 0)], 0.0)
 
 
