@@ -357,7 +357,7 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     picture, held = np.zeros((tall, wide, 3), dtype=np.float32), np.zeros((tall, wide), dtype=np.float32)
     picture[r, c], held[r, c] = found, 1.0
     high = max(view.height, view.width) // each
-    for reach, axis in ((max(1, high // 90), 0), (max(1, high // 130), 0), (max(1, high // 420), 1)):
+    for reach, axis in ((max(1, high // 190), 0), (max(1, high // 260), 0), (max(1, high // 600), 1)):
         picture, held = _drawn_out(picture, reach, axis), _drawn_out(held, reach, axis)
     # Ripples: long across the view, and finer close by, but none finer than a few rows of the picture.
     size = np.clip(0.014 * far, 0.05, 2.5)
@@ -384,13 +384,15 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     at_r[off], at_c[off] = r[off], c[off]
     soft = picture[at_r, at_c] / np.maximum(held[at_r, at_c], 1e-6)[:, None]
     faced = np.clip(-way[:, 2], 0.0, 1.0)
-    share = np.clip(0.05 + 0.62 * (1.0 - faced) ** 4.5 + 0.1 * ripple, 0.0, 0.66) * (1.0 - 0.6 * wind)
+    share = np.clip(0.05 + 0.78 * (1.0 - faced) ** 3.6 + 0.1 * ripple, 0.0, 0.78) * (1.0 - 0.5 * wind)
     # The crests catch the sky, and some of them the sun.
     ahead = way - 2.0 * way[:, [2]] * (0.0, 0.0, 1.0)
     sunny = np.clip(ahead @ toward, 0.0, 1.0) ** 5
     light = calm * (0.12 * _eased(0.55, 0.75, crest) * (0.3 + 0.7 * wind) + (0.1 + 0.9 * sunny) * (0.35 + 0.65 * wind) * _eased(0.77, 0.83, crest))
     share, soft, light = share[own][:, None], soft[own], light[own][:, None]
-    return colours + share * (soft * (0.86, 0.97, 1.0) - colours) + light * (np.array((0.9, 1.0, 1.0)) - 0.5 * colours)
+    # As a painter mixes it: what is mirrored has more colour than the thing itself, or stone over blue water is grey mud.
+    soft = np.maximum(soft + 0.3 * (soft - soft.mean(axis=1, keepdims=True)), 0.0)
+    return colours + share * (soft * (0.82, 0.96, 1.0) - colours) + light * (np.array((0.9, 1.0, 1.0)) - 0.5 * colours)
 
 
 def _drawn_out(picture: Picture, reach: int, axis: int) -> Picture:

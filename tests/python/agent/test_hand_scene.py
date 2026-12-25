@@ -530,6 +530,21 @@ class Ground(Case):
         there, beside = seen[y - 2:y + 3, x - 2:x + 3].reshape(-1, 3).mean(axis=0), seen[y - 2:y + 3, x - 150:x - 145].reshape(-1, 3).mean(axis=0)
         self.assertGreater(there[0] - there[2], beside[0] - beside[2] + 0.1)
 
+    def test_what_far_water_mirrors_can_be_told(self) -> None:
+        """Two posts on the far shore stand in the water as two, with a gap between them."""
+        _ = self.lake()
+        for name, x in (("Left", -1.1), ("Right", 1.1)):
+            _ = ball(name, at=(x, 9.0, 1.0), radius=0.7)
+        view = str(hand.look(stand=(0, -9, 1.4), toward=(0, 9, 0.0), lens=50, size=SIZE)["view"])
+        _ = self.do({"do": "sky", "colours": ["#e0f0ff", "#4080d0"], "texture": 512}, {"do": "paint", "all": True, "on": ["Left", "Right"], "colour": "#ff0000"},
+                    {"do": "light", "side": 20, "height": 40, "glow": 0}, view=view)
+        eye = hand._eyes.held(view).view
+        level = bpy.data.objects["Water"].location.z + float(bpy.data.objects["Water"].data.vertices[0].co.z)
+        spots = eye.project(np.array([[x, 9.0, 2.0 * level - 1.0] for x in (-1.1, 0.0, 1.1)]))[0].astype(np.int64)
+        seen = self.seen(view)
+        red = [float((seen[y - 3:y + 4, x - 3:x + 4, 0] - seen[y - 3:y + 4, x - 3:x + 4, 2]).mean()) for x, y in spots]
+        self.assertGreater(min(red[0], red[2]) - red[1], 0.35, red)
+
     def test_a_shallow_place_is_told_of(self) -> None:
         _ = plane()
         top = self.canvas(across=20.0, view="top")
