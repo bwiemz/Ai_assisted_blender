@@ -20,8 +20,8 @@ from typing import Any, override
 import _agent
 import bpy
 import numpy as np
-from agent import hand, image
-from agent.hand import _eyes
+from agent import hand, image, uv
+from agent.hand import _eyes, _layout
 from agent.hand._work import history
 
 SIZE = 400
@@ -691,6 +691,64 @@ class Painting(Case):
                               ((0.0, -0.7, 0.6), 0.0)):
             x, y = sight.project(np.array([place]))[0][0]
             self.assertAlmostEqual(float(seen[int(y), int(x)]), wanted, delta=0.05, msg=str(place))
+
+    def fused(self) -> str:
+        """Two balls made one skin of thousands of faces, each with its own colour."""
+        view = self.canvas()
+        _ = self.do({"do": "add", "kind": "BALL", "at": [170, 200], "size": 180, "name": "Head", "colour": "#e08030"},
+                    {"do": "add", "kind": "BALL", "at": [270, 200], "size": 100, "name": "Nose", "colour": "#ffffff"},
+                    {"do": "merge", "op": "FUSE", "on": "Head", "with": ["Nose"], "cell": 3, "smooth": 2}, view=view)
+        self.assertGreater(len(bpy.data.objects["Head"].data.polygons), 8000)
+        return view
+
+    def at(self, view: str, *wanted: tuple[int, int, tuple[float, float, float]]) -> None:
+        """Check the colours at pixels of a view."""
+        top = shown(hand.look(view=view, mode="FLAT", grid=False))
+        for x, y, colour in wanted:
+            np.testing.assert_allclose(top[y, x, :3], colour, atol=0.04, err_msg=f"at {x}, {y}")
+
+    def test_a_fused_form_is_painted_where_it_is_told(self) -> None:
+        """Fusing leaves UVs that lie all over each other: the form gets new ones, in few pieces that lie apart, before it is painted."""
+        view = self.fused()
+        _ = self.do({"do": "paint", "path": [[140, 170], [180, 170]], "width": 20, "hardness": 1, "colour": "#0000ff", "on": "Head"}, view=view)
+        self.at(view, (160, 170, (0, 0, 1)), (160, 200, (0.878, 0.502, 0.188)), (290, 200, (1, 1, 1)))
+        obj = bpy.data.objects["Head"]
+        found = uv.islands(obj)
+        self.assertLess(len(found), 40)
+        mesh = obj.data
+        self.assertEqual(len(_layout.overlapping(mesh, mesh.uv_layers.active.name, np.zeros(len(mesh.polygons), dtype=np.int64))), 0)
+        blue = shown(hand.look(view="back", at=(0, 0, 0), across=4.0, size=SIZE, mode="FLAT", grid=False))
+        self.assertEqual(int(((blue[..., 2] > 0.8) & (blue[..., 0] < 0.3)).sum()), 0)
+
+    def test_paint_outlives_fusing_and_unwrapping(self) -> None:
+        view = self.fused()
+        dab = {"do": "paint", "width": 20, "hardness": 1, "on": "Head"}
+        _ = self.do({**dab, "path": [[140, 170], [180, 170]], "colour": "#0000ff"}, view=view)
+        _ = self.do({"do": "add", "kind": "BALL", "at": [130, 120], "size": 70, "name": "Ear", "colour": "#602010"},
+                    {"do": "paint", "path": [[130, 100]], "width": 16, "hardness": 1, "colour": "#00ff00", "on": "Ear"},
+                    {"do": "merge", "op": "FUSE", "on": "Head", "with": ["Ear"], "cell": 3}, view=view)
+        wanted: list[tuple[int, int, tuple[float, float, float]]] = [
+            (160, 170, (0, 0, 1)), (130, 100, (0, 1, 0)), (160, 210, (0.878, 0.502, 0.188)), (290, 200, (1, 1, 1))]
+        self.at(view, *wanted)
+        was = state()
+        _ = self.do({"do": "surface", "op": "UNWRAP", "on": "Head", "texture": 1024}, view=view)
+        self.at(view, *wanted)
+        _ = self.do({**dab, "path": [[160, 240]], "colour": "#ff0000"}, view=view)
+        self.at(view, *wanted, (160, 240, (1, 0, 0)))
+        _ = hand.undo(2)
+        self.assertEqual(state(), was)
+
+    def test_uvs_that_lie_over_each_other_are_told_of(self) -> None:
+        """Somebody else's UV map is not replaced unasked: the message says which step does that."""
+        view = self.canvas()
+        obj = ball("Ball")
+        layer = obj.data.uv_layers.active or obj.data.uv_layers.new(name="UVMap")
+        layer.uv.foreach_set("vector", np.tile(np.array([0.1, 0.1, 0.9, 0.1, 0.9, 0.9, 0.1, 0.9], dtype=np.float32), len(obj.data.loops))[:2 * len(obj.data.loops)])
+        dab = {"do": "paint", "path": [[200, 200]], "width": 12, "colour": "#ff0000", "on": "Ball"}
+        with self.assertRaisesRegex(ValueError, "'op': 'UNWRAP'"):
+            _ = self.do(dab, view=view)
+        _ = self.do({"do": "surface", "op": "UNWRAP", "on": "Ball"}, dab, view=view)
+        self.at(view, (200, 200, (1, 0, 0)))
 
 
 class Sky(Case):

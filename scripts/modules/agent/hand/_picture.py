@@ -11,7 +11,7 @@ model needs to point at it. Everything is drawn from the visibility buffer, on t
 
 from __future__ import annotations
 
-__all__ = ("MODES", "Paints", "base_socket", "disc", "draw", "encoded", "lay_over", "line", "outline_of", "paints_of",
+__all__ = ("MODES", "Paints", "base_socket", "colours_on", "disc", "draw", "encoded", "lay_over", "line", "outline_of", "paints_of",
            "rulers", "skin")
 
 import itertools
@@ -158,6 +158,39 @@ def texels(source: bpy.types.Image, uv: Floats) -> Floats | None:
         return pixels / 255.0
     out = pixels.astype(np.float64)
     return out if getattr(source.colorspace_settings, "name", "") == 'sRGB' else encoded(out)
+
+
+def _smooth_texels(source: bpy.types.Image, uv: Floats) -> Floats | None:
+    """An image's colours between its texels, as displayed."""
+    wide, tall = source.size
+    x, y = uv[:, 0] * wide - 0.5, uv[:, 1] * tall - 0.5
+    left, low = np.floor(x), np.floor(y)
+    fx, fy = (x - left)[:, None], (y - low)[:, None]
+    out: Any = 0.0
+    for right, up, share in ((0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)):
+        found = texels(source, np.column_stack([(left + right + 0.5) / max(wide, 1), (low + up + 0.5) / max(tall, 1)]))
+        if found is None:
+            return None
+        out = out + share * found
+    return out
+
+
+def colours_on(own: _Skin, slots: npt.NDArray[Any], triangles: npt.NDArray[Any], verts: npt.NDArray[Any], weights: Floats) -> Floats:
+    """The base colour at places of a mesh, as displayed: each on a triangle of it, by the weights of its corners."""
+    out = np.tile(_PLAIN, (len(slots), 1))
+    slots = np.clip(slots, 0, len(own.paints) - 1)
+    for index in np.unique(slots).tolist():
+        paint, at = own.paints[index], np.flatnonzero(slots == index)
+        colour: Any = paint.colour
+        if paint.image is not None and paint.uv_map in own.uvs:
+            found = _smooth_texels(paint.image, np.einsum("nk,nkj->nj", weights[at], own.uvs[paint.uv_map][own.corners[triangles[at]]]))
+            colour = colour if found is None else found
+        elif paint.attribute in own.attributes:
+            domain, values = own.attributes[paint.attribute]
+            index_of = own.corners[triangles[at]] if domain == 'CORNER' else verts[at]
+            colour = np.einsum("nk,nkj->nj", weights[at], values[index_of][..., :3])
+        out[at] = colour
+    return np.clip(out, 0.0, 1.0)
 
 
 def _colours(sight: Sight, rows: Any, columns: Any, part: Any, face: Any) -> Floats:

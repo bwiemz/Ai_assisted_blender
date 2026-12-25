@@ -15,8 +15,8 @@ is read, kept for undoing and written (``_agent.image_read`` and ``image_write``
 
 from __future__ import annotations
 
-__all__ = ("BLENDS", "filled", "gradient", "keep_painted", "new_material", "noise_at", "own_material", "paint", "pixel_sizes",
-           "shows_at")
+__all__ = ("BLENDS", "TILE", "bleed", "filled", "gradient", "keep_painted", "new_image", "new_material", "noise_at", "own_material", "paint", "pixel_sizes",
+           "shows_at", "with_image")
 
 import math
 from collections.abc import Callable, Sequence
@@ -30,10 +30,11 @@ import numpy as np
 import numpy.typing as npt
 from bpy.app.handlers import persistent
 
-from .. import uv as _uv
 from .._images import keep
 from .._numbers import number, shown, whole
 from ..schema import suggest
+from ..uv import texel_density
+from ._layout import laid_flat, lay_out
 from ._picture import Paints, base_socket, blurred, encoded, paints_of
 from ._pixels import PAINTED, read_part, write_part
 from ._sky import FAR, SKY, colour_runs, directions, painted_sky
@@ -58,7 +59,7 @@ BLENDS = ("MIX", "MULTIPLY", "SCREEN", "OVERLAY", "ADD", "BLUR")
 WHERE = ("UP", "DOWN", "SIDE", "CAVITY", "EDGE")
 INTO = ("AUTO", "TEXTURE", "VERTICES")
 
-_TILE = 1024  # texels: how much of a texture is worked on at once
+TILE = 1024  # texels: how much of a texture is worked on at once
 _CHECKED = 512  # texels: how finely it is checked that materials do not lie over each other in the UV map
 _BLEED = 4  # texels: how far colour goes past the edge of an island, against dark seams
 _NOISE_AT_ONCE = 1 << 15  # places, few enough to stay in the processor's cache
@@ -162,7 +163,7 @@ def _linked(work: Work, material: bpy.types.Material, node: Any) -> None:
     work.journal.ways.append(back)
 
 
-def _new_image(work: Work, obj: bpy.types.Object, size: int, colour: Floats) -> bpy.types.Image:
+def new_image(work: Work, obj: bpy.types.Object, size: int, colour: Floats) -> bpy.types.Image:
     image = bpy.data.images.new(f"{obj.name}_paint", size, size, alpha=False)
     work.journal.made.append(image)
     value = np.array([*np.round(255.0 * colour), 255.0]).astype(np.uint8)
@@ -170,7 +171,7 @@ def _new_image(work: Work, obj: bpy.types.Object, size: int, colour: Floats) -> 
     return image
 
 
-def _with_image(work: Work, obj: bpy.types.Object, index: int, image: bpy.types.Image, uv_map: str) -> None:
+def with_image(work: Work, obj: bpy.types.Object, index: int, image: bpy.types.Image, uv_map: str) -> None:
     """Let an image give one of an object's materials its colour."""
     material = own_material(work, obj, index)
     tree = material.node_tree
@@ -196,13 +197,13 @@ def _shared_image(work: Work, obj: bpy.types.Object, paints: list[Paints], plain
     taken = np.zeros(_CHECKED * _CHECKED, dtype=np.bool_)
     for index in plain:
         if (slots == index).any():
-            here = _laid_flat(places[slots == index] * np.float32(_CHECKED), _CHECKED, _CHECKED)[0] >= 0
+            here = laid_flat(places[slots == index] * np.float32(_CHECKED), _CHECKED, _CHECKED)[0] >= 0
             if (here & taken).sum() > 2:
                 return None
             taken |= here
-    image = _new_image(work, obj, size, paints[plain[0]].colour)
+    image = new_image(work, obj, size, paints[plain[0]].colour)
     for index in plain:
-        _with_image(work, obj, index, image, uv_map)
+        with_image(work, obj, index, image, uv_map)
         mine = slots == index
         if mine.any() and not np.allclose(paints[index].colour, paints[plain[0]].colour):
             ink = _Ink(np.zeros(1), paints[index].colour[None], None, False, 1.0, "MIX", 0.0, 1.0, None, 0)
@@ -250,7 +251,7 @@ def _is_torn(obj: bpy.types.Object) -> bool:
     dense = room / np.maximum(size, 1e-30)
     if float(size[dense < 0.01 * float(np.median(dense))].sum()) > 0.002 * float(size.sum()):
         return True
-    covered = int((_laid_flat(places.astype(np.float32) * np.float32(_CHECKED), _CHECKED, _CHECKED)[0] >= 0).sum())
+    covered = int((laid_flat(places.astype(np.float32) * np.float32(_CHECKED), _CHECKED, _CHECKED)[0] >= 0).sum())
     return float(room.sum()) * _CHECKED ** 2 > 1.03 * covered + 200.0
 
 
@@ -260,8 +261,9 @@ def _slots(work: Work, obj: bpy.types.Object, into: str, size: int) -> list[_Slo
     paints = [paints_of(slot.material) for slot in obj.material_slots] or [Paints()]
     pictured = [entry.image is not None and len(mesh.uv_layers) > 0 for entry in paints]
     named = next((entry.attribute for entry in paints if entry.attribute is not None), None)
+    bare = not len(mesh.uv_layers) or mesh.get(LAID_OUT) == 0  # no UVs, or none worth keeping
     if into == "VERTICES" or (into == "AUTO" and not any(pictured) and (named is not None or (
-            not len(mesh.uv_layers) and len(mesh.polygons) > _MOST_UNWRAPPED))):
+            bare and len(mesh.polygons) > _MOST_UNWRAPPED))):
         name = named
         if name is None:
             name = _with_vertices(work, obj, paints)
@@ -275,12 +277,12 @@ def _slots(work: Work, obj: bpy.types.Object, into: str, size: int) -> list[_Slo
     if not len(mesh.uv_layers):
         if mesh.shape_keys is None and len(mesh.polygons) > 4 * _MOST_UNWRAPPED:
             raise ValueError(f"{obj.name!r} has {len(mesh.polygons):,} faces and no UVs: use 'into': 'VERTICES'")
-        _ = _uv.unwrap(obj, seams="AUTO", texture_size=size)
+        _ = lay_out(obj, size)
         work.note(f"{obj.name!r} had no UVs: it was unwrapped by itself for a {size} pixel texture")
     elif not any(pictured) and mesh.get(LAID_OUT, len(mesh.polygons)) != len(mesh.polygons) <= _MOST_UNWRAPPED and (
             mesh[LAID_OUT] == 0 or _is_torn(obj)):
         # A form made here that was never laid out, or was cut since, and nothing is painted by its UVs yet: they may as well be new.
-        _ = _uv.unwrap(obj, seams="AUTO", texture_size=size)
+        _ = lay_out(obj, size)
         mesh = cast(bpy.types.Mesh, obj.data)
         mesh[LAID_OUT] = len(mesh.polygons)
     active = next((layer.name for layer in mesh.uv_layers if layer.active_render), mesh.uv_layers[0].name)
@@ -292,8 +294,8 @@ def _slots(work: Work, obj: bpy.types.Object, into: str, size: int) -> list[_Slo
         if image is None:
             image = shared
             if image is None:
-                image = _new_image(work, obj, size, entry.colour)
-                _with_image(work, obj, index, image, name)
+                image = new_image(work, obj, size, entry.colour)
+                with_image(work, obj, index, image, name)
         elif image.library is not None:
             raise ValueError(f"image {image.name!r} is linked from another file and cannot be painted")
         out.append(_Slot(index, image, name, None))
@@ -638,36 +640,6 @@ def _lay_on(work: Work, obj: bpy.types.Object, cover: _Cover | None, ink: _Ink, 
     return done
 
 
-def _uv_mesh(places: npt.NDArray[np.float32]) -> bpy.types.Mesh:
-    """A mesh of triangles lying flat where they are in the texture, to be drawn."""
-    count = len(places)
-    mesh = bpy.data.meshes.new(".hand_uv")
-    mesh.vertices.add(3 * count)
-    mesh.loops.add(3 * count)
-    mesh.polygons.add(count)
-    flat = np.zeros((3 * count, 3), dtype=np.float32)
-    flat[:, :2] = places.reshape(-1, 2)
-    mesh.vertices.foreach_set("co", cast(Any, flat.ravel()))
-    mesh.loops.foreach_set("vertex_index", np.arange(3 * count, dtype=np.int32))
-    mesh.polygons.foreach_set("loop_start", np.arange(0, 3 * count, 3, dtype=np.int32))
-    return mesh
-
-
-def _laid_flat(places: npt.NDArray[np.float32], wide: int, tall: int) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]:
-    """Which triangle of a UV map (T x 3 x 2, in texels) is on each texel, -1 for none, and its weights there."""
-    flat = _uv_mesh(places)
-    triangle, weights = np.full(wide * tall, -1, dtype=np.int32), np.zeros(2 * wide * tall, dtype=np.float32)
-    depth = np.full(wide * tall, np.inf, dtype=np.float32)
-    try:
-        clip = np.diag((2.0 / wide, 2.0 / tall, 1.0, 1.0))
-        clip[0, 3] = clip[1, 3] = -1.0
-        _ = _agent.raster_view(flat, clip.ravel().tolist(), wide, tall, "BUFFERS", depth_buffer=depth, tri_buffer=triangle,
-                               bary_buffer=weights)
-    finally:
-        bpy.data.meshes.remove(flat)
-    return triangle, weights
-
-
 def _on_image(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_Side], cover: _Cover | None, ink: _Ink,
               image: bpy.types.Image, uvs: npt.NDArray[np.float32], chosen: Bools, mine: Bools, *, through: bool, radius: float) -> int:
     """Paint one image where the chosen triangles are in it."""
@@ -683,9 +655,9 @@ def _on_image(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[
     x0, y0 = (max(int(v), 0) for v in np.floor(first) - _BLEED)
     x1, y1 = min(math.ceil(last[0]) + _BLEED, width), min(math.ceil(last[1]) + _BLEED, height)
     done = 0
-    for y in range(y0, y1, _TILE):
-        for x in range(x0, x1, _TILE):
-            tile = (x, y, min(x + _TILE, x1), min(y + _TILE, y1))
+    for y in range(y0, y1, TILE):
+        for x in range(x0, x1, TILE):
+            tile = (x, y, min(x + TILE, x1), min(y + TILE, y1))
             touching = mine & (high[:, 0] >= tile[0]) & (low[:, 0] <= tile[2]) & (high[:, 1] >= tile[1]) & (low[:, 1] <= tile[3])
             here = np.flatnonzero(touching)
             if chosen[here].any():
@@ -730,7 +702,7 @@ def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_
              radius: float) -> int:
     x0, y0, x1, y1 = tile
     wide, tall = x1 - x0, y1 - y0
-    triangle, weights = _laid_flat(places - np.array((x0, y0), dtype=np.float32), wide, tall)
+    triangle, weights = laid_flat(places - np.array((x0, y0), dtype=np.float32), wide, tall)
     texels = np.flatnonzero(triangle >= 0)
     texels = texels[chosen[triangle[texels]]]
     if not len(texels):
@@ -775,7 +747,7 @@ def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_
     painted = np.zeros(part.shape[:2], dtype=np.bool_)
     painted[at] = True
     free = (triangle < 0).reshape(tall, wide)[r0:r1, c0:c1]
-    _bleed(part, painted, free)
+    bleed(part, painted, free)
     work.journal.pictures.append((image, x0 + c0, y0 + r0, was))
     write_part(image, x0 + c0, y0 + r0, part)
     return len(texels)
@@ -862,7 +834,7 @@ def pixel_sizes(view: Any, depths: Floats) -> Floats | float:
     return depths * view.pixel_size(1.0) if view.perspective else view.pixel_size(1.0)
 
 
-def _bleed(part: npt.NDArray[Any], painted: Bools, free: Bools) -> None:
+def bleed(part: npt.NDArray[Any], painted: Bools, free: Bools) -> None:
     """Carry painted colour out over the empty texels beside it, in place."""
     free = free & ~painted
     most, least = slice(1, None), slice(None, -1)
@@ -963,6 +935,9 @@ def _paint(work: Work, obj: bpy.types.Object | None, cover: _Cover | None, ink: 
     size = radius * _density(work, obj, slots[0]) if ink.blend == "BLUR" and slots[0].image is not None else 1.0
     changed = _lay_on(work, obj, cover, ink, slots, through=through, radius=size, axes=axes)
     if not changed:
+        if slots[0].image is not None and _is_torn(obj):
+            raise ValueError(f"nothing of {obj.name!r} was painted: its UV map lies over itself or has no room for some faces; "
+                             "the step {'do': 'surface', 'op': 'UNWRAP'} lays it out anew and keeps its paint")
         raise ValueError(f"nothing of {obj.name!r} was painted: it does not show there"
                          + ("" if ink.where is None else f", or nothing there is {ink.where.lower()}"))
     work.touch(obj)
@@ -974,7 +949,7 @@ def _density(work: Work, obj: bpy.types.Object, slot: _Slot) -> float:
     """Texels to a pixel of the picture, about: by the areas of the mesh and of its UVs."""
     mesh = cast(bpy.types.Mesh, obj.data)
     assert slot.image is not None and slot.uv_map is not None
-    found = _uv.texel_density(obj, int(max(slot.image.size[:])), slot.uv_map) if len(mesh.polygons) else {}
+    found = texel_density(obj, int(max(slot.image.size[:])), slot.uv_map) if len(mesh.polygons) else {}
     return float(found.get("median") or 0.0) * work.view.pixel_size(work.held.focus_depth) or 1.0
 
 

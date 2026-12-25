@@ -25,7 +25,9 @@ from .. import uv
 from .._numbers import number, shown, whole
 from .._strokes import inside
 from ..schema import suggest
+from ._carry import carried, is_pictured
 from ._form import offset, take_over
+from ._layout import lay_out
 from ._paint import new_material, own_material, pixel_sizes, shows_at
 from ._picture import base_socket
 from ._place import taken_out
@@ -746,7 +748,16 @@ def surface(work: Work, *, op: str, on: str | None = None, at: object = None, an
     elif kind == "UNWRAP":
         if work.changed and obj.mode != 'OBJECT':
             raise ValueError(f"{obj.name!r} must be in Object Mode to be unwrapped")
-        _ = uv.unwrap(obj, seams="AUTO", texture_size=whole(texture, "texture", low=64, high=8192))
+        size = whole(texture, "texture", low=64, high=8192)
+        if is_pictured(mesh):
+            before = cast(bpy.types.Mesh, mesh.copy())
+            try:
+                carried(work, obj, before, size)
+            finally:
+                bpy.data.meshes.remove(before)
+        else:
+            _ = lay_out(obj, size)
+            mesh[LAID_OUT] = len(mesh.polygons)
     elif kind == "APPLY":
         if mesh.shape_keys is not None:
             raise ValueError(f"{obj.name!r} has shape keys, which applying modifiers would lose")
@@ -871,12 +882,20 @@ def merge(work: Work, *, op: str, on: str, with_: object, cell: float | None = N
         if kind == "FUSE":
             edge = (5.0 if cell is None else number(cell, "cell", low=0.5, high=1000.0)) * _pixel(work, obj)
             scale = float(np.cbrt(abs(obj.matrix_world.to_3x3().determinant())))
-            _sculpt.remesh(obj, edge * scale)
             rounds = whole(smooth, "smooth", low=0, high=200)
-            if rounds:
-                skin = cast(bpy.types.Mesh, obj.data)
-                world = work.world(obj, skin)
-                _ = offset(work, obj, _evened(skin, world, rounds) - world)
+            before = cast(bpy.types.Mesh, mesh.copy()) if is_pictured(mesh) else None
+            try:
+                _sculpt.remesh(obj, edge * scale)
+                fused = cast(bpy.types.Mesh, obj.data)
+                fused[LAID_OUT] = 0  # each face got the UVs of what was near, which lie all over each other
+                if rounds:
+                    world = work.world(obj, fused)
+                    _ = offset(work, obj, _evened(fused, world, rounds) - world)
+                if before is not None:
+                    carried(work, obj, before)
+            finally:
+                if before is not None:
+                    bpy.data.meshes.remove(before)
     else:
         for other in others:
             added = cast(bpy.types.BooleanModifier, obj.modifiers.new("Hand Cut", 'BOOLEAN'))
