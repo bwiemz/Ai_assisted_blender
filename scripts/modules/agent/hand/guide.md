@@ -119,7 +119,11 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - Large quiet areas against small busy ones: detail belongs at collar, cuffs, belt, hem and one shoulder. Leave the rest plain.
 - What lies close (bodice, sleeves, gloves, stockings) is `faces` COVER: an `area` over the limb with `through`, lifted 3 to 6 mm. What
   hangs is `cloth` with `folds` (cape, coat tails, sash) or `revolve` with `pleats` (skirt), its folds modelled, not painted on.
-- A coat tail falls a hand's breadth straight down from the belt before it spreads, and a sash or a belt lies over where it begins: one that leaves the waist at once in a straight line is a plank.
+- First the body under them: a waist, a ribcage, a chest seen from the front and the side. Cloth drawn over a tube stays a tube, whatever is painted on it.
+- A coat or a jacket is one sheet right round (COVER with `through`, `taut` 1), its front left `open` in one curve from the neck to the belt: in two halves it gapes at the side. Lapels are a second COVER on it with a notch and a peak,
+  a seam runs from the armpit past the chest to the belt, and two folds start where it is pulled: at the armpit, above the belt.
+- Its skirts are a `revolve` seen from the "right" on an axis that leans back, with uneven `pleats` (`vary` 0.7) and a wide flare; then COVER it `by` 0 with an `area` that leaves the front away in one curve down to a low point behind,
+  once more from the "back" with a slit `open`, and a lining `by` -2. A belt lies over where it begins; edge it with one cord round its rim, seen from both sides: a ROUND `trim` 7 wide with `lift` -3.
 - A long glove or gauntlet leaves a hand's breadth of bare forearm below the elbow, no wider than the arm and 4 millimetres, its mouth flared by 10 at most: nearer to the elbow or wider, it hides the joint once the arm bends, and the arm looks like a hose in a pipe; much shorter, it is a mere wristband. Its colours are painted on one tapered piece: a cuff, a band and a bracelet one behind the other cut a forearm short.
 - What sits on a forearm or a shin (sleeve, cuff, rims, stone) is tied as one `stiff` piece, and ends two fingers' breadth short of the wrist: over the wrist it tears as the hand bends. A sleeve's hem and an armband lie on the arm; a ring with air round it reads as a hoop.
 - A cuff ends in a wide flare or a clean ring. A point drawn out at the elbow looks like a second thumb.
@@ -128,7 +132,7 @@ painting, finishing, judging. Name things so that one name with a star means a g
   small rich things where one looks: a brooch at the collar, a buckle, a row of buttons (`trim` with `what`), a chain with a charm, a bow or an ornament in the hair.
 - Then `finish` each by what it is made of: METAL trims, CLOTH or SILK, LEATHER boots and gloves, GEM stones. Three or four materials that answer light differently are half of the look of such games.
 - Cloth falls from where it is held (shoulder, elbow, belt): few folds, long and tapering, each a pair of a sharp ridge and a soft valley.
-- What hangs in front (a cravat, a bow, a brooch) keeps the depth of the cloth it is fixed to: look from `az60` too, for from the front a bow that floats a hand's breadth away looks right.
+- What hangs in front (a cravat, a bow, a brooch) keeps the depth of the cloth it is fixed to. With a pixel as `depth` each lands on the one made before it: give all of them one pixel beside them, where the cloth shows. Look from `az60` too, for from the front a bow that floats a hand's breadth away looks right.
 - A shoe is a `block` from the "top" by its sole, with its side from the "right"; a sole and a heel are two more. A boot's shaft is a third `block`, from the front and the side, FUSEd with the shoe: stacked tubes never look like one boot. Emblems, stars and seams are painted on, in the trims' colour.
 - Boots and gloves are read by their parts: a sole and a heel of another tone, a toe cap, a cuff that fits the arm. A cord or a vine that winds round a pole takes the pole's name as its `depth`: without it, it winds beside it. The under side of a sole is lighter than its edge and a heel ends in a small metal tip, or a raised foot is one dark slab from behind.
 - Repeat one motif in three sizes. Put one thing on one side only.

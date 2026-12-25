@@ -266,10 +266,12 @@ def _pixel(work: Work, obj: bpy.types.Object) -> float:
 def faces(work: Work, *, op: str, at: object = None, area: object = None, path: object = None, everything: bool = False,
           width: float = 20, by: float | None = None, times: int = 1, scale: float | None = None, grow: int = 0,
           like: str | None = None, through: bool = False, each: bool = False, to: object = None, colour: object = None,
-          taut: float = 0.0, name: str | None = None, on: str | None = None, mirror: object = None) -> dict[str, Any]:
+          taut: float = 0.0, open_: object = None, name: str | None = None, on: str | None = None, mirror: object = None) -> dict[str, Any]:
     """Work on faces: EXTRUDE, INSET, DELETE, COVER, SEPARATE, COLOUR and so on."""
     kind = _one_of(op, "op", FACE_OPS)
     group = None if like is None else _one_of(like, "like", ("ISLAND", "FLAT"))
+    if open_ is not None and kind != "COVER":
+        raise ValueError(f"open goes with op COVER, not {kind}: it is what the new sheet leaves free")
     first = at if at is not None else area if area is not None else path
     obj = work.target(np.zeros((1, 2)) if first is None else _first(first), on)
     mesh = cast(bpy.types.Mesh, obj.data)
@@ -307,7 +309,7 @@ def faces(work: Work, *, op: str, at: object = None, area: object = None, path: 
         return result
     if kind == "COVER":
         result["made"] = _cover(work, obj, picked, 4.0 if by is None else number(by, "by", low=-1e5, high=1e5), name, colour, neat, axes,
-                                 number(taut, "taut", low=0.0, high=1.0))
+                                 number(taut, "taut", low=0.0, high=1.0), _outlines(open_, "open"))
         return result
 
     way: Any = None
@@ -494,8 +496,19 @@ def _touched(work: Work, obj: bpy.types.Object, line: Floats, *, through: bool, 
     return out
 
 
-def _cut_to(work: Work, obj: bpy.types.Object, line: Floats, axes: str) -> None:
-    """Trim a sheet to an outline in the picture, straight through; ``axes``: and to its mirrored counterpart."""
+def _outlines(value: object, arg: str) -> list[Floats]:
+    """One outline or several, each three pixels or more."""
+    if value is None:
+        return []
+    many = isinstance(value, (list, tuple)) and bool(value) and isinstance(value[0], (list, tuple)) and bool(value[0]) and isinstance(value[0][0], (list, tuple))
+    return [path_arg(line, arg, least=3) for line in (cast(Any, value) if many else [value])]
+
+
+def _cut_to(work: Work, obj: bpy.types.Object, line: Floats, axes: str, *, hole: bool = False) -> None:
+    """Trim a sheet to an outline in the picture, straight through; ``axes``: and to its mirrored counterpart.
+
+    ``hole``: take out what is inside it instead, and only of the side that is turned to the viewer.
+    """
     mesh = cast(bpy.types.Mesh, obj.data)
     matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
     back = np.linalg.inv(matrix)
@@ -513,12 +526,25 @@ def _cut_to(work: Work, obj: bpy.types.Object, line: Floats, axes: str) -> None:
         count = np.array([len(face.verts) for face in found], dtype=np.int64)
         return seen([vert.co[:] for face in found for vert in face.verts], sign), np.cumsum(count) - count
 
+    def turned_here(found: Sequence[Any], sign: Floats) -> Bools:
+        """Which faces are turned to the viewer."""
+        middles = np.array([face.calc_center_median()[:] for face in found], dtype=np.float64).reshape(-1, 3) * sign
+        normals = np.array([face.normal[:] for face in found], dtype=np.float64).reshape(-1, 3) * sign
+        world = middles @ matrix[:3, :3].T + matrix[:3, 3]
+        spots, depths = work.view.project(world)
+        beyond = work.view.project(world + 1e-3 * _pixel(work, obj) * (normals @ back[:3, :3]))[1]
+        return np.isfinite(spots).all(axis=1) & (beyond < depths)
+
     graph = bmesh.new()
     try:
         graph.from_mesh(mesh)
         for sign in sides:
             # Only faces the outline runs over are cut, each along the whole of the lines that cross it.
             border = list(graph.faces)
+            if hole:
+                border = [face for face, here in zip(border, turned_here(border, sign).tolist(), strict=True) if here]
+                if not border:
+                    continue
             spots, starts = laid(border, sign)
             low, high = np.minimum.reduceat(spots, starts), np.maximum.reduceat(spots, starts)
             ends = np.roll(line, 1, axis=0)
@@ -551,7 +577,10 @@ def _cut_to(work: Work, obj: bpy.types.Object, line: Floats, axes: str) -> None:
         middles = [face.calc_center_median()[:] for face in graph.faces]
         kept = np.zeros(len(middles), dtype=np.bool_)
         for sign in sides:
-            kept |= inside(seen(middles, sign), cast(Any, line))
+            within = inside(seen(middles, sign), cast(Any, line))
+            kept |= within & turned_here(list(graph.faces), sign) if hole else within
+        if hole:
+            kept = ~kept
         if not kept.any():
             raise ValueError("area: nothing is left inside that outline")
         _ = bmesh.ops.delete(graph, geom=cast(Any, [face for face, stays in zip(graph.faces, kept.tolist(), strict=True) if not stays]), context='FACES')
@@ -566,7 +595,7 @@ def _cut_to(work: Work, obj: bpy.types.Object, line: Floats, axes: str) -> None:
 
 
 def _cover(work: Work, obj: bpy.types.Object, picked: Sequence[int], lift: float, name: str | None, colour: object,
-           neat: Floats | None, axes: str, taut: float) -> str:
+           neat: Floats | None, axes: str, taut: float, holes: Sequence[Floats] = ()) -> str:
     """Lay a new sheet over faces, ``lift`` pixels off them, such as a sleeve over an arm; what is below stays."""
     view, mesh = work.view, cast(bpy.types.Mesh, obj.data)
     scale = float(np.cbrt(abs(obj.matrix_world.to_3x3().determinant())))
@@ -578,6 +607,8 @@ def _cover(work: Work, obj: bpy.types.Object, picked: Sequence[int], lift: float
         _drawn_taut(cast(bpy.types.Mesh, new.data), taut, 0.7 * max(lift, 0.0) * _pixel(work, new))
     if neat is not None:
         _cut_to(work, new, neat, axes)
+    for hole in holes:
+        _cut_to(work, new, hole, axes, hole=True)
     if colour is not None:
         mesh = cast(bpy.types.Mesh, new.data)
         mesh.materials.clear()

@@ -1412,6 +1412,22 @@ class Clear(Case):
         out = np.einsum("nk,nk->n", moved[waist, :2], before[waist, :2]) / np.linalg.norm(before[waist, :2], axis=1)
         self.assertGreater(float(out.min()), 0.0)
 
+    def test_a_lining_goes_with_its_cloth(self) -> None:
+        """Each by itself, both would come to lie on the thigh, and into each other."""
+        _ = ball("Body", at=(0.0, 0.0, 1.2), radius=0.75)
+        _ = ball("Thigh", at=(0.0, -0.7, -0.6), radius=0.5)
+        view = self.canvas()
+        _ = self.do({"do": "revolve", "profile": [[260 + 2 * k, 150 + 6 * k] for k in range(26)], "axis": [[200, 100], [200, 300]], "depth": "Body", "close": False, "sides": 96, "name": "Skirt"},
+                    {"do": "faces", "op": "COVER", "on": "Skirt", "all": True, "by": -1, "name": "Lining"}, view=view)
+        names = ("Skirt", "Lining")
+        before = [places(bpy.data.objects[name]) for name in names]
+        apart = np.linalg.norm(before[0] - before[1], axis=1)
+        _ = self.do({"do": "clear", "on": list(names), "of": "Thigh"}, view=view)
+        after = [places(bpy.data.objects[name]) for name in names]
+        self.assertGreater(float(np.linalg.norm(after[0] - before[0], axis=1).max()), 0.05)
+        np.testing.assert_allclose(np.linalg.norm(after[0] - after[1], axis=1), apart, atol=0.012)
+        self.assertGreater(float(np.linalg.norm(after[1] - np.array((0.0, -0.7, -0.6)), axis=1).min()), 0.49)
+
     def test_the_far_rim_of_a_cuff_does_not_go_through_the_sleeve(self) -> None:
         """A cuff runs into its sleeve on one side alone. Its rim over the open end of the sleeve is clear, though its way out leads into it."""
         _ = self.do({"do": "revolve", "profile": [[240, 300], [270, 200]], "axis": [[200, 300], [200, 200]], "sides": 64, "close": False, "name": "Sleeve"}, view=self.canvas())
@@ -1670,6 +1686,34 @@ class Posed(unittest.TestCase):
         _ = self.do({"do": "pose", "turn": {"calf_l": ["flex", 60]}, "on": self.figure.name})
         parted = np.abs(off() - before)
         self.assertLess(float(np.percentile(parted, 95)), 0.003 * self.tall)  # tied by the skin alone, 0.0064
+
+    def test_coat_tails_hang_smoothly_with_their_lining(self) -> None:
+        """What hangs behind both legs goes with each a little: no jump from one place to the next, and none between a cloth and what lines it."""
+        side = str(hand.look(view="right", at=(0, 0, 0.5 * self.tall), across=1.4 * self.tall, size=600)["view"])
+        scale = 600 / 1.4
+
+        def at(y: float, z: float) -> list[float]:
+            return [300 + y * scale, 300 - (z - 0.5) * scale]
+
+        tails = {"do": "revolve", "profile": [at(0.05, 0.62), at(0.12, 0.52), at(0.20, 0.40), at(0.30, 0.22)], "axis": [at(0.0, 0.62), at(0.05, 0.2)], "sides": 160, "pleats": 12, "fold": 8,
+                 "vary": 0.8, "close": False, "depth": self.body.name, "name": "Cone"}
+        _ = hand.do([tails, {"do": "faces", "op": "COVER", "on": "Cone", "area": [at(0.02, 0.63), at(0.02, 0.5), at(0.12, 0.3), at(0.2, 0.2), at(0.5, 0.2), at(0.5, 0.63)], "through": True,
+                             "by": 0, "name": "Tail"}, {"do": "remove", "on": "Cone"}, {"do": "faces", "op": "COVER", "on": "Tail", "all": True, "by": -1, "name": "Lining"}], view=side, draw=False)
+        cloth, lining = bpy.data.objects["Tail"], bpy.data.objects["Lining"]
+        rest = places(cloth)
+        ends = np.array([edge.vertices[:] for edge in cloth.data.edges])
+        long = np.linalg.norm(rest[ends[:, 0]] - rest[ends[:, 1]], axis=1)
+        apart = np.linalg.norm(rest - places(lining), axis=1)
+        _ = self.do({"do": "pose", "turn": {"thigh_l": [["flex", 35], ["abduct", 12]], "calf_l": ["flex", 60], "thigh_r": ["twist", 20]}, "on": self.figure.name})
+        graph = bpy.context.evaluated_depsgraph_get()
+        moved = [np.array([(sight.matrix_world @ vertex.co)[:] for vertex in sight.data.vertices]) for sight in (cloth.evaluated_get(graph), lining.evaluated_get(graph))]
+        steps = moved[0] - rest
+        self.assertGreater(float(np.linalg.norm(steps, axis=1).max()), 0.02 * self.tall)
+        jump = np.linalg.norm(steps[ends[:, 0]] - steps[ends[:, 1]], axis=1) / np.maximum(long, 0.002 * self.tall)
+        self.assertLess(float(jump.max()), 2.1)  # cut to four bones before a leg's were made one, 2.6
+        self.assertLess(float(np.abs(np.linalg.norm(moved[0] - moved[1], axis=1) - apart).max()), 0.0015 * self.tall)  # tied each by itself, 0.0025
+        for obj in (cloth, lining):
+            self.assertLessEqual(max(sum(entry.weight > 1e-6 for entry in vertex.groups) for vertex in obj.data.vertices), 8)
 
     def test_a_hand_takes_hold_of_a_pole(self) -> None:
         name = self.figure.name

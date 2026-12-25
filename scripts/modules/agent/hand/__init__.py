@@ -110,7 +110,7 @@ VERBS: dict[str, Callable[..., dict[str, Any]]] = {
 #: Steps done to each of several things when ``on`` names more than one.
 _EACH = frozenset({"paint", "gradient", "surface", "detail", "slice", "band"})
 #: Names a step may use for an argument that cannot, or need not, be spelled so in Python.
-_ALIASES = {"all": "everything", "from": "start", "with": "with_", "color": "colour", "colors": "colours"}
+_ALIASES = {"all": "everything", "from": "start", "with": "with_", "open": "open_", "color": "colour", "colors": "colours"}
 
 
 # -- Looking --------------------------------------------------------------------------------------
@@ -534,7 +534,7 @@ def _is_under(work: Work, obj: bpy.types.Object, given: Mapping[str, Any]) -> bo
 
 
 def _spelled(name: str) -> str:
-    return {"everything": "all", "with_": "with"}.get(name, name)
+    return {"everything": "all", "with_": "with", "open_": "open"}.get(name, name)
 
 
 @returns("view", "size", "metres_across", "shows", "notes", "picture", "steps", "changed", "undoable", optional=("reference", "also"),

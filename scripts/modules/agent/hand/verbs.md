@@ -40,7 +40,7 @@ A finer mesh. `how` SUBDIVIDE (`times`), REMESH (even faces of `size` pixels, jo
 
 ## clear
 Bring one thing out of another that it passes through, in the pose the figure is in: hair out of a sleeve or a shoulder, a skirt off a thigh. `on` what gives way, `of` what stays,
-a name or several each; `lift` 3 pixels off it; `soft` 80, how far what is beside goes along; `deep` 60, how deep in it may lie: what is deeper is left alone. A long piece, such as a lock, goes to
+a name or several each: a lining, a hem or a trim goes with the cloth it lies on, so name them together; `lift` 3 pixels off it; `soft` 80, how far what is beside goes along; `deep` 60, how deep in it may lie: what is deeper is left alone. A long piece, such as a lock, goes to
 the side from which it is out soonest, all of it one way. What a suit has under a skirt comes through it at the hips: do not clear the skirt of it, which pushes its waist out over the belt; `faces` DELETE that strip of the suit, as nobody sees it. Look afterwards from the front and the back.
 
 ## draw
@@ -74,7 +74,7 @@ half, from the middle round to the middle again, or a thing apart from it, such 
 A form turned on an axis: vases, columns, domes, hats, wheels. `profile` pixels down one side; `axis` two pixels (default: straight down
 from the profile's innermost); `sides` 32; `deep` 0.6 squashes it front to back; `close` false leaves the ends open, for a collar, a
 sleeve or a bell (default: closed, but open with `pleats`); `pleats` how many folds round it, for a skirt
-or a cape, `fold` pixels deep at the far end; `smooth`; `nearer`; `depth` (default: the middle of what shows on the axis, so that it goes round it); `name`; `colour`; `mirror`.
+or a cape, `fold` pixels deep at the far end, `vary` 0 to 1 makes them uneven in width, depth and where they begin, as in cloth (0.7; `seed`); `smooth`; `nearer`; `depth` (default: the middle of what shows on the axis, so that it goes round it); `name`; `colour`; `mirror`.
 
 ## add
 A simple solid, square to the world. `kind` BALL (even squares: good to sculpt), BOX, CYLINDER, CONE, PLANE, RING; `at` a pixel; `size` pixels,
@@ -125,7 +125,7 @@ Water that falls over a cliff. `path` from its lip down to where it lands (drawn
 Work on faces. Choose them with `at` pixels, `area` an outline, `path` a stroke of `width` 20, or `all` true; then `grow` rings more
 (or fewer, below 0), or `like` FLAT (all that lie flat with them) or ISLAND (all joined to them); `through` takes the hidden ones too.
 `op` EXTRUDE (`by` pixels out, or `to` a pixel; `times`, `scale` of the new end; `each` face by itself), INSET (`by`), SCALE (`scale`), DELETE (with shape keys too, which the others would break),
-COVER (a new sheet over them that ends just where `area` is drawn, `by` 4 pixels off, `name`, `colour`: a sleeve, a stocking, a bodice; `taut` 0 to 1 draws it smooth over what is under it, as cloth and not as skin; then `surface` SHELL for its thickness), SEPARATE
+COVER (a new sheet over them that ends just where `area` is drawn, `by` 4 pixels off, `name`, `colour`: a sleeve, a stocking, a bodice; `taut` 0 to 1 draws it smooth over what is under it, as cloth and not as skin; `open` an outline or several that it leaves free on the side turned to you, cut just there: a coat's front, a neckline, a slit; then `surface` SHELL for its thickness), SEPARATE
 (the chosen faces become a thing called `name`),
 DISSOLVE, SUBDIVIDE (`times`), SMOOTH, FLAT, FLIP, COLOUR (`colour`); `on`; `mirror`. Each step finds its faces anew: after an EXTRUDE towards you
 the same pixel is on the new end, and after one to the side maybe on another face.

@@ -64,6 +64,8 @@ _UNDER = "under clothes"  # the vertex group and the modifier of the skin that i
 _SWING = ((15.0, 60.0), (0.35, 1.0))  # degrees that a leg swings, and the share of a skirt that goes with it
 _WRIST = 75.0  # degrees that a wrist bends
 _ON = 0.008  # of the figure's height: what is no farther off a larger thing lies on it
+_LINED = 0.003  # and what is no farther off one of about its own size is its lining, or the cloth over that
+_SLOW = 0.06  # over how much of the height the share of a leg that goes with a hanging cloth changes, at the least
 _THUMB = ("thumb", "index", "middle", "ring", "pinky")
 
 
@@ -213,6 +215,7 @@ class _Worn:
     obj: bpy.types.Object
     off: Floats  #: how far each of its places is off the skin, of the figure's height
     close: Floats  #: how closely each goes with the skin, 0 for what hangs free
+    long: Floats  #: its edges, of the figure's height
     on: bpy.types.Object | None = None  #: the thing it lies on
     lent: Callable[[Floats], Floats] | None = None  #: its weights, by those of that thing
 
@@ -252,7 +255,7 @@ def _tie(work: Work, armature: bpy.types.Object, wear: object, stiff: Sequence[b
         if obj not in meshes:
             work.note(f"{obj.name!r} is a {obj.type.lower()}, not a mesh: it does not follow the figure")
     over = [Surface.of(worn, work.world(obj, worn)) for obj in meshes if isinstance(worn := obj.data, bpy.types.Mesh)]
-    order, under = _stacked(over, tall)
+    order, under = stacked(over, on=_ON * tall, lined=_LINED * tall)
     tied: dict[int, _Worn] = {}
     for k in order:
         carrier = None if under[k] < 0 else (over[under[k]], tied[under[k]])
@@ -264,9 +267,10 @@ def _tie(work: Work, armature: bpy.types.Object, wear: object, stiff: Sequence[b
     return list(tied.values())
 
 
-def _stacked(things_: Sequence[Surface], tall: float) -> tuple[list[int], list[int]]:
+def stacked(things_: Sequence[Surface], *, on: float, lined: float) -> tuple[list[int], list[int]]:
     """Which worn thing each one lies on, -1 for the skin, and an order in which what is under comes before what lies on it. It lies
-    on the nearest of those that are at least twice as large, if nearly all of it is close to that."""
+    on the nearest of those that are at least twice as large, if nearly all of it is no farther than ``on`` off that; and on one of
+    about its own size, as a lining does, if it is no farther than ``lined``."""
     corners = [entry.positions[entry.triangles] for entry in things_]
     areas = np.array([0.5 * float(np.linalg.norm(np.cross(at[:, 1] - at[:, 0], at[:, 2] - at[:, 0]), axis=1).sum()) for at in corners])
     boxes = [(entry.positions.min(axis=0), entry.positions.max(axis=0)) for entry in things_]
@@ -275,13 +279,14 @@ def _stacked(things_: Sequence[Surface], tall: float) -> tuple[list[int], list[i
     for place, k in enumerate(order):
         own = things_[k].positions
         own = own[np.linspace(0, len(own) - 1, min(len(own), 400)).astype(np.int64)]
-        best = _ON * tall
+        best = on
         for other in order[:place]:
             low, high = boxes[other]
-            if areas[other] < 2.0 * areas[k] or ((own > low - best) & (own < high + best)).all(axis=1).mean() < 0.9:
+            near = best if areas[other] >= 2.0 * areas[k] else min(best, lined)
+            if ((own > low - near) & (own < high + near)).all(axis=1).mean() < 0.9:
                 continue
             far = float(np.quantile(things_[other].nearest(own).distance, 0.9))
-            if far < best:
+            if far < near:
                 best, under[k] = far, other
     return order, under
 
@@ -486,13 +491,13 @@ def _evened(weights: Floats, links: Ints, lengths: Floats, much: Floats, reach: 
     rounds = min(max(round((reach / max(float(np.median(lengths)), 1e-9)) ** 2), 1), 40)
     used = np.flatnonzero(weights.max(axis=0) > 0.004)
     a, b = links.T
-    many = np.maximum(np.bincount(a, minlength=count) + np.bincount(b, minlength=count), 1)
-    share = (much / many)[:, None].astype(np.float32)
+    pull = 1.0 / np.maximum(lengths / max(float(np.median(lengths)), 1e-9), 0.05)  # the nearer, the more: beside a cut some are very near
+    share = (much / np.maximum(np.bincount(a, pull, count) + np.bincount(b, pull, count), 1e-9))[:, None].astype(np.float32)
     left = (1.0 - much)[:, None].astype(np.float32)
 
     def meaned(table: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
         """Each vertex as the mean of those it is joined to, as far as it takes part."""
-        around = np.column_stack([np.bincount(a, table[b, k], count) + np.bincount(b, table[a, k], count) for k in range(len(used))]).astype(np.float32)
+        around = np.column_stack([np.bincount(a, pull * table[b, k], count) + np.bincount(b, pull * table[a, k], count) for k in range(len(used))]).astype(np.float32)
         return (left * table + share * around).astype(np.float32)
 
     # So many rounds of going half way to the mean, written out in Chebyshev polynomials of it: the late ones hardly count.
@@ -667,18 +672,9 @@ def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, name
     if stiff:
         mine, off, free_ = _of_one_bone(mine, components(len(world), links)), np.zeros(len(world)), np.ones((len(world), 1))
     mine /= np.maximum(mine.sum(axis=1, keepdims=True), 1e-12)
-    # Four bones a place, as game engines take them, for what hangs free. What lies on the skin has the skin's own weights, up to
-    # eight: with others it bends otherwise, and the skin comes through. Each bone fades out before the next takes its turn.
-    kept = mine
-    if mine.shape[1] > 4:
-        order = -np.sort(-mine, axis=1)
-        ninth = order[:, [8]] if mine.shape[1] > 8 else np.zeros((len(mine), 1))
-        kept = np.maximum(mine - (free_ * order[:, [4]] + (1.0 - free_) * ninth), 0.0)
-        even = kept.sum(axis=1) <= 1e-9
-        kept[even] = mine[even]
-        rank = np.argsort(-kept, axis=1)
-        np.put_along_axis(kept, rank[:, 8:], 0.0, axis=1)
-    kept = kept / np.maximum(kept.sum(axis=1, keepdims=True), 1e-12)
+    # What lies on the skin has the skin's own weights, up to eight: with others it bends otherwise, and the skin comes through. What
+    # hangs free gets down to four last of all (``_hung``), when it is known what goes with a leg and what with the hips.
+    kept = _fewest(mine, free_[:, 0] if carrier is not None or stiff else np.zeros(len(mine)))
     if not np.allclose(shifts, np.eye(3, 4), atol=1e-6):  # made in this pose: how it would be in the one the figure was built in
         mixed = np.einsum("nb,bij->nij", kept, shifts)
         rest = np.linalg.solve(mixed[:, :, :3], (world - mixed[:, :, 3])[:, :, None])[:, :, 0]
@@ -704,17 +700,32 @@ def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, name
 
     work.journal.ways.append(undone)
     work.touch(obj)
-    return _Worn(obj, off, 1.0 - free_[:, 0], None if carrier is None else carrier[1].obj, borrowed)
+    long = np.linalg.norm(world[links[:, 0]] - world[links[:, 1]], axis=1) / tall
+    return _Worn(obj, off, 1.0 - free_[:, 0], long, None if carrier is None else carrier[1].obj, borrowed)
 
 
-def _hung(figure: _Figure, worn: Sequence[_Worn]) -> None:
+def _fewest(weights: Floats, free: Floats) -> Floats:
+    """Eight bones a place at most, and four, as game engines take them, where it hangs ``free`` (1). Each bone fades out before the next
+    takes its turn: cut off, the places on both sides of a border would go different ways, and a hem have teeth."""
+    kept = weights
+    if weights.shape[1] > 4:
+        order = -np.sort(-weights, axis=1)
+        ninth = order[:, 8] if weights.shape[1] > 8 else np.zeros(len(weights))
+        kept = np.maximum(weights - (free * order[:, 4] + (1.0 - free) * ninth)[:, None], 0.0)
+        even = kept.sum(axis=1) <= 1e-9
+        kept[even] = weights[even]
+        np.put_along_axis(kept, np.argsort(-kept, axis=1)[:, 8:], 0.0, axis=1)
+    return kept / np.maximum(kept.sum(axis=1, keepdims=True), 1e-12)
+
+
+def _hung(figure: _Figure, worn: Sequence[_Worn], *, legs_too: bool) -> None:
     """Let what hangs round the legs hang from the hips: a leg takes a skirt with it as far as it swings, and a short step does not lift
     its hem. What is tied to the legs goes over to the hips for as much as they do not swing. Only how far off the skin a place is
     counts, and what lies on another thing goes as that does, so that a cloth and the trim on it stay together. A boot is no
-    skirt, however wide. ``worn``: what is under comes before what lies on it."""
+    skirt, however wide. ``worn``: what is under comes before what lies on it. Not ``legs_too``: it only gets its last few bones."""
     names = [bone.name for bone in cast(bpy.types.Armature, figure.obj.data).bones if bone.use_deform]
     legs: list[tuple[Ints, Ints, int, int, float]] = []
-    for leg in figure.rig.legs.values():
+    for leg in figure.rig.legs.values() if legs_too else ():
         over = _pose.bones(figure.obj)[leg.thigh].parent
         while over is not None and over.name not in names:
             over = over.parent
@@ -742,26 +753,28 @@ def _hung(figure: _Figure, worn: Sequence[_Worn]) -> None:
         low /= np.maximum(whole, 1e-9)
         loose = np.clip((off - (0.015 + 0.035 * low)) / (0.03 + 0.01 * low), 0.0, 1.0)
         loose = loose * loose * (3.0 - 2.0 * loose)
+        free = 1.0 - entry.close
         if not (loose * whole > 1e-6).any():
+            if ((weights > 0.0).sum(axis=1)[free > 0.0] > 4).any():
+                _reassigned(obj, names, _fewest(weights, free))
+                changed.add(obj)
             continue
         # A cloth that is loose for the most part hangs as one: coat tails do not go with a knee they pass close by.
-        mesh = cast(bpy.types.Mesh, obj.data)
-        ends = np.empty(2 * len(mesh.edges), dtype=np.int32)
-        mesh.edges.foreach_get("vertices", cast(Any, ends))
-        label = components(len(mesh.vertices), ends.reshape(-1, 2).astype(np.int64))
+        links = _ends_of(cast(bpy.types.Mesh, obj.data))
+        label = components(len(weights), links)
         most = np.clip((np.bincount(label, loose * whole) / np.maximum(np.bincount(label, whole), 1e-9) - 0.2) / 0.2, 0.0, 1.0)[label]
         loose = np.maximum(loose, most)
-        for own, lower, thigh, hips, share in legs:
-            bends = weights[:, lower] * loose[:, None]  # what hangs past a knee goes with the leg's swing, and does not bend with it
-            weights[:, lower] -= bends
+        for own, _lower, thigh, hips, share in legs:
+            others = own[own != thigh]  # what hangs goes with the leg's swing: it does not bend at the knee, nor turn with the thigh's twist
+            bends = weights[:, others] * loose[:, None]
+            weights[:, others] -= bends
             weights[:, thigh] += bends.sum(axis=1)
             goes = weights[:, own] * (loose * (1.0 - share))[:, None]
             weights[:, own] -= goes
             weights[:, hips] += goes.sum(axis=1)
-        order = np.argsort(-weights, axis=1)
-        least = np.take_along_axis(weights, order[:, 4:], axis=1)
-        np.put_along_axis(weights, order[:, 4:], np.where(loose[:, None] > 0.5, 0.0, least), axis=1)
-        weights /= np.maximum(weights.sum(axis=1, keepdims=True), 1e-12)
+        # How much of a leg goes with a place changes slowly along the cloth, or it bulges where a knee or a calf comes near it.
+        _evened(weights, links, entry.long, loose, _SLOW)
+        weights = _fewest(weights, np.maximum(free, np.minimum(2.0 * loose, 1.0)))
         _reassigned(obj, names, weights)
         changed.add(obj)
 
@@ -1281,8 +1294,8 @@ def pose(work: Work, *, at: object = None, to: object = None, nearer: float = 0.
             if slot.split("_")[0] not in {"hand", "forearm", *FINGERS} or side not in figure.rig.arms:
                 raise ValueError(f"holds: 'at' is on the {slot.split('_')[0]}, not on a hand")
             told["touching"] = _gripped(work, figure, side, holds, None if to is None else point_arg(to, "to"), toward)
-    if tied and built:
-        _hung(figure, tied)
+    if tied:
+        _hung(figure, tied, legs_too=built)
     _put(armature, figure)
     for obj in visible():
         if obj.type == 'MESH' and (obj.find_armature() == armature or _hangs_on(obj, armature)):

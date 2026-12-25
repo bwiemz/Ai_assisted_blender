@@ -14,6 +14,7 @@ given, a call that fails leaves nothing behind, and undo gives back exactly what
 import math
 import tempfile
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, override
 
@@ -523,6 +524,32 @@ class Making(Case):
         self.assertEqual(int(((ring > np.roll(ring, 1)) & (ring > np.roll(ring, -1))).sum()), 12)
         self.assertEqual(max(len(face.vertices) for face in bpy.data.objects["Skirt"].data.polygons), 4)  # no lid under it
 
+    def test_uneven_pleats(self) -> None:
+        """As many as asked for, but no two alike; and without ``vary`` just as they were."""
+        made = {}
+        for name, options in (("Even", {}), ("Zero", {"vary": 0, "seed": 5}), ("Uneven", {"vary": 0.8, "seed": 2}), ("Again", {"vary": 0.8, "seed": 2}), ("Other", {"vary": 0.8, "seed": 3})):
+            _ = self.do({"do": "revolve", "profile": [[240, 120], [270, 200], [300, 280]], "axis": [[200, 100], [200, 300]], "sides": 240,
+                         "pleats": 10, "fold": 20, "smooth": False, "name": name, **options}, view=self.canvas())
+            made[name] = places(bpy.data.objects[name])
+            _ = hand.undo()  # or the next would go round this one
+        np.testing.assert_array_equal(made["Even"], made["Zero"])
+        np.testing.assert_array_equal(made["Uneven"], made["Again"])
+        self.assertGreater(float(np.abs(made["Uneven"] - made["Other"]).max()), 0.02)
+        found = {}
+        for name in ("Even", "Uneven"):
+            hem = made[name][made[name][:, 2] < -0.79]
+            turn = np.arctan2(hem[:, 1], hem[:, 0])
+            order = np.argsort(turn)
+            ring, turn = np.linalg.norm(hem[:, :2], axis=1)[order], turn[order]
+            valleys = (ring < np.roll(ring, 1) - 1e-6) & (ring < np.roll(ring, -1) - 1e-6)
+            self.assertEqual(int(valleys.sum()), 10)
+            self.assertAlmostEqual(float(ring.max()), 1.0, delta=0.01)
+            self.assertGreater(float(ring.min()), 0.79)
+            found[name] = float(np.ptp(np.diff(turn[valleys]))), float(np.ptp(ring[valleys]))
+        for even, uneven in zip(found["Even"], found["Uneven"], strict=True):
+            self.assertLess(even, 0.03)
+            self.assertGreater(uneven, 0.05)
+
     def test_what_is_named_is_not_hidden(self) -> None:
         """A line laid onto a named thing follows it where something else is in front."""
         _ = ball("Skull")
@@ -674,6 +701,37 @@ class Faces(Case):
         self.assertLess(float(np.abs(places(middle)[:, 2]).max()), 0.5)
         _ = hand.undo()
         np.testing.assert_array_equal(places(obj), before)
+
+    def test_a_sheet_with_an_opening(self) -> None:
+        """A coat is one sheet: what is left open is cut just where it is drawn, and only on the side turned to the viewer."""
+        _ = ball()
+        view = self.canvas()  # 100 pixels to the metre
+        band = {"do": "faces", "op": "COVER", "area": [[80, 140], [320, 140], [320, 260], [80, 260]], "through": True, "by": 5, "on": "Ball"}
+        front = [[180, 120], [220, 120], [240, 280], [160, 280]]
+        slit = [[250, 180], [270, 180], [270, 220], [250, 220]]
+        _ = self.do({**band, "name": "Whole"}, {**band, "open": front, "name": "Coat"}, {**band, "open": [front, slit], "mirror": "X", "name": "Slits"}, view=view)
+
+        def shown(name: str, spot: Sequence[float], side: int) -> bool:
+            """Whether the sheet is there at a pixel, before (-1) or behind (1) the middle."""
+            obj = bpy.data.objects[name]
+            hit, at, _normal, _index = obj.ray_cast(((spot[0] - 200) / 100, 2.0 * side, (200 - spot[1]) / 100), (0.0, -side, 0.0))
+            return bool(hit) and at[1] * side > 0.0
+
+        for name in ("Coat", "Slits"):
+            for row in (150, 200, 250):
+                edge = 220 + 20 * (row - 120) / 160
+                self.assertFalse(shown(name, (200, row), -1), (name, row))
+                self.assertFalse(shown(name, (edge - 1.0, row), -1), (name, row))
+                self.assertTrue(shown(name, (edge + 1.0, row), -1), (name, row))
+                self.assertTrue(shown(name, (200, row), 1), (name, row))
+        for column in (260, 140):
+            self.assertTrue(shown("Coat", (column, 200), -1))
+            self.assertFalse(shown("Slits", (column, 200), -1))
+            self.assertTrue(shown("Slits", (column, 200), 1))
+        np.testing.assert_allclose(np.linalg.norm(places(bpy.data.objects["Coat"]), axis=1), 1.05, atol=0.006)
+        for wrong, why in (({"open": [[1, 2], [3, 4]]}, "open"), ({"op": "INSET", "open": front}, "open goes with op COVER")):
+            with self.subTest(why=why), self.assertRaisesRegex((TypeError, ValueError), why):
+                _ = self.do({**band, **wrong}, view=view)
 
     def test_faces_go_from_a_thing_with_shape_keys(self) -> None:
         """What is left of a figure when its feet are taken out of its boots still has every expression."""

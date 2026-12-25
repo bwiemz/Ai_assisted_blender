@@ -30,13 +30,14 @@ from .._nearest import Surface
 from .._numbers import number
 from ._eyes import things
 from ._form import offset
-from ._pose import posed, unposed
+from ._pose import posed, stacked, unposed
 from ._work import Work
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
 
 _ROUNDS = 3  # what goes out here may meet it there
+_ON, _LINED = 0.015, 0.008  # of the largest thing's size: how far off a thing its trim lies, and its lining
 
 
 def clear(work: Work, *, on: object, of: object, lift: float = 3, soft: float = 80, deep: float = 60) -> dict[str, Any]:
@@ -52,15 +53,28 @@ def clear(work: Work, *, on: object, of: object, lift: float = 3, soft: float = 
     if both:
         raise ValueError(f"of: {min(both)!r} is in 'on' too; one of the two has to stay where it is")
     wall = _wall(work, staying)
-    counts: list[int] = []
+    counts = [0] * len(giving)
     most, pieces = 0.0, 0
-    for obj in giving:
-        mesh = work.editable(obj)
-        places, carries = posed(work, obj, mesh)
+    stands = [posed(work, obj, work.editable(obj)) for obj in giving]
+    sheets = [Surface.of(cast(bpy.types.Mesh, obj.data), places) for obj, (places, _carries) in zip(giving, stands)]
+    order, under = list(range(len(giving))), [-1] * len(giving)
+    if len(giving) > 1 and all(len(sheet.triangles) for sheet in sheets):
+        large = max(float(np.ptp(places, axis=0).max()) for places, _carries in stands)
+        order, under = stacked(sheets, on=_ON * large, lined=_LINED * large)
+    gone: dict[int, Floats] = {}
+    for k in order:
+        obj, (places, carries) = giving[k], stands[k]
         size = work.view.pixel_size(max(float(np.median(work.view.project(places)[1])), 1e-3))
-        steps, many = _out(places, _links(mesh), wall, off * size, reach * size, far * size)
+        along, gap = np.zeros_like(places), off * size
+        if under[k] >= 0 and gone[under[k]].any():  # a lining, or the trim on a hem, goes with its cloth; by itself only out of what it is in deeper
+            cloth = sheets[under[k]]
+            near = cloth.nearest(places)
+            corners, shares = cloth.weights(near)
+            along, gap = np.einsum("nk,nkd->nd", shares, gone[under[k]][corners]), -float(np.quantile(near.distance, 0.9))
+        steps, many = _out(places + along, _links(cast(bpy.types.Mesh, obj.data)), wall, gap, reach * size, far * size)
+        steps = gone[k] = steps + along
         most, pieces = max(most, float(np.linalg.norm(steps, axis=1).max(initial=0.0)) / size), pieces + many
-        counts.append(offset(work, obj, unposed(steps, carries)))
+        counts[k] = offset(work, obj, unposed(steps, carries))
     names = [obj.name for obj in giving]
     if not any(counts):
         work.note(f"nothing of {', '.join(names)} passes through {', '.join(obj.name for obj in staying)}")
@@ -131,6 +145,9 @@ def _out(places: Floats, links: Ints, wall: _Wall, off: float, soft: float, far:
             if float(need.max(initial=0.0)) < 1e-6:
                 break
             steps += _along(places[mine], need, soft)[:, None] * out
+            if not long:  # what is wide is never farther in than ``far``: pushed on and on from layer to layer it would swell up
+                gone = np.linalg.norm(steps, axis=1, keepdims=True)
+                steps *= np.minimum(1.0, (far + off + float(wall.shell.max())) / np.maximum(gone, 1e-9))
         if steps.any():
             total[mine] = steps
             moved += 1

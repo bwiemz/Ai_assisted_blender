@@ -886,9 +886,25 @@ def block(work: Work, *, outline: object, side: object, side_view: str, square: 
     return told_of(work, obj)
 
 
+def _pleated(round_: int, many: int, vary: float, seed: int) -> tuple[Floats, Floats, Floats]:
+    """Round a form with pleats: the angle of each corner, how far in it lies (0 a crest, 1 the deepest valley), and how far down that begins."""
+    if not many:
+        return np.linspace(0.0, 2.0 * math.pi, round_, endpoint=False), np.zeros(round_), np.zeros(round_)
+    chance = np.random.default_rng(seed)
+    widths = 1.0 + 0.5 * vary * chance.uniform(-1.0, 1.0, many)
+    edges = 2.0 * math.pi * np.concatenate(([0.0], np.cumsum(widths))) / widths.sum()
+    deep = 1.0 - 0.6 * vary * chance.uniform(0.0, 1.0, many)
+    starts = np.where(np.arange(many) % 3 == 1, 0.5 * vary * chance.uniform(0.0, 1.0, many), 0.0)
+    phase = np.arange(round_) * (many / round_)
+    pleat = np.floor(phase + 1e-9).astype(np.int64)
+    within = phase - pleat
+    valley = (pleat + (within > 0.5)) % many
+    return edges[pleat] + (edges[pleat + 1] - edges[pleat]) * within, np.abs(2.0 * within - 1.0) * deep[valley], starts[valley]
+
+
 def revolve(work: Work, *, profile: object, axis: object = None, sides: int = 32, deep: float = 1.0, name: str = "Form",
             depth: object = None, nearer: float = 0.0, smooth: bool = True, close: bool | None = None, pleats: int = 0,
-            fold: float | None = None, colour: object = None, mirror: object = None) -> dict[str, Any]:
+            fold: float | None = None, vary: float = 0.0, seed: int = 0, colour: object = None, mirror: object = None) -> dict[str, Any]:
     """A form turned on an axis from the line of its side: vases, columns, domes, skirts, hats, wheels."""
     points = path_arg(profile, "profile", least=2)
     round_ = whole(sides, "sides", low=3, high=1024)
@@ -928,15 +944,15 @@ def revolve(work: Work, *, profile: object, axis: object = None, sides: int = 32
         slope = min(max(slope / size, -1.5), 1.5)
         ahead = ahead - slope * toward
         toward = np.cross(side, ahead) / np.linalg.norm(ahead)
-    turn = np.linspace(0.0, 2.0 * math.pi, round_, endpoint=False)
+    turn, waves, begins = _pleated(round_, many, number(vary, "vary", low=0.0, high=1.0), whole(seed, "seed", low=0, high=1_000_000))
     squash = number(deep, "deep", low=0.0, high=100.0)
     build = Build()
     rows: list[Any] = []
     gone = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(np.column_stack([along, away]), axis=0), axis=1))))
     # Cloth held at its start: the folds open towards the end, crests out and valleys in.
-    waves = np.abs(2.0 * ((turn * many / (2.0 * math.pi)) % 1.0) - 1.0) if many else np.zeros(round_)
     deepest = 0.18 * float(away.max()) if fold is None else number(fold, "fold", low=0.0, high=1e4)
-    folds = deepest * np.power(gone / max(float(gone[-1]), 1e-9), 0.8)
+    share = gone / max(float(gone[-1]), 1e-9)
+    folds = deepest * np.power(np.clip((share[:, None] - begins) / (1.0 - begins), 0.0, 1.0), 0.8)
     for step, reach, inward in zip(along, away, folds, strict=True):
         middle = base + ahead * step * size
         if reach < 0.75:
