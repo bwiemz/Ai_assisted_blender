@@ -340,5 +340,9 @@ def daylight(hour: float = HOUR, *, latitude: float | None = None, clouds: float
         world = sun.get("agent_world")
         if isinstance(world, bpy.types.World):
             scene.world = world
+    if "agent_weather" in scene:  # its clouds go over the new sky too
+        from ..weather import follow
+
+        follow(scene)
     return {"sun": suns[0].name, "hour": at, "month": month, "height": height, "bearing": bearing,
             "latitude": north, "clouds": cover}

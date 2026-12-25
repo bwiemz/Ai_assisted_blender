@@ -27,12 +27,11 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.request
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-from . import comfy, jobs, places, workflow
+from . import comfy, download, jobs, places, workflow
 
 COMFYUI = "https://github.com/Comfy-Org/ComfyUI.git"
 #: ComfyUI v0.50.0. ``workflow`` is written for its nodes, ``engine/uv.lock`` for its needs.
@@ -41,8 +40,6 @@ COMFYUI_COMMIT = "908b255d84823bcd8449ce149bdd1ef3706a6490"
 _PACKAGES = 3_400_000_000
 _UNPACKED = 9_000_000_000
 _ENGINE = Path(__file__).resolve().parent / "engine"
-_CHUNK = 1 << 20
-_TRIES = 5
 
 
 def model_files(kinds: Sequence[str] = ("single",)) -> dict[str, dict[str, Any]]:
@@ -212,65 +209,10 @@ def _packages() -> None:
     _run([uv, "sync", "--locked", "--no-progress", "--python", "3.13"], cwd=places.home())
 
 
-def _digest(path: Path, stop: threading.Event) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(_CHUNK * 8):
-            if stop.is_set():
-                raise jobs.Cancelled
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _fetch(entry: dict[str, Any], count: Callable[[int], None], stop: threading.Event) -> None:
-    """
-    Download one model file, going on from what an earlier try left, and check it.
-
-    :raises RuntimeError: When it cannot be had, or is not the file ``models.json`` names.
-    """
-    path, size = places.models() / entry["path"], int(entry["size"])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_file() and path.stat().st_size == size and _digest(path, stop) == entry["sha256"]:
-        count(size)
-        return
-    part = path.with_name(path.name + ".part")
     host = os.environ.get("HF_ENDPOINT") or "https://huggingface.co"
-    url = f"{host}/{entry['repo']}/resolve/{entry['revision']}/{entry['path']}"
-    counted = failures = 0
-    while True:
-        have = part.stat().st_size if part.is_file() else 0
-        if have > size:
-            part.unlink()
-            have = 0
-        count(have - counted)
-        counted = have
-        if have == size:
-            break
-        try:
-            request = urllib.request.Request(url, headers={"Range": f"bytes={have}-", "User-Agent": "BlenderAgent"})
-            with urllib.request.urlopen(request, timeout=60.0) as answer, part.open("ab") as stream:
-                if have and answer.status != 206:  # the whole file again: start it over
-                    _ = stream.truncate(0)
-                    count(-counted)
-                    counted = 0
-                while chunk := answer.read(_CHUNK):
-                    if stop.is_set():
-                        raise jobs.Cancelled
-                    _ = stream.write(chunk)
-                    count(len(chunk))
-                    counted += len(chunk)
-                    failures = 0
-        except OSError as error:  # refused, reset, timed out: urllib's errors are among them
-            failures += 1
-            code = getattr(error, "code", None)
-            if failures >= _TRIES or (code is not None and code < 500 and code != 429):
-                raise RuntimeError(f"could not download {entry['what']} from {host}: {error}") from None
-            print(f"{path.name}: {error}; trying again", flush=True)
-            _ = stop.wait(2.0 ** failures)
-    if _digest(part, stop) != entry["sha256"]:
-        part.unlink()
-        raise RuntimeError(f"{path.name} arrived damaged and was deleted: run the setup again")
-    _ = part.replace(path)
+    download.fetch(f"{host}/{entry['repo']}/resolve/{entry['revision']}/{entry['path']}", places.models() / entry["path"],
+                   size=int(entry["size"]), sha256=entry["sha256"], what=entry["what"], count=count, stop=stop)
 
 
 def _download(worker: jobs.Worker, entries: Sequence[dict[str, Any]], start: float, end: float) -> None:
