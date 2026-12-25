@@ -4,7 +4,7 @@
 
 """
 Landscapes: mountains, canyons, volcanoes, islands and coasts, with rivers, waterfalls, lakes,
-caves, biomes and what grows in them, roads and villages, seasons and the time of day.
+caves, biomes and what grows in them, roads, villages and footpaths, seasons and the time of day.
 
 ``build`` makes a whole one in a call::
 
@@ -25,6 +25,13 @@ or one after a map (``painted``), what is where as shapes or a picture::
 
     agent.landscape.layer("Crater", "LOWER", {"at": (60, 80), "radius": 45}, height=12)
     agent.landscape.change_layer("Crater", strength=0.5)
+
+``path`` lays footpaths over it, to its caves, falls and summits or where you say, with steps, stepping stones and
+footbridges where they need them; ``walk`` tells where a character can walk, and what is cut off::
+
+    agent.landscape.path(count=4)
+    agent.landscape.path("Old Tower", start="Village")
+    agent.landscape.walk()["cut_off"]
 
 ``extend`` builds another at its side, edge to edge with it, that runs on from it: ground, rivers, roads and sea::
 
@@ -49,6 +56,7 @@ from . import (
     assemble,
     biomes,
     caves,
+    footpaths,
     ground,
     layering,
     painted,
@@ -59,6 +67,7 @@ from . import (
     seasons,
     sky,
     tiling,
+    walking,
     water,
 )
 from .assemble import (
@@ -77,6 +86,7 @@ from .assemble import (
 )
 from .biomes import BIOMES, CLIMATES, Biome, Plant
 from .caves import dig
+from .footpaths import path, paths, places, remove_path
 from .layering import change_layer, layer, layers, remove_layer
 from .painted import LEGEND
 from .regions import lock, locks, regenerate, unlock
@@ -85,6 +95,7 @@ from .roads import settle
 from .seasons import SEASONS
 from .sky import daylight, season
 from .tiling import extend, tiles
+from .walking import walk
 
 __all__ = (
     "BIOMES",
@@ -107,6 +118,7 @@ __all__ = (
     "dig",
     "export",
     "extend",
+    "footpaths",
     "ground",
     "layer",
     "layering",
@@ -115,12 +127,16 @@ __all__ = (
     "locks",
     "make_land",
     "painted",
+    "path",
+    "paths",
+    "places",
     "plants",
     "read",
     "regenerate",
     "regions",
     "remove",
     "remove_layer",
+    "remove_path",
     "replaced",
     "rivers",
     "roads",
@@ -133,5 +149,7 @@ __all__ = (
     "tiles",
     "tiling",
     "unlock",
+    "walk",
+    "walking",
     "water",
 )

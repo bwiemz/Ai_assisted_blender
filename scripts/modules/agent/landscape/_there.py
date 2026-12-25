@@ -21,7 +21,7 @@ from mathutils import Vector
 
 from ..terrain import Heightfield, _fbm, _near, _smoothstep
 from ._make import on_grid
-from ._own import ANEW, MAPS, kept_list, owned, terrain_of
+from ._own import ANEW, MAPS, PATH, kept_list, owned, terrain_of
 from ._tiles import shared
 from .caves import RECORD as CAVE
 from .ground import COLOUR
@@ -159,6 +159,9 @@ def read_land(home: bpy.types.Collection) -> _Land:
         points = _co(mesh) @ frame[:3, :3].T + frame[:3, 3]
         if PLANTED in obj:
             land.plants[obj] = points
+        elif PATH in obj:
+            course = np.array(obj[PATH]["course"], dtype=np.float64).reshape(-1, 3) @ frame[:3, :3].T + frame[:3, 3]
+            land.roads[obj] = Road(course, float(obj[PATH]["width"]), foot=True)
         elif "agent_falls" in obj:
             land.held |= land.over(points, 3.0 * hf.cell_size)
         elif CAVE in obj:

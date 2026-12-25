@@ -552,7 +552,7 @@ class Seams:
             shift = np.array(there.frame.place) - np.array(self.frame.place)
             inward = -np.array(SIDES[side], dtype=np.float64)
             edge = 0.5 * float(np.abs(inward) @ np.array(self.frame.extent))
-            for road in there.land.roads.values():
+            for road in [each for each in there.land.roads.values() if not each.foot]:
                 for course in (road.course, road.course[::-1]):
                     if len(course) < 3:
                         continue

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import importlib
 import inspect
 import json
 import time
@@ -42,6 +43,7 @@ from ._own import (
     LAYERS,
     LOCKS,
     MAPS,
+    PATHS,
     bare,
     deleted,
     holders,
@@ -260,8 +262,9 @@ def _joined(hf: Heightfield, seams: Seams, painted: tuple[Map, Sketch] | None, s
     return hf, seams.flush(hf, waters), ways
 
 
-@returns("name", "collection", "terrain", "objects", "kind", "size", "cells", "at", "joins", "relief", "sea_level", "biomes",
-         "rivers", "lakes", "waterfalls", "caves", "villages", "roads", "plants", "files", "notes", "seconds",
+@returns("name", "collection", "terrain", "objects", "kind", "size", "cells", "at", "joins", "relief", "sea_level",
+         "biomes",
+         "rivers", "lakes", "waterfalls", "caves", "villages", "roads", "paths", "plants", "files", "notes", "seconds",
          nested={"joins": ("*",), "biomes": ("*",), "plants": ("*",), "files": ("*",)})
 def build(
     kind: str = "ALPINE",
@@ -287,6 +290,7 @@ def build(
     houses: int = 14,
     roads: int = 0,
     house_style: str = "COTTAGE",
+    paths: int = 0,
     field: Heightfield | None = None,
     painted: object = None,
     sky: bool = False,
@@ -337,6 +341,8 @@ def build(
     :param roads: How many roads lead out to the edge of the land (0 to 12); with no village, 1 runs
         from edge to edge.
     :param house_style: The houses' style, one of ``building.STYLES``.
+    :param paths: How many footpaths at most (0 to 24), to its caves, waterfalls, summits, lakes and villages
+        (``landscape.path``, which also lays them on a land there is).
     :param field: A heightfield of your own in place of ``kind``, ``size``, ``detail`` and ``relief``.
     :param painted: A map of the land (``painted``), in place of ``kind``: what is where, as shapes (``[{"what":
         "MOUNTAINS", "at": (-100, 120), "radius": 90}, {"what": "RIVER", "path": [...]}, ...]``), a picture,
@@ -353,21 +359,21 @@ def build(
     :param replace: Take away the landscape of that name an earlier call made (``replaced``), or the one given
         here by its collection or name, once the new one is whole, which is put where it was. No other goes,
         whatever its name, and what anyone else put in its collection stays, moved to the one that was in.
-    :param discard_edits: Replace it even if its terrain was sculpted or given layers, or parts of it were locked or made anew
-        (``regenerate``) since it was built, which this undoes.
+    :param discard_edits: Replace it even if its terrain was sculpted or given layers, footpaths were laid on it, or parts of
+        it were locked or made anew (``regenerate``) since it was built, which this undoes.
     :param export_dir: Also write it for an engine there (``export``).
     :param engine: UE5, UNITY or RAW16.
     :return: What was made: object names, each biome's share of the land, rivers and falls with
         places (metres from the land's middle) and sizes, caves, plants by kind, files, what it ``joins`` at which side,
         and ``notes`` on what the land had no place for.
-    :raises ValueError: For a setting out of range, or when the landscape to replace is sculpted, layered, locked or made anew
-        in part, or not to be told from others. On an error nothing is made, and nothing taken away.
+    :raises ValueError: For a setting out of range, or when the landscape to replace is sculpted, layered, given paths,
+        locked or made anew in part, or not to be told from others. On an error nothing is made, and nothing taken away.
     """
     settings: dict[str, Any] = {
         "kind": kind, "size": size, "detail": detail, "relief": relief, "erosion": erosion, "crags": crags, "rivers": rivers,
         "lakes": lakes, "waterfalls": waterfalls, "sea_level": sea_level, "climate": climate, "biomes": biomes,
         "caves": caves, "cave_size": cave_size, "density": density, "most_plants": most_plants, "villages": villages,
-        "houses": houses, "roads": roads, "house_style": house_style, "seed": seed}
+        "houses": houses, "roads": roads, "house_style": house_style, "paths": paths, "seed": seed}
     missing = [key for key, value in (("regions", regions), ("table", table), ("field", field)) if value is not None]
     began = time.perf_counter()
     level = str(detail).upper()
@@ -379,6 +385,7 @@ def build(
     deep = None if cave_size is None else number(cave_size, "cave_size", low=5.0, high=2000.0)
     thick = number(density, "density", low=0.0, high=10.0)
     most = whole(most_plants, "most_plants", low=0, high=5_000_000)
+    walks = whole(paths, "paths", low=0, high=24)
     if export_dir is not None and engine not in ("UE5", "UNITY", "RAW16"):
         raise ValueError(f"engine must be UE5, UNITY or RAW16, not {engine!r}")
     style = style_named(house_style)
@@ -430,9 +437,17 @@ def build(
             _ = make_sky(scene, home, name)
         if drawn is not None:
             _keep_map(home, painted, drawn, name)
+        _record(home, terrain, name, settings, missing)
+        trails: list[dict[str, Any]] = []
+        if walks:  # they are laid on a land that is there, as they are later
+            footpaths: Any = importlib.import_module(".footpaths", __package__)
+            hf, planted, trails, more = footpaths.lay_built(home, walks, planted)
+            land = Land(hf, waters, land.cover, land.ways)
+            notes += more
+            if len(trails) < walks:
+                notes.append(f"{len(trails)} of {walks} paths: the land has no other place that one can walk to")
         if export_dir is not None:
             files = export(land, export_dir, engine=engine, planted=planted)["files"]
-        _record(home, terrain, name, settings, missing)
     if old is not None:
         _take_place(old, home, name, made_since(before))
     if bpy.context.view_layer is not None and any(frame.place):
@@ -460,6 +475,7 @@ def build(
         "villages": [{"middle": list(v.middle), "radius": v.radius, "houses": len(v.houses)} for v in land.ways.villages],
         "roads": [{"length": r.length, "width": r.width, "from": r.course[0].tolist(), "to": r.course[-1].tolist(),
                    "bridges": len(r.bridges)} for r in land.ways.roads],
+        "paths": trails,
         "plants": {each.kind: len(each.points) for each in planted},
         "files": files, "notes": notes, "seconds": round(time.perf_counter() - began, 2),
     }
@@ -634,10 +650,12 @@ def sculpted(landscape: str | bpy.types.Collection | bpy.types.Object | None = N
 
 def at_stake(landscape: str | bpy.types.Collection | bpy.types.Object | None = None) -> list[str]:
     """What was done to a landscape since it was built that building it again undoes: ``changed by hand``, ``made anew in
-    part``, ``locked in part``, ``given layers``."""
+    part``, ``locked in part``, ``given layers``, ``given paths`` (one taken away counts too)."""
     home = meant(landscape)
     return [what for what, there in (("changed by hand", sculpted(home)), ("made anew in part", kept_list(home, ANEW)),
-                                     ("locked in part", kept_list(home, LOCKS)), ("given layers", kept_list(home, LAYERS)))
+                                     ("locked in part", kept_list(home, LOCKS)),
+                                     ("given layers", kept_list(home, LAYERS)),
+                                     ("given paths", kept_list(home, PATHS)))
             if there]
 
 
@@ -661,8 +679,8 @@ def change(landscape: str | bpy.types.Collection | bpy.types.Object | None = Non
     ``hour`` alone changes at once, without building.
 
     :param landscape: Its collection, its name or an object of it; by default the only one there is.
-    :param discard_edits: Go on even if its terrain was sculpted or given layers, or parts of it were locked or made anew
-        (``regenerate``) since it was built, which this undoes.
+    :param discard_edits: Go on even if its terrain was sculpted or given layers, footpaths were laid on it, or parts of it
+        were locked or made anew (``regenerate``) since it was built, which this undoes.
     :param frame: Keyframe the ``season`` and the ``hour`` there, for days and years to go by; only with no
         other setting.
     :param settings: Any of ``build``'s but ``name`` and ``replace``. What it was given as grids or

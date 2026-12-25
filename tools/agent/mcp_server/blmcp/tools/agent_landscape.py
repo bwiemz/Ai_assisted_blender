@@ -4,9 +4,9 @@
 
 """
 Landscapes in the connected Blender (``agent.landscape``): mountains to islands, with rivers,
-waterfalls, lakes, caves, biomes and plants, roads and villages, or after a map of yours; changed
-later, as a whole, one part at a time, or through the seasons and the hours; and extended, one land
-beside the other.
+waterfalls, lakes, caves, biomes and plants, roads, villages and footpaths, or after a map of yours;
+changed later, as a whole, one part at a time, or through the seasons and the hours; extended, one land
+beside the other; and walked over, to see what a character can come to.
 """
 
 __all__ = (
@@ -56,6 +56,7 @@ def register(mcp: FastMCP) -> None:
         roads: int = 0,
         houses: int = 14,
         house_style: _Houses = "COTTAGE",
+        paths: int = 0,
         map: list[dict[str, Any]] | str | None = None,
         season: _Season | float | None = None,
         hour: float | None = None,
@@ -85,6 +86,7 @@ def register(mcp: FastMCP) -> None:
         colours of ``agent.landscape.LEGEND``. The rest is gentle country.
 
         ``villages``: up to so many, of ``houses`` each, on level ground, ``roads`` leading out of them.
+        ``paths``: up to so many footpaths, to its caves, falls, summits and lakes (``agent_landscape_path``).
         ``season``: a month (1 to 12) or its name, as far as the climate has seasons. ``hour``: 0 to 24,
         a sun, moon and sky for it. ``agent_landscape_change`` changes both later at once.
 
@@ -104,7 +106,7 @@ def register(mcp: FastMCP) -> None:
         return _as_dict(call_agent("landscape_build", {"kind": kind, "options": {
             "size": size, "detail": detail, "climate": climate, "biomes": cast("list[object] | None", biomes),
             "rivers": rivers, "lakes": lakes, "waterfalls": waterfalls, "caves": caves, "density": density,
-            "villages": villages, "roads": roads, "houses": houses, "house_style": house_style,
+            "villages": villages, "roads": roads, "houses": houses, "house_style": house_style, "paths": paths,
             "painted": cast("list[object] | str | None", map), "season": season, "hour": hour,
             "relief": relief, "sea_level": sea_level, "seed": seed, "name": name, "replace": replace,
             "discard_edits": discard_edits, "sky": sky,
@@ -125,8 +127,8 @@ def register(mcp: FastMCP) -> None:
         ``settings``: tells what it was built from.
 
         ``name``: which landscape, by its collection or any object of it, if there are several.
-        ``discard_edits``: go on even if its ground was sculpted or given layers, or part of it locked or made anew since,
-        which is undone then. To change one part and keep the rest: ``agent_landscape_regenerate``,
+        ``discard_edits``: go on even if its ground was sculpted or given layers, paths laid on it, or part of it locked or
+        made anew since, which is undone then. To change one part and keep the rest: ``agent_landscape_regenerate``,
         ``agent_landscape_layer``.
         """
         return _as_dict(call_agent("landscape_change", {
@@ -241,6 +243,67 @@ def register(mcp: FastMCP) -> None:
             "layer": layer, "what": what, "area": cast("dict[str, object] | list[object] | str | None", area),
             "shape": {key: value for key, value in (("height", height), ("edge", edge), ("seed", seed)) if value is not None},
             "changes": {key: value for key, value in changes.items() if value is not None}, "remove": remove, "name": name}))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Landscape Paths", destructiveHint=False))
+    def agent_landscape_path(
+        to: str | list[Any] | None = None,
+        start: str | list[float] | None = None,
+        count: int = 3,
+        along: str | list[list[float]] | None = None,
+        width: float = 1.2,
+        steepest: float = 0.35,
+        marks: bool = True,
+        seed: int | None = None,
+        remove: str | bool = False,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Lay footpaths over a landscape, where feet would have worn them: round what is steep and round the trees, from side
+        to side up a slope, over streams on stepping stones and deep water by a footbridge, up the steepest on stone steps.
+        The rest of the landscape, and what is locked, stays as it is.
+
+        ``to``: where they lead: the name of a place or its kind (CAVE, WATERFALL, SUMMIT, LAKE, VILLAGE, THING: what was
+        put on the land), an object, [x, y] in metres from the land's middle, or a list of these. Without it, the ``count``
+        best places nothing leads to yet. ``start``: the same, or a side of the land (NORTH, EAST, SOUTH, WEST, EDGE); by
+        default the nearest road or path. ``along``: instead, a curve object or [[x, y], ...] to follow. ``width``: metres.
+        ``steepest``: how steep they climb where they need not (0.35: 35 m in 100). ``marks``: signposts and cairns.
+        ``remove``: the name of a path to take away, or true for all; the ground is as it was then.
+        ``name``: which landscape, if there are several.
+
+        Returns the ``paths`` laid (object, from, to, length, climb, steps, fords, bridges) and what was ``missed`` and why.
+        With ``count`` 0 and nothing else: tells the ``places`` worth a path, and the ``paths`` there are.
+        """
+        options = {"start": start, "count": count, "width": width, "steepest": steepest, "marks": marks, "seed": seed}
+        given = {} if remove else {key: value for key, value in options.items() if value is not None}
+        return _as_dict(call_agent("landscape_path", {"to": to, "along": cast("list[object] | str | None", along),
+                                                      "remove": remove, "name": name, "options": cast("dict[str, object]", given)}))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Walk a Landscape", destructiveHint=False))
+    def agent_landscape_walk(
+        to: str | list[float] | None = None,
+        start: str | list[float] | None = None,
+        slope: float = 44.0,
+        wade: float = 0.6,
+        show: bool | None = None,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Find out where a game's character can walk on a landscape, before it is in the engine: how much of the ground can be
+        come to, which places (caves, falls, summits, lakes, villages, what was put on the land) and how far they are, what is
+        ``cut_off`` by steep ground or water, and where one falls in and cannot get out (``trap``).
+
+        ``to``: also find the shortest way there. ``start``: where it sets out; by default the largest stretch of ground. Both
+        as ``agent_landscape_path`` takes them. ``slope``: the steepest it walks on, degrees (Unreal's characters: 44.8);
+        ``wade``: the deepest water, metres. Roads, steps, stepping stones and bridges carry it. ``show``: colour the ground
+        by what was found, for the person to see in the viewport's Attribute colours (green: come to, orange: cut off,
+        pink: a trap, brown: too steep, blue: too deep); false takes the colours away. ``name``: which landscape.
+
+        Where a place is not reached, ``agent_landscape_path`` lays a way there.
+        """
+        options = {"slope": slope, "wade": wade, "show": show}
+        return _as_dict(call_agent("landscape_walk", {
+            "start": cast("list[object] | str | None", start), "to": cast("list[object] | str | None", to), "name": name,
+            "options": cast("dict[str, object]", options)}))
 
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Cave", destructiveHint=False))
     def agent_cave(
