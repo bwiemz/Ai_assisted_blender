@@ -34,9 +34,10 @@ def register(mcp: FastMCP) -> None:
     ) -> dict[str, Any]:
         """
         Make a finished thing from a few settings, or change one made this way: a town with streets,
-        houses, trees and lamps; a building, one of wall pieces it shares with others (MODULAR_BUILDING, and
-        BUILDING_KIT for the pieces alone), roof, stairs, arch, tree or plant, rock; a LANDMARK (castle, temple,
-        lighthouse ...); a railing,
+        houses, trees and lamps, alike throughout or with ``districts`` (a market, shops, homes, works, fields:
+        ``agent_town_district`` then makes one of them anew); a building, one of wall pieces it shares with others
+        (MODULAR_BUILDING, and BUILDING_KIT for the pieces alone), roof, stairs, arch, tree or plant, rock; a LANDMARK
+        (castle, temple, lighthouse ...); a railing,
         bridge, railway or pipe along a curve; a furnished ROOM (kitchen, tavern, bedroom ...), a whole HOME of them, or
         one piece of FURNITURE; a rigged character, and hair and clothes for it; a rigged animal (``agent_animal`` does more).
         The user has the same things, with the same settings, in the Create panel: either of you

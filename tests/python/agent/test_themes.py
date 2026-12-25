@@ -25,10 +25,11 @@ import addon_utils
 import bmesh
 import bpy
 import numpy as np
-from agent import _mcp, building, create, gate, materials, themes
+from agent import _mcp, building, city, create, gate, materials, themes
 from agent._settings import checked
 from agent.building import styles
 from agent.city import town
+from agent.city.town import _homely
 from agent.themes import library
 
 ASH: dict[str, Any] = {
@@ -413,6 +414,49 @@ class TownTest(Clean):
             "wall": "#FF0000"}}], seed=2)
         self.assertEqual(json.loads(made["agent_town"])["styles"], ["NORDIC", "Red"])
         self.assertIn("AgentFacade_wall_FF0000", bpy.data.materials)
+
+    def test_a_towns_districts_are_in_its_style(self) -> None:
+        home = town((250.0, 200.0), variety=2, style="NEON_CITY", districts="CITY", seed=4)
+        record = json.loads(home["agent_town"])
+        styles = {each["kind"]: each["styles"] for each in record["districts"]}
+        self.assertEqual(styles["HOMES"], ["NEON_CITY"])
+        self.assertEqual(styles.get("TOWERS", ["NEON_CITY"]), ["NEON_CITY"])
+        slots = {obj["agent_district"]: {m.name for m in obj.data.materials} for obj in home.all_objects
+                 if "House" in obj.name and "agent_district" in obj}
+        homes = next(each["name"] for each in record["districts"] if each["kind"] == "HOMES")
+        self.assertTrue(any(name.startswith("AgentFacade_wall_") for name in slots[homes]))
+        ground = min(home.objects, key=lambda obj: obj.session_uid)
+        self.assertIn("AgentCity_pavement_33353C", ground.data.materials)  # its squares, as its pavements
+
+    def test_homes_have_no_shops_in_any_style(self) -> None:
+        for name in ("VICTORIAN", "MEDITERRANEAN", "NEON_CITY", "ART_DECO"):
+            homely = _homely(name)
+            self.assertEqual(styles.resolve(homely).name, name)
+            fronts = {look: [building.facade(wide, 9.0, style=style, seed=seed)["agent_facade"]
+                             for wide in (5.0, 11.0, 18.0) for seed in range(3)]
+                      for look, style in (("shops", name), ("homes", homely))}
+            self.assertTrue(any("SHOPFRONT" in front for front in fronts["shops"]), name)
+            self.assertFalse(any("SHOPFRONT" in front for front in fronts["homes"]), name)
+
+    def test_a_district_in_a_style_of_the_persons(self) -> None:
+        _ = themes.save(ASH, "Ash Town")
+        home = town((220.0, 180.0), variety=2, style="NORDIC", districts="VILLAGE", seed=4)
+        homes = next(each["name"] for each in city.districts(home) if each["kind"] == "HOMES")
+        self.assertEqual(city.renew(homes, style="ash town", town=home)["given"]["style"], "Ash Town")
+        self.assertEqual([text.name for text in bpy.data.texts], ["Ash Town.style.json"])  # goes with the file
+        red = {"based_on": "NORDIC", "name": "Red", "colours": {"wall": "#FF0000"}}
+        self.assertEqual(city.renew(homes, style=red, town=home)["given"]["style"], red)
+        self.assertIn("AgentFacade_wall_FF0000", bpy.data.materials)
+        with self.assertRaisesRegex(ValueError, "NORDIC"):
+            _ = city.renew(homes, style="NORDICK", town=home)
+
+    def test_the_style_of_a_town_is_not_that_of_its_works(self) -> None:
+        home = town((250.0, 200.0), variety=2, style="NORDIC", districts="FACTORY_TOWN", seed=4)
+        works = {m.name for obj in home.all_objects if "Works" in str(obj.get("agent_district")) and "House" in obj.name
+                 for m in obj.data.materials}
+        self.assertIn("AgentFacade_wall", works)  # plain, as the works' own style has it
+        kept = themes.capture(home, "Harbour", where="FILE")["style"]
+        self.assertLessEqual({*kept["colours"]["wall"]}, {*themes.THEMES["NORDIC"]["colours"]["wall"]})
 
 
 if __name__ == "__main__":

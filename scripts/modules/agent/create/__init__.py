@@ -297,6 +297,22 @@ def _gather(built: bpy.types.Collection, root: bpy.types.Object, own: bpy.types.
     return len(pieces)
 
 
+def adopt(root: bpy.types.Object, fresh: Sequence[bpy.types.Object], gone: int) -> None:
+    """
+    Count new objects among a made thing's pieces, in place of ``gone`` of them that were taken away: a town's
+    district made anew (``agent.city.renew``). Nothing happens for an object ``make`` did not make.
+    """
+    record = read(root)
+    if record is None:
+        return
+    back = root.matrix_world.inverted()
+    for obj in fresh:
+        obj[PIECE] = root
+        obj[_PLACE] = (back @ obj.matrix_basis).translation[:]
+    record["pieces"] = record.get("pieces", 0) + len(fresh) - gone
+    root[RECORD] = json.dumps(record)
+
+
 def _titled(thing: Thing, values: Mapping[str, Value]) -> str:
     """What a thing is called when nobody says: some by a setting, as a room is a Tavern."""
     return str(values[thing.named]).replace("_", " ").title() if thing.named else thing.label
@@ -449,7 +465,8 @@ def change(obj: bpy.types.Object | str, settings: Mapping[str, Any] | None = Non
     :param settings: The settings to change.
     :param on: Another curve or character for what is made on one.
     :param force: Make it again though its mesh, or its houses' places, were edited by hand
-        (``edited``), which loses those edits.
+        (``edited``), or its streets run otherwise, which loses the districts that were made anew or locked by
+        themselves (``agent.city.renew``). All that is lost then.
     :return: What ``make`` returns.
     :raises TypeError: For an argument of the wrong type.
     :raises ValueError: For an object ``make`` did not make, a thing that is made once (a
@@ -466,6 +483,7 @@ def change(obj: bpy.types.Object | str, settings: Mapping[str, Any] | None = Non
     if not force and _changed(root, record):
         raise ValueError(f"obj: {root.name!r} was edited by hand since it was made; making it again loses that "
                          "(force=True does it)")
+    kept = {} if thing.keeps is None else thing.keeps(root, before, values, force)
     started = time.perf_counter()
     place = root.matrix_world.translation.copy()
     given = _object(on, "on") if on is not None else cast("bpy.types.Object | None", root.get(ON))
@@ -478,7 +496,7 @@ def change(obj: bpy.types.Object | str, settings: Mapping[str, Any] | None = Non
         del root[GARMENT_MARK]  # it does not go over itself
     try:
         with nullcontext() if thing.undoes else all_or_nothing():
-            built = thing.build(values, name, base)
+            built = thing.build({**values, **kept}, name, base)
     except BaseException:
         if kind == "GARMENT" and name in bpy.data.objects:  # ``root`` is gone if the file was restored
             bpy.data.objects[name][GARMENT_MARK] = 1

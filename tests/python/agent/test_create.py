@@ -21,7 +21,7 @@ import addon_utils
 import bpy
 import numpy as np
 from agent import _mcp, building, city, create, garment, interior, landmarks, themes
-from agent._things import THINGS
+from agent._things import DISTRICTS, THINGS
 from agent.landscape import plants
 
 #: Settings that make each kind quick, and one change to it.
@@ -78,6 +78,8 @@ class TableTest(unittest.TestCase):
         self.assertEqual(choices["LANDMARK"]["kind"], set(landmarks.KINDS))
         self.assertEqual(choices["TOWN"]["style"], {"MIXED", *styles})
         self.assertEqual(choices["TOWN"]["layout"], set(city.TOWN_LAYOUTS))
+        self.assertEqual(choices["TOWN"]["districts"], {"NONE", *city.PLANS})
+        self.assertEqual(DISTRICTS, tuple(city.DISTRICTS))
         self.assertEqual(choices["TOWN"]["tree"], {"NONE", *plants.TREES})
         self.assertEqual(choices["BUILDING"]["roof"], set(building.ROOF_KINDS))
         self.assertEqual(choices["ROOF"]["kind"], {"PAGODA", *building.ROOF_KINDS} - {"FLAT"})

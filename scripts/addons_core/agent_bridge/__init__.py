@@ -13,8 +13,9 @@ explicit verdicts on assets for BlenderAgent's label store; its Picture to 3D pa
 (``video_panel``) has a character move like somebody in a video, one (``landscape_panel``) builds
 landscapes and puts landmarks in them (``landmarks_panel``, which also lets buildings fall into
 ruin), the Create panel (``create_panel``) makes towns, buildings, furnished rooms, characters
-and more, Light & Camera (``light_camera_panel``) lights the scene in a mood and suggests camera
-angles, Weather (``weather_panel``) makes it rain, snow or thunder, Check & Fix (``check_panel``) lists what is wrong with the models with a button to mend
+and more (``districts_panel`` has a town's parts), Light & Camera (``light_camera_panel``) lights
+the scene in a mood and suggests camera angles, Weather (``weather_panel``) makes it rain, snow or
+thunder, Check & Fix (``check_panel``) lists what is wrong with the models with a button to mend
 each, Materials (``materials_panel``) puts worn metal, mossy stone and the like on them with
 sliders, or makes one of a photo, the Recipes panel (``recipes_panel``) makes again what an agent
 made well, Send to Unreal (``sync_panel``) keeps a level there the same as the scene, and in the
@@ -49,7 +50,16 @@ from bpy.props import (
 )  # pylint: disable=import-error
 
 from . import mcp_to_blender_server
-from . import animal_panel, create_panel, generate_panel, landmarks_panel, landscape_panel, styles_panel, sync_panel
+from . import (
+    animal_panel,
+    create_panel,
+    districts_panel,
+    generate_panel,
+    landmarks_panel,
+    landscape_panel,
+    styles_panel,
+    sync_panel,
+)
 from . import chat_panel, check_panel, labels_panel, light_camera_panel, materials_panel, pointing_panel, recipes_panel
 from . import video_panel, weather_panel
 
@@ -386,6 +396,7 @@ _classes = (
     *labels_panel.classes,
     *create_panel.classes,
     *styles_panel.classes,
+    *districts_panel.classes,
     *animal_panel.classes,
     *light_camera_panel.classes,
     *weather_panel.classes,

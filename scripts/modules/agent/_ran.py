@@ -18,7 +18,7 @@ from dataclasses import dataclass
 #: The bridge's own functions (``agent._mcp``) that make or change something; the rest only look.
 MAKERS = frozenset({"animal", "build_node_tree", "create", "find_space", "furnish", "generate_load", "landscape_build",
                     "landscape_cave", "landscape_change", "landscape_extend", "landscape_layer", "landscape_lock",
-                    "landscape_path", "landscape_regenerate", "landscape_survey", "recipe_make"})
+                    "landscape_path", "landscape_regenerate", "landscape_survey", "recipe_make", "town_district"})
 #: How much is kept: this many requests, and this much code.
 _MOST_STEPS, _MOST_CODE = 300, 4_000_000
 #: How the MCP server's ``call_agent`` writes a call.

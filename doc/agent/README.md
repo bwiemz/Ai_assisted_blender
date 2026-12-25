@@ -88,7 +88,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `kit` | Modular building kits made to one grid: walls, openings, floors, stairs and pillars with their pivots and world-aligned UVs, checked against the grid and assembled cell by cell |
 | `building` | Facades from a split grammar in a style (VICTORIAN, MODERN, EAST_ASIAN, GOTHIC, INDUSTRIAL, COTTAGE, a place's from `themes`, or your own), whole buildings on a footprint with interior cards behind their windows, buildings put together from wall pieces they share, and floor plans of rooms and doors |
 | `themes` | Styles for whole places: how houses are built and coloured, how the streets run and the land it all stands in. Nine are ready-made; your own are written out, or taken from what you made, and shared as files (below, "Styles of places") |
-| `city` | Road networks (a grid, rings and spokes, or organic streets grown over the terrain), blocks and lots, terrain levelled for the roads, road, sidewalk and marking meshes, street furniture, bridges and railways, and a building on every lot |
+| `city` | Road networks (a grid, rings and spokes, or organic streets grown over the terrain), blocks and lots, terrain levelled for the roads, road, sidewalk and marking meshes, street furniture, bridges and railways, a building on every lot, and districts that suit where they lie, each made anew by itself (below, "A town's districts") |
 | `dressing` | Set dressing: where props can go (table tops, along walls, corners, walls at hand height, ceilings), props placed there by rules without overlaps, and moss, dirt, wet and snow masks |
 | `decals` | Decal pictures (grime, cracks, puddles, posters, graffiti), decals projected onto a mesh, and decals scattered by rules (convex edges, wall bases, walls, ground) |
 | `cinematic` | Cutscenes: shots framed on a head by shot size with a camera move, a timeline of shots, dialogue keyed on heads, and their export as OpenTimelineIO and as an Unreal Level Sequence |
@@ -168,6 +168,7 @@ The MCP server adds these tools to the stock set:
 - `agent_landmark`: puts a castle, temple, lighthouse and more where it stands best in a landscape, and `agent_ruin` lets
   any building fall into ruin (see below)
 - `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
+- `agent_town_district`: lists the districts of a town, makes one anew, or locks one (see below)
 - `agent_furnish`: furnishes the rooms of a floor plan (a whole room or home, or one piece of furniture, is made with
   `agent_create`; see below)
 - `agent_light`: lights the scene in a mood; `agent_shots`: camera angles for it on one sheet, and `agent_take_shot`
@@ -699,7 +700,7 @@ clothes at the 3D cursor (*Add > Agent* has the same). Select what it made and t
 - Railings, bridges, railways and pipes follow a curve: the selected one, or a new one to bend. Bend
   it and press *Update*. Hair and clothes go on the selected character.
 - A town is one thing: move its ground and all of it moves, and a house that you moved or
-  replaced stays yours.
+  replaced stays yours. Its *Districts* can be made anew one by one (next section).
 
 An agent uses the same through `agent_create`, and Python through `agent.create`:
 
@@ -759,6 +760,55 @@ street of them costs an engine little, and a piece you change by hand changes in
 later. `building.pieces("ART_DECO")` (*Building Kit*) lays the pieces side by side to work on. The outline needs right
 angles, and is fitted to whole bays, so a side can come out up to half a bay longer or shorter. `agent.kit` is
 something else: plain walls, floors and stairs to put on a grid yourself.
+
+### A town's districts
+
+By itself a town is one kind of street throughout. With *Districts* (`districts=`) it has a market in the middle with a
+church or town hall by it, shops round them, homes further out, a park, villas on one side, works on the other and
+farms at its rim: a *Market Town*. A *Village* is smaller things with more fields, a *City* has towers in its middle, a
+*Factory Town* more works. Works never stand beside villas or the hall; every seed lays the districts out otherwise.
+
+![A market town, the same town with two of its districts made anew, its market, and its fields](img/districts.png)
+
+| Kind | What stands there |
+| --- | --- |
+| `MARKET` | An open square: stalls, benches, a fountain, trees round it |
+| `CIVIC` | One large hall with a tower, free on a paved square |
+| `SHOPS` | Tall narrow houses wall to wall, a shop in each |
+| `TOWERS` | Modern towers of 8 to 16 floors, free on paving |
+| `HOMES` | The town's own houses, their gardens fenced behind them |
+| `VILLAS` | Houses standing free in hedged gardens |
+| `PARK` | Lawns, paths, benches and trees round a pond, a fountain or a bandstand |
+| `WORKS` | Large sheds in walled yards with chimneys, tanks and crates |
+| `FARMS` | A farmhouse and a barn among fenced fields |
+
+Each is made anew by itself, and nothing else in the town changes, neither what you moved nor what you added. In the
+panel, *Change Town > Districts* has a row for each: its name selects all of it, then come another one of its kind,
+*Change District* (its kind, style and floors), and the lock for one you are pleased with. An agent has
+`agent_town_district`, and Python:
+
+```python
+from agent import city
+
+town = city.town((420, 340), districts="MARKET_TOWN", seed=6)
+[(d["name"], d["houses"]) for d in city.districts(town)]    # Market, Civic, Shops, Works, Farms, Villas, ...
+city.renew("Villas", "WORKS", town=town)                    # another kind of place on the same land
+city.renew("Shops", style="GOTHIC", floors=(2, 3))          # the same kind with other houses
+city.lock_district("Market")                                # not made anew until unlocked
+
+# The shares of the blocks yourself, homes having the rest, and districts where you say.
+city.town((500, 420), districts={"MARKET": 0.03, "PARK": 0.15}, places=[{"what": "WORKS", "at": (180, 90), "radius": 60}])
+```
+
+- A town of 250 houses takes about 6 seconds here, on four cores, and one district 0.1 to 4: building the houses'
+  models is what takes time (*Different Houses*, `variety`).
+- Other town settings (its lamps, trees or style) keep the districts that you changed or locked. Other streets,
+  other districts or another seed have other blocks: it says so then, and asks before it drops them.
+- What a district holds is in a collection of its own, and every object in it has its name in `agent_district`.
+- In a place's style ("Styles of places", above) the shops, homes, villas, farms and the hall are all built in it, and its
+  squares are paved as its pavements are. The works stay works, and so do the towers unless the style has some of its own
+  (`NEON_CITY`, `ART_DECO`). *Change District* and `renew(style=...)` take any style, yours as well.
+- The villages of a landscape have no districts; they stay as *Landscapes* above has them.
 
 ### Furnished rooms
 

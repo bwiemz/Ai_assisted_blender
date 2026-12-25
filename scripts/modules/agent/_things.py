@@ -15,7 +15,7 @@ loads the builders, and numpy, only when something is made.
 
 from __future__ import annotations
 
-__all__ = ("GARMENT", "ON", "PIECE", "RECORD", "THINGS", "Setting", "Thing", "Value", "read", "thing_of")
+__all__ = ("DISTRICTS", "GARMENT", "ON", "PIECE", "RECORD", "THINGS", "Setting", "Thing", "Value", "read", "thing_of")
 
 import json
 from collections.abc import Callable, Mapping
@@ -44,6 +44,9 @@ class Thing:
     :ivar fixed: Made once: its settings cannot be changed after.
     :ivar undoes: It restores the file itself when it fails.
     :ivar named: The setting it is called by when it is given no name.
+    :ivar keeps: What making it again is to keep of the one that stands beyond its settings, for ``build`` to have
+        among them: from the object, its settings before and after, and whether to let that go. It raises if that
+        cannot be kept.
     :ivar loose: Its objects go in the active collection, not one of their own.
     """
 
@@ -60,6 +63,7 @@ class Thing:
     undoes: bool = False
     named: str = ""
     loose: bool = False
+    keeps: Callable[[bpy.types.Object, Values, Values, bool], Values] | None = None
 
 
 #: The custom property a thing remembers its kind and settings in, as JSON.
@@ -118,6 +122,11 @@ _STYLES = ("VICTORIAN", "MODERN", "EAST_ASIAN", "GOTHIC", "INDUSTRIAL", "COTTAGE
 _LANDMARKS = ("WATCHTOWER", "CASTLE", "TEMPLE", "CHAPEL", "STONE_CIRCLE", "AQUEDUCT", "OBELISK", "LIGHTHOUSE", "WINDMILL",
               "TORII", "PAGODA", "GATE", "PYRAMID")  # landmarks.KINDS
 _LAYOUTS = ("GRID", "CROOKED", "RADIAL", "ORGANIC")
+_PLANS = ("MARKET_TOWN", "VILLAGE", "CITY", "FACTORY_TOWN")
+#: The kinds of district a town can have, for the panel (``city.DISTRICTS``).
+DISTRICTS = ("MARKET", "CIVIC", "SHOPS", "TOWERS", "HOMES", "VILLAS", "PARK", "WORKS", "FARMS")
+#: What settles how a town's streets run and which part of it is what.
+_STREETS = ("layout", "length", "depth", "block_length", "block_depth", "seed", "districts")
 _ROOFS = ("FLAT", "GABLE", "HIP", "MANSARD")
 _TREES = ("OAK", "BIRCH", "PINE", "SAKURA", "ACACIA", "PALM", "JUNGLE_TREE", "AUTUMN_OAK", "AUTUMN_BIRCH", "SNOWY_PINE",
           "DEAD_TREE")
@@ -152,13 +161,31 @@ def _look(obj: bpy.types.Object, name: str, colour: tuple[float, float, float]) 
 
 def _town(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Collection:
     from .city import town
+    from .city._remaking import restore
 
-    return town((values["length"], values["depth"]), layout=values["layout"],
+    home = town((values["length"], values["depth"]), layout=values["layout"],
                 block=(values["block_length"], values["block_depth"]), frontage=values["frontage"],
                 style=values["style"], floors=sorted((values["floors_least"], values["floors_most"])),
                 gap=values["gap"], setback=values["setback"], variety=values["variety"],
                 tree=None if values["tree"] == "NONE" else values["tree"], greenery=values["greenery"],
-                lamps=values["lamps"], markings=values["markings"], seed=values["seed"], name=name)
+                lamps=values["lamps"], markings=values["markings"], districts=values["districts"], seed=values["seed"], name=name)
+    restore(home, values.get("changed", ()))
+    return home
+
+
+def _town_keeps(root: bpy.types.Object, before: Values, after: Values, force: bool) -> Values:
+    """The districts of a town that were made anew by themselves, or locked."""
+    from .city._remaking import kept
+
+    changed = next((found for home in root.users_collection if (found := kept(home))), [])
+    if not changed or all(before.get(key) == after.get(key) for key in _STREETS):
+        return {"changed": changed}
+    if not force:
+        names = ", ".join(each["name"] for each in changed)
+        raise ValueError(f"obj: in {root.name!r} you made anew or locked {names}; other streets or districts lose that "
+                         "(force=True does it)")
+    return {}
+
 
 
 def _usual(value: float, least: float) -> float | None:
@@ -485,6 +512,9 @@ THINGS: dict[str, Thing] = {
     "TOWN": Thing("Town", "Streets, houses, trees and lamps", 'HOME', (
         Setting("layout", "Streets", "GRID", choices=_LAYOUTS,
                 note="How the streets run: square, wandering, round a middle, or winding"),
+        Setting("districts", "Districts", "NONE", choices=("NONE", *_PLANS),
+                note="What its parts are: a market, shops, homes, villas, works, parks, fields. The settings of the "
+                     "houses are then those of the homes"),
         Setting("length", "Length", 240.0, 80.0, 2000.0, 1000.0, metres=True),
         Setting("depth", "Depth", 200.0, 80.0, 2000.0, 1000.0, metres=True),
         Setting("block_length", "Block Length", 80.0, 30.0, 400.0, 200.0, metres=True, note="From street to street"),
@@ -499,7 +529,7 @@ THINGS: dict[str, Thing] = {
         Setting("tree", "Street Trees", "OAK", choices=("NONE", *_TREES)),
         Setting("greenery", "How Many", 0.5, 0.0, 1.0, only={"tree": _TREES}),
         Setting("lamps", "Street Lamps", True), Setting("markings", "Road Markings", True, note="Lines painted on the streets"),
-        _SEED), _town, slow=True),
+        _SEED), _town, slow=True, keeps=_town_keeps),
     "BUILDING": Thing("Building", "One building with doors, windows and a roof", 'MOD_BUILD', (
         Setting("style", "Style", "VICTORIAN", choices=_STYLES, styles=True),
         Setting("shape", "Shape", "RECTANGLE", choices=("RECTANGLE", "L", "T")),
