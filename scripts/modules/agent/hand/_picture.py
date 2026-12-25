@@ -333,9 +333,10 @@ def blurred(values: npt.NDArray[Any], reach: int) -> npt.NDArray[Any]:
     return values
 
 
-def hollows(sight: Sight, covered: Bools) -> Floats:
+def hollows(sight: Sight, covered: Bools, normals: Floats) -> Floats:
     """How far each pixel lies behind what is on both sides of it, 0 to 1: folds and joints darken, as in soft light.
-    Only what is near counts, so that a tree casts no halo on the hills beyond it."""
+    Only what is near counts, so that a tree casts no halo on the hills beyond it. ``normals``: of the covered pixels, toward the
+    viewer; where they run on evenly, a kink is only a border between two faces of a mesh that is seen as smooth."""
     size = max(covered.shape)
     reaches = (max(2, size // 200), max(4, size // 64))
     edge = reaches[-1]
@@ -344,6 +345,9 @@ def hollows(sight: Sight, covered: Bools) -> Floats:
     here = depth[edge:edge + tall, edge:edge + wide]
     pixel = np.float32(sight.view.pixel_size(1.0))
     dark = np.zeros(covered.shape, dtype=np.float32)
+    turn = sight.view.view_to_world[:3, :3]
+    fall = np.zeros((2, tall, wide), dtype=np.float32)  # how fast it runs away from the eye, to the right and down
+    fall[:, covered] = (normals @ (turn[:, :2] * (1.0, -1.0)) / np.maximum(normals @ turn[:, 2], 0.15)[:, None]).T
     with np.errstate(invalid="ignore"):
         scale = 1.0 / (pixel * here) if sight.view.perspective else 1.0 / pixel
         for reach in reaches:
@@ -353,7 +357,16 @@ def hollows(sight: Sight, covered: Bools) -> Floats:
                 b = (here - depth[edge - y:edge - y + tall, edge - x:edge - x + wide]) * scale
                 behind = (a + b) * np.float32(0.5 / reach)
                 near = 1.0 - np.maximum(np.abs(a), np.abs(b)) / np.float32(7.0 * reach)  # less and less: a limit would be seen
-                dark += np.where(near > 0.0, np.clip(1.06 * behind - 0.06, 0.0, 1.0) * np.minimum(1.6 * near, 1.0), 0.0)  # not the facets of a bend
+                felt = np.where(near > 0.0, np.clip(1.06 * behind - 0.06, 0.0, 1.0) * np.minimum(1.6 * near, 1.0), 0.0)  # not the facets of a bend
+                rows, columns = np.nonzero((felt > 0.0) & (behind < 0.4))
+                if len(rows):
+                    one = (np.clip(rows + y, 0, tall - 1), np.clip(columns + x, 0, wide - 1))
+                    other = (np.clip(rows - y, 0, tall - 1), np.clip(columns - x, 0, wide - 1))
+                    same = (sight.part[one] == sight.part[rows, columns]) & (sight.part[other] == sight.part[rows, columns])
+                    bent = -(x * (fall[0][one] - fall[0][other]) + y * (fall[1][one] - fall[1][other])) / np.float32(4.0 * reach)
+                    kept = 2.5 * np.maximum(bent, 0.0) + 4.0 * np.maximum(behind[rows, columns] - 0.3, 0.0)
+                    felt[rows, columns] *= np.where(same, np.minimum(kept / behind[rows, columns], 1.0), 1.0)
+                dark += felt
     soft = blurred(dark, 1)
     return np.where(covered, np.clip(0.2 * soft, 0.0, 1.0), 0.0)
 
@@ -499,7 +512,7 @@ def draw(sight: Sight, mode: str, *, wire: bool, light: Sequence[float] | None =
         sky = np.clip(0.5 + 0.5 * facing[:, 2], 0.0, 1.0)
         # Clay is lit to show its form; colours are to be seen, so their shadows are light.
         shade = 0.2 + 0.62 * wrap ** 1.7 + 0.22 * sky if mode == "CLAY" else 0.42 + 0.5 * wrap ** 1.5 + 0.13 * sky
-        shade *= 1.0 - 0.55 * hollows(sight, covered)[rows, columns]
+        shade *= 1.0 - 0.55 * hollows(sight, covered, facing)[rows, columns]
         colours = colours * np.clip(shade, 0.0, 1.15)[:, None]
     top[rows, columns, :3] = np.clip(colours, 0.0, 1.0)
     if mode != "FLAT":

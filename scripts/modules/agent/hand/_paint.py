@@ -310,6 +310,37 @@ def _slots(work: Work, obj: bpy.types.Object, into: str, size: int) -> list[_Slo
     return out
 
 
+def _also_painted(work: Work, obj: bpy.types.Object, own: bool) -> None:
+    """Say what else has the picture an object is painted in, for it changes too; or give the object (``own``) a copy of it first."""
+    from .. import toon
+
+    for index, slot in enumerate(obj.material_slots):
+        image = paints_of(slot.material).image
+        if slot.material is None or image is None or image.users < 2 or "agent_overlay" in slot.material:
+            continue
+        others = [other.name for other in bpy.data.objects if other.data != obj.data and any(
+            entry.material is not None and paints_of(entry.material).image == image for entry in other.material_slots)]
+        if not others:
+            continue
+        if not own:
+            work.note(f"{obj.name!r} has its picture together with {', '.join(repr(name) for name in others[:4])}"
+                      f"{' and more' if len(others) > 4 else ''}: what is painted on it shows there too. 'own': true gives it a copy of its own first")
+            continue
+        copy = cast(bpy.types.Image, image.copy())
+        copy.name = f"{obj.name}_paint"
+        work.journal.made.append(copy)
+        settings = toon.settings_of(obj)
+        if settings is not None and settings.base_color == image.name:
+            _ = toon.setup(obj, settings, base_color=copy.name)
+            work.journal.ways.append(lambda settings=settings: toon.setup(obj, settings))
+            return
+        tree = own_material(work, obj, index).node_tree
+        for node in () if tree is None else tree.nodes:
+            if getattr(node, "image", None) == image:
+                cast(Any, node).image = copy
+                work.journal.ways.append(lambda node=node, image=image: setattr(node, "image", image))
+
+
 def _own_slots(work: Work, obj: bpy.types.Object, into: str, size: int, colour: Floats | None = None) -> list[_Slot]:
     """Where each material of an object keeps its colour, made where there is no such place yet."""
     mesh = cast(bpy.types.Mesh, obj.data)
@@ -1163,9 +1194,11 @@ def _is_away(work: Work, obj: bpy.types.Object, cover: Cover) -> bool:
 
 
 def _paint(work: Work, obj: bpy.types.Object | None, cover: Cover | None, ink: Ink, *, axes: str, through: bool, into: str, texture: int | None,
-           radius: float) -> dict[str, Any]:
+           own: bool, radius: float) -> dict[str, Any]:
     if obj is None:
         return on_sky(work, cover, ink, radius=radius)
+    if into != "VERTICES":
+        _also_painted(work, obj, own)
     slots = _slots(work, obj, _one_of(into, "into", INTO), picture_size(work, obj) if texture is None else whole(texture, "texture", low=64, high=8192))
     for slot in slots:
         if slot.image is not None and slot.image.source == 'FILE' and slot.image.packed_file is None:
@@ -1215,7 +1248,7 @@ def paint(work: Work, *, colour: object = None, path: object = None, area: objec
           width: object = 30, hardness: float = 0.7, opacity: float = 1.0, pressure: object = None, taper: bool = False,
           blend: str = "MIX", grain: float = 0.0, grain_size: float | None = None, where: str | None = None,
           dabs: float | None = None, dab: float | None = None, facing: float | None = None, through: bool = False, spill: bool = False, smooth: bool = True,
-          softness: float = 2.0, into: str = "AUTO", texture: int | None = None,
+          softness: float = 2.0, into: str = "AUTO", texture: int | None = None, own: bool = False,
           on: str | None = None, seed: int = 0, mirror: object = None) -> dict[str, Any]:
     """Paint a stroke, an area or all of a thing in one colour."""
     if sum(entry is not None for entry in (path, area)) + bool(everything) != 1:
@@ -1279,13 +1312,13 @@ def paint(work: Work, *, colour: object = None, path: object = None, area: objec
     ink = _inked(shares=np.zeros(1), colours=tone[None], line=None, round_=False, opacity=opacity, blend=mode, grain=grain,
                 grain_size=grit, where=where, seed=seed)
     cover = _facing(cover, facing, through=bool(through), sky=obj is None)
-    return _paint(work, obj, cover, ink, axes=work.mirror if mirror is None else symmetry(mirror), through=bool(through), into=into, texture=texture, radius=0.25 * across)
+    return _paint(work, obj, cover, ink, axes=work.mirror if mirror is None else symmetry(mirror), through=bool(through), into=into, texture=texture, own=bool(own), radius=0.25 * across)
 
 
 def gradient(work: Work, *, start: object, to: object, colours: object, area: object = None, round: bool = False,
              opacity: float = 1.0, blend: str = "MIX", grain: float = 0.0, grain_size: float | None = None,
              where: str | None = None, facing: float | None = None, through: bool | None = None, smooth: bool = True, softness: float = 2.0, into: str = "AUTO",
-             texture: int | None = None, on: str | None = None, seed: int = 0, mirror: object = None) -> dict[str, Any]:
+             texture: int | None = None, own: bool = False, on: str | None = None, seed: int = 0, mirror: object = None) -> dict[str, Any]:
     """Paint a run of colours from one pixel to another, over all of a thing or an area of it."""
     first, last = point_arg(start, "start"), point_arg(to, "to")
     if np.allclose(first, last):
@@ -1310,4 +1343,4 @@ def gradient(work: Work, *, start: object, to: object, colours: object, area: ob
     work.marks.append(np.array([first, last]))
     deep = area is None if through is None else bool(through)  # over all of a thing, but only on what shows of an area
     cover = _facing(cover, facing, through=deep, sky=obj is None)
-    return _paint(work, obj, cover, ink, axes=work.mirror if mirror is None else symmetry(mirror), through=deep, into=into, texture=texture, radius=1.0)
+    return _paint(work, obj, cover, ink, axes=work.mirror if mirror is None else symmetry(mirror), through=deep, into=into, texture=texture, own=bool(own), radius=1.0)

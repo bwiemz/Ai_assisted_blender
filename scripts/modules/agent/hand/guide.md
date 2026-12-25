@@ -34,6 +34,8 @@ painting, finishing, judging. Name things so that one name with a star means a g
   someone is by hand, in this order: clothes close to the skin, what hangs, trims, the face, hair, small things, `finish`, `light`, `pose`.
 - A figure with a skeleton is dressed as it stands and posed last with `pose`: a `stance`, then one or two pulls with `at` and `to`, then `hands`. What takes the
   stiffness out of STAND or POISE: the hips a hand's breadth further over the standing foot, both feet put back where they were (`at` and `to` the same), the free knee `toward` the other and the viewer, the chest and the head each `tilt` 4 to 6 to that side.
+  Shares that worked: `turn` the pelvis `tilt` -4, spine_01 3, spine_03 7, the head -9; the hips 8 pixels over the standing foot and 6 up in a picture 1.8 m across, until that leg is straight. A foot's `flex` lowers its toes, `abduct` swings them out, `twist`
+  only rolls it; heel up, the ball bends back as far as the foot goes down. Then look from the "right" whether both soles are on one line.
   Livelier: the free foot a foot's length back and out, its heel up (`to` 26 pixels aside and 12 up in a picture 1.8 m across, `nearer` -50), the knee `toward` the viewer. A hand that offers something reads best open and
   low before the hip, `palm` up; an arm that holds a staff is nearly straight, for a sharp elbow at the mouth of a glove looks broken. Any other
   is posed before it is dressed: weight on one leg, the hips tipped down to the free side and the shoulders the other way, the free knee `bend` a little and that foot set out
@@ -44,6 +46,8 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - Shoulders are not balls stuck on: start the arm well inside the chest, FUSE it with the torso, or cover the joint with a sleeve or a pauldron.
 - An arm is no pipe: it swells below the shoulder and again below the elbow, is narrow just above the elbow and at the wrist, and its two sides swell at different heights. A leg likewise: the calf's outer side is fullest higher
   than its inner one. Small `move`s of 2 to 4 millimetres from the front are enough.
+- Legs that read as pipes get their form from `reshape`: from the front the outer and the inner edge of the whole leg, from the "right" its front and back. In shares of the thigh's greatest width, which is in its upper third: just above
+  the knee 0.6, below the knee 0.55, the calf 0.68, the ankle 0.32. A boot's shaft and cuff follow the calf at 5 millimetres, or it is a bucket.
 - A boot is a foot first: a `block` from the side and the top with the heel raised, an arch and a toe that ends in a soft point; a waisted sole under it, a heel of its own; the shaft a second `block`, FUSED with it. Look at it
   from the side: one must see daylight under the arch. A toe cap in the colour of the sole makes it a shoe, one of gold a toy. Then `faces` DELETE the bare foot in it, once the body is bound, or it shines through.
 - Body under clothes: model it only where it shows. Leave a gap of 5 to 10 mm between skin and cloth, or it shines through.
@@ -55,7 +59,9 @@ painting, finishing, judging. Name things so that one name with a star means a g
   three quarters; that line makes or breaks an anime face, so check it from `az30` and `az45` more often than from the front.
 - Start from one `block` of the whole skull and jaw, sockets as wide shallow dents. Paint eyes, brows and blush on one side with
   `mirror: "X"`; an upper lash is one stroke whose `width` list swells in the middle ([3, 11, 14, 10, 2]).
-- A face that is there already is changed line by line: `move` with a path for `from` (the upper lid as it is) and one for `to` (as it should be), `width` about the height of the
+- To give a face other forms, `reshape` it with all lines of a view at once, in this order: from the front the jaw from ear to chin, both lids and the mouth, with the eyes in `with`; from the "right" the profile
+  (forehead, the dip between the eyes, the nose's point, the lip, the chin, the way back under it); from `az-40` the cheek: in at the eye, out below it, by a few pixels. Judge it bare, in CLAY, from three sides, before anything is painted.
+- One line alone is changed with `move`: a path for `from` (the upper lid as it is) and one for `to` (as it should be), `width` about the height of the
   eye. Calm: the upper lid flatter, its outer end lower, the lower lid up a little. Then a few strokes and no more: a dark lash line of its own (`draw`, `onto`, thickest at two
   thirds, a short flick at the end), brows thin and a little inward, `paint` blush low on the cheeks with `hardness` 0 at 0.3 `opacity`, a short line for the nose, a warm darker one for the mouth.
 - The iris is large: the upper lid cuts it and the lower one touches it; a whole ring of white round it stares, and so does a pupil wider than a third of it. Large irises look cross-eyed when both point straight ahead: turn each a little outward. Lower the lash's inner end, lift the outer one. Then the jaw in one `move`: from the

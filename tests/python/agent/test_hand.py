@@ -307,6 +307,65 @@ class Forming(Case):
         self.assertAlmostEqual(float(places(obj)[:, 0].max()), 1.2, delta=0.04)
         self.assertAlmostEqual(float(places(obj)[:, 0].min()), -1.0, delta=0.02)
 
+    def test_reshape_meets_all_lines_and_leaves_no_dent_between(self) -> None:
+        """A ball pulled out in front and at one side: both lines are where they were drawn, and between them it bulges as well."""
+        obj = ball()
+        before = places(obj)
+        turns = np.linspace(-0.7, 0.7, 15)
+        _ = self.do({"do": "reshape", "width": 260, "lines": [
+            {"to": [[200 + 112 * math.cos(t), 200 + 112 * math.sin(t)] for t in turns]},
+            {"from": [[200, 160], [200, 200], [200, 240]], "nearer": 12}]}, view=self.canvas())
+        after = places(obj)
+        low, high = after.min(axis=0), after.max(axis=0)
+        self.assertAlmostEqual(float(high[0]), 1.12, delta=0.01)
+        self.assertAlmostEqual(float(low[1]), -1.12, delta=0.01)
+        level = np.abs(before[:, 2]) < 0.01
+        turn = np.degrees(np.arctan2(-before[level, 1], before[level, 0]))
+        out = np.linalg.norm(after[level, :2], axis=1)
+        between = (turn > 0.0) & (turn < 90.0)
+        self.assertGreater(int(between.sum()), 10)
+        self.assertGreater(float(out[between].min()), 1.09)
+        far = np.linalg.norm(before - np.array((-0.7, 0.7, 0.0)), axis=1) < 0.4
+        np.testing.assert_allclose(after[far], before[far], atol=1e-5)
+        with self.assertRaisesRegex(ValueError, "from"):
+            _ = self.do({"do": "reshape", "lines": [{"nearer": 5}]}, view=self.canvas())
+
+    def test_reshape_keeps_what_is_to_stay_and_takes_things_along(self) -> None:
+        """A line drawn under 'stay' holds; what 'with' names goes the same way as the surface under it; 'mirror' does both sides."""
+        obj = ball()
+        stud = ball("Stud", at=(0.4, -0.92, 0.0), radius=0.05)
+        ground = places(obj)
+        first = float(places(stud)[:, 1].mean())
+        _ = self.do({"do": "reshape", "on": "Ball", "with": "Stud", "mirror": "X", "width": 120, "lines": [{"from": [[240, 180], [240, 220]], "nearer": 15}],
+                     "stay": [[[200, 170], [200, 200], [200, 230]]]}, view=self.canvas())
+        after = places(obj)
+        self.assertAlmostEqual(float(places(stud)[:, 1].mean()), first - 0.15, delta=0.03)
+        for x, gone in ((0.4, 0.15), (-0.4, 0.15), (0.0, 0.0)):
+            with self.subTest(x=x):
+                here = np.argmin(np.linalg.norm(ground - np.array((x, -math.sqrt(1.0 - x * x), 0.0)), axis=1))
+                self.assertAlmostEqual(float(ground[here, 1] - after[here, 1]), gone, delta=0.02)
+
+    def test_reshape_finds_an_edge_before_the_thing_itself(self) -> None:
+        """A chin stands before its neck, so it is on no outline of the figure; the line under it brings it down all the same, and the neck stays."""
+        bpy.ops.mesh.primitive_cylinder_add(vertices=48, radius=0.25, depth=1.6, location=(0.0, 0.1, -0.3))
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.mesh.select_all(action='SELECT')
+        bpy.ops.mesh.subdivide(number_cuts=6)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        neck = bpy.context.object
+        head = ball("Head", at=(0.0, -0.25, 0.5), radius=0.5)
+        neck.select_set(True)
+        bpy.ops.object.join()  # into the head
+        before = places(head)
+        _ = self.do({"do": "reshape", "width": 70, "lines": [{"to": [[184, 207], [192, 209], [200, 210], [208, 209], [216, 207]]}]}, view=self.canvas())
+        after = places(head)
+        chin = before[:, 1] < -0.2
+        chin &= np.linalg.norm(before - np.array((0.0, -0.25, 0.5)), axis=1) < 0.51
+        self.assertAlmostEqual(float(before[chin, 2].min()), 0.0, delta=0.01)
+        self.assertAlmostEqual(float(after[chin, 2].min()), -0.1, delta=0.02)
+        below = before[:, 2] < -0.6
+        np.testing.assert_allclose(after[below], before[below], atol=1e-5)
+
     def test_detail(self) -> None:
         obj = ball()
         view = self.canvas()
@@ -1107,6 +1166,28 @@ class Painting(Case):
         self.at(view, (200, 200, (1, 0, 0)))
 
 
+    def test_a_picture_two_things_share_is_said_and_can_be_parted(self) -> None:
+        """Two eyes painted in one picture: a stroke on one shows on the other. It is said, and 'own' gives the one a picture of its own first."""
+        for way, own in (("shared", False), ("own", True)):
+            with self.subTest(way=way):
+                empty()
+                left, right = ball("Left", at=(-1.0, 0.0, 0.0), radius=0.6), ball("Right", at=(1.0, 0.0, 0.0), radius=0.6)
+                view = self.canvas()
+                _ = self.do({"do": "paint", "all": True, "colour": "#ffffff", "on": "Left"}, view=view)
+                right.data.uv_layers[0].data.foreach_set("uv", [v for entry in left.data.uv_layers[0].data for v in entry.uv])
+                right.data.materials.clear()
+                right.data.materials.append(left.data.materials[0].copy())
+                told = self.do({"do": "paint", "path": [[90, 200], [110, 200]], "width": 40, "colour": "#ff0000", "on": "Left", **({"own": True} if own else {})}, view=view)
+                self.assertEqual("'Right'" in str(told["steps"][0].get("notes", "")) + str(told.get("notes", "")), not own, told)
+                flat = shown(hand.look(view="front", at=(0, 0, 0), across=4.0, size=SIZE, mode="FLAT", grid=False))
+                self.assertLess(float(flat[200, 100, 1]), 0.1)
+                self.assertEqual(float(flat[195:205, 290:310, 1].min()) < 0.1, not own)
+                if own:
+                    _ = hand.undo()
+                    flat = shown(hand.look(view="front", at=(0, 0, 0), across=4.0, size=SIZE, mode="FLAT", grid=False))
+                    self.assertGreater(float(flat[200, 100, 1]), 0.9)
+
+
 class Sky(Case):
     COLOURS: tuple[list[Any], ...] = ([0, "#ffffff"], [0.3, "#80c0ff"], [1, "#0040a0"])
 
@@ -1350,6 +1431,7 @@ EVERY: dict[str, dict[str, Any]] = {
     "sculpt": {"path": [[180, 200], [220, 210]], "on": "Ball"},
     "move": {"from": [200, 110], "to": [200, 80], "on": "Ball"},
     "outline": {"path": [[200, 90], [250, 100], [290, 140]], "on": "Ball"},
+    "reshape": {"lines": [{"to": [[200, 90], [250, 100], [290, 140]]}, {"from": [200, 200], "nearer": 10}], "on": "Ball"},
     "detail": {"how": "REMESH", "size": 10, "on": "Ball"},
     "clear": {"on": "Ball", "of": "Box"},
     "draw": {"path": [[50, 50], [100, 90]], "width": 12},

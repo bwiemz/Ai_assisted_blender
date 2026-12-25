@@ -617,8 +617,8 @@ class Ground(Case):
         lit: Any = importlib.import_module("agent.hand._lit")
         folds = lit.hollows
 
-        def none(sight: Any, covered: Any) -> Any:
-            return np.zeros_like(folds(sight, covered))
+        def none(sight: Any, covered: Any, normals: Any) -> Any:
+            return np.zeros_like(folds(sight, covered, normals))
 
         try:
             whole = self.seen(view)
@@ -871,10 +871,36 @@ class Finished(Case):
             post.location.y = -gap
             bpy.context.view_layer.update()
             sight = see(hand._eyes.held(self.canvas()).view)
-            dark.append(float(hollows(sight, sight.part >= 0)[180:220, 130:149].max()))
+            covered = sight.part >= 0
+            dark.append(float(hollows(sight, covered, sight.at(*np.nonzero(covered))[3])[180:220, 130:149].max()))
         self.assertGreater(max(dark), 0.08)
         self.assertLess(dark[-1], 0.01)
         self.assertLess(float(-np.diff(dark).min()), 0.4 * max(dark))
+
+    def test_no_dark_line_runs_through_a_bent_face(self) -> None:
+        """A face with four corners that do not lie in a plane is drawn as two; the kink between them is not in the smooth surface that is
+        seen. The kink where two walls meet is one."""
+        from agent._eye import see
+        from agent.hand._picture import hollows
+
+        def dark() -> float:
+            bpy.context.view_layer.update()
+            sight = see(hand._eyes.held(self.canvas()).view)
+            covered = sight.part >= 0
+            return float(hollows(sight, covered, sight.at(*np.nonzero(covered))[3])[120:280, 120:280].max())
+
+        sheet = plane("Sheet", size=3.0, cuts=2)
+        sheet.rotation_euler.x = math.radians(90.0)
+        for vertex in sheet.data.vertices:
+            vertex.co.z = 0.35 * vertex.co.x * vertex.co.y
+        for face in sheet.data.polygons:
+            face.use_smooth = True
+        self.assertLess(dark(), 0.02)
+        for vertex in sheet.data.vertices:
+            vertex.co.z = 0.9 * abs(vertex.co.x)
+        for face in sheet.data.polygons:
+            face.use_smooth = False
+        self.assertGreater(dark(), 0.2)
 
     def test_bands_on_metal_are_not_torn_by_uneven_faces(self) -> None:
         """What turns a little more or less than its neighbours is evened out, and nothing is across a sharp edge."""

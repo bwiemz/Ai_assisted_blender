@@ -403,7 +403,7 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
         sunlit = np.where(wet[part], 1.0 - _ON_WATER * (1.0 - sunlit), sunlit)
         sun = linear(np.array(given.sun)) * given.strength
         shade = linear(np.array(given.shade))
-        corner = np.clip(1.6 * hollows(sight, covered)[rows, columns], 0.0, 1.0)[:, None]
+        corner = np.clip(1.6 * hollows(sight, covered, normals)[rows, columns], 0.0, 1.0)[:, None]
         # What has no look of its own: two soft tones, the shade bluer above and warmer below.
         bright = np.minimum(_step(0.44, 0.7, 0.5 * (normals @ toward) + 0.5), sunlit)[:, None]
         up = (0.5 + 0.5 * normals[:, 2])[:, None]

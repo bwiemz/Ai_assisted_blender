@@ -27,6 +27,13 @@ limb there); `with` names of what goes along: glove, cuff, sleeve; `on`; `mirror
 Bring the edge of a thing to a line drawn beside it: the way to match a silhouette. `path` pixels where the edge should be;
 `width` 120, how far in the form follows; `strength` 1; `smooth` false keeps corners; `on`; `mirror`. Says how far off the edge was and is.
 
+## reshape
+Give a thing another form with all its lines at once: a face, a leg, a boot. `lines` a list of `{"from": path, "to": path, "nearer": pixels}`: `from` where a line is
+now (left out: the thing's edge across from `to`, for a silhouette or a profile), `to` where it goes (left out: it stays there, for `nearer` alone), `nearer` one number, or one for
+each point of the line, towards the viewer. What lies between the lines follows evenly, with none of the dents that one `move` beside the other leaves; so give the lines that must not change
+too, in `stay` (a pixel, a line or several lines). `width` 200, how far out from the lines it is felt (the head's back stays while the face changes); `with` names of what goes along, such as eyes, lashes and a fringe; `on`; `mirror`.
+A profile from the "right", then the cheeks and the sockets from the front with `nearer`.
+
 ## detail
 A finer mesh. `how` SUBDIVIDE (`times`), REMESH (even faces of `size` pixels, joins what overlaps, keeps its paint), LOCAL (only within
 `width` of the pixel `at`, faces of `size` pixels); `on` or `at`.
@@ -147,7 +154,7 @@ fill) or `all` true; `colour`; `width` 30, or several spread along the path; `ha
 `blend` MIX, MULTIPLY, SCREEN, OVERLAY, ADD, BLUR; `grain` 0 to 1 breaks it up like a dry brush (`grain_size`); `where` UP, DOWN, SIDE, CAVITY or EDGE only;
 `dabs` makes a stroke of separate round dabs of many sizes, thrown that share of the width to its sides (0.2 to 0.6: leaves, moss, pebbles, freckles; `dab` pixels, how large, where the stroke is wide; `seed`);
 `facing` degrees, such as 60: only what is turned no further away from you, so that nothing smears round the side; `spill` true lets a stroke's width
-run on over parts in front of or behind the one its line is on; `through` paints what is hidden too, straight through to the back; `into` AUTO, TEXTURE, VERTICES; `texture` pixels wide (by itself as fine as this view and the thing's size need); `smooth` false keeps corners; `on`; `mirror`; `seed`.
+run on over parts in front of or behind the one its line is on; `through` paints what is hidden too, straight through to the back; `into` AUTO, TEXTURE, VERTICES; `texture` pixels wide (by itself as fine as this view and the thing's size need); `own` true first gives it a copy of a picture that other things are painted in as well, such as two eyes; `smooth` false keeps corners; `on`; `mirror`; `seed`.
 
 ## sky
 A sky behind everything, to paint on. `colours` from the horizon up to overhead: one or more, or `[share, colour]` pairs (0 the horizon, 1 overhead); `strength` 1, its light
@@ -165,7 +172,7 @@ pixels: there the clouds part, or one stands before the sun, whatever the seed (
 
 ## gradient
 A run of colours over all of a thing, or an `area` of it. `from`, `to` pixels; `colours` two or more, or `[share, colour]` pairs; `round` true runs
-outwards from `from`; and `opacity`, `blend`, `grain`, `grain_size`, `where`, `facing` (with `area`), `through` (true here, unless there is an `area`), `smooth`, `softness`, `into`, `texture`, `on`, `mirror`, `seed` as for paint.
+outwards from `from`; and `opacity`, `blend`, `grain`, `grain_size`, `where`, `facing` (with `area`), `through` (true here, unless there is an `area`), `smooth`, `softness`, `into`, `texture`, `own`, `on`, `mirror`, `seed` as for paint.
 
 ## toon
 The toon look as part of the things themselves: a material with two bands of light and a drawn outline, in the file, in a render and for a game engine. Until then, TOON is only a way

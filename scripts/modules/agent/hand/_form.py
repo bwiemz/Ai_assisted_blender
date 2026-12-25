@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-__all__ = ("bend", "detail", "move", "outline", "sculpt")
+__all__ = ("across_from", "bend", "coarse", "depths_along", "detail", "in_step", "move", "offset", "outline", "sculpt", "spots_arg")
 
 import math
 from collections.abc import Sequence
@@ -59,7 +59,7 @@ def _soft(share: Floats) -> Floats:
     return left * left * (3.0 - 2.0 * left)
 
 
-def _coarse(work: Work, obj: bpy.types.Object, moved: int) -> None:
+def coarse(work: Work, obj: bpy.types.Object, moved: int) -> None:
     if moved < _FEW:
         work.note(f"only {moved} vertices of {obj.name!r} were under the brush: it is too coarse there to hold a form. "
                   "Give it a finer mesh first ({'do': 'detail'}), or use a wider stroke")
@@ -109,7 +109,7 @@ def sculpt(work: Work, *, path: object, brush: str = "CLAY", width: float = 60, 
             _ = _sculpt.stroke(obj, kind, spots, radius, force, pressure=None if pressures is None else pressures.tolist(),
                                falloff=soft, symmetry=axes)
     if kind != "MASK":
-        _coarse(work, obj, int(result["verts_moved"]))
+        coarse(work, obj, int(result["verts_moved"]))
     if "warning" in result:
         work.note(str(result["warning"]))
     if (~good).any():
@@ -184,13 +184,13 @@ def _pulled(work: Work, obj: bpy.types.Object, axes: str, pull: Any) -> Floats:
     return total / np.maximum(counted, 1e-12)[:, None]
 
 
-def _spots(value: object, arg: str) -> Floats:
+def spots_arg(value: object, arg: str) -> Floats:
     """A pixel, or a line of them: always as rows."""
     several = isinstance(value, (Sequence, np.ndarray)) and not isinstance(value, str) and len(value) > 0 and not isinstance(value[0], (int, float))
     return path_arg(value, arg) if several else point_arg(value, arg)[None]
 
 
-def _in_step(first: Floats, last: Floats, count: int = 33) -> tuple[Floats, Floats]:
+def in_step(first: Floats, last: Floats, count: int = 33) -> tuple[Floats, Floats]:
     """Two lines as the same number of points, each as far along its own line as its partner is along the other."""
     at = np.linspace(0.0, 1.0, count)
 
@@ -201,16 +201,28 @@ def _in_step(first: Floats, last: Floats, count: int = 33) -> tuple[Floats, Floa
     return spread(smoothed(first)), spread(smoothed(last))
 
 
+def depths_along(work: Work, places: Floats, reach: float) -> Floats:
+    """How far off each place of a line is. Where it does not show (over an eye, along its lid) it is as far off as where it does,
+    nearest by along it. What shows more than ``2 * reach`` pixels behind the rest of it is seen through a gap, such as the inside
+    of the head past a lid."""
+    shown_at = np.flatnonzero(np.isfinite(places).all(axis=1))
+    depths = work.view.project(places[shown_at])[1]
+    order = np.argsort(depths)
+    gaps = np.flatnonzero(np.diff(depths[order]) > 2.0 * reach * work.view.pixel_size(float(depths.min())))
+    front = np.sort(order[:gaps[0] + 1] if len(gaps) else order)
+    return np.interp(np.arange(len(places)), shown_at[front], depths[front])
+
+
 def move(work: Work, *, start: object, to: object, width: float = 120, through: bool = False, nearer: float = 0.0,
          on: str | None = None, mirror: object = None) -> dict[str, Any]:
     """Take hold of a place, or of a line, and pull it to other pixels, what is round it following softly."""
-    first, last = _spots(start, "start"), _spots(to, "to")
+    first, last = spots_arg(start, "start"), spots_arg(to, "to")
     if len(first) == 1 and len(last) > 1:
         raise ValueError("to: a line needs a line to come from; give 'from' as the line that is there now, [[x, y], ...]")
     if len(first) > 1:
         if len(last) == 1:  # all of the line goes as its middle does
             last = first + (last - resampled(first, 1.0)[0].mean(axis=0))
-        first, last = _in_step(first, last)
+        first, last = in_step(first, last)
     reach = 0.5 * number(width, "width", low=1.0, high=8000.0)
     ahead = number(nearer, "nearer", low=-4000.0, high=4000.0)
     axes = work.mirror if mirror is None else symmetry(mirror)
@@ -220,17 +232,7 @@ def move(work: Work, *, start: object, to: object, width: float = 120, through: 
     if not good.any() and not through:
         raise ValueError(f"start: {obj.name!r} does not show at [{first[0, 0]:g}, {first[0, 1]:g}]; give a pixel on it, or "
                          "'through': true to move all that lies under the width")
-    if good.any():
-        # Where a line does not show (over an eye, along its lid) it is as far off as where it does, nearest by along it. What
-        # shows far behind the rest of it is seen through a gap, such as the inside of the head past a lid.
-        shown_at = np.flatnonzero(good)
-        depths = work.view.project(places[shown_at])[1]
-        order = np.argsort(depths)
-        gaps = np.flatnonzero(np.diff(depths[order]) > 2.0 * reach * work.view.pixel_size(float(depths.min())))
-        front = np.sort(order[:gaps[0] + 1] if len(gaps) else order)
-        fars = np.interp(np.arange(len(first)), shown_at[front], depths[front])
-    else:
-        fars = np.full(len(first), work.depth_near(first, obj))
+    fars = depths_along(work, places, reach) if good.any() else np.full(len(first), work.depth_near(first, obj))
     depth = float(np.median(fars))
     size = work.view.pixel_size(depth)
     gone = last - first
@@ -250,7 +252,7 @@ def move(work: Work, *, start: object, to: object, width: float = 120, through: 
         return np.column_stack([np.interp(at, np.arange(len(steps)), steps[:, k]) for k in range(3)]), weight
 
     moved = offset(work, obj, _pulled(work, obj, axes, pull))
-    _coarse(work, obj, moved)
+    coarse(work, obj, moved)
     if abs(ahead) > 0.5 * reach:
         work.note(f"{abs(ahead):g} pixels {'out of' if ahead > 0 else 'into'} a place only {2.0 * reach:g} across is a knob with a rim: for a nose, a cheek or a dent take "
                   "a finer mesh there ('detail' LOCAL) and a 'sculpt' stroke with DRAW, or a wider pull")
@@ -404,6 +406,18 @@ def _across(work: Work, obj: bpy.types.Object, joint: Floats, limb: Floats) -> f
     return min(max(float(total), 8.0), float(np.linalg.norm(limb)))
 
 
+def across_from(border: Floats, line: Floats, search: float) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.bool_]]:
+    """Which place of a border lies straight across from each point of a line, rather than nearest to it: it is that which should
+    come there. And whether there is one within ``search`` pixels."""
+    ways = np.gradient(line, axis=0)
+    gap = border[None] - line[:, None]
+    far = np.linalg.norm(gap, axis=2)
+    beside = np.abs(np.einsum("nmk,nk->nm", gap, ways / np.maximum(np.linalg.norm(ways, axis=1), 1e-9)[:, None]))
+    cost = np.where(far <= search, far + 3.0 * beside, np.inf)
+    nearest = cost.argmin(axis=1)
+    return nearest, np.isfinite(cost[np.arange(len(line)), nearest])
+
+
 def outline(work: Work, *, path: object, width: float = 120, strength: float = 1.0, smooth: bool = True, on: str | None = None,
             mirror: object = None) -> dict[str, Any]:
     """Bring the edge of a thing, as this view shows it, to a line drawn beside it."""
@@ -421,14 +435,7 @@ def outline(work: Work, *, path: object, width: float = 120, strength: float = 1
         border = outline_of(work.parts_of(obj)) + 0.5
         if not len(border):
             raise ValueError(f"{obj.name!r} does not show in this view")
-        gap = border[None] - line[:, None]
-        far = np.linalg.norm(gap, axis=2)
-        # The edge straight across from the line, rather than the nearest: it is that which should come here.
-        beside = np.abs(np.einsum("nmk,nk->nm", gap, np.gradient(line, axis=0)
-                                  / np.maximum(np.linalg.norm(ways, axis=1), 1e-9)[:, None]))
-        cost = np.where(far <= search, far + 3.0 * beside, np.inf)
-        nearest = cost.argmin(axis=1)
-        found = np.isfinite(cost[np.arange(len(line)), nearest])
+        nearest, found = across_from(border, line, search)
         if not found.any():
             raise ValueError(f"path: the edge of {obj.name!r} is not within {search:g} pixels of this line; draw nearer, or "
                              "give more 'width'")
@@ -462,7 +469,7 @@ def outline(work: Work, *, path: object, width: float = 120, strength: float = 1
         moved = max(moved, offset(work, obj, _pulled(work, obj, axes, pull)))
         if force < 1.0:
             break
-    _coarse(work, obj, moved)
+    coarse(work, obj, moved)
     work.marks.append(line)
     if after > 3.0 and force == 1.0:
         work.note(f"the edge of {obj.name!r} is still {after:.0f} pixels from the line on average: draw it again, or add detail")
