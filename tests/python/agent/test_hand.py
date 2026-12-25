@@ -386,6 +386,20 @@ class Making(Case):
         with self.assertRaisesRegex(ValueError, "square to each other"):
             _ = self.do({"do": "block", "outline": oval(100, 120), "side": oval(50, 120), "side_view": self.canvas(view="back")}, view=self.canvas())
 
+    def test_block_from_above(self) -> None:
+        """A foot: its sole from the top, its side from the right; what runs up in the one runs across in the other."""
+        side = self.canvas(view="right")
+        top = self.canvas(view="top")
+        # 2 m long from y -1.5 to 0.5, 0.8 m wide; 0.6 m high at the heel, 0.2 m at the toe.
+        sole = [[160, 350], [160, 150], [240, 150], [240, 350]]
+        shape = [[50, 200], [250, 200], [250, 140], [50, 180]]
+        _ = self.do({"do": "block", "outline": sole, "side": shape, "side_view": side, "smooth": False, "square": 1, "name": "Foot"}, view=top)
+        here = places(bpy.data.objects["Foot"])
+        np.testing.assert_allclose(here.min(axis=0), (-0.4, -1.5, 0.0), atol=0.03)
+        np.testing.assert_allclose(here.max(axis=0)[:2], (0.4, 0.5), atol=0.03)
+        self.assertGreater(float(here[here[:, 1] > 0.2][:, 2].max()), 0.5)
+        self.assertLess(float(here[here[:, 1] < -1.2][:, 2].max()), 0.32)
+
     def test_turned_forms_go_round_what_is_there(self) -> None:
         """Not round its front: a belt and a wider ring on a ball behind the view's middle share its axis."""
         _ = ball(at=(0.0, 3.0, 0.0), radius=0.8)
@@ -1127,6 +1141,19 @@ class Placing(Case):
         self.assertLess(float(np.median(left[:, 2])), 0.1)
         self.assertGreater(float(np.median(right[:, 2])), 0.9)
         self.assertEqual(obj.data.materials[0].name, "Ball paint")
+
+    def test_coat_turns_to_another_colour_at_its_tips(self) -> None:
+        obj = self.coated(tips="#ffff00", tipped=1.0)[1]
+        mesh = obj.data
+        colours = np.array([tuple(entry.color_srgb)[:3] for entry in mesh.color_attributes.active_color.data]).reshape(-1, 4, 3)
+        roots, tips = colours[:, 0], colours[:, 2]
+        np.testing.assert_allclose(tips, np.tile((1.0, 1.0, 0.0), (len(tips), 1)), atol=0.01)
+        side = np.array([(obj.matrix_world @ vertex.co).x for vertex in mesh.vertices]).reshape(-1, 4)[:, 0]
+        self.assertGreater(float(roots[side > 0.1][:, 2].min()), 0.8)  # blue at the root on the right, red on the left
+        self.assertGreater(float(roots[side < -0.1][:, 0].min()), 0.8)
+        self.assertLess(float(roots[side < -0.1][:, 2].max()), 0.1)
+        with self.assertRaisesRegex(ValueError, "tips"):
+            _ = self.coated(tips="#ffff00", colours="OWN")
 
     def test_coat_where_and_which_way(self) -> None:
         obj = self.coated(toward="DOWN", turn=0, tilt=0, where="SIDE", colours="OWN", shade=0)[1]

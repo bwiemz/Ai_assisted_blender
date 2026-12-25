@@ -23,7 +23,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
-from .._numbers import number
+from .._numbers import number, whole
 from ._eyes import place_at
 from ._lit import KEY, Light, light_from, light_of
 from ._sky import painted_sky, sky_towards
@@ -52,7 +52,8 @@ def _from_side(work: Work, side: float, height: float) -> Floats:
 
 def light(work: Work, *, side: float | None = None, height: float | None = None, at: object = None, colour: object = None,
           strength: float | None = None, shade: object = None, haze: float | None = None, haze_colour: object = None,
-          glow: float | None = None, vivid: float | None = None, off: bool = False) -> dict[str, Any]:
+          glow: float | None = None, vivid: float | None = None, clouds: float | None = None, cloud_size: float | None = None,
+          cloud_seed: int | None = None, off: bool = False) -> dict[str, Any]:
     """The light of the scene: what is left out stays as it was."""
     scene = bpy.context.scene
     assert scene is not None
@@ -88,12 +89,18 @@ def light(work: Work, *, side: float | None = None, height: float | None = None,
         given["glow"] = number(glow, "glow", low=0.0, high=2.0)
     if vivid is not None:
         given["vivid"] = number(vivid, "vivid", low=0.0, high=1.0)
+    if clouds is not None:
+        given["clouds"] = number(clouds, "clouds", low=0.0, high=1.0)
+    if cloud_size is not None:
+        given["cloud_size"] = number(cloud_size, "cloud_size", low=0.01, high=1e6)
+    if cloud_seed is not None:
+        given["cloud_seed"] = whole(cloud_seed, "cloud_seed", low=0, high=10**6)
     now = dataclasses.replace(before, **given)
     _put(work, scene, now)
     if now.haze is not None and not work.view.perspective:
         work.note("haze shows in views with perspective: look with stand and toward, or through the camera")
     work.note("look with mode LIT to see the light")
-    return {"sun": [round(v, 3) for v in now.toward], "haze": now.haze, "glow": now.glow, "vivid": now.vivid}
+    return {"sun": [round(v, 3) for v in now.toward], "haze": now.haze, "glow": now.glow, "vivid": now.vivid, "clouds": now.clouds}
 
 
 # -- In the file ----------------------------------------------------------------------------------

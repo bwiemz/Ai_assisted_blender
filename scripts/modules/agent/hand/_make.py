@@ -762,19 +762,21 @@ def _completed(points: Floats, view: View, axes: str) -> Floats:
 def block(work: Work, *, outline: object, side: object, side_view: str, square: float = 0.0, rows: int = 24, around: int = 24,
           smooth: bool = True, name: str = "Form", colour: object = None, mirror: object = None) -> dict[str, Any]:
     """A solid from its outlines in two views square to each other: rings from top to bottom, as wide as the one and as
-    deep as the other says."""
+    deep as the other says. Seen from above, they run from back to front: a foot has its form from its sole and its side."""
     first, second = work.view, held(side_view).view
     turns = [view.view_to_world[:3, :3] for view in (first, second)]
     up = turns[0][:, 1]
-    if first.perspective or second.perspective or abs(float(turns[0][:, 2] @ turns[1][:, 2])) > 0.02 or float(up @ turns[1][:, 1]) < 0.999:
-        raise ValueError("block needs two views without perspective, square to each other and both upright, such as 'front' and 'right': "
+    lies = abs(float(up @ turns[1][:, 0])) > 0.999  # what is up in this view runs across in the other
+    if first.perspective or second.perspective or abs(float(turns[0][:, 2] @ turns[1][:, 2])) > 0.02 or not (lies or float(up @ turns[1][:, 1]) > 0.999):
+        raise ValueError("block needs two views without perspective and square to each other, such as 'front' and 'right', or 'top' and 'right': "
                          "'outline' in this one, 'side' in 'side_view'")
+    across = (turns[0][:, 0], turns[1][:, 1 if lies else 0])
     axes = work.mirror if mirror is None else symmetry(mirror)
     lines: list[Floats] = []
-    for arg, given, view, turn in (("outline", outline, first, turns[0]), ("side", side, second, turns[1])):
+    for arg, given, view, way in (("outline", outline, first, across[0]), ("side", side, second, across[1])):
         points = _completed(path_arg(given, arg, least=3), view, axes)
         places = place_at(view, smoothed(points, closed=True) if smooth else points, 1.0)
-        lines.append(np.column_stack([places @ turn[:, 0], places @ up]))
+        lines.append(np.column_stack([places @ way, places @ up]))
     tops, lows = [float(line[:, 1].max()) for line in lines], [float(line[:, 1].min()) for line in lines]
     if min(tops[0] - lows[0], tops[1] - lows[1]) <= 0.0:
         raise ValueError("block: an outline has no height")
@@ -787,7 +789,7 @@ def block(work: Work, *, outline: object, side: object, side_view: str, square: 
     turn = np.linspace(0.0, 2.0 * math.pi, cells, endpoint=False)
     power = 2.0 / (2.0 + 6.0 * number(square, "square", low=0.0, high=1.0))
     x, y = np.sign(np.cos(turn)) * np.abs(np.cos(turn)) ** power, np.sign(np.sin(turn)) * np.abs(np.sin(turn)) ** power
-    right, back = turns[0][:, 0], turns[1][:, 0]
+    right, back = across
     build = Build()
 
     def ring(k: int) -> Floats:

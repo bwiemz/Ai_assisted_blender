@@ -110,6 +110,35 @@ class Lit(Case):
         self.assertLess(row[270], row[370] - 0.15)
         self.assertAlmostEqual(row[30], row[370], delta=0.06)
 
+    def test_clouds_cast_shadows_on_the_land(self) -> None:
+        _ = plane(size=10.0)
+        view = self.canvas(view="top", across=8.0)
+        _ = self.do({"do": "light", "side": -40, "height": 45}, view=view)
+        clear = self.seen(view).mean(axis=-1)
+        told = self.do({"do": "light", "clouds": 0.5, "cloud_size": 3, "cloud_seed": 2}, view=view)["steps"][0]
+        self.assertEqual(told["clouds"], 0.5)
+        clouded = self.seen(view).mean(axis=-1)
+        dark = clouded < clear - 0.05
+        self.assertGreater(float(dark.mean()), 0.15)
+        self.assertLess(float(dark.mean()), 0.85)
+        self.assertLess(float(np.abs(clouded - clear)[~dark].mean()), 0.02)
+        _ = self.do({"do": "light", "clouds": 0}, view=view)
+        np.testing.assert_allclose(self.seen(view).mean(axis=-1), clear, atol=1e-3)
+
+    def test_a_coarse_form_is_not_torn_by_its_own_shadow(self) -> None:
+        """Its flat faces lie in the shadow of one another; the round form they stand for does not."""
+        from agent._eye import see
+        from agent.hand._lit import _on_the_curve
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=12, ring_count=8, radius=1.0)
+        bpy.ops.object.shade_smooth()
+        sight = see(hand._eyes.held(self.canvas()).view)
+        rows, columns = np.nonzero(sight.part >= 0)
+        part, _face, spots, _normals = sight.at(rows, columns)
+        out = _on_the_curve(sight, rows, columns, part, spots, np.zeros(len(rows), dtype=np.bool_))
+        before, after = (np.linalg.norm(entry, axis=1) for entry in (spots, out))
+        self.assertGreater(float((after - before).min()), -1e-6)
+        self.assertLess(float(np.abs(after - 1.0).mean()), 0.4 * float(np.abs(before - 1.0).mean()))
+
     def test_the_border_of_a_shadow_is_drawn_in_one_line(self) -> None:
         """Teeth finer than the brush are not in it, and it stays where it is."""
         from agent.hand._lit import _drawn
@@ -340,6 +369,23 @@ class Ground(Case):
         with self.assertRaisesRegex(ValueError, "path"):
             _ = self.do({"do": "fall", "path": [[200, 108], [201, 109]], "on": "Cliff"}, view=view)
 
+    def test_mist_stands_over_the_foot_of_a_fall(self) -> None:
+        _ = self.hewn()
+        view = self.canvas(across=40.0)
+        step = {"do": "fall", "path": [[200, 108], [205, 200], [200, 296]], "width": [20, 34], "on": "Cliff"}
+        _ = self.do({**step, "mist": 0}, view=view)
+        clear = self.seen(view)
+        _ = hand.undo()
+        _ = self.do({**step, "mist": 2}, view=view)
+        change = (self.seen(view) - clear).mean(axis=2)
+        beside = change[255:300, 150:180]  # rock left of where it lands
+        self.assertGreater(float(beside.max()), 0.08)
+        self.assertLess(float(np.abs(change[60:150, 60:140]).max()), 0.02)  # nothing of it high up
+        fall = bpy.data.objects["Fall"]
+        fall.location.x += 6.0  # it goes where the water goes
+        bpy.context.view_layer.update()
+        self.assertGreater(float((self.seen(view) - clear).mean(axis=2)[255:300, 275:300].max()), 0.05)
+
     def test_a_cloud_stands_on_its_line(self) -> None:
         eye = {"stand": (0, 0, 1.6), "toward": (0, 10, 4.0), "lens": 24, "size": (480, 270)}
         _ = plane(size=4.0)
@@ -435,6 +481,54 @@ class Finished(Case):
         bpy.context.view_layer.update()
         with self.assertRaisesRegex(ValueError, "shares"):
             _ = self.do({"do": "finish", "on": "Ball"}, view=self.canvas())
+
+    def test_a_cloth_with_a_thickness_takes_paint(self) -> None:
+        """What shows of it is off its own faces, on both sides."""
+        lines = [[[120, 120], [200, 115], [280, 120]], [[120, 280], [200, 285], [280, 280]]]
+        for side in ("front", "back"):
+            with self.subTest(side=side):
+                empty()
+                front = self.canvas()
+                _ = self.do({"do": "cloth", "lines": lines, "thick": 8, "name": "Cape", "colour": "#ffffff"}, view=front)
+                view = self.canvas(view=side)
+                _ = self.do({"do": "paint", "on": "Cape", "area": [[170, 170], [230, 170], [230, 230], [170, 230]], "colour": "#ff0000"}, view=view)
+                seen = self.seen(view, mode="FLAT")
+                self.assertGreater(float((seen[185:215, 185:215, 0] - seen[185:215, 185:215, 1]).min()), 0.5)
+                self.assertLess(float((seen[140:160, 140:160, 0] - seen[140:160, 140:160, 1]).max()), 0.1)
+
+    def test_a_cloth_falls_on_down_from_a_ledge(self) -> None:
+        """It does not go back in under what it lies on, and it spans small dents."""
+        _ = self.do({"do": "add", "kind": "BOX", "at": [200, 150], "metres": [2.0, 1.2, 1.0], "name": "Ledge"}, view=self.canvas())
+        view = self.canvas()
+        _ = self.do({"do": "cloth", "lines": [[[140, 105], [200, 105], [260, 105]], [[140, 340], [200, 340], [260, 340]]], "onto": "Ledge", "depth": "Ledge", "nearer": -40,
+                     "lift": 4, "thick": 0, "name": "Cape"}, view=view)
+        here = places(bpy.data.objects["Cape"])
+        middle = np.abs(here[:, 0]) < 0.3
+        on = here[middle & (here[:, 2] > 0.2) & (here[:, 2] < 0.7)][:, 1]
+        under = here[middle & (here[:, 2] < -0.3)][:, 1]
+        self.assertLess(float(on.max()), -0.6)
+        self.assertLess(float(under.max()), -0.5)
+
+    def test_brows_show_through_the_hair(self) -> None:
+        """What is drawn dark on a face is seen through a lock that falls over it, and nothing else is."""
+        head = ball("Head", radius=0.1)
+        head.vertex_groups.new(name="face").add(list(range(len(head.data.vertices))), 1.0, 'REPLACE')
+        view = self.canvas(across=0.4)
+        _ = self.do({"do": "paint", "all": True, "on": "Head", "colour": "#f0d0c0"},
+                    {"do": "paint", "path": [[150, 180], [250, 180]], "width": 16, "hardness": 1, "on": "Head", "colour": "#201010"},
+                    {"do": "draw", "section": "LOCK", "path": [[200, 110], [200, 200], [200, 290]], "width": 50, "onto": "Head", "lift": 4, "name": "Lock", "colour": "#d0a0f0"},
+                    view=view)
+
+        def dip() -> float:
+            seen = self.seen(view).mean(axis=-1)[:, 195:205].mean(axis=1)
+            return float(0.5 * (seen[160:166].mean() + seen[194:200].mean()) - seen[177:183].mean())
+
+        self.assertLess(abs(dip()), 0.03)
+        _ = self.do({"do": "finish", "on": "Head", "kind": "SKIN"}, view=view)
+        settings = toon.settings_of(head)
+        assert settings is not None
+        _ = toon.setup(head, settings, face_group="face")
+        self.assertGreater(dip(), 0.1)
 
     def test_a_trim_runs_along_the_edge_of_a_cloth(self) -> None:
         view = self.canvas()
@@ -566,6 +660,19 @@ class Hair(Case):
         for tip in self.TIPS:
             self.assertLess(float(np.linalg.norm(spots - tip, axis=1).min()), 6.0, tip)
         self.assertEqual(self.do({"do": "hair", "from": [200, 104], "tips": self.TIPS[:3], "onto": "Head"}, view=self.view)["steps"][0]["locks"], 5)  # and two under them
+
+    def test_left_to_itself_it_falls_in_waves(self) -> None:
+        """Not straight, and yet each lock ends at its tip."""
+        from agent.hand._hair import _fallen
+        roots, tips = np.array([[200.0, 100.0]] * 3), np.array([[150.0, 300.0], [200.0, 320.0], [250.0, 300.0]])
+        plain = _fallen(roots, tips, np.zeros(3), np.zeros(3))
+        waved = _fallen(roots, tips, np.array([-0.5, 0.1, 0.5]), np.array([-0.8, 0.8, 0.8]))
+        np.testing.assert_allclose(waved[:, -1], tips, atol=1e-9)
+        np.testing.assert_allclose(waved[:, 0], roots, atol=1e-9)
+        off = (waved - plain)[:, :, 0]
+        for lock in off:
+            self.assertGreater(float(np.ptp(lock)), 6.0)
+        self.assertTrue(((off > 0.5).any(axis=1) & (off < -0.5).any(axis=1)).any())  # out one way and back the other
 
     def test_nothing_shows_between_them_to_where_they_part(self) -> None:
         _ = self.fringe(part=0.7)

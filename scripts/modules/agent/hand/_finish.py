@@ -436,6 +436,16 @@ def _ring(places: Floats, normals: Floats, middle: Floats, radius: float, at: fl
     return np.where((ridge > 0.12) & (away > 0.6 * radius), inside, 0.0)
 
 
+def _side(places: Floats, normals: Floats, middle: Floats) -> Floats:
+    """The side of each lock that is turned away, 0 to 1: a clean border along it, nearer to its ridge on the side away from the
+    face, so that a lock looks full whatever the light on the whole head is."""
+    out_from = places - middle
+    round_ = np.arctan2(out_from[:, 0], -out_from[:, 1])
+    aside = np.einsum("nk,nk->n", normals, np.column_stack([np.cos(round_), np.sin(round_), np.zeros(len(round_))]))
+    away = aside * np.where(round_ < 0.0, -1.0, 1.0)
+    return _eased(np.clip((np.where(away > 0.0, away, 0.6 * -away) - 0.36) / 0.07, 0.0, 1.0))
+
+
 def _strands(places: Floats, middle: Floats, radius: float) -> Floats:
     """The strands of hair that falls from the top of a head: streaks, 0 to 1, that run down and break off here and there."""
     out_from = (places - middle) / max(radius, 1e-9)
@@ -699,8 +709,10 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
             streak = _strands(places, head[0], head[1])
             dark, pale = _eased(np.clip((0.43 - streak) / 0.05, 0.0, 1.0)), _eased(np.clip((streak - 0.6) / 0.05, 0.0, 1.0))
             out = out * (1.0 + much * (dark[:, None] * (np.array(look.shadow) ** 0.45 - 1.0) + 0.1 * pale[:, None]))
+            side = _side(places, plain[piece], head[0])[:, None]
+            out = out * (1.0 + 0.8 * much * side * (np.array(look.shadow) ** 0.6 - 1.0))
             sheen = _ring(places, plain[piece], head[0], head[1], head[2])[:, None]
-            light = np.clip(out * 1.5 + 0.3 * (1.0 - out), 0.0, 1.0)
+            light = np.clip(out * 1.35 + 0.16 * (1.0 - out), 0.0, 1.0)  # of its own colour: a white one is a hole
             out = out + 0.85 * sheen * (light - out)
         out = was + here[piece, None] * (out - was)
         values = encoded(np.clip(out, 0.0, 1.0)) * scale

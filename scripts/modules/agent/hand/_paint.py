@@ -17,7 +17,7 @@ from __future__ import annotations
 
 __all__ = ("BLENDS", "TILE", "Cover", "Ink", "bleed", "filled", "gradient", "in_pieces", "keep_painted", "new_image", "new_material", "noise_at", "on_sky", "own_material",
            "paint", "picture_size", "pixel_sizes",
-           "shows_at", "used_elsewhere", "with_image")
+           "shows_at", "used_elsewhere", "with_image", "with_vertices")
 
 import math
 import os
@@ -237,7 +237,7 @@ def _shared_image(work: Work, obj: bpy.types.Object, paints: list[Paints], plain
     return image
 
 
-def _with_vertices(work: Work, obj: bpy.types.Object, colours: list[Paints], name: str = "Paint") -> str:
+def with_vertices(work: Work, obj: bpy.types.Object, colours: list[Paints], name: str = "Paint") -> str:
     """Give a mesh colours of its own per vertex, starting as its materials are."""
     mesh = cast(bpy.types.Mesh, obj.data)
     attribute = cast(Any, mesh.color_attributes.new(name, 'BYTE_COLOR', 'POINT'))
@@ -334,13 +334,13 @@ def _own_slots(work: Work, obj: bpy.types.Object, into: str, size: int, colour: 
             bare and len(mesh.polygons) > _MOST_UNWRAPPED))):
         name = named
         if name is None:
-            name = _with_vertices(work, obj, paints)
+            name = with_vertices(work, obj, paints)
             work.note(f"{obj.name!r} is painted by its vertices ('{name}'): finer strokes need a finer mesh, or 'into': 'TEXTURE'")
         elif not name:
             active = mesh.color_attributes.active_color
-            name = _with_vertices(work, obj, paints) if active is None else active.name
+            name = with_vertices(work, obj, paints) if active is None else active.name
         elif mesh.color_attributes.get(name) is None:
-            name = _with_vertices(work, obj, paints, name)
+            name = with_vertices(work, obj, paints, name)
         return [_Slot(index, None, None, name) for index in range(len(paints))]
     if not len(mesh.uv_layers):
         if mesh.shape_keys is None and len(mesh.polygons) > 4 * _MOST_UNWRAPPED:
@@ -678,6 +678,12 @@ def _reaches(work: Work, obj: bpy.types.Object, keep: Bools | None) -> tuple[Flo
     return nearest, farthest
 
 
+def _shell(obj: bpy.types.Object) -> float:
+    """How thick a cloth or a coat is made by a modifier, in metres: what shows of it lies so far off its own faces, on either side."""
+    scale = float(max(np.abs(np.array(obj.matrix_world.to_scale()[:]))))
+    return scale * sum(abs(cast(bpy.types.SolidifyModifier, entry).thickness) for entry in obj.modifiers if entry.type == 'SOLIDIFY' and entry.show_viewport)
+
+
 def shows_at(work: Work, obj: bpy.types.Object, spots: Floats, depths: Floats, slack: Floats | float, keep: Bools | None = None) -> Bools:
     """Which places of an object, by where they are in the picture and how far off, are not hidden there; ``keep``: at these
     pixels alone, on what shows at them."""
@@ -758,7 +764,7 @@ def _lay_on(work: Work, obj: bpy.types.Object, cover: Cover | None, ink: Ink, sl
     if slots[0].attribute is not None:
         return _on_vertices(work, obj, sides, cover, ink, slots[0].attribute, through=through)
     surface = _surface(obj, {slot.uv_map for slot in slots if slot.uv_map is not None}, hollow=ink.where in {"CAVITY", "EDGE"})
-    chosen = np.full(len(surface.tris), cover is None)
+    chosen, thick = np.full(len(surface.tris), cover is None), _shell(obj) > 0.0
     for side in sides if cover is not None else ():
         assert cover is not None
         seen = side.seen(surface.world)
@@ -772,7 +778,8 @@ def _lay_on(work: Work, obj: bpy.types.Object, cover: Cover | None, ink: Ink, sl
             square = side.handed * np.cross(b - a, c - a)
             to_eye = work.view.eye - a if work.view.perspective else np.broadcast_to(-work.view.direction, a.shape)
             towards = np.einsum("nk,nk->n", square, to_eye)
-            here &= towards > 0.0
+            if not thick:  # else its other side shows as well, with the same paint
+                here &= towards > 0.0
             if side.plain and cover.facing is None:
                 _warn_of_slant(work, obj, cover, seen[surface.tris[here]].mean(axis=1), np.linalg.norm(square[here], axis=1),
                                towards[here] / np.maximum(np.linalg.norm(to_eye[here], axis=1), 1e-12))
@@ -834,7 +841,7 @@ def _on_image(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[
 def _covered(work: Work, obj: bpy.types.Object, sides: list[_Side], cover: Cover | None, world: Floats, *, through: bool,
              slack: float, normals: Floats | None = None, facing: Callable[[_Side, Floats], Bools] | None = None) -> tuple[Floats, Floats]:
     """How much paint gets to places of an object, and the pixel each has it from: its own, or that of the place it mirrors."""
-    amount, spots = np.zeros(len(world)), np.full((len(world), 2), np.nan)
+    amount, spots, thick = np.zeros(len(world)), np.full((len(world), 2), np.nan), _shell(obj)
     for side in sides:
         seen = side.seen(world)
         at, depths = work.view.project(seen)
@@ -845,7 +852,7 @@ def _covered(work: Work, obj: bpy.types.Object, sides: list[_Side], cover: Cover
             if facing is not None:
                 here = np.where(facing(side, seen), here, 0.0)
             near = np.flatnonzero(here > 1.0 / 512.0)
-            behind = slack * side.slack * pixel_sizes(work.view, depths[near])
+            behind = slack * side.slack * pixel_sizes(work.view, depths[near]) + 1.2 * thick
             here[near[~shows_at(work, obj, at[near], depths[near], behind, cover.keep)]] = 0.0
             if cover.facing is not None:
                 assert normals is not None
@@ -1081,7 +1088,11 @@ def _on_vertices(work: Work, obj: bpy.types.Object, sides: list[_Side], cover: C
     turned = local @ np.linalg.pinv(matrix[:3, :3])
     turned /= np.maximum(np.linalg.norm(turned, axis=1, keepdims=True), 1e-12)
 
+    thick = _shell(obj) > 0.0
+
     def facing(side: _Side, seen: Floats) -> Bools:
+        if thick:
+            return np.ones(len(seen), dtype=np.bool_)
         to_eye = work.view.eye - seen if work.view.perspective else np.broadcast_to(-work.view.direction, seen.shape)
         return np.einsum("nk,nk->n", turned @ side.turn.T, to_eye) > -0.1 * np.linalg.norm(to_eye, axis=1)
 

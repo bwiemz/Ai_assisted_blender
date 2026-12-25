@@ -14,7 +14,7 @@ colour further out, foam where it meets the land and what stands in it, light th
 
 from __future__ import annotations
 
-__all__ = ("WATER", "mirrored", "water")
+__all__ = ("MIST", "WATER", "mirrored", "water")
 
 import math
 from typing import Any, cast
@@ -39,6 +39,8 @@ Bools = npt.NDArray[np.bool_]
 
 #: The property of an object that is water.
 WATER = "agent_hand_water"
+#: The object's property with the mist that stands about it: of each puff the place (its own space), the size in metres, and how thick it is.
+MIST = "agent_hand_mist"
 _CELLS = 360  # along the longer side of what is searched for hollows
 _FACES = 72
 

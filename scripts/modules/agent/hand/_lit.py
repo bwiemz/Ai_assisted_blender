@@ -27,8 +27,8 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
-from .._eye import Sight, View, by_part, shadow_maps
-from ._paint import in_pieces
+from .._eye import Sight, View, by_part, see, shadow_maps
+from ._paint import in_pieces, noise_at
 from ._picture import (
     BACKGROUND,
     Picture,
@@ -38,10 +38,11 @@ from ._picture import (
     hollows,
     seen_base,
     seen_values,
+    skin,
 )
 from ._sky import behind, sky_towards
-from ._water import WATER, mirrored
-from ._work import linear
+from ._water import MIST, WATER, mirrored
+from ._work import LOCK, linear
 
 if TYPE_CHECKING:
     from ..toon import ToonSettings
@@ -77,6 +78,10 @@ class Light:
     glow: float = 0.25
     #: How much stronger all colours are in the end, as games grade their pictures.
     vivid: float = 0.0
+    #: What share of the land lies in the shadow of clouds, how wide one is in metres, and which of their patterns.
+    clouds: float = 0.0
+    cloud_size: float = 60.0
+    cloud_seed: int = 0
 
     def to_json(self) -> str:
         return json.dumps(dataclasses.asdict(self))
@@ -150,6 +155,33 @@ def _shadowed(sight: Sight, places: Floats, normals: Floats, away: Floats, towar
     return out
 
 
+def _clouded(places: Floats, toward: Floats, light: Light) -> Floats32:
+    """How much of the sun the clouds leave each place, 0 to 1: large soft shapes on the land, that part a wide green."""
+    ground = places[:, :2] - places[:, [2]] * (toward[:2] / max(float(toward[2]), 0.15))
+    flat = np.column_stack([ground, np.zeros(len(ground))]) / light.cloud_size
+    form = 0.7 * noise_at(flat, 7000 + light.cloud_seed) + 0.3 * noise_at(2.7 * flat, 7100 + light.cloud_seed)
+    edge = 0.5 + 0.42 * (0.5 - light.clouds)
+    return (1.0 - 0.8 * _step(edge - 0.035, edge + 0.035, form)).astype(np.float32)
+
+
+def _on_the_curve(sight: Sight, rows: Any, columns: Any, part: Any, places: Floats, backs: Bools) -> Floats:
+    """The places on the rounded form that each thing's normals stand for, and not on its flat faces: those would lie in the
+    shadow of one another, and tear the border of a coarse form's shade into triangles."""
+    out = places.copy()
+    for k, here in by_part(part):
+        table, matrix = sight.table(k), sight.parts[k].matrix
+        triangle = sight.triangle[rows[here], columns[here]]
+        b = sight.weights[rows[here], columns[here]].astype(np.float64)
+        turn = np.linalg.pinv(matrix[:3, :3])
+        for j, weight in enumerate((1.0 - b[:, 0] - b[:, 1], b[:, 0], b[:, 1])):
+            corner = table.positions[table.verts[triangle, j]].astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3]
+            normal = table.corners[triangle, j].astype(np.float64) @ turn
+            normal *= np.where(backs[here], -1.0, 1.0)[:, None] / np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-12)
+            below = np.maximum(-np.einsum("nk,nk->n", places[here] - corner, normal), 0.0)
+            out[here] += (0.5 * weight * below)[:, None] * normal  # on a ball these add up to twice what it lacks
+    return out
+
+
 def _drawn(depth: Floats32, x: Floats32, y: Floats32, height: Floats32, reach: Floats32, falls: Floats32, texel: float) -> Floats32:
     """Shadows as they are drawn: their borders are as smooth as a brush of ``reach`` texels leaves them, and what is smaller than
     that is not there. A place is lit when more than half of what lies round it sees the sun."""
@@ -199,7 +231,7 @@ def _toon_part(sight: Sight, k: int, own: ToonSettings, spots: Any, base: Floats
         weights = table.extra.faces.get(toon.FACE_ATTRIBUTE)
         matrix = sight.parts[k].matrix[:3, :3]
         if weights is not None:
-            face = weights[table.verts[triangle]].mean(axis=1) > 0.5
+            face = weights[table.verts[triangle]].min(axis=1) > 0.5  # wholly: by halves its border would be a saw
             forward = matrix @ np.array(own.forward)
             forward /= np.linalg.norm(forward)
             left = np.cross(matrix @ np.array(own.up), forward)
@@ -252,6 +284,41 @@ def _air(view: View, places: Floats, colours: Floats, light: Light, toward: Floa
     return colours + taken[:, None] * (air - colours)
 
 
+def _misted(sight: Sight, top: Floats32, light: Light) -> None:
+    """Let the mist of falling water stand before what lies behind it."""
+    view = sight.view
+    puffs: list[Floats] = []
+    for entry in sight.parts:
+        if (kept := entry.owner.get(MIST)) is None:
+            continue
+        own = np.array(kept, dtype=np.float64).reshape(-1, 5)
+        placed = np.array(entry.matrix, dtype=np.float64)
+        own[:, :3] = own[:, :3] @ placed[:3, :3].T + placed[:3, 3]
+        own[:, 3] *= float(np.cbrt(abs(np.linalg.det(placed[:3, :3]))))
+        puffs.append(own)
+    if not puffs:
+        return
+    every = np.concatenate(puffs)
+    spots, depths = view.project(every[:, :3])
+    behind_ = sight.depth
+    white = 0.7 * linear(np.array(light.sun)) + 0.42 * linear(np.array(light.shade))
+    white = 0.12 + 0.5 * white + 0.5 * float(white.mean()) * np.array((0.88, 1.0, 1.12))  # so fine, it is whiter than its light
+    for (x, y), depth, size, much in zip(spots, depths, every[:, 3], every[:, 4], strict=True):
+        if not np.isfinite(x) or depth <= 0.0:
+            continue
+        wide = max(float(size) / view.pixel_size(float(depth)), 0.5)
+        first, last = max(int(y - 3.0 * wide), 0), min(int(y + 3.0 * wide) + 2, view.height)
+        left, right = max(int(x - 3.0 * wide), 0), min(int(x + 3.0 * wide) + 2, view.width)
+        if first >= last or left >= right:
+            continue
+        down, across = np.ogrid[first:last, left:right]
+        near = np.exp(-0.5 * ((across + 0.5 - x) ** 2 + (down + 0.5 - y) ** 2) / wide ** 2)
+        before = np.clip(0.5 + 0.5 * (behind_[first:last, left:right] - depth) / float(size), 0.0, 1.0)
+        share = (float(much) * near * before)[..., None]
+        spot = top[first:last, left:right, :3]
+        spot += (share * (white - spot)).astype(np.float32)
+
+
 def _glow(picture: Floats32, much: float) -> Floats32:
     """Light that spills from what is bright onto what is round it."""
     bright = np.clip(picture - 0.82, 0.0, 1.5)
@@ -262,6 +329,25 @@ def _glow(picture: Floats32, much: float) -> Floats32:
         soft = blurred(blurred(small, wide), wide)
         out += share * np.repeat(np.repeat(soft, 2, axis=0), 2, axis=1)[:out.shape[0], :out.shape[1]]
     return (picture + much * 2.0 * out).astype(np.float32)
+
+
+def _through_hair(sight: Sight, looks: Sequence[ToonSettings | None], rows: Any, columns: Any, part: Any, places: Floats, colours: Floats) -> None:
+    """Show the brows and lashes of a face through the hair that falls over it, as anime is drawn: else a fringe takes its look away."""
+    hair = np.array([bool(entry.owner.get(LOCK)) for entry in sight.parts])
+    faces = {entry.owner.session_uid for entry, own in zip(sight.parts, looks, strict=True) if own is not None and own.face_group}
+    if not faces or not hair.any() or not (over := np.flatnonzero(hair[part])).size:
+        return
+    under = see(sight.view, only=faces, extra=skin)
+    over = over[under.part[rows[over], columns[over]] >= 0]
+    if not len(over):
+        return
+    _part, _face, there, _normals = under.at(rows[over], columns[over])
+    drawn = linear(seen_base(under, rows[over], columns[over], smooth=True))
+    dark = _step(0.16, 0.05, drawn @ np.array((0.2126, 0.7152, 0.0722)))  # what is drawn on skin, and no skin
+    # What lies right behind a fringe: seen from the side, the hair before an ear is far from the eye behind it.
+    near = _step(0.065, 0.025, np.linalg.norm(there - places[over], axis=1))
+    share = (0.5 * dark * near)[:, None]
+    colours[over] = colours[over] * (1.0 - share) + drawn * share
 
 
 def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Picture:
@@ -287,7 +373,9 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
         backs = np.einsum("nk,nk->n", normals, viewer) < -0.2
         normals = np.where(backs[:, None], -normals, normals)
         base = linear(seen_base(sight, rows, columns, smooth=True))
-        sunlit = _shadowed(sight, places, normals, away, toward, only)
+        sunlit = _shadowed(sight, _on_the_curve(sight, rows, columns, part, places, backs), normals, away, toward, only)
+        if given.clouds > 0.0 and toward[2] > 0.0:
+            sunlit = np.minimum(sunlit, _clouded(places, toward, given))
         sun = linear(np.array(given.sun)) * given.strength
         shade = linear(np.array(given.shade))
         corner = np.clip(1.6 * hollows(sight, covered)[rows, columns], 0.0, 1.0)[:, None]
@@ -310,6 +398,8 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
             colours[here] = found * (1.0 + (sun - 1.0) * is_lit[:, None])
             corner[here[face]] *= 0.2  # a face stays clean: its form is in its own shadow and lines
         colours *= 1.0 + (_CORNER - 1.0) * corner * (0.75 - 0.4 * bright)
+        looks = [toon.settings_of(entry.owner) for entry in sight.parts]
+        _through_hair(sight, looks, rows, columns, part, places, colours)
         if view.perspective and given.haze is not None:
             colours = _air(view, places, colours, given, toward)
         top[rows, columns, :3] = colours
@@ -317,9 +407,9 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
         if wet.any() and (here := np.flatnonzero(wet[part])).size:
             colours[here] = mirrored(sight, top, rows[here], columns[here], places[here], colours[here], toward)
             top[rows[here], columns[here], :3] = colours[here]
-        looks = [toon.settings_of(entry.owner) for entry in sight.parts]
         ink = np.array([(0.0, 0.0, 0.0) if own is None else own.outline_color[:3] for own in looks])
         edge_lines(sight, top, covered, places, normals, ink, [0.0 if own is None else own.outline_width for own in looks])
+        _misted(sight, top, given)
     out = _glow(top[..., :3], given.glow) if given.glow > 0.0 else top[..., :3]
     if given.vivid > 0.0:
         grey = (out @ np.array((0.2126, 0.7152, 0.0722), dtype=np.float32))[..., None]

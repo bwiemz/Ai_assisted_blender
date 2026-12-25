@@ -29,10 +29,11 @@ from mathutils.bvhtree import BVHTree
 from .._numbers import number, shown, whole
 from .._strokes import inside
 from ._eyes import things
-from ._paint import shows_at
-from ._picture import paints_of
+from ._paint import shows_at, with_vertices
+from ._picture import Paints, colours_on, paints_of
+from ._picture import skin as paint_skin
 from ._place import apart_from, size_range
-from ._work import LAID_OUT, Work, path_arg, resampled
+from ._work import LAID_OUT, Work, check_colour, path_arg, resampled
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -240,7 +241,7 @@ def filled(name: str, places: Floats, faces: npt.NDArray[np.int64], starts: npt.
 
 def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2), apart: float | None = None, tilt: float = 0.4,
          toward: object = None, turn: float | None = None, lift: float = 0.0, shade: float = 1.0, colours: str = "FORM",
-         vary: float = 0.3, area: object = None, path: object = None, width: float = 60, through: bool = False,
+         vary: float = 0.3, tips: object = None, tipped: float = 0.5, area: object = None, path: object = None, width: float = 60, through: bool = False,
          where: str | None = None, name: str = "Coat", on: str | None = None, seed: int = 0) -> dict[str, Any]:
     """Lay copies of a small thing all over a form, as one mesh that is shaded and coloured as the form is."""
     sources = things(what, "what")
@@ -261,6 +262,9 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     colouring = str(colours).upper()
     if colouring not in {"FORM", "OWN"}:
         raise ValueError(f"colours must be FORM (as the form is painted) or OWN (as the thing is), not {shown(colours)}")
+    end, turned = None if tips is None else check_colour(tips, "tips"), number(tipped, "tipped", low=0.0, high=1.0)
+    if end is not None and colouring == "OWN":
+        raise ValueError("tips: only copies with the form's colours turn to another at their tips; leave 'colours' out, or paint the thing itself")
     low, high = size_range(size, "size")
     way = _way(work, toward)
     lean, out = number(tilt, "tilt", low=0.0, high=1.0), number(lift, "lift", low=-1e4, high=1e4)
@@ -353,7 +357,9 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     shading: list[Floats] = []
     uvs: list[Any] = []
     tints: list[Any] = []
-    materials: list[bpy.types.Material | None] = [slot.material for slot in form.material_slots] if from_form else []
+    heights: list[Floats] = []  # of each vertex, from its root 0 to its tip 1
+    owners: list[Ints] = []
+    materials: list[bpy.types.Material | None] = [slot.material for slot in form.material_slots] if from_form and end is None else []
     first_vert = first_corner = 0
     for kind, thing in enumerate(copied):
         mine = np.flatnonzero(kinds == kind)
@@ -361,6 +367,8 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
             continue
         spots = roots[mine][:, None] + np.einsum("nij,vj->nvi", frames[mine], thing.places) * scales[mine][:, None, None]
         verts.append(spots.reshape(-1, 3))
+        heights.append(np.tile(np.clip(thing.places[:, 1] / max(float(thing.places[:, 1].max()), 1e-12), 0.0, 1.0), len(mine)))
+        owners.append(np.repeat(mine, len(thing.places)))
         table, begin, size_of = wound(thing)
         corners.append((np.arange(len(mine))[:, None] * len(thing.places) + table + first_vert).ravel())
         starts.append((np.arange(len(mine))[:, None] * len(table) + begin + first_corner).ravel())
@@ -368,7 +376,9 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
         order = size_of
         own = np.einsum("nij,cj->nci", frames[mine], thing.normals[order])
         shading.append(_shaded(skin, thing, roots[mine], normals[mine], frames[mine], scales[mine], own, table, like).reshape(-1, 3))
-        if from_form:
+        if end is not None:
+            slots.append(np.zeros(len(begin) * len(mine), dtype=np.int64))
+        elif from_form:
             slots.append(np.repeat(skin.slots[colour_tris[mine]].astype(np.int64), len(begin)))
         else:
             at = len(materials)
@@ -388,7 +398,7 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     middle = 0.5 * (points.min(axis=0) + points.max(axis=0))
     mesh = filled(name, points - middle, np.concatenate(corners), np.concatenate(starts), np.concatenate(smooth), np.concatenate(slots))
     cast(Any, mesh.uv_layers.new(name=uv_map or "UVMap")).uv.foreach_set("vector", np.concatenate(uvs).astype(np.float32).ravel())
-    if tints and attribute:
+    if tints and attribute and end is None:
         layer = cast(Any, mesh.color_attributes.new(attribute, 'FLOAT_COLOR', 'CORNER'))
         layer.data.foreach_set("color", np.concatenate(tints).astype(np.float32).ravel())
         mesh.color_attributes.active_color = layer
@@ -404,7 +414,21 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     collection.objects.link(obj)
     bpy.context.view_layer.update()
     _ = work.made(obj)
+    if end is not None:
+        evaluated = cast(bpy.types.Mesh, form.evaluated_get(bpy.context.evaluated_depsgraph_get()).data)
+        evaluated.calc_loop_triangles()
+        grown = colours_on(paint_skin(evaluated), skin.slots[colour_tris], colour_tris, skin.tris[colour_tris], shares)
+        _tip(work, obj, grown[np.concatenate(owners)], np.concatenate(heights)[:, None], end, turned)
     return {"made": obj.name, "copies": count_, "faces": len(mesh.polygons), "metres_apart": round(gap, 4)}
+
+
+def _tip(work: Work, obj: bpy.types.Object, colours: Floats, heights: Floats, end: Floats, turned: float) -> None:
+    """Colour copies from what they grow on to another colour at their tips, a little darker at the root: so each is seen before the next."""
+    name = with_vertices(work, obj, [Paints(colours.mean(axis=0))])
+    share = turned * heights ** 1.3
+    mixed = colours * (0.86 + 0.14 * np.minimum(2.0 * heights, 1.0)) * (1.0 - share) + end * share
+    layer = cast(Any, cast(bpy.types.Mesh, obj.data).color_attributes[name])
+    layer.data.foreach_set("color_srgb", np.column_stack([mixed, np.ones(len(mixed))]).clip(0.0, 1.0).astype(np.float32).ravel())
 
 
 def wound(thing: Thing) -> tuple[Ints, Ints, Ints]:

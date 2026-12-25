@@ -42,7 +42,7 @@ its edge, in front of what is there; `lean` turns it about its line, in degrees,
 ## hair
 A layer of hair in clumps, by their tips: a fringe, a side, the back. One lock to each of `tips`, from the parting or whorl `from` (a pixel, or a line across
 which the roots stand). Neighbours share their border down to where they `part` (0 to 1 of their length, one number or one a lock; 0.6), so that no scalp shows.
-`bend` sways each to the right (below 0 left), one or several; `under` false leaves out the second, shorter layer that fills the gaps; `lift` pixels off the head; `thick` 1;
+`bend` sways each to the right (below 0 left), one or several; left out, they fall in soft waves of their own; `under` false leaves out the second, shorter layer that fills the gaps; `lift` pixels off the head; `thick` 1;
 `vary` 0 to 1 how uneven; `strands` so many thin ones beside each; `onto` the cap; `name`; `colour`; `seed`; `mirror`. It is one object with the head's own round shading. Order: back, sides, fringe.
 
 ## form
@@ -52,7 +52,8 @@ rounding); `thick` pixels in all (default: as thick as it is wide); `back` 1 the
 
 ## block
 A solid from its outlines in two views: how to start a head, a torso, a boot, a rock. `outline` pixels all round in this view (front);
-`side` pixels all round in `side_view` (the name of a view from the right or left, had with the same `at` and `across`); `square` 0 round
+`side` pixels all round in `side_view` (the name of a view from the right or left, had with the same `at` and `across`); in a view from the 'top', `outline` is what is seen from above
+and gives a foot, a shoe or a car its form lengthways; `square` 0 round
 to 1 boxy across; `rows` 24 and `around` 24 rings and columns of faces; `smooth` false keeps corners; `name`; `colour`; `mirror`: draw one
 half, from the middle round to the middle again, or a thing apart from it, such as a boot, to have two.
 
@@ -103,7 +104,7 @@ Fill a hollow of a ground with water. `at` a pixel of its shore, not of its bott
 
 ## fall
 Water that falls over a cliff. `path` from its lip down to where it lands; `width` 40 pixels, or several along it; `on` the cliff: it follows the rock, and springs off what stands out;
-`colour`, `deep`; `strands` 26; `foam` 1, at its foot (0 for one far off); `name`; `seed`. After the `water` it lands in, which it then churns up.
+`colour`, `deep`; `strands` 26; `foam` 1, at its foot (0 for one far off); `mist` 1, over its foot, in LIT pictures (up to 3); `name`; `seed`. After the `water` it lands in, which it then churns up.
 
 ## faces
 Work on faces. Choose them with `at` pixels, `area` an outline, `path` a stroke of `width` 20, or `all` true; then `grow` rings more
@@ -151,7 +152,7 @@ A cloud painted on the sky, billow on billow, lit from where the scene's light s
 ## light
 The light of the scene, in the pictures of mode LIT, in the file and in a render. `side` 35 degrees round from behind you to the right (below 0 to the left) and `height` 45 up, or `at` the pixel of the sky where the sun
 stands; `colour`; `strength` 1; `shade` what is left of a colour in the shade; `haze` metres at which air has taken half of a colour (a valley 400 to 1000; 0 none), `haze_colour` (left out: the sky's); `glow` 0.25;
-`vivid` 0 to 1, stronger colours in the end; `off` true. What is left out stays as it was.
+`vivid` 0 to 1, stronger colours in the end; `clouds` 0 to 1, how much of the land lies in the shadow of clouds (0.35 parts a wide green; in LIT pictures only), `cloud_size` 60 metres, `cloud_seed` where; `off` true. What is left out stays as it was.
 
 ## gradient
 A run of colours over all of a thing, or an `area` of it. `from`, `to` pixels; `colours` two or more, or `[share, colour]` pairs; `round` true runs
@@ -189,7 +190,7 @@ Copies of things over the ground that shows. `what` names; `area` an outline or 
 Many copies of a small thing all over a form, as one mesh shaded as the form is: leaves on a crown, feathers, fur, scales, shingles, petals. `what` names (draw it
 large and flat with `poly` or `form`, its root down); `on` the form, all of it, or an `area` or `path` (with `width`) of it; `count` 300; `size` [0.8, 1.2]; `tilt` 0 flat on it
 to 1 standing; `toward` UP, DOWN or `[dx, dy]` in the picture, else every way; `turn` degrees at random; `where` UP, DOWN or SIDE; `apart` metres; `lift` pixels;
-`colours` FORM (each takes the form's paint where it grows: paint the form first) or OWN; `vary` 0.3, how far off it takes it from; `shade` 1 lit as the form, 0 each as
+`colours` FORM (each takes the form's paint where it grows: paint the form first) or OWN; `vary` 0.3, how far off it takes it from; `tips` a colour each turns to at its tip, `tipped` 0.5 how far (grass: without it, blades vanish in the ground they are coloured by); `shade` 1 lit as the form, 0 each as
 itself; `through`; `name`; `seed`.
 
 ## remove

@@ -367,6 +367,26 @@ def cloth(work: Work, *, lines: object, folds: int = 0, fold: float | None = Non
     return told_of(work, made)
 
 
+def _wide(values: Floats, reach: int) -> Floats:
+    """The most within so many places, every way."""
+    out = values.copy()
+    for axis in (0, 1):
+        width = [(reach, reach) if k == axis else (0, 0) for k in range(2)]
+        padded = np.pad(out, width, mode="edge")
+        out = np.lib.stride_tricks.sliding_window_view(padded, 2 * reach + 1, axis=axis).max(axis=-1)
+    return out
+
+
+def _soft(values: Floats, reach: int) -> Floats:
+    """The mean within so many places, every way, nearer ones counting more."""
+    share = np.concatenate([np.arange(1, reach + 2), np.arange(reach, 0, -1)]).astype(np.float64)
+    out = values
+    for axis in (0, 1):
+        width = [(reach, reach) if k == axis else (0, 0) for k in range(2)]
+        out = np.lib.stride_tricks.sliding_window_view(np.pad(out, width, mode="edge"), 2 * reach + 1, axis=axis) @ (share / share.sum())
+    return out
+
+
 def _over(work: Work, spots: Floats, depths: Floats, gap: float) -> Floats:
     """Cloth depths (rows x columns) with none of it inside what it hangs over: it lies on what stands out."""
     covered = work.parts_of(None)
@@ -376,6 +396,14 @@ def _over(work: Work, spots: Floats, depths: Floats, gap: float) -> Floats:
     shows = within & covered[np.where(within, row, 0), np.where(within, column, 0)]
     surface_ = np.where(shows, work.sight.depth[np.where(within, row, 0), np.where(within, column, 0)], np.inf).reshape(depths.shape)
     least = np.maximum(depths - surface_ + gap, 0.0)  # how far each place must come out, as it was drawn
+    # It spans what stands out, dents and all, and from the edge of a ledge it falls on down instead of going back in under it.
+    reach = max(2, depths.shape[1] // 14)
+    out = _wide(least, reach)
+    grid = spots.reshape(*depths.shape, 2)
+    falls = view.pixel_size(float(np.median(depths))) * np.linalg.norm(np.diff(grid, axis=0), axis=2)
+    for row in range(1, len(out)):  # it hangs near to straight down
+        out[row] = np.maximum(out[row], out[row - 1] - 0.08 * falls[row - 1])
+    least = np.maximum(_soft(out, reach), least)
     out = least
     for _round in range(80):  # and what lies between comes with it, as cloth is drawn from one to the next
         padded = np.pad(out, 1, mode="edge")

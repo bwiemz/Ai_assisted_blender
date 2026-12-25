@@ -23,6 +23,7 @@ import numpy.typing as npt
 from .. import sculpt as _sculpt
 from .. import uv
 from .._numbers import number, shown, whole
+from .._outline import OUTLINE_MODIFIER
 from .._strokes import inside
 from ..retopo import quad_remesh
 from ..schema import suggest
@@ -837,6 +838,7 @@ def surface(work: Work, *, op: str, on: str | None = None, at: object = None, an
         added: Any = obj.modifiers.new(label, cast(Any, {"SUBSURF": 'SUBSURF', "SHELL": 'SOLIDIFY', "MIRROR": 'MIRROR'}[kind]))
         if kind == "SUBSURF":
             added.levels = added.render_levels = whole(levels, "levels", low=0, high=5)
+            added.use_custom_normals = mesh.has_custom_normals  # a face keeps the shading it was given
         elif kind == "SHELL":
             added.thickness, added.offset = number(thick, "thick", low=0.0, high=1e4) * _pixel(work, obj), 0.0
             # Walls keep their thickness round corners; cloth has none, and a fold of it in a pose would shoot out as a spike.
@@ -847,6 +849,8 @@ def surface(work: Work, *, op: str, on: str | None = None, at: object = None, an
             for k in range(3):
                 added.use_axis[k] = "XYZ"[k] in chosen
             added.use_clip = True
+        if (line := obj.modifiers.find(OUTLINE_MODIFIER)) >= 0:  # the line is drawn round the form that is shown
+            obj.modifiers.move(len(obj.modifiers) - 1, line)
         work.journal.ways.append(lambda: _dropped(obj, label))
     work.touch(obj)
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())

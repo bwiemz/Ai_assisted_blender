@@ -28,11 +28,11 @@ from ._work import LOCK, Work, box_of, path_arg, resampled, smoothed
 
 Floats = npt.NDArray[np.float64]
 
-_ROWS = 9  # points along a lock
+_ROWS = 13  # points along a lock
 _ROUND = 0.55  # how much of the head's roundness is in the shading of its hair
 
 
-def hair(work: Work, *, start: object, tips: object, part: object = 0.6, bend: object = 0.0, lift: float = 6.0, thick: float = 1.0, under: bool = True,
+def hair(work: Work, *, start: object, tips: object, part: object = 0.6, bend: object = None, lift: float = 6.0, thick: float = 1.0, under: bool = True,
          vary: float = 0.3, strands: int = 0, onto: object = True, name: str = "Hair", colour: object = None, seed: int = 0,
          mirror: object = None) -> dict[str, Any]:
     """A layer of hair from a parting or a whorl: one lock to each tip, side by side without a gap to where they part."""
@@ -42,7 +42,7 @@ def hair(work: Work, *, start: object, tips: object, part: object = 0.6, bend: o
     if count > 60:
         raise ValueError(f"tips: {count} locks are more than one step draws; at most 60")
     apart = per_point(part, "part", count, 0.6, low=0.05, high=0.98)
-    sway = per_point(bend, "bend", count, 0.0, low=-2.0, high=2.0)
+    sway = np.zeros(count) if bend is None else per_point(bend, "bend", count, 0.0, low=-2.0, high=2.0)
     off = number(lift, "lift", low=-1e4, high=1e4)
     full = number(thick, "thick", low=0.05, high=10.0)
     loose = number(vary, "vary", low=0.0, high=1.0)
@@ -72,8 +72,14 @@ def hair(work: Work, *, start: object, tips: object, part: object = 0.6, bend: o
         jitter = 0.35 * loose * (noise.random(count + 1) - 0.5)
         jitter[[0, -1]] = 0.0
         lower = lower + jitter[:, None] * cast(Floats, np.gradient(lower, axis=0))
-    borders = _fallen(root(shares), lower, np.concatenate([sway[:1], 0.5 * (sway[1:] + sway[:-1]), sway[-1:]]))
-    middles = _fallen(root(0.5 * (shares[1:] + shares[:-1])), ends, sway)
+    # Hair left to itself falls in soft waves: neighbours nearly together, and every tip flicks the way its lock leaves the middle.
+    wave = np.zeros(count)
+    if bend is None:
+        aside_ = ends[:, 0] - float(roots[:, 0].mean())
+        sway = 0.55 * np.clip(aside_ / max(float(np.abs(aside_).max()), 1.0), -1.0, 1.0) + 0.5 * loose * (noise.random(count) - 0.5)
+        wave = np.where(sway < 0.0, -1.0, 1.0) * (0.6 + 0.6 * loose * noise.random(count))
+    borders = _fallen(root(shares), lower, _between(sway), _between(wave))
+    middles = _fallen(root(0.5 * (shares[1:] + shares[:-1])), ends, sway, wave)
     made: list[str] = []
     layers: list[tuple[Floats, Floats, Floats, float, float]] = [(middles, borders, apart, off, 1.0)]
     if under and count > 1:  # its tips are at the borders, a little lower than where the locks above part
@@ -85,10 +91,15 @@ def hair(work: Work, *, start: object, tips: object, part: object = 0.6, bend: o
         for k, run in enumerate(runs):
             wide: Floats = np.linalg.norm(edges[k + 1] - edges[k], axis=1)
             tip = np.clip((at - where[k]) / (1.0 - where[k]), 0.0, 1.0)
-            half: Floats = wide * (1.5 - 0.34 * np.minimum(at / 0.45, 1.0) - 0.16 * tip) * (1.0 - tip ** 1.55)
+            # Full to where it parts, and then slender as a brush leaves a stroke: a tip that narrows evenly is a knife.
+            slender = 0.45 * (1.0 - tip ** 1.55) + 0.55 * (0.5 + 0.5 * np.cos(np.pi * tip)) ** 0.8
+            half: Floats = wide * (1.5 - 0.34 * np.minimum(at / 0.45, 1.0) - 0.10 * tip) * slender
             half[0] = max(half[0], 0.12 * float(half.max()))
-            raised = height + (0.5 * (k % 2) + 0.35 * loose * float(noise.random())) * 0.10 * float(half.max())
-            flush = -(raised + 0.3 * float(half[0])) * np.clip(1.0 - at / 0.3, 0.0, 1.0) ** 1.5  # it grows out of the head
+            over = (0.5 * (k % 2) + 0.35 * loose * float(noise.random())) * 0.10 * float(half.max())
+            raised = height + over
+            # It grows out of the head, side by side with the next: one that is higher from its root on comes through them with a blunt end.
+            rise = np.clip((at - 0.1) / max(float(where[k]) - 0.1, 0.1), 0.0, 1.0)
+            flush = -(height + 0.3 * float(half[0])) * np.clip(1.0 - at / 0.3, 0.0, 1.0) ** 1.5 - over * (1.0 - rise * rise * (3.0 - 2.0 * rise))
             grown = np.clip(at / 0.6, 0.0, 1.0)  # smooth over the crown, and full where they part
             deep: Floats = 0.42 * full * flat * half * (0.1 + 0.9 * grown * grown * (3.0 - 2.0 * grown))
             told = draw(work, path=np.column_stack([run, flush]).tolist(), width=half.tolist(), thick=deep.tolist(), section="LOCK", ends=("ROUND", "POINT"), onto=onto,
@@ -107,9 +118,14 @@ def hair(work: Work, *, start: object, tips: object, part: object = 0.6, bend: o
     return {"made": obj.name, "locks": len(made), "faces": len(mesh.polygons), "apart": round(float(np.median(step)), 1)}
 
 
-def _fallen(roots: Floats, tips: Floats, sway: Floats) -> Floats:
+def _between(values: Floats) -> Floats:
+    """What each lock has, for the borders between them and at either end."""
+    return np.concatenate([values[:1], 0.5 * (values[1:] + values[:-1]), values[-1:]])
+
+
+def _fallen(roots: Floats, tips: Floats, sway: Floats, wave: Floats) -> Floats:
     """The ways of hair from its roots to its tips: aside first, then down, as it falls from a parting; ``sway`` bends it to
-    the right, or below 0 to the left, out and back again. Locks x points x 2."""
+    the right, or below 0 to the left, out and back again, and ``wave`` its lower half once more, tip and all. Locks x points x 2."""
     t = np.linspace(0.0, 1.0, _ROWS)[None, :, None]
     way = tips - roots
     first = roots + way * (0.52, 0.20)
@@ -117,7 +133,9 @@ def _fallen(roots: Floats, tips: Floats, sway: Floats) -> Floats:
     line = (1 - t) ** 3 * roots[:, None] + 3 * (1 - t) ** 2 * t * first[:, None] + 3 * (1 - t) * t ** 2 * second[:, None] + t ** 3 * tips[:, None]
     aside = np.column_stack([-way[:, 1], way[:, 0]])
     aside = aside * np.where(aside[:, :1] < 0.0, -1.0, 1.0)
-    return line + 0.16 * np.asarray(sway)[:, None, None] * np.sin(np.pi * t * 1.25) * aside[:, None]
+    low = np.clip((t - 0.35) / 0.65, 0.0, 1.0)
+    off = 0.16 * sway[:, None, None] * np.sin(np.pi * t * 1.25) - 0.07 * wave[:, None, None] * np.sin(1.5 * np.pi * low)
+    return line + (off - off[:, -1:] * t ** 2) * aside[:, None]  # and it ends at its tip
 
 
 def _cut(lines: Floats, reach: Floats) -> Floats:

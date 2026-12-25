@@ -84,7 +84,7 @@ STANCES: dict[str, _Stance] = {
     "STAND": _Stance((-0.065, 0.0, -0.014, -2.0, -7.5, 10.0), (0.075, 0.13, 0.0, 28.0, 0.0), (-0.045, 0.0, 0.0, 6.0, 0.0),
                      ((-8.0, 18.0, 15.0), (8.0, 28.0, 11.0)), (-3.0, 13.0, -16.0), (3.0, -8.0, -6.0)),
     # Slender: the left foot set before the right one on its toes, the body turned over it, a hand before the chest.
-    "POISE": _Stance((-0.055, 0.0, -0.02, -3.0, -9.0, 14.0), (-0.055, 0.15, 0.0, 16.0, -14.0), (-0.035, -0.02, 0.0, 16.0, 0.0),
+    "POISE": _Stance((-0.05, 0.0, -0.02, -3.0, -10.0, 14.0), (-0.012, 0.15, 0.0, 18.0, -12.0), (-0.02, -0.02, 0.0, 16.0, 0.0),
                      ((-22.0, 26.0, 22.0), (34.0, 96.0, 6.0)), (-5.0, 14.0, -26.0), (4.0, -10.0, 2.0), ("GRACEFUL", "GRACEFUL")),
     "READY": _Stance((0.0, 0.0, -0.10, 8.0, 0.0, -28.0), (0.12, 0.26, 0.0, 8.0, 0.0), (0.12, -0.24, 0.0, 50.0, 0.0),
                      ((38.0, 82.0, 20.0), (-12.0, 88.0, 28.0)), (8.0, 0.0, 6.0), (-6.0, 0.0, 22.0), ("FIST", "FIST")),
@@ -533,9 +533,10 @@ def _tie_one(work: Work, obj: bpy.types.Object, armature: bpy.types.Object, name
 def _hung(figure: _Figure, worn: Sequence[tuple[bpy.types.Object, Floats]]) -> None:
     """Let what hangs round the legs hang from the hips: a leg takes a skirt with it as far as it swings, and a short step does not lift
     its hem. What is tied to the legs goes over to the hips for as much as they do not swing. ``worn``: things, and how far off the
-    skin each of their places is; only that counts, so that a cloth and the trim on it stay together. A boot is no skirt, however wide."""
+    skin each of their places is; only that counts, so that a cloth and the trim on it stay together. A boot is no skirt,
+    however wide."""
     names = [bone.name for bone in cast(bpy.types.Armature, figure.obj.data).bones if bone.use_deform]
-    legs: list[tuple[Ints, Ints, int, float]] = []
+    legs: list[tuple[Ints, Ints, int, int, float]] = []
     for leg in figure.rig.legs.values():
         over = _pose.bones(figure.obj)[leg.thigh].parent
         while over is not None and over.name not in names:
@@ -545,11 +546,13 @@ def _hung(figure: _Figure, worn: Sequence[tuple[bpy.types.Object, Floats]]) -> N
             continue
         rest = figure.rig.rest[over.name].to_quaternion().inverted() @ (figure.rig.rest[leg.calf].to_translation() - figure.rig.rest[leg.thigh].to_translation())
         now = figure.way(over.name).inverted() @ (figure.at(leg.calf) - figure.at(leg.thigh))
-        legs.append((own, _below(figure.obj, leg.calf, names), names.index(over.name), float(np.interp(math.degrees(rest.angle(now, 0.0)), *_SWING))))
+        thigh = names.index(leg.thigh) if leg.thigh in names else int(own[0])
+        share = float(np.interp(math.degrees(rest.angle(now, 0.0)), *_SWING))
+        legs.append((own, _below(figure.obj, leg.calf, names), thigh, names.index(over.name), share))
     for obj, off in worn:
         weights = _weights_of(obj, names)
         whole, low = np.zeros(len(weights)), np.zeros(len(weights))
-        for own, lower, _hips, _share in legs:
+        for own, lower, _thigh, _hips, _share in legs:
             whole += weights[:, own].sum(axis=1)
             low += weights[:, lower].sum(axis=1)
         low /= np.maximum(whole, 1e-9)
@@ -557,7 +560,17 @@ def _hung(figure: _Figure, worn: Sequence[tuple[bpy.types.Object, Floats]]) -> N
         loose = loose * loose * (3.0 - 2.0 * loose)
         if not (loose * whole > 1e-6).any():
             continue
-        for own, _lower, hips, share in legs:
+        # A cloth that is loose for the most part hangs as one: coat tails do not go with a knee they pass close by.
+        mesh = cast(bpy.types.Mesh, obj.data)
+        ends = np.empty(2 * len(mesh.edges), dtype=np.int32)
+        mesh.edges.foreach_get("vertices", cast(Any, ends))
+        label = components(len(mesh.vertices), ends.reshape(-1, 2).astype(np.int64))
+        most = np.clip((np.bincount(label, loose * whole) / np.maximum(np.bincount(label, whole), 1e-9) - 0.2) / 0.2, 0.0, 1.0)[label]
+        loose = np.maximum(loose, most)
+        for own, lower, thigh, hips, share in legs:
+            bends = weights[:, lower] * loose[:, None]  # what hangs past a knee goes with the leg's swing, and does not bend with it
+            weights[:, lower] -= bends
+            weights[:, thigh] += bends.sum(axis=1)
             goes = weights[:, own] * (loose * (1.0 - share))[:, None]
             weights[:, own] -= goes
             weights[:, hips] += goes.sum(axis=1)

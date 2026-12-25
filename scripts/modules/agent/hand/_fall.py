@@ -8,7 +8,8 @@
 The step of ``agent.hand.do`` that lets water fall over a cliff, as painters of backgrounds draw it.
 
 The water follows the rock from its lip, springs off what stands out and never goes back in under it. Over it lie strands, each
-with a pointed end, which make its edges uneven; it is white where it bends over and where it strikes, and has foam at its foot.
+with a pointed end, which make its edges uneven; it is white where it bends over and where it strikes, and has foam at its foot,
+over which fine mist stands.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from ._eyes import visible
 from ._finish import finish
 from ._paint import new_image, new_material, noise_at, paint, with_image
 from ._pixels import write_part
-from ._water import WATER
+from ._water import MIST, WATER
 from ._work import (
     LAID_OUT,
     Work,
@@ -49,7 +50,7 @@ _WHITE = 0.8  # of the picture's width, the sheet's part; beside it are the colo
 
 
 def fall(work: Work, *, path: object, width: object = 40, on: str | None = None, colour: object = "#ffffff", deep: object = "#9adcec",
-         strands: int = 26, foam: float = 1.0, name: str = "Fall", seed: int = 0) -> dict[str, Any]:
+         strands: int = 26, foam: float = 1.0, mist: float = 1.0, name: str = "Fall", seed: int = 0) -> dict[str, Any]:
     """Let water fall over a cliff, from the first point of ``path`` to its last."""
     points = path_arg(path, "path", least=2)
     listed = isinstance(width, (Sequence, np.ndarray)) and not isinstance(width, str)
@@ -57,6 +58,7 @@ def fall(work: Work, *, path: object, width: object = 40, on: str | None = None,
     if not len(widths):
         raise ValueError("width: give a number of pixels, or one for each part of the way")
     many, spray = whole(strands, "strands", low=0, high=400), number(foam, "foam", low=0.0, high=4.0)
+    hazy = number(mist, "mist", low=0.0, high=3.0)
     if not isinstance(cast(object, name), str) or not name:
         raise TypeError(f"name must be a name, not {shown(name)}")
     noise = np.random.default_rng(whole(seed, "seed", low=0, high=10**6))
@@ -92,6 +94,8 @@ def fall(work: Work, *, path: object, width: object = 40, on: str | None = None,
     _ = finish(work, on=obj.name, kind="GLOW")
     if spray > 0.0:
         _churned(work, places[-1], wide, noise)
+    if hazy > 0.0:
+        obj[MIST] = _mist(places[-1], wide, hazy, noise, obj).ravel().tolist()
     work.marks.append(line)
     return {"made": obj.name, "on": cliff.name, "metres": [round(wide, 2), round(float(down[-1]), 2)]}
 
@@ -214,6 +218,17 @@ def _foam(foot: Floats, eye: Floats | None, wide: float, spray: float, noise: np
         away = 0.15 + 1.5 * noise.random() ** 1.4
         puff((1.1 + 1.1 * away) * (noise.random() - 0.5) * 1.6, away, 0.006, (0.05 + 0.16 * noise.random()) / (0.7 + away), 0.05, 1.6 + 1.6 * noise.random())
     return out
+
+
+def _mist(foot: Floats, wide: float, much: float, noise: np.random.Generator, obj: bpy.types.Object) -> Floats:
+    """Puffs of fine water over the foot of a fall: place in the object's own space, size and thickness of each."""
+    many = 22
+    beside, up = 2.0 * noise.random(many) - 1.0, noise.random(many) ** 1.6
+    size = wide * (0.24 + 0.34 * noise.random(many))
+    places = foot.mean(axis=0) + 0.9 * beside[:, None] * (foot[-1] - foot[0])
+    places[:, 2] = foot[:, 2].min() + 0.35 * size + wide * 1.1 * up * (1.0 - 0.6 * np.abs(beside))
+    places -= np.array(obj.matrix_world, dtype=np.float64)[:3, 3]  # it is new: neither turned nor scaled
+    return np.column_stack([places, size, much * (0.3 - 0.18 * up)])
 
 
 def _churned(work: Work, foot: Floats, wide: float, noise: np.random.Generator) -> None:

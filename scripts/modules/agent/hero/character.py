@@ -480,7 +480,8 @@ def _correctives(obj: bpy.types.Object, armature: bpy.types.Object) -> None:
 def _face_faces(obj: bpy.types.Object, marks: dict[str, int]) -> list[int]:
     """
     The head's faces in front of its ears and jaw, from below the chin to the forehead: from parts
-    ``head`` and ``neck``, as the skin gives the lips and chin to the neck's bones.
+    ``head`` and ``neck``, as the skin gives the lips and chin to the neck's bones. The neck behind the
+    chin, and the hollow under the jaw, are no part of it: the chin casts its shadow there.
     """
     mesh = cast(bpy.types.Mesh, obj.data)
     co = _co(mesh)
@@ -492,6 +493,9 @@ def _face_faces(obj: bpy.types.Object, marks: dict[str, int]) -> list[int]:
     top = float(co[marks["forehead"], 2])
     head = np.union1d(faces_of(obj, "head"), faces_of(obj, "neck"))
     keep = (centres[head, 1] < plane) & (centres[head, 2] > chin - 0.5 * (mouth - chin)) & (centres[head, 2] < top)
+    front, back = (co[marks[k], :2] for k in ("neck_front", "neck_back"))
+    off = np.linalg.norm(centres[head, :2] - 0.5 * (front + back), axis=1) / max(float(np.linalg.norm(front - back)), 1e-9)
+    keep &= (off > 0.75) | (centres[head, 2] > mouth)
     return cast(list[int], head[keep].tolist())
 
 

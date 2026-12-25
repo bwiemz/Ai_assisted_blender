@@ -500,6 +500,28 @@ def _as_toon(sight: Sight, top: Picture, covered: Bools, colours: Floats, places
     return top
 
 
+def _inside_faces(sight: Sight, covered: Bools) -> Bools | None:
+    """Where the faces of figures are (their toon look's face group), eyes and mouths with them; None for none (seen without ``whole_skin``)."""
+    from .. import toon
+
+    out: Bools | None = None
+    for k in np.unique(sight.part[covered]).tolist():
+        weights = getattr(sight.table(k).extra, "faces", {}).get(toon.FACE_ATTRIBUTE)
+        if weights is None or not weights.any():
+            continue
+        rows, columns = np.nonzero(sight.part == k)
+        own = np.zeros(covered.shape, dtype=np.float32)
+        own[rows, columns] = weights[sight.table(k).verts[sight.triangle[rows, columns]]].min(axis=1) > 0.5
+        on_it = own > 0.0
+        if not on_it.any():
+            continue
+        # What is let into it or lies on it is closed over: eyes and lashes are things of their own.
+        reach = min(math.ceil(0.014 / max(sight.view.pixel_size(float(np.median(sight.depth[on_it]))), 1e-12)), max(covered.shape) // 4)
+        closed = blurred((blurred(own, reach) > 1e-6).astype(np.float32), reach) > 1.0 - 1e-4
+        out = closed | on_it if out is None else out | closed | on_it
+    return out
+
+
 def edge_lines(sight: Sight, top: Picture, covered: Bools, places: Floats, facing: Floats, ink: Floats, widths: Sequence[float]) -> None:
     """Draw round things and pieces of them, in place: ``ink`` and ``widths`` (metres, 0 for no line) of each part."""
     part = sight.part[covered]
@@ -507,7 +529,8 @@ def edge_lines(sight: Sight, top: Picture, covered: Bools, places: Floats, facin
     if not drawn[part].any():
         return
     hair = np.array([LOCK in entry.owner for entry in sight.parts])
-    step = np.zeros(covered.shape, dtype=np.float32) if hair.any() else None
+    still = _inside_faces(sight, covered)
+    step = np.zeros(covered.shape, dtype=np.float32) if hair.any() or still is not None else None
     ends = _edges(sight, covered, places, facing, step)
     strong = np.ones(ends.shape, dtype=np.float32)
     if step is not None:  # a strand that lies on its lock has no line of its own, one that stands off it has
@@ -515,6 +538,8 @@ def edge_lines(sight: Sight, top: Picture, covered: Bools, places: Floats, facin
         lies[covered] = hair[part]
         ends &= ~lies | (step > 0.0025)
         strong[lies] = np.clip(step[lies] / 0.012, 0.35, 1.0)
+        if still is not None:  # a line round each eye would make it stare: a face has only those that are painted, and its outline
+            ends &= ~still | lies | (step > 0.012)
     crowd = blurred(ends.astype(np.float32), max(3, max(ends.shape) // 160))[ends]
     thick = 1.0 - np.clip(4.0 * crowd - 0.8, 0.0, 1.0)  # fine things, such as grass, would be all outline
     thick *= (drawn[sight.part[ends]] > 0.0) * strong[ends]
