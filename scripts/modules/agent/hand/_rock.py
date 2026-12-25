@@ -46,11 +46,12 @@ _AT_ONCE = 15_000  # places, on each processor
 _ROUND = np.array([(x, y, z) for x in (-2, -1, 0, 1) for y in (-2, -1, 0, 1) for z in (-1, 0, 1)])  # the cells whose blocks may reach a place
 
 
-def rock(work: Work, *, on: object, size: float = 60, rough: float = 0.5, ledges: float = 0.4, faces: int | None = None, seed: int = 0) -> dict[str, Any]:
+def rock(work: Work, *, on: object, size: float = 60, rough: float = 0.5, ledges: float = 0.4, strata: float = 0,
+         faces: int | None = None, seed: int = 0) -> dict[str, Any]:
     """Hew things into rock: slabs about ``size`` pixels across, with ledges."""
     wide = number(size, "size", low=2.0, high=4000.0)
     much, steps = number(rough, "rough", low=0.0, high=1.0), number(ledges, "ledges", low=0.0, high=1.0)
-    chance = whole(seed, "seed", low=0, high=10**6)
+    chance, common = whole(seed, "seed", low=0, high=10**6), number(strata, "strata", low=0.0, high=1.0)
     found = things(on, "on")
     counts: list[int] = []
     for index, obj in enumerate(found):
@@ -76,7 +77,7 @@ def rock(work: Work, *, on: object, size: float = 60, rough: float = 0.5, ledges
             own = np.empty(3 * len(mesh.loop_triangles), dtype=np.int32)
             mesh.loop_triangles.foreach_get("vertices", cast(Any, own))
             form = Surface(work.world(obj, mesh), own)
-            places, quads = _without_crumbs(*_hewn(form, slab, fine, much, steps, np.random.default_rng(chance + 31 * index)), 0.02 * slab ** 3)
+            places, quads = _without_crumbs(*_hewn(form, slab, fine, much, steps, common, np.random.default_rng(chance + 31 * index)), 0.02 * slab ** 3)
             take_over(work, mesh, _meshed(obj, places, quads))
             many = max(200, min(40_000, round(90.0 * area / slab ** 2))) if faces is None else whole(faces, "faces", low=20, high=200_000)
             if len(cast(bpy.types.Mesh, obj.data).polygons) * 2 > many:
@@ -250,8 +251,9 @@ class _Broken:
         return out, way
 
 
-def _weathered(blocks: _Blocks, each: float, low: Floats, high: Floats, margin: Floats, slab: float, much: float, noise: np.random.Generator) -> _Broken:
-    """Blocks with beds and broken corners."""
+def _weathered(blocks: _Blocks, each: float, low: Floats, high: Floats, margin: Floats, slab: float, much: float, common: float,
+               noise: np.random.Generator) -> _Broken:
+    """Blocks with beds and broken corners. ``common``: how much hard and soft beds run on through all blocks, as strata do."""
     lean = np.radians(noise.normal(size=2) * 5.0)
     level = np.array((lean[0], lean[1], 1.0))
     level /= np.linalg.norm(level)
@@ -261,6 +263,9 @@ def _weathered(blocks: _Blocks, each: float, low: Floats, high: Floats, margin: 
     much *= float(np.clip((np.min(high - low - 2.0 * margin) / slab - 1.0) / 1.5, 0.25, 1.0))  # a pillar would not stand
     back = np.where(noise.random((many, 64)) < 0.45, 0.0, slab * (0.05 + 0.17 * much) * noise.random((many, 64)) ** 0.5)
     back[noise.random(many) > 0.3 + 0.6 * much] = 0.0  # a whole block now and then: the eye rests on it
+    if common > 0.0:  # hard beds stand out as ribs, soft ones are worn back, everywhere at one height
+        through = np.where(noise.random(64) < 0.5, 0.0, slab * (0.08 + 0.2 * much) * (0.35 + 0.65 * noise.random(64)))
+        back = (1.0 - 0.75 * common) * back + common * through
 
     size = slab * np.array((0.55, 0.45, 0.3))
     pieces = _Blocks.over(low - slab, high + slab, size, 0.35, noise)
@@ -372,7 +377,9 @@ def _piled(form: Surface, low: Floats, high: Floats, size: Floats, slab: float, 
     many = blocks.kept.size
     share = np.bincount(owner[near], _is_in(form, spots[near]), many) / np.maximum(np.bincount(owner, minlength=many), 1)
     wild = (0.1 + 0.35 * much) * (noise.random(many) - 0.55)
-    kept = share + np.where(blocks.middles()[:, 2] > high[2] - 0.6 * size[2], np.minimum(wild, 0.0), wild) > 0.55
+    high_up = blocks.middles()[:, 2]
+    wild = np.where(high_up > high[2] - 0.6 * size[2], np.minimum(wild, 0.0), wild)
+    kept = share + np.where(high_up < foot + 0.8 * size[2], 0.15, wild) > 0.55  # none is missing at its foot: it has to stand
     return blocks, _held(owner.reshape([len(entry) for entry in grid]), kept, int((grid[2] < foot).sum()) + 1)
 
 
@@ -397,7 +404,7 @@ def _held(owner: Ints, kept: npt.NDArray[np.bool_], ground: int) -> npt.NDArray[
     return kept
 
 
-def _hewn(form: Surface, slab: float, step: float, much: float, steps: float, noise: np.random.Generator) -> tuple[Floats, Ints]:
+def _hewn(form: Surface, slab: float, step: float, much: float, steps: float, common: float, noise: np.random.Generator) -> tuple[Floats, Ints]:
     """A form as a pile of blocks of rock, their edges broken off here and there: places and quads, in the world."""
     low, high = form.positions.min(axis=0), form.positions.max(axis=0)
     size = slab * np.array((1.0, 0.85, 1.9 - 1.25 * steps))
@@ -423,7 +430,7 @@ def _hewn(form: Surface, slab: float, step: float, much: float, steps: float, no
     known = blocks.inside(low + (rough_at * coarse + 1.5) * step, whole_=True)[0].reshape(tuple(few)) * each
     values = np.repeat(np.repeat(np.repeat(known, coarse, 0), coarse, 1), coarse, 2)[:dims[0], :dims[1], :dims[2]].copy()
     fine = np.argwhere((values > -3.5 * step) & (values < 3.5 * step + max(blocks.deep * float(size.max()), 0.45 * slab)))
-    broken = _weathered(blocks, each, low, high, margin, slab, much, noise)
+    broken = _weathered(blocks, each, low, high, margin, slab, much, common, noise)
     values[tuple(fine.T)] = broken.inside(low + fine * step)[0]
     values[[0, -1]] = values[:, [0, -1]] = values[:, :, [0, -1]] = -1.0
     return _skin(values, low, step, broken)

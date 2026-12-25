@@ -1245,6 +1245,7 @@ EVERY: dict[str, dict[str, Any]] = {
     "move": {"from": [200, 110], "to": [200, 80], "on": "Ball"},
     "outline": {"path": [[200, 90], [250, 100], [290, 140]], "on": "Ball"},
     "detail": {"how": "REMESH", "size": 10, "on": "Ball"},
+    "clear": {"on": "Ball", "of": "Box"},
     "draw": {"path": [[50, 50], [100, 90]], "width": 12},
     "form": {"outline": [[40, 40], [120, 40], [80, 110]]},
     "block": {"outline": [[40, 40], [120, 40], [110, 160], [50, 160]], "side": [[180, 40], [220, 40], [220, 160], [180, 160]],
@@ -1575,6 +1576,9 @@ class Together(Case):
             _ = self.do({"do": "sky", "colours": ["#4080d0"], "texture": 1024}, view=self.canvas())
             history.clear()
             return str(hand.look(stand=(0, -8, 1.6), toward=(0, 10, 6.0), lens=24, size=SIZE)["view"])
+        if verb == "clear":  # half in the ball
+            bpy.data.objects["Box"].location.x = 1.1
+            bpy.context.view_layer.update()
         if verb == "water":  # a hollow round the ball, for the water to stand in
             for vertex in bpy.data.objects["Ground"].data.vertices:
                 vertex.co.z = 0.02 * (vertex.co.x ** 2 + vertex.co.y ** 2)

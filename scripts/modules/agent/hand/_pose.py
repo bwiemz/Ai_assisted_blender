@@ -14,7 +14,7 @@ piece as a whole, so that it stays hard, a cloth place by place. The skeleton st
 
 from __future__ import annotations
 
-__all__ = ("HANDS", "STANCES", "pose")
+__all__ = ("HANDS", "STANCES", "pose", "posed", "unposed")
 
 import math
 from collections.abc import Callable, Mapping, Sequence
@@ -363,6 +363,29 @@ def _shifts(armature: bpy.types.Object, names: Sequence[str]) -> Floats:
     back = here.inverted()
     bones = _pose.pose(armature).bones
     return np.array([(here @ bones[name].matrix @ bones[name].bone.matrix_local.inverted() @ back) for name in names], dtype=np.float64)[:, :3]
+
+
+def posed(work: Work, obj: bpy.types.Object, mesh: bpy.types.Mesh) -> tuple[Floats, Floats | None]:
+    """Where the vertices of a thing are in the picture, and how the pose of its armature brought each there, in the world:
+    (vertices, 3, 4), or None for one that is as it was built."""
+    world = work.world(obj, mesh)
+    armature = next((entry.object for entry in obj.modifiers if isinstance(entry, bpy.types.ArmatureModifier) and entry.show_viewport and entry.object), None)
+    if armature is None:
+        return world, None
+    bones = cast(bpy.types.Armature, armature.data).bones
+    names = [group.name for group in obj.vertex_groups if group.name in bones and bones[group.name].use_deform]
+    moves = _shifts(armature, names) if names else np.empty((0, 3, 4))
+    if np.allclose(moves, np.eye(3, 4), atol=1e-5):
+        return world, None
+    weights = _weights_of(obj, names)
+    carries = np.einsum("nb,bij->nij", weights, moves)
+    carries[weights.sum(axis=1) < 0.5] = np.eye(3, 4)  # tied to nothing: it stays
+    return np.einsum("nij,nj->ni", carries[:, :, :3], world) + carries[:, :, 3], carries
+
+
+def unposed(steps: Floats, carries: Floats | None) -> Floats:
+    """Steps in the picture as they have to be before the pose carries them."""
+    return steps if carries is None else np.linalg.solve(carries[:, :, :3], steps[..., None])[..., 0]
 
 
 def _skinned(points: Floats, weights: Floats, shifts: Floats) -> Floats:

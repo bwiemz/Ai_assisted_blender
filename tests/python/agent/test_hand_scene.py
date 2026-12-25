@@ -21,6 +21,7 @@ import numpy as np
 from agent import hand, hero, image, toon
 from agent.hand import _eyes
 from agent.hand._work import LAID_OUT, history
+from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
 SIZE = 400
@@ -292,6 +293,41 @@ class Ground(Case):
         empty()
         other = places(self.hewn(seed=4))
         self.assertFalse(len(other) == len(first) and np.allclose(other, first, atol=0.1))
+
+    def front(self, obj: bpy.types.Object, heights: Any) -> Any:
+        """How far off the front of a thing is, a row for each height; NaN where a ray goes past it."""
+        rows = []
+        for z in heights:
+            row = [obj.ray_cast(obj.matrix_world.inverted() @ Vector((x, -60.0, z)), Vector((0.0, 1.0, 0.0))) for x in np.linspace(-7.0, 8.0, 40)]
+            rows.append([hit[1].y if hit[0] else math.nan for hit in row])
+        return np.array(rows)
+
+    def test_strata_run_on_through_all_blocks(self) -> None:
+        """Where the rock steps out or back, it then does so all along the cliff in one plane, which may lean a little."""
+        across, rows = np.linspace(-7.0, 8.0, 40), np.linspace(-6.0, 5.0, 90)
+        alike = []
+        for strata in (0.0, 1.0):
+            told = []
+            for seed in range(3):
+                empty()
+                steps = np.diff(self.front(self.hewn(seed=seed, size=40, strata=strata), rows), axis=0)
+                steps[~(np.abs(steps) < 1.2)] = 0.0  # from one block to the next
+                line = np.arange(len(steps))
+                shares = []
+                for lean in np.linspace(-0.2, 0.2, 21) / (rows[1] - rows[0]):
+                    level = np.stack([np.interp(line + lean * x, line, steps[:, k]) for k, x in enumerate(across)], axis=1)[10:-10]
+                    shares.append(float((level.mean(axis=1) ** 2).sum() / (level ** 2).mean(axis=1).sum()))
+                told.append(max(shares))
+            alike.append(told)
+        self.assertGreater(min(alike[1]), max(alike[0]))
+        self.assertGreater(float(np.mean(alike[1])), 1.6 * float(np.mean(alike[0])))
+
+    def test_a_cliff_stands_on_a_broad_foot(self) -> None:
+        for seed in range(6):
+            with self.subTest(seed=seed):
+                empty()
+                foot = self.front(self.hewn(seed=seed, size=90), [-9.0, -8.0, -7.0])
+                self.assertGreater(float(np.isfinite(foot).mean()), 0.85)
 
     def test_a_rock_is_laid_out_without_drawing_its_paint_out(self) -> None:
         obj = self.hewn()
@@ -835,6 +871,53 @@ class Hair(Case):
                 _ = self.fringe(**options)
 
 
+class Clear(Case):
+    """Taking one thing out of another that it passes through."""
+
+    def lock(self, y: float, name: str = "Lock") -> bpy.types.Object:
+        """A thin rod straight down at some distance before or behind the middle."""
+        turns = np.linspace(0.0, 2.0 * math.pi, 9)[:-1]
+        spots = [(0.05 + 0.06 * math.cos(a), y + 0.06 * math.sin(a), z) for z in np.linspace(1.7, -1.7, 60) for a in turns]
+        faces = [(8 * k + j, 8 * k + (j + 1) % 8, 8 * k + 8 + (j + 1) % 8, 8 * k + 8 + j) for k in range(59) for j in range(8)]
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata(spots, [], faces)
+        obj = bpy.data.objects.new(name, mesh)
+        bpy.context.collection.objects.link(obj)
+        bpy.context.view_layer.update()
+        return obj
+
+    def test_a_lock_comes_out_on_its_own_side(self) -> None:
+        _ = ball("Puff")
+        for y in (-0.85, 0.85):
+            with self.subTest(y=y):
+                lock = self.lock(y)
+                before = places(lock)
+                self.assertLess(float(np.linalg.norm(before, axis=1).min()), 0.9)
+                told = self.do({"do": "clear", "on": "Lock", "of": "Puff"}, view=self.canvas())["steps"][0]
+                after = places(lock)
+                self.assertEqual(told["pieces"], 1)
+                self.assertGreater(float(np.linalg.norm(after, axis=1).min()), 1.0)
+                moved = after - before
+                self.assertGreater(float((moved[:, 1] * np.sign(y)).max()), 0.1)
+                np.testing.assert_allclose(moved[[0, -1]], 0.0, atol=0.02)  # its ends hang where they did
+                rings = moved.reshape(60, 8, 3)
+                self.assertLess(float(np.linalg.norm(np.ptp(rings, axis=1), axis=1).max()), 0.03)  # and it is as thick as it was
+                _ = hand.undo()
+                np.testing.assert_allclose(places(lock), before, atol=1e-6)
+                bpy.data.objects.remove(lock)
+
+    def test_what_does_not_meet_stays(self) -> None:
+        _ = ball("Puff")
+        lock = self.lock(-1.5)
+        before = places(lock)
+        told = self.do({"do": "clear", "on": "Lock", "of": "Puff"}, view=self.canvas())
+        self.assertEqual(told["steps"][0]["pieces"], 0)
+        self.assertIn("passes through", " ".join(told["notes"]))
+        np.testing.assert_allclose(places(lock), before, atol=1e-6)
+        with self.assertRaisesRegex(ValueError, "of"):
+            _ = self.do({"do": "clear", "on": ["Lock", "Puff"], "of": "Puff"}, view=self.canvas())
+
+
 class Posed(unittest.TestCase):
     """A figure with a skeleton, made once and put back after each test."""
 
@@ -913,6 +996,44 @@ class Posed(unittest.TestCase):
         goal = [x + 20, y - 110]
         told = self.do({"do": "pose", "at": [x, y], "to": goal, "on": self.figure.name})["steps"][0]
         np.testing.assert_allclose(told["joints"]["hand_l"], goal, atol=14)  # the skin there is, its joint is a little behind
+
+    def test_a_posed_thing_is_moved_where_it_is_seen(self) -> None:
+        """What hangs on a raised arm lies far from where it was made; a touch to it belongs where the picture shows it."""
+        x, y = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": self.figure.name})["steps"][0]["joints"]["hand_l"]
+        _ = hand.undo()
+        _ = self.do({"do": "add", "kind": "BOX", "at": [x, y], "size": 36, "nearer": 30, "name": "Cube"})
+        cube = bpy.data.objects["Cube"]
+
+        def seen() -> Any:
+            shown_ = cube.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            corners = np.array([(shown_.matrix_world @ vertex.co)[:] for vertex in shown_.data.vertices])
+            return hand._eyes.held(self.view).view.project(corners)[0].mean(axis=0)
+
+        made = seen()
+        _ = self.do({"do": "pose", "turn": {"upperarm_l": ["flex", 60]}, "wear": "Cube", "on": self.figure.name})
+        there = seen()
+        self.assertGreater(float(np.linalg.norm(there - made)), 60.0)
+        _ = self.do({"do": "move", "on": "Cube", "from": there.tolist(), "to": (there + (30.0, 12.0)).tolist(), "width": 4000})
+        np.testing.assert_allclose(seen() - there, (30.0, 12.0), atol=2.0)
+
+    def test_the_other_side_of_a_posed_thing_goes_too(self) -> None:
+        """A rig never lies exactly as it was built, and a figure is touched up in its pose: 'mirror' is not lost for that."""
+        before = places(self.body)
+        joints = self.do({"do": "pose", "turn": {"upperarm_l": ["flex", 50]}, "on": self.figure.name})["steps"][0]["joints"]
+        x, y = joints["knee_l"]
+        for mirror, sides in (("", 1), ("X", 2)):
+            with self.subTest(mirror=mirror):
+                _ = self.do({"do": "move", "on": self.body.name, "from": [x, y], "to": [x + 12, y], "width": 60, "mirror": mirror})
+                moved = places(self.body) - before
+                far = np.linalg.norm(moved, axis=1)
+                self.assertGreater(float(far.max()), 0.01)
+                most = [float(far[side].max()) for side in (before[:, 0] > 0.02, before[:, 0] < -0.02)]
+                self.assertEqual(sum(value > 0.5 * max(most) for value in most), sides)
+                if sides == 2:
+                    left, right = moved[before[:, 0] > 0.02].sum(axis=0), moved[before[:, 0] < -0.02].sum(axis=0)
+                    np.testing.assert_allclose(left * (-1.0, 1.0, 1.0), right, atol=0.05 * float(np.linalg.norm(left)))
+                _ = hand.undo()
+                np.testing.assert_allclose(places(self.body), before, atol=1e-6)
 
     def test_what_is_worn_comes_along(self) -> None:
         told = self.do({"do": "pose", "stance": "STAND", "on": self.figure.name})["steps"][0]

@@ -51,6 +51,7 @@ from .._result import returns
 from ..schema import suggest
 from . import _eyes, _faces, _form, _make, _paint, _place
 from ._cel import toon
+from ._clear import clear
 from ._cloth import band, cloth
 from ._cloud import cloud
 from ._coat import coat
@@ -98,7 +99,7 @@ _GROUPED = 4  # copies of a thing named together in ``shows``
 
 #: Each step ``do`` takes, by the name to give as "do".
 VERBS: dict[str, Callable[..., dict[str, Any]]] = {
-    "sculpt": _form.sculpt, "move": _form.move, "bend": _form.bend, "outline": _form.outline, "detail": _form.detail,
+    "sculpt": _form.sculpt, "move": _form.move, "bend": _form.bend, "outline": _form.outline, "detail": _form.detail, "clear": clear,
     "draw": _make.draw, "hair": hair, "form": _make.form, "block": _make.block, "revolve": _make.revolve, "add": _make.add,
     "poly": _make.poly, "band": band, "cloth": cloth, "trim": trim, "ridge": _make.ridge, "land": land, "rock": rock, "water": water, "fall": fall,
     "faces": _faces.faces, "edges": _faces.edges, "slice": _faces.slice_, "surface": _faces.surface, "merge": _faces.merge,

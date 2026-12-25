@@ -31,6 +31,11 @@ Bring the edge of a thing to a line drawn beside it: the way to match a silhouet
 A finer mesh. `how` SUBDIVIDE (`times`), REMESH (even faces of `size` pixels, joins what overlaps, keeps its paint), LOCAL (only within
 `width` of the pixel `at`, faces of `size` pixels); `on` or `at`.
 
+## clear
+Bring one thing out of another that it passes through, in the pose the figure is in: hair out of a sleeve or a shoulder, a skirt off a thigh. `on` what gives way, `of` what stays,
+a name or several each; `lift` 3 pixels off it; `soft` 80, how far what is beside goes along; `deep` 60, how deep in it may lie: what is deeper is left alone. A long piece, such as a lock, goes to
+the side from which it is out soonest, all of it one way. Look afterwards from the front and the back.
+
 ## draw
 A form swept along a line: limbs, locks of hair, horns, ribbons, branches, cables. `path` pixels `[x, y]` or `[x, y, nearer]`;
 `width` one number or several spread along it; `thick` towards the viewer, likewise (default from `section`); `section` ROUND, FLAT (a strap), LOCK
@@ -96,7 +101,7 @@ which it goes over into what is round it; `rough` 0 to 1; `smooth` false keeps c
 
 ## rock
 Hew a `form` or `block` that has about the right outline into rock: blocks that lie in layers, with flat sides, ledges, worn beds and broken corners; what could not stand is left out. `on` one name or several; `size` 60 pixels, how large
-the blocks are (a cliff three to five of them high); `ledges` 0 tall columns to 1 low slabs; `rough` 0 to 1, how uneven; `faces` in all; `seed`. Then `finish` ROCK, then `paint` with `where` UP for grass on its ledges.
+the blocks are (a cliff three to five of them high); `ledges` 0 tall columns to 1 low slabs; `strata` 0 to 1, how much hard and soft beds run on through all blocks at one height, as in a real cliff; `rough` 0 to 1, how uneven; `faces` in all; `seed`. Then `finish` ROCK, then `paint` with `where` UP for grass on its ledges.
 
 ## water
 Fill a hollow of a ground with water. `at` a pixel of its shore, not of its bottom; `rise` metres higher or lower than the ground is there (-0.5 leaves a bank); `colour` where it is shallow,
@@ -176,7 +181,7 @@ stone 1): a costume is shaded by its own form, or it is all blots. After the fla
 Pose a figure that has a skeleton; what it wears is tied to the skin under it and comes along, so dress it first (the skin under tight clothes is then left out, so it cannot come through; a skirt hangs from the hips and goes with a leg only as far as that swings). `stance` STAND, POISE, READY, WALK, CAST, LEAP, SIT or KNEEL; then `at` a pixel on a hand, a foot, the head or the
 hips and `to` the pixel it goes to, `nearer` pixels as well; `toward` a pixel the elbow or knee of that limb points at; `turn` parts by their motions, such as `{"forearm_l": ["flex", 40], "head": [["twist", 15], ["tilt", 5]]}`;
 `hands` OPEN, RELAXED, GRACEFUL, SPREAD, FIST, GRIP, POINT or PEACE, or `{"L": ..., "R": ...}`; `wear` names to tie, where it does not find them; `rest` true first puts it back as it was built; `on`.
-It tells where the joints are in the picture.
+It tells where the joints are in the picture. What is posed can still be touched up as it is seen: `move`, `bend`, `outline`, `clear` and `sculpt` work where the picture shows it, on both sides with `mirror`.
 
 ## place
 Move, turn and size things. `on` one name or several; `to` a pixel its middle goes to (or what is at `from` does), staying as far off as it was; `rest` true

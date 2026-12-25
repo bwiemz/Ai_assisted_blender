@@ -62,6 +62,8 @@ painting, finishing, judging. Name things so that one name with a star means a g
   0.7 for a fringe, 0.7 to 0.8 for sides and back.
 - The temple, in front of the ear, is where skin or the cap's edge shows: let the fringe's outermost lock on each side fan out to the ear, and lay a lock of its own over that, from under the
   fringe down past the jaw. A layer that starts lower than the crown looks like a lid: all of them start at the parting.
+- After the pose: hair hangs. Where the head leans, `bend` each large lock back by the same angle, so that it falls straight down; then `clear` the hair `of` the sleeves and the jacket, and a skirt
+  or coat of the thighs. A lock that cuts through a sleeve looks like a torn sleeve.
 - Long hair hangs behind the arms: from the "right", `move` what reaches the shoulders back by a hand's breadth, or it cuts through them when the figure is posed.
 - Large, middle and small locks about 60 : 30 : 10. A row of equal spikes is the commonest mistake, single threads the next.
 - The outline of the hair is what one sees. Look at it as SILHOUETTE.
@@ -112,7 +114,7 @@ The order that works, each step looked at in LIT before the next:
 2. `land`: a lake's bed 4 to 6 metres down with coves and a tongue of land, never an oval; low hills behind; knolls near by. Then `sky`, `light` (from the side, 35 to 45 up, so that every rock has
    a bright and a dark side; `haze`; `vivid` 0.1 to 0.25) and `cloud`.
 3. Cliffs as frame: one tall at a side, cut by the picture's edge, another lower across from it, each a `form` with an uneven stepped outline; behind them two to four pale pillars or mountains, bluer the
-   farther. Then `rock`, `size` a third to a fifth of the cliff's height, and `finish` ROCK (`edges` 0.4 for the far ones).
+   farther. Then `rock`, `size` a third to a fifth of the cliff's height, `ledges` 0.3, `strata` 0.6: try four or five `seed`s in CLAY and keep the one with the best outline, and `finish` ROCK (`edges` 0.4 for the far ones).
 4. `water`, `at` a pixel of the shore; foam finds what you put into it afterwards. A `fall` from a ledge, where it catches the light, and a thin one far off.
 5. One landmark, off the middle, against the bright sky, a quarter to a third of the picture high, darker or lighter than what is behind it. Give it a view of its own to build it in (`stand` the same, a long lens):
    hewn blocks with gaps, three sizes, one part broken, steps at its foot; `finish` ROCK for stone, METAL for inlays, GLOW for signs, and a core in facets of four tones with thin white lines along their edges.
@@ -122,7 +124,8 @@ The order that works, each step looked at in LIT before the next:
 7. `coat` it with a tuft of five or six blades, drawn as `poly` from close by: `tilt` 0.93, `toward` UP, `turn` 180, `vary` 0.35, `tips` a light yellow-green (or the blades vanish in the ground
    they take their colour from), 8,000 to 10,000 on each side of the path and as many again near by, none on the path, `drifts` 0.6 so that
    it is not mown. Ivy the same way: single leaves, `toward` DOWN along a few `path`s that branch, not all over a wall. Longer clumps at the foot of stones and knolls. Flowers in drifts of one colour each (`scatter` along a `path`), not evenly.
-8. Trees in groups of three to seven at different sizes: on ledges (`where` FLAT), behind the landmark, at the far shore, one large at the picture's edge. Boulders in the shallows and along the shore, `sink` a little.
+8. Trees in groups of three to seven at different sizes: on ledges (`where` FLAT), behind the landmark, at the far shore, one large at the picture's edge. Boulders in the shallows and along the shore, `sink` a little;
+   those on the near bank as high as a person's hip or more, or the grass before them hides them all.
    `paint` `where` UP with green on the rocks: grass on ledges ties them to the land.
 9. Lead the eye: a path that ends at the shore wants to go on, as slabs or a jetty through the water to the landmark's steps, in pairs of posts that get smaller, a few of them broken or gone.
 10. Shadows of clouds (`light` with `clouds`) part a wide green, but the near ground and the figure stand in sun: try three or four `cloud_seed`, and look.

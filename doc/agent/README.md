@@ -954,7 +954,7 @@ agent.hand.undo()                                                     # the whol
 - A view is kept under its name, so a pixel read off its picture means the same place in the next
   call, whatever has been made since. `box` looks closer at a part, as a view of its own, and
   `also=["right", "back"]` draws other sides small beside the picture.
-- `do` takes 37 kinds of step and answers with the new picture from the same view: draw, block in,
+- `do` takes 38 kinds of step and answers with the new picture from the same view: draw, block in,
   sculpt, `bend` a joint, cut and join faces, fit a `band` round a waist or a cuff, run a `trim` or a
   row of buttons along an edge, hang `cloth` in folds, paint, place, scatter, and `coat` a form with
   leaves, feathers, scales or grass that take its shading and colours.
@@ -967,7 +967,8 @@ agent.hand.undo()                                                     # the whol
   hand: skin, cloth, silk, leather, metal, gems, hair with its ring of light, rock, things that
   glow. Each gets its own tint in the shade, darker corners, light edges, shine and line.
 - `pose` stands a figure that has a skeleton (from `agent_create` or `agent.hero`) in one of eight
-  stances, and pulls a hand, a foot or the head to a pixel. What it wears comes along.
+  stances, and pulls a hand, a foot or the head to a pixel. What it wears comes along, and can still be
+  touched up where the picture shows it; `clear` then takes hair out of a sleeve, or a skirt off a thigh.
 - The mode `LIT` draws the scene as a game would show it, with sun, cast shadows, haze, mirroring
   water and glow. It needs no graphics card, and `light` puts the same light into the file.
   `agent.hand.verbs()` lists them, and `agent.hand.guide()` says how to go about it, with topics

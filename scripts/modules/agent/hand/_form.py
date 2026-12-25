@@ -22,11 +22,13 @@ import numpy.typing as npt
 
 from .. import sculpt as _sculpt
 from .._links import components
+from .._nearest import Surface
 from .._numbers import number, shown, whole
 from ..schema import suggest
 from ._carry import carried, is_pictured
 from ._eyes import things
 from ._picture import outline_of
+from ._pose import posed, unposed
 from ._work import (
     LAID_OUT,
     Work,
@@ -98,12 +100,13 @@ def sculpt(work: Work, *, path: object, brush: str = "CLAY", width: float = 60, 
         pressures = np.interp(along, far / max(float(far[-1]), 1e-9), given)[good]
     radius, force = 0.5 * across * work.view.pixel_size(depth), number(strength, "strength", low=0.0, high=10.0)
     soft = _choice(falloff, "falloff", _sculpt.FALLOFFS)
-    result = _sculpt.stroke(obj, kind, places[good].tolist(), radius, force, pressure=None if pressures is None else pressures.tolist(),
+    spots = _resting(work, obj, places[good], drag).tolist()
+    result = _sculpt.stroke(obj, kind, spots, radius, force, pressure=None if pressures is None else pressures.tolist(),
                             falloff=soft, symmetry=axes, invert=bool(invert))
     if kind == "SMOOTH" and not invert:
         # One pass evens out what is an edge or two wide: on a fine mesh, as many as it takes to be felt over the brush.
         for _round in range(_more_rounds(obj, radius)):
-            _ = _sculpt.stroke(obj, kind, places[good].tolist(), radius, force, pressure=None if pressures is None else pressures.tolist(),
+            _ = _sculpt.stroke(obj, kind, spots, radius, force, pressure=None if pressures is None else pressures.tolist(),
                                falloff=soft, symmetry=axes)
     if kind != "MASK":
         _coarse(work, obj, int(result["verts_moved"]))
@@ -115,6 +118,18 @@ def sculpt(work: Work, *, path: object, brush: str = "CLAY", width: float = 60, 
     work.marks.append(line[good])
     return {"on": obj.name, "vertices": int(result["verts_moved"]),
             "moved_px": round(float(result.get("max_displacement", 0.0)) / work.view.pixel_size(depth), 1)}
+
+
+def _resting(work: Work, obj: bpy.types.Object, places: Floats, drag: bool) -> Floats:
+    """Places on a posed thing, where a brush has to go on its own mesh; one that drags goes on as it began."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    now, carries = posed(work, obj, mesh)
+    if carries is None:
+        return places
+    surface = Surface.of(mesh, now)
+    index = surface.triangles[surface.nearest(places[:1] if drag else places).triangle, 0]
+    index = np.broadcast_to(index, len(places))
+    return unposed(places - carries[index, :, 3], carries[index])
 
 
 def _more_rounds(obj: bpy.types.Object, radius: float) -> int:
@@ -146,15 +161,24 @@ def offset(work: Work, obj: bpy.types.Object, wanted: Floats) -> int:
 
 
 def _pulled(work: Work, obj: bpy.types.Object, axes: str, pull: Any) -> Floats:
-    """``pull`` (world places to steps and how strongly they count) over an object and its mirrored sides."""
+    """``pull`` (world places to steps and how strongly they count) over an object and its mirrored sides. It is asked about places
+    as the picture shows them, posed; which place is the other side of which is a matter of the pose the thing was built in."""
     mesh = cast(bpy.types.Mesh, obj.data)
-    world = work.world(obj, mesh)
+    now, carries = posed(work, obj, mesh)
+    built = now if carries is None else work.world(obj, mesh)
     matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
-    local = (world - matrix[:3, 3]) @ np.linalg.inv(matrix[:3, :3]).T
-    total, counted = np.zeros(world.shape), np.zeros(len(world))
+    local = (built - matrix[:3, 3]) @ np.linalg.inv(matrix[:3, :3]).T
+    total, counted = np.zeros(built.shape), np.zeros(len(built))
     for sign in flips(axes):
-        steps, weight = pull((local * sign) @ matrix[:3, :3].T + matrix[:3, 3])
-        back = ((steps @ np.linalg.inv(matrix[:3, :3]).T) * sign) @ matrix[:3, :3].T
+        places = (local * sign) @ matrix[:3, :3].T + matrix[:3, 3]
+        there = carries
+        if carries is not None:
+            if len(mesh.polygons) and (sign < 0.0).any():  # as the pose carries what lies on the other side
+                surface = Surface.of(mesh, built)
+                there = carries[surface.triangles[surface.nearest(places).triangle, 0]]
+            places = np.einsum("nij,nj->ni", cast(Floats, there)[:, :, :3], places) + cast(Floats, there)[:, :, 3]
+        steps, weight = pull(places)
+        back = ((unposed(steps, there) @ np.linalg.inv(matrix[:3, :3]).T) * sign) @ matrix[:3, :3].T
         total += back * weight[:, None] ** 2
         counted += weight
     return total / np.maximum(counted, 1e-12)[:, None]
@@ -332,7 +356,7 @@ def bend(work: Work, *, at: object, start: object, to: object = None, turn: floa
 
     # The limb itself: what holds together with the place at 'from', past the joint.
     mesh = work.editable(obj)
-    world = work.world(obj, mesh)
+    world = posed(work, obj, mesh)[0]
     past = shares(world) > 0.0
     if not past.any():
         raise ValueError(f"nothing of {obj.name!r} lies past the joint")
@@ -340,7 +364,7 @@ def bend(work: Work, *, at: object, start: object, to: object = None, turn: floa
     for _round in range(2):  # in whichever order they are named
         for thing in others:
             mesh = work.editable(thing)
-            world = work.world(thing, mesh)
+            world = posed(work, thing, mesh)[0]
             past = shares(world) > 0.0
             swinging = swinging.with_(_pieces(mesh, past), past, world)[1]
     swung, went = 0, list[str]()
