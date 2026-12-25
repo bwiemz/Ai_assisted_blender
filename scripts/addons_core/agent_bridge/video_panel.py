@@ -23,7 +23,6 @@ __all__ = (
 )
 
 import time
-import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +30,7 @@ import bpy
 import bpy.utils.previews
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, PointerProperty, StringProperty
 
+from . import helper_panel
 from .panel_text import characters, lines, time_left
 
 _ENDED = ("DONE", "FAILED", "CANCELLED")
@@ -55,7 +55,7 @@ def _look(take: str) -> None:
     known = _State.take["job"] if _State.take is not None else ""
     if time.monotonic() - _State.read < _FRESH and known == take:
         return
-    from agent_tracker import setup
+    from agent_tracker.setup import TRACKER as setup
 
     _State.missing = setup.check()
     _State.possible = setup.unsupported() is None
@@ -87,7 +87,7 @@ def _follow() -> None:
 
 def _tick() -> "float | None":
     """Renew what the panel shows; the seconds to the next time, or None when nothing goes on."""
-    from agent_tracker import setup
+    from agent_tracker.setup import TRACKER as setup
 
     going = False
     if _State.setup is not None and _State.setup["state"] not in _ENDED:
@@ -195,9 +195,9 @@ class AGENT_BRIDGE_OT_video_cancel(bpy.types.Operator):  # type: ignore[misc]
         del context
         if self.setup:
             from agent_generator import jobs
-            from agent_tracker import places
+            from agent_tracker.setup import TRACKER
 
-            _State.setup = jobs.cancel(places.home() / "setup")
+            _State.setup = jobs.cancel(TRACKER.folder())
         elif _State.take is not None and _State.take["state"] != "GONE":
             from agent import video_motion
 
@@ -294,24 +294,6 @@ class AGENT_BRIDGE_OT_video_pick(bpy.types.Operator):  # type: ignore[misc]
         return {'FINISHED'}
 
 
-class AGENT_BRIDGE_OT_video_licence(bpy.types.Operator):  # type: ignore[misc]
-    """Read this licence in the web browser"""
-
-    bl_idname = "agent_bridge.video_licence"
-    bl_label = "Read"
-
-    url: StringProperty(options={'SKIP_SAVE'})  # type: ignore[valid-type]
-
-    def execute(self, context: bpy.types.Context) -> set[str]:
-        del context
-        from agent_tracker import setup
-
-        if self.url not in [licence["url"] for licence in setup.licences()]:
-            return {'CANCELLED'}
-        _ = webbrowser.open(self.url)
-        return {'FINISHED'}
-
-
 class AGENT_BRIDGE_OT_video_setup(bpy.types.Operator):  # type: ignore[misc]
     """Download the body tracker to this computer, once"""
 
@@ -327,30 +309,17 @@ class AGENT_BRIDGE_OT_video_setup(bpy.types.Operator):  # type: ignore[misc]
 
     def draw(self, context: bpy.types.Context) -> None:
         del context
-        from agent_tracker import places, setup
+        from agent_tracker.setup import TRACKER as setup
 
-        layout = self.layout
-        size = setup.needed()
-        column = layout.column(align=True)
-        column.label(text=f"Downloads about {size['download'] / 1e6:.0f} MB and takes {size['disk'] / 1e6:.0f} MB of "
-                          "disk space in")
-        column.label(text=str(places.home()))
-        column.label(text="It needs no graphics card. Your videos never leave this computer.")
-        box = layout.box().column(align=True)
-        for licence in setup.licences():
-            row = box.row()
-            row.label(text=licence["title"], icon='TEXT')
-            row.operator(AGENT_BRIDGE_OT_video_licence.bl_idname, icon='URL').url = licence["url"]
-            for what in licence["covers"]:
-                box.label(text=what, icon='BLANK1')
-        layout.prop(self, "agree")
+        helper_panel.agreement(self.layout, setup, "It needs no graphics card. Your videos never leave this computer.")
+        self.layout.prop(self, "agree")
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         del context
         if not self.agree:
             self.report({'ERROR'}, "Nothing was downloaded: agree to the licence to go on")
             return {'CANCELLED'}
-        from agent_tracker import setup
+        from agent_tracker.setup import TRACKER as setup
 
         try:
             _State.setup = setup.start(agreed=True)
@@ -492,7 +461,6 @@ classes = (
     AGENT_BRIDGE_OT_video_apply,
     AGENT_BRIDGE_OT_video_look,
     AGENT_BRIDGE_OT_video_pick,
-    AGENT_BRIDGE_OT_video_licence,
     AGENT_BRIDGE_OT_video_setup,
     AGENT_BRIDGE_MT_videos,
     AGENT_BRIDGE_PT_video,

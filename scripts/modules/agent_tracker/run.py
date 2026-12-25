@@ -25,7 +25,8 @@ from typing import Any
 
 from agent_generator import jobs
 
-from . import places, setup
+from . import places
+from .setup import TRACKER
 
 #: Frames a second that are looked at: every second one of a 120 frames a second video, and so on.
 _MOST_FPS = 60.0
@@ -55,7 +56,7 @@ def _tracker(vision: Any, quality: str, *, video: bool = True) -> Any:
     from mediapipe.tasks.python import BaseOptions
 
     # The file is read here: MediaPipe opens no path with letters outside ASCII on Windows.
-    base = BaseOptions(model_asset_buffer=setup.model(quality).read_bytes())
+    base = BaseOptions(model_asset_buffer=TRACKER.model(quality).read_bytes())
     mode = vision.RunningMode.VIDEO if video else vision.RunningMode.IMAGE
     return vision.PoseLandmarker.create_from_options(vision.PoseLandmarkerOptions(base_options=base, running_mode=mode))
 

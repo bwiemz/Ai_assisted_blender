@@ -24,6 +24,7 @@ __all__ = (
     "Chat",
     "Exchange",
     "NotFound",
+    "Program",
     "Step",
     "find_program",
     "find_server",
@@ -216,7 +217,7 @@ class Ask:
         return code if isinstance(code, str) else "\n".join(f"{key}: {value}" for key, value in self.given.items())
 
 
-class _Program:
+class Program:
     """The running program and the two threads that read and write its lines."""
 
     def __init__(self, command: Sequence[str], folder: Path, environment: Mapping[str, str]) -> None:
@@ -368,7 +369,7 @@ class Chat:
         #: Why nothing comes, when Claude does not answer and is asked again.
         self.waits: str = ""
         self.trouble: str = ""
-        self._program: _Program | None = None
+        self._program: Program | None = None
         self._ending: list[threading.Thread] = []
         self._model: str = ""
         self._used: dict[str, Step] = {}
@@ -437,7 +438,7 @@ class Chat:
         self._ending = [thread for thread in self._ending if thread.is_alive()]
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
-            self._program = _Program(command, self.folder, _environment())
+            self._program = Program(command, self.folder, _environment())
         except OSError as error:
             raise NotFound(f"{command[0]} does not start: {error}") from error
         self._spent = 0.0
@@ -523,7 +524,7 @@ class Chat:
                 self.put_away()
         return changed
 
-    def _ended(self, program: _Program) -> None:
+    def _ended(self, program: Program) -> None:
         self._program = None
         self.asks.clear()
         if self.busy:

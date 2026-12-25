@@ -17,7 +17,8 @@ from pathlib import Path
 if __package__ in (None, ""):  # run as a folder: make it the package it is
     sys.path[0] = str(Path(__file__).resolve().parents[1])
 
-from agent_tracker import setup
+from agent_tracker import places
+from agent_tracker.setup import TRACKER
 
 if __name__ == "__main__":
-    sys.exit(setup.terminal())
+    sys.exit(TRACKER.terminal(takes=places.takes))

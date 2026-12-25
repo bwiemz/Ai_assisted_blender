@@ -19,7 +19,7 @@ models with a button to mend each, Materials (``materials_panel``) puts worn met
 the like on them with sliders, or makes one of a photo, the Recipes panel (``recipes_panel``) makes
 again what an agent made well, and in the Show the AI panel (``pointing_panel``) the person draws on
 the model to say which part they mean. The Chat tab (``chat_panel``) talks to the person's own Claude
-Code, which works in this Blender through the bridge.
+Code, which works in this Blender through the bridge; what is said to it can be spoken (``voice_panel``).
 """
 
 bl_info = {
@@ -49,8 +49,8 @@ from bpy.props import (
 
 from . import mcp_to_blender_server
 from . import animal_panel, break_panel, create_panel, generate_panel, landscape_panel
-from . import chat_panel, check_panel, labels_panel, light_camera_panel, materials_panel, pointing_panel, recipes_panel
-from . import video_panel, weather_panel
+from . import chat_panel, check_panel, helper_panel, labels_panel, light_camera_panel, materials_panel, pointing_panel, recipes_panel
+from . import video_panel, voice_panel, weather_panel
 
 _PORT_MIN = 1024
 _PORT_MAX = 65535
@@ -236,6 +236,11 @@ class _BlenderMCPPreferences(bpy.types.AddonPreferences):  # type: ignore[misc]
         ),
         default=True,
     )
+    voice_send: BoolProperty(  # type: ignore[valid-type]
+        name="Send What Was Spoken",
+        description="Send it as soon as you are done speaking. Off: it is put in the text box, to be read first",
+        default=True,
+    )
     chat_program: StringProperty(  # type: ignore[valid-type]
         name="Claude Code",
         description="The claude program the Chat tab runs. Leave empty to look for it in the usual places",
@@ -381,7 +386,9 @@ _classes = (
     _BlenderMCPPreferences,
     _AGENT_BRIDGE_OT_server_start,
     _AGENT_BRIDGE_OT_server_stop,
+    *helper_panel.classes,
     *chat_panel.classes,
+    *voice_panel.classes,
     *labels_panel.classes,
     *create_panel.classes,
     *animal_panel.classes,
@@ -402,6 +409,7 @@ def register() -> None:
     for cls in _classes:
         bpy.utils.register_class(cls)
     chat_panel.register()
+    voice_panel.register()
     create_panel.register()
     animal_panel.register()
     light_camera_panel.register()
@@ -455,6 +463,7 @@ def unregister() -> None:
     light_camera_panel.unregister()
     animal_panel.unregister()
     create_panel.unregister()
+    voice_panel.unregister()
     chat_panel.unregister()
     for cls in reversed(_classes):
         bpy.utils.unregister_class(cls)

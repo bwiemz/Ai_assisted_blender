@@ -983,6 +983,7 @@ and what the tools tell about your file go to Claude, as they do when you use Cl
 - **"This" and "here"** are what you have selected or drawn on the model (below). With each message goes
   a line about the file: its name, the mode, the frame, and what is active and selected.
 - **Pictures**: the button beside *Send* adds photos or drawings of what you want.
+- **Speaking** instead of typing: hold F8 and say it (below).
 - **What it did**: under each answer stands what is different in the file, measured and not taken from
   what the AI says. The arrow beside your message goes back to how the file was before it, for the last
   six messages; what you did yourself since then is undone too, and Ctrl+Z brings it back. An answer
@@ -1001,6 +1002,30 @@ The conversation is kept for *Go On with the Last Chat* after Blender was closed
 Claude Code runs in that folder, so settings that came with a downloaded project do not reach it. It is
 put away after a quarter of an hour without a word, and takes the conversation up again with the next
 message.
+
+**Speaking to it.** Hold F8 anywhere in Blender, say what you want, and let go: it is written down and sent.
+A tap on F8, or the button beside *Send*, listens until the next one, or Enter; Esc forgets what was said. What
+was understood so far is shown over the 3D view, in the tab and in the status bar while you speak. In the
+gear, *Hold to Speak* is another key, and with *Send What Was Spoken* off the words go to the text box, to be
+read first. One go is three minutes at most.
+
+![Speaking to the chat](img/speak.png)
+
+It has to be set up once: the first press shows what is downloaded (about 710 MB, 800 MB on the disk, in
+`~/BlenderAgent/listener`) and the licences to agree to. Or in a terminal, from the source tree:
+
+```bash
+python3 scripts/modules/agent_listener setup
+```
+
+The words are recognised on your own computer, without a graphics card or an account, by the model
+[Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) (Moondream and NVIDIA) run by
+[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), in a program of its own beside Blender. Your voice is never
+sent anywhere or written to a file; the words go to the chat as if you had typed them. It knows 25 European
+languages and finds out by itself which one is spoken. It takes about 1 GB of memory while it runs, and is put
+away after five minutes without a word; the first words after that wait two or three seconds longer. On Linux
+it records with `parec`, `pw-record` or `arecord`, one of which desktops come with. On macOS and Windows the system
+has to allow Blender the microphone, and says so.
 
 ### Showing the AI what you mean
 

@@ -2,7 +2,8 @@
  "licences": {
   "apache-2.0": {
    "title": "Apache License 2.0",
-   "url": "https://www.apache.org/licenses/LICENSE-2.0"
+   "url": "https://www.apache.org/licenses/LICENSE-2.0",
+   "covers": ["MediaPipe", "OpenCV"]
   }
  },
  "files": {
