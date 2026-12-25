@@ -396,21 +396,22 @@ def _edges(sight: Sight, covered: Bools, places: Floats, normals: Floats, step: 
     met: list[tuple[int, Any, Any, Any]] = []
     kept: list[Any] = []
     flush: list[tuple[Any, Any, Any, Any]] = []
-    borders = [np.zeros(ids.shape, dtype=np.float32) for _ in range(2)]  # where flush pieces meet, and where that is lined
+    borders = [np.zeros(ids.shape, dtype=np.float32) for _ in range(2)]  # where pieces meet, and where that is lined: the flush ones go with the rest
     count = int(ids.max(initial=0)) + 1
     for axis in (0, 1):
         a, b = np.moveaxis(ids, axis, 0), np.moveaxis(depth, axis, 0)
         c, k = np.moveaxis(pixel, axis, 0), np.moveaxis(index, axis, 0)
         fine = np.minimum(c[1:], c[:-1])
         jump = (a[1:] != a[:-1]) | (np.abs(b[1:] - b[:-1]) > JUMP * fine)
-        meets = (a[1:] != a[:-1]) & (k[1:] >= 0) & (k[:-1] >= 0) & (np.abs(b[1:] - b[:-1]) < 6.0 * fine)
+        border = (a[1:] != a[:-1]) & (k[1:] >= 0) & (k[:-1] >= 0)
+        meets = border & (np.abs(b[1:] - b[:-1]) < 6.0 * fine)
         both = np.nonzero(jump & (k[1:] >= 0) & (k[:-1] >= 0))
         one, other = k[1:][both], k[:-1][both]
         jump[both] = ~goes_on(places[one], normals[one], places[other], normals[other], fine[both])
         nearer = b[1:] < b[:-1]
         close = np.nonzero(meets)
-        np.moveaxis(borders[0], axis, 0)[1:] += meets
-        np.moveaxis(borders[1], axis, 0)[1:] += meets & jump
+        np.moveaxis(borders[0], axis, 0)[1:] += border
+        np.moveaxis(borders[1], axis, 0)[1:] += border & jump
         one, other = a[1:][close].astype(np.int64), a[:-1][close].astype(np.int64)
         met.append((axis, jump, nearer, b))
         kept.append(meets)
@@ -418,7 +419,8 @@ def _edges(sight: Sight, covered: Bools, places: Floats, normals: Floats, step: 
     _pairs, which = np.unique(np.concatenate([entry[1] for entry in flush]), return_inverse=True)
     ahead = np.bincount(which, np.concatenate([np.where(entry[2], entry[3], -entry[3]) for entry in flush])) < 0.0  # of a pair, the later one
     start = 0
-    lined = blurred(borders[1], 4) > 0.5 * blurred(borders[0], 4)
+    # How far off the next thing is found to be goes up and down with each step of a border that runs aslant: a stretch is longer than one.
+    lined = blurred(borders[1], 12) > 0.2 * blurred(borders[0], 12)
     for (axis, jump, nearer, b), meets, (close, _keys, later, _gaps) in zip(met, kept, flush, strict=True):
         nearer[close] = ahead[which[start:start + len(later)]] == later
         start += len(later)

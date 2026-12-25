@@ -447,9 +447,12 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
 
 
 def halved(picture: Picture) -> Picture:
-    """A picture at half its size, each pixel the mean of four."""
-    tall, wide = picture.shape[0] // 2, picture.shape[1] // 2
-    rgb = linear(picture[:2 * tall, :2 * wide, :3].astype(np.float64)).reshape(tall, 2, wide, 2, 3).mean(axis=(1, 3))
-    out = np.ones((tall, wide, 4), dtype=np.float32)
-    out[..., :3] = encoded(rgb)
-    return out
+    """A picture at half its size, each pixel the mean of the four it covers and, for a little, of those round them.
+
+    Of the colours as they are shown, not of their light: there half a dark line on a bright thing is nearly gone, and what is
+    left of it a row of steps."""
+    out = picture[:picture.shape[0] // 2 * 2, :picture.shape[1] // 2 * 2]
+    for _axis in range(2):
+        full = np.concatenate([out[:1], out, out[-1:]])
+        out = (0.375 * (full[1:-1:2] + full[2::2]) + 0.125 * (full[:-2:2] + full[3::2])).swapaxes(0, 1)
+    return np.ascontiguousarray(out).astype(np.float32, copy=False)

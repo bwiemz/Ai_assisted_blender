@@ -124,10 +124,10 @@ def _out(places: Floats, links: Ints, wall: _Wall, off: float, soft: float, far:
         mine = np.flatnonzero(label == piece)
         here = label[inner] == piece
         gates = places[ends[here]].mean(axis=1)
-        out = _outward(places[mine], gates, faces_to[inner[here]], wall, soft, off, far)
+        out, long = _outward(places[mine], gates, faces_to[inner[here]], wall, soft, off, far)
         steps = np.zeros((len(mine), 3))
         for _round in range(_ROUNDS):
-            need = _needed(places[mine] + steps, out, wall, off, far)
+            need = (_needed if long else _inside)(places[mine] + steps, out, wall, off, far)
             if float(need.max(initial=0.0)) < 1e-6:
                 break
             steps += _along(places[mine], need, soft)[:, None] * out
@@ -137,8 +137,8 @@ def _out(places: Floats, links: Ints, wall: _Wall, off: float, soft: float, far:
     return total, moved
 
 
-def _outward(places: Floats, gates: Floats, faces_to: Floats, wall: _Wall, soft: float, off: float, far: float) -> Floats:
-    """Which way is out for each place of a piece. A long one, such as a lock, goes all one way, across itself: of the ways the
+def _outward(places: Floats, gates: Floats, faces_to: Floats, wall: _Wall, soft: float, off: float, far: float) -> tuple[Floats, bool]:
+    """Which way is out for each place of a piece, and whether it is a long one. Such a one, a lock, goes all one way, across itself: of the ways the
     wall faces where it goes through, the one that takes it out soonest. A wide one, such as a skirt, goes at each place as the
     wall faces nearest by."""
     middle = places - places.mean(axis=0)
@@ -154,11 +154,17 @@ def _outward(places: Floats, gates: Floats, faces_to: Floats, wall: _Wall, soft:
                 ways.append(way)
         if ways:
             costs = [float(_needed(places, np.broadcast_to(way, places.shape), wall, off, 4.0 * far).max(initial=0.0)) for way in ways]
-            return np.broadcast_to(ways[int(np.argmin(costs))], places.shape)
+            return np.broadcast_to(ways[int(np.argmin(costs))], places.shape), True
     apart = np.linalg.norm(places[:, None] - gates[None], axis=2)
-    weight = np.exp(-(apart - apart.min(axis=1, keepdims=True)) / soft)
-    turned = weight @ faces_to
-    return turned / np.maximum(np.linalg.norm(turned, axis=1, keepdims=True), 1e-9)
+    apart -= apart.min(axis=1, keepdims=True)
+    out, settled = np.zeros_like(places), np.zeros(len(places), dtype=np.bool_)
+    for near in (soft, soft / 2.0, soft / 4.0, soft / 8.0):  # what goes right round, such as a waist, has them face every way: there only the nearest count
+        weight = np.exp(-apart / near)
+        turned = weight @ faces_to
+        length = np.linalg.norm(turned, axis=1)
+        out[~settled] = turned[~settled] / np.maximum(length[~settled], 1e-9)[:, None]
+        settled |= length > 0.6 * weight.sum(axis=1)
+    return out, False
 
 
 def _needed(places: Floats, out: Floats, wall: _Wall, off: float, far: float) -> Floats:
@@ -168,6 +174,14 @@ def _needed(places: Floats, out: Floats, wall: _Wall, off: float, far: float) ->
     faces_it = np.einsum("nk,nk->n", wall.surface.normals(np.maximum(hit, 0)), out) > 0.05
     need = np.where(there, far - np.where(there, along, 0.0) + off + wall.shell[np.maximum(hit, 0)], 0.0)
     return np.where(there & faces_it, np.maximum(need, 0.0), 0.0)
+
+
+def _inside(places: Floats, out: Floats, wall: _Wall, off: float, far: float) -> Floats:
+    """How far places that are in the wall have to go to be out of it, the first time: what is wide goes round things and between
+    them, a skirt round the hips and over the thighs, and must not come out past the next of them."""
+    hit, along = wall.surface.cast(places - off * out, out, reach=far + off)
+    leaves = (hit >= 0) & (np.einsum("nk,nk->n", wall.surface.normals(np.maximum(hit, 0)), out) > 0.05)
+    return np.where(leaves, np.where(leaves, along, 0.0) + wall.shell[np.maximum(hit, 0)], 0.0)
 
 
 def _along(places: Floats, need: Floats, soft: float) -> Floats:

@@ -45,7 +45,7 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - An arm is no pipe: it swells below the shoulder and again below the elbow, is narrow just above the elbow and at the wrist, and its two sides swell at different heights. A leg likewise: the calf's outer side is fullest higher
   than its inner one. Small `move`s of 2 to 4 millimetres from the front are enough.
 - A boot is a foot first: a `block` from the side and the top with the heel raised, an arch and a toe that ends in a soft point; a waisted sole under it, a heel of its own; the shaft a second `block`, FUSED with it. Look at it
-  from the side: one must see daylight under the arch. Then `faces` DELETE the bare foot in it, once the body is bound, or it shines through.
+  from the side: one must see daylight under the arch. A toe cap in the colour of the sole makes it a shoe, one of gold a toy. Then `faces` DELETE the bare foot in it, once the body is bound, or it shines through.
 - Body under clothes: model it only where it shows. Leave a gap of 5 to 10 mm between skin and cloth, or it shines through.
 
 ## face
@@ -58,8 +58,11 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - A face that is there already is changed line by line: `move` with a path for `from` (the upper lid as it is) and one for `to` (as it should be), `width` about the height of the
   eye. Calm: the upper lid flatter, its outer end lower, the lower lid up a little. Then a few strokes and no more: a dark lash line of its own (`draw`, `onto`, thickest at two
   thirds, a short flick at the end), brows thin and a little inward, `paint` blush low on the cheeks with `hardness` 0 at 0.3 `opacity`, a short line for the nose, a warm darker one for the mouth.
-- The iris is large: the upper lid cuts it and the lower one touches it; a whole ring of white round it stares. Large irises look cross-eyed when both point straight ahead: turn each a little outward. Lower the lash's inner end, lift the outer one. Then the jaw in one `move`: from the
+- The iris is large: the upper lid cuts it and the lower one touches it; a whole ring of white round it stares, and so does a pupil wider than a third of it. Large irises look cross-eyed when both point straight ahead: turn each a little outward. Lower the lash's inner end, lift the outer one. Then the jaw in one `move`: from the
   ear a soft line in to a small chin, no corner where cheek and jaw meet. Judge a face as small as it will be seen, with the whole figure in the picture, and not only close by.
+- An ear that hair covers breaks the line of the cheek from the other side. From the "right", `move` it into the head: `from` and `to` the same line down the ear, `nearer` minus its own depth. From the front, with
+  `through`, the cheek beside it is drawn in as well, and the jaw looks heavy.
+- The corners of the mouth decide the mood: a little up, the lips a finger's breadth apart with a warm dark between them, is a smile at any size; a short flat line is a doll.
 - Keep it smooth: large SMOOTH strokes, no lumps under the light from the side (`light`). Eyes, brows and mouth are painted or thin
   forms laid on, not carved.
 
@@ -69,7 +72,7 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - Good hair is about a dozen great locks, not fifty ropes. Each is one sheet a quarter to a third of the head wide that parts only near its end: `draw` LOCK with `tips` 2 or 3 and
   `part` 0.55 to 0.7. All of it is shaded as one round form, with fine strands painted along each lock by `finish`; ropes side by side, each with a light and a dark side of its own, look like noodles.
 - In this order: an under-layer over the nape a tone darker than the rest, five to seven `tips`, so that one looks into depth and not at the neck; the back in three such locks, the middle one
-  longest and over the other two; each side one, over the ear; each temple one, from the parting past the cheek to the chest; the fringe three or four; then six or eight thin ones of one tip over the seams between them.
+  longest and over the other two; each side one, over the ear; each temple one, from the parting past the cheek to the collar: what goes on down to the chest hides the shoulders and all that is worn there, so let one thin lock do it, on one side only; the fringe three or four; then six or eight thin ones of one tip over the seams between them.
 - Draw each where it is seen from outside: the back from `az180el8`, a side from `az78el8`, a temple from `az40`, the fringe from the front. A lock with a `depth` goes just where its path does, each point as much `nearer`
   as its third number says: so it leaves the head in a curve of its own, out over the ear, in at the neck, out again at its end, and not as a cloth that clings.
 - Widths as [0.3, 0.85, 1, 1, 0.95, 0.95, 1, 0.95, 0.8, 0.6, 0.4] of the widest for a sheet with tips (it stays wide; the tips do the narrowing), [0.1, 0.7, 1, 1, 0.9, 0.6, 0] for one of a single tip; `thick` about a third.
@@ -105,6 +108,8 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - Large quiet areas against small busy ones: detail belongs at collar, cuffs, belt, hem and one shoulder. Leave the rest plain.
 - What lies close (bodice, sleeves, gloves, stockings) is `faces` COVER: an `area` over the limb with `through`, lifted 3 to 6 mm. What
   hangs is `cloth` with `folds` (cape, coat tails, sash) or `revolve` with `pleats` (skirt), its folds modelled, not painted on.
+- A coat tail falls a hand's breadth straight down from the belt before it spreads, and a sash or a belt lies over where it begins: one that leaves the waist at once in a straight line is a plank.
+- A cuff ends in a wide flare or a clean ring. A point drawn out at the elbow looks like a second thumb.
 - What goes round (belt, cuffs, hems, collar, choker, garter) is a `band`: one line across the thing. Every hem and cuff gets one, in the accent colour, thin.
 - Every edge has thickness: `surface` SHELL. Along every open edge a `trim` in the accent metal, 3 to 6 mm wide; that alone makes a costume look made. Then two or three
   small rich things where one looks: a brooch at the collar, a buckle, a row of buttons (`trim` with `what`), a chain with a charm, a bow or an ornament in the hair.

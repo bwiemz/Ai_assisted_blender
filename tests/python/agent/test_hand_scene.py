@@ -794,6 +794,37 @@ class Finished(Case):
         self.assertGreater(float(lined.any(axis=1).mean()), 0.9)
         self.assertEqual(len(np.unique(sight.part[130:270, 180:220][lined])), 1)
 
+    def test_a_line_along_an_aslant_trim_has_no_gaps(self) -> None:
+        """With each step of an aslant border the cloth is found a little nearer or farther behind the trim: the line goes on over them all."""
+        from agent._eye import see
+        from agent.hand._picture import _edges
+        for wide, thick, off in ((8, 3, 15), (20, 4, 15), (20, 3, 30), (20, 4, 8)):
+            with self.subTest(wide=wide, thick=thick, off=off):
+                empty()
+                _ = plane("Cloth", 4.0, 20)
+                view = self.canvas(view="top")
+                _ = self.do({"do": "trim", "rim": False, "path": [[200 - off, 380], [200 + off, 20]], "width": wide, "thick": thick, "on": "Cloth", "name": "Trim"},
+                            view=view)
+                sight = see(hand._eyes.held(self.canvas(view="top")).view)
+                covered = sight.part >= 0
+                rows, columns = np.nonzero(covered)
+                _part, _face, spots, normals = sight.at(rows, columns)
+                lined = _edges(sight, covered, spots, normals)
+                trim = sight.part == next(k for k, entry in enumerate(sight.parts) if entry.owner.name == "Trim")
+                first = trim.argmax(axis=1)
+                self.assertTrue(all(lined[row, first[row] - 1:first[row] + 2].any() for row in range(60, 340)))
+
+    def test_a_dark_line_on_white_is_as_wide_when_made_smaller(self) -> None:
+        """Half a line is half as dark, wherever it falls between the pixels: else an aslant one is a row of steps."""
+        from agent.hand._lit import halved
+        for at in range(6, 10):
+            picture = np.ones((4, 16, 4), dtype=np.float32)
+            picture[:, at:at + 2, :3] = 0.0
+            small = halved(picture)
+            self.assertEqual(small.shape, (2, 8, 4))
+            self.assertAlmostEqual(float((1.0 - small[0, :, 0]).sum()), 1.0, places=5)
+            self.assertLess(float((1.0 - small[0, :, 0]).max()), 0.8)
+
     def test_locks_part_softly_within_a_head_of_hair(self) -> None:
         """Its outline is drawn whole; a lock that lies before another one of the same hair has half a line, and a trim a whole one."""
         dark = {}
@@ -1278,6 +1309,37 @@ class Clear(Case):
                 _ = hand.undo()
                 np.testing.assert_allclose(places(lock), before, atol=1e-6)
                 bpy.data.objects.remove(lock)
+
+    def test_a_skirt_comes_off_a_thigh_and_stays_at_the_waist(self) -> None:
+        """It is out of what it is in, and no farther: not past a hand in front of it as well."""
+        _ = ball("Body", at=(0.0, 0.0, 1.2), radius=0.75)
+        thigh = ball("Thigh", at=(0.0, -0.7, -0.6), radius=0.5)
+        _ = ball("Hand", at=(0.0, -1.6, -0.5), radius=0.15)
+        _ = self.do({"do": "revolve", "profile": [[260 + 2 * k, 150 + 6 * k] for k in range(26)], "axis": [[200, 100], [200, 300]], "depth": "Body", "close": False, "sides": 96, "name": "Skirt"}, view=self.canvas())
+        skirt = bpy.data.objects["Skirt"]
+        before = places(skirt)
+        self.assertLess(float(np.linalg.norm(before - np.array(thigh.location), axis=1).min()), 0.45)
+        _ = self.do({"do": "clear", "on": "Skirt", "of": ["Body", "Thigh", "Hand"]}, view=self.canvas())
+        after = places(skirt)
+        self.assertGreater(float(np.linalg.norm(after - np.array(thigh.location), axis=1).min()), 0.49)
+        self.assertLess(float(np.linalg.norm(after - before, axis=1).max()), 0.35)
+        np.testing.assert_allclose(after[before[:, 1] > 0.5], before[before[:, 1] > 0.5], atol=1e-6)  # behind it hangs as it did
+
+    def test_a_waist_comes_out_on_every_side(self) -> None:
+        """All round the ways out face away from each other: each place goes its own, and none goes up the middle."""
+        _ = self.do({"do": "revolve", "profile": [[260, 40], [256, 100], [235, 160], [250, 220], [265, 280], [255, 360]], "axis": [[200, 40], [200, 360]], "sides": 64,
+                     "name": "Body"}, view=self.canvas())
+        _ = self.do({"do": "revolve", "profile": [[225 + 3 * k, 160 + 6 * k] for k in range(26)], "axis": [[200, 100], [200, 300]], "depth": "Body",
+                     "close": False, "sides": 96, "name": "Skirt"}, view=self.canvas())
+        skirt = bpy.data.objects["Skirt"]
+        before = places(skirt)
+        _ = self.do({"do": "clear", "on": "Skirt", "of": "Body"}, view=self.canvas())
+        moved = places(skirt) - before
+        self.assertGreater(float(np.linalg.norm(moved, axis=1).max()), 0.03)
+        self.assertLess(float(np.linalg.norm(moved, axis=1).max()), 0.3)
+        waist = before[:, 2] > before[:, 2].max() - 0.05
+        out = np.einsum("nk,nk->n", moved[waist, :2], before[waist, :2]) / np.linalg.norm(before[waist, :2], axis=1)
+        self.assertGreater(float(out.min()), 0.0)
 
     def test_what_does_not_meet_stays(self) -> None:
         _ = ball("Puff")
