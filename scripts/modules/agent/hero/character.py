@@ -57,6 +57,7 @@ from ..parts import faces_of
 from ..parts import stamp as _stamp
 from ..retopo.templates import LANDMARKS, TEMPLATE_ID
 from ..rig.builder import build_rig
+from ..rig.fingers import bind_fingers, finger_markers
 from ..rig.joints import correct
 from ..rig.markers import markers_from_mesh
 from ..skin import (
@@ -347,8 +348,10 @@ def base_character(*, name: str = "Hero", height: float = 1.65, style: str = "BA
         mesh.polygons.foreach_set("use_smooth", np.ones(len(mesh.polygons), dtype=bool))
         _unwrap(obj, faces_of(obj, "neck"))  # join_neck's part "neck" is the bridge, until the bones' parts
         obj["agent_landmarks"] = marks
-        armature = build_rig(markers_from_mesh(obj), name=f"{obj.name}_rig")
+        markers = markers_from_mesh(obj)
+        armature = build_rig({**markers, **finger_markers(obj, markers)}, name=f"{obj.name}_rig")
         _ = bind(obj, armature, max_influences=_BIND_INFLUENCES)
+        _ = bind_fingers(obj, armature, max_influences=_BIND_INFLUENCES)
         _rigid_head(obj, armature, marks)
         _correctives(obj, armature)
         _ = _auto_parts(obj, by=["BONE"])
