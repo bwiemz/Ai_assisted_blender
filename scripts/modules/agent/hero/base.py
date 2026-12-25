@@ -26,6 +26,7 @@ Each object holds ``agent_provenance``: ``{"source", "version", "licence", "url"
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,12 +39,13 @@ import numpy.typing as npt
 from mathutils import Matrix
 from mathutils.bvhtree import BVHTree
 
+from .. import _weights
 from .._numbers import shown, whole
 from .._result import returns
 from ..parts import assign as _assign_parts
 from ..parts import join as _join_objects
 
-__all__ = ("DATA", "KINDS", "OBJECTS", "join_neck", "load")
+__all__ = ("DATA", "KINDS", "OBJECTS", "join_neck", "load", "topology_hash")
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -55,6 +57,7 @@ OBJECTS: dict[str, str] = {"BODY": "HeroBase.Body", "HEAD": "HeroBase.Head"}
 #: The kinds :func:`load` takes.
 KINDS: tuple[str, ...] = tuple(OBJECTS)
 _LFS_POINTER = b"version https://git-lfs"
+_TOPOLOGY_TAG = b"agent-hero-topology/1:"
 
 
 def load(which: str) -> bpy.types.Object:
@@ -177,6 +180,27 @@ def _landmarks_of(  # pyright: ignore[reportUnusedFunction]  (the other hero mod
         raise ValueError(f"{arg}: {obj.name!r} lacks agent_landmarks {', '.join(missing)} (vertex indices), as "
                          "agent.hero.base_character gives the hero")
     return found
+
+
+def topology_hash(obj: bpy.types.Object) -> str:
+    """
+    The sha256 (hex) of mesh object ``obj``'s faces as vertex indices, in order: what shape keys,
+    sliders, skinning and moved vertices leave alone, and any added, removed or renumbered vertex
+    or face changes.
+
+    :raises TypeError: For an ``obj`` that is not a mesh object.
+    :raises ValueError: For an object in Edit mode.
+    """
+    mesh = cast(bpy.types.Mesh, _mesh_object(obj, "obj").data)
+    sizes = np.zeros(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", sizes)
+    corners = np.zeros(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", corners)
+    digest = hashlib.sha256(_TOPOLOGY_TAG)
+    digest.update(np.array([len(mesh.vertices)], dtype="<i8").tobytes())
+    digest.update(sizes.astype("<i4").tobytes())
+    digest.update(corners.astype("<i4").tobytes())
+    return digest.hexdigest()
 
 
 def _alive(block: bpy.types.ID) -> bool:
@@ -497,6 +521,7 @@ def join_neck(body: bpy.types.Object, head: bpy.types.Object, *, rings: int = 2,
             data = cast(bpy.types.Mesh, cast(bpy.types.Mesh, obj.data).copy())
             made += [copy, data]
             copy.data = data
+            _drop_orphan_weights(data, len(obj.vertex_groups))
             copy.matrix_world = body.matrix_world.copy()
             for collection in body.users_collection or (cast(bpy.types.Scene, bpy.context.scene).collection,):
                 collection.objects.link(copy)
@@ -538,6 +563,24 @@ def join_neck(body: bpy.types.Object, head: bpy.types.Object, *, rings: int = 2,
                 bpy.data.meshes.remove(block)
         raise
     return {"object": joined.name, "loop_count": count, **result}
+
+
+def _drop_orphan_weights(mesh: bpy.types.Mesh, groups: int) -> None:
+    """Remove weights in groups the object does not have: joined, they would be in the other object's."""
+    _, index, _ = _weights.sparse(mesh)
+    if not len(index) or int(index.max()) < groups:
+        return
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        layer = bm.verts.layers.deform.active
+        assert layer is not None
+        for vert in bm.verts:
+            for group in [g for g, _ in vert[layer].items() if g >= groups]:
+                del vert[layer][group]
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
 
 
 def _check_winding(lower: Floats, upper: Floats) -> None:

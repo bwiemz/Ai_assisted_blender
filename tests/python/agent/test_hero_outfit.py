@@ -136,7 +136,9 @@ class HeroOutfitTest(unittest.TestCase):
         """The skirt's waist, as draped, is within 3 % of the hero's waist plus the skirt's ease."""
         self.assertEqual(sorted(self.result), ["measurements", "objects", "parts"])
         measured = hero.measure(self.body)
-        self.assertEqual(self.result["measurements"], measured)
+        self.assertEqual(set(self.result["measurements"]), set(measured))
+        for name, value in measured.items():  # dressed now, and measured as it was without its clothes
+            self.assertAlmostEqual(self.result["measurements"][name], value, places=5, msg=name)
         ease = cast(float, inspect.signature(garment.skirt).parameters["ease"].default)
         target = measured["waist"] + ease
         found = top_loop_length(self.made("skirt"))
@@ -183,6 +185,7 @@ class HeroOutfitTest(unittest.TestCase):
                 _ = outline_off(self.body, cleanup)
                 return hero_positions(self.body)
 
+        _ = garment.untuck(self.body)  # it is dressed as it is without its clothes
         rest = positions()
 
         def dress(hero_at: Any, *_args: object) -> list[bpy.types.Object]:

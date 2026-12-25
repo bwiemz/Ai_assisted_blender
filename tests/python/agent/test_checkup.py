@@ -432,6 +432,26 @@ class TestObjects(Case):
             with self.assertRaisesRegex((TypeError, ValueError), why):
                 wrong()
 
+    def test_outline_is_no_fault(self) -> None:
+        """The toon look's outline is a second shell round the surface, turned inside out."""
+        from agent import toon
+
+        obj = add("Ball", ball, smooth=True)
+        _ = toon.setup(obj)
+        self.assertGreater(len(obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.polygons), len(obj.data.polygons))
+        self.assertEqual(self.codes(), {})
+        outline = toon.outline_modifier(obj)
+        assert outline is not None
+        self.assertTrue(outline.show_viewport)
+
+    def test_a_face_keeps_its_mouth(self) -> None:
+        from agent import retopo
+
+        head = retopo.anime_head()
+        self.assertNotIn("HOLES", self.codes())
+        del head["agent_landmarks"]
+        self.assertIn("HOLES", self.codes())
+
     def test_table(self) -> None:
         from agent.checkup._fixes import FIXES, MESH_FIXES
         from agent.checkup._mesh import MESH_CHECKS
@@ -448,10 +468,12 @@ class TestOwnWork(Case):
     """There is nothing to say about what this build makes itself."""
 
     def test_things(self) -> None:
-        for kind in ("FURNITURE", "ROOF", "STAIRS", "ARCH", "ROCK", "TREE", "RAILING", "BRIDGE", "CHARACTER"):
+        for kind in ("FURNITURE", "ROOF", "STAIRS", "ARCH", "ROCK", "TREE", "RAILING", "BRIDGE", "CHARACTER", "HAIR", "GARMENT"):
             with self.subTest(kind=kind):
                 _ = bpy.ops.wm.read_homefile(use_empty=True)
-                _ = create_things.make(kind)
+                worn = kind in {"HAIR", "GARMENT"}
+                on = bpy.data.objects[create_things.make("CHARACTER")["object"]] if worn else None
+                _ = create_things.make(kind, on=on)
                 self.assertEqual(self.codes(), {})
 
     def test_rooms(self) -> None:

@@ -281,22 +281,21 @@ class _Scalp:
 
     def nearest(self, points: Array) -> tuple[Array, Array, Array]:
         """For each of ``points`` (N, 3): the nearest surface point, its smooth normal there, and
-        the signed distance to it (negative inside, by the face normal)."""
+        the signed distance to it (negative inside: behind the nearest face and its smooth normal)."""
         q, face_normal, index, distance = self._found(points)
         corners = self.tris[index]
         weights = _barycentric(q, self.co[corners[:, 0]], self.co[corners[:, 1]], self.co[corners[:, 2]])
         normal = np.einsum("nk,nkc->nc", weights, self.normals[corners])
         length = np.linalg.norm(normal, axis=1)
         normal = np.where((length > 1e-12)[:, None], normal / np.maximum(length, 1e-12)[:, None], face_normal)
-        inside = np.einsum("nc,nc->n", points - q, face_normal) < 0.0
+        # Outside a sharp edge, a point may be behind one of the edge's two faces: it is not behind both of them.
+        inside = ((np.einsum("nc,nc->n", points - q, face_normal) < 0.0)
+                  & (np.einsum("nc,nc->n", points - q, normal) < 0.0))
         return q, normal, np.where(inside, -distance, distance)
 
     def signed_distance(self, points: Array) -> Array:
-        """For each of ``points`` (N, 3): the distance to the surface, negative inside (by the
-        nearest face's normal)."""
-        q, face_normal, _index, distance = self._found(points)
-        inside = np.einsum("nc,nc->n", points - q, face_normal) < 0.0
-        return np.where(inside, -distance, distance)
+        """For each of ``points`` (N, 3): the distance to the surface, negative inside."""
+        return self.nearest(points)[2]
 
 
 def _barycentric(p: Array, a: Array, b: Array, c: Array) -> Array:
@@ -417,23 +416,26 @@ def _ribbon(build: _Builder, strand: int, samples: Array, tangents: Array, acros
                        ((0.0, t[i]), (1.0, t[i]), (1.0, t[i + 1]), (0.0, t[i + 1])), strand)
 
 
-def _section(what: str, widths: Array, normals: Array, across: Array, sides: int, thickness: float) -> Array:
-    """Each sample's cross-section corners, relative to the sample: (samples, corners, 3)."""
+def _section(what: str, widths: Array, normals: Array, across: Array, sides: int, thickness: float,
+             bend: float = 0.0) -> Array:
+    """Each sample's cross-section corners, relative to the sample: (samples, corners, 3). With ``bend`` its two ends
+    curve back, as on a cylinder of the radius 1 / ``bend``."""
     if what == "RIBBON":
         x, y = np.array([-1.0, 1.0]), np.zeros(2)
     else:
         x, y = _lens(sides)
     half = widths[:, None] / 2.0
-    return (half * x)[:, :, None] * across[:, None, :] + (half * thickness * y)[:, :, None] * normals[:, None, :]
+    out = half * thickness * y - 0.5 * bend * (half * x) ** 2
+    return (half * x)[:, :, None] * across[:, None, :] + out[:, :, None] * normals[:, None, :]
 
 
 def _clump(build: _Builder, strand: int, samples: Array, tangents: Array, normals: Array, across: Array,
-           widths: Array, t: Array, sides: int, thickness: float) -> None:
+           widths: Array, t: Array, sides: int, thickness: float, *, bend: float = 0.0) -> None:
     n = len(samples) - 1
     tip = widths[-1] <= 1e-9
     rows = n if tip else n + 1
     rings = samples[:rows, None, :] + _section("CLUMP", widths[:rows], normals[:rows], across[:rows], sides,
-                                               thickness)
+                                               thickness, bend)
     base = build.points(rings.reshape(-1, 3), np.repeat(t[:rows], sides), np.repeat(tangents[:rows], sides, axis=0))
     for i in range(rows - 1):
         for k in range(sides):
@@ -735,7 +737,7 @@ def _evaluated_world(obj: bpy.types.Object) -> tuple[Array, npt.NDArray[np.int32
 def check(hair_obj: bpy.types.Object, head_obj: bpy.types.Object, *, min_offset: float = 0.0) -> dict[str, Any]:
     """
     Hair vertices inside the head, or nearer its surface than ``min_offset``, as evaluated
-    (modifiers and pose applied), world space. Inside is judged by the nearest face's normal.
+    (modifiers and pose applied), world space. Inside is behind the nearest face and its smooth normal.
 
     :param min_offset: Metres the hair must stay out of the head.
     :return: {"penetrating_vertices": how many, "worst_depth": metres inside ``min_offset`` of
