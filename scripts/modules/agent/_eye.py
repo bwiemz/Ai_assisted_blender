@@ -517,9 +517,10 @@ def shadow_maps(squares: Sequence[tuple[Floats, Floats, float]], size: int, only
             evaluated = part.source.evaluated_get(depsgraph)
             mesh = evaluated.to_mesh()
         try:
-            for k in on if mesh is not None else ():
-                _ = _agent.raster_view(mesh, (views[k] @ part.matrix).ravel().tolist(), size, size, "BUFFERS", depth_buffer=maps[k],
-                                       skip_attribute=SKIP_ATTRIBUTE)
+            if mesh is not None:
+                for k in on:
+                    _ = _agent.raster_view(mesh, (views[k] @ part.matrix).ravel().tolist(), size, size, "BUFFERS", depth_buffer=maps[k],
+                                           skip_attribute=SKIP_ATTRIBUTE)
         finally:
             if evaluated is not None:
                 evaluated.to_mesh_clear()
