@@ -185,7 +185,7 @@ def evenly(points: Floats, *others: Floats, closed: bool, step: float) -> list[F
     if closed:
         points, others = np.concatenate([points, points[:1]]), tuple(np.concatenate([entry, entry[:1]]) for entry in others)
     far = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))))
-    many = min(max(math.ceil(far[-1] / max(step, 1e-12)), 24), 240)
+    many = min(max(math.ceil(far[-1] / max(step, 1e-12)), 24), 1200)
     at = np.linspace(0.0, far[-1], many, endpoint=not closed)
     return [np.column_stack([np.interp(at, far, entry[:, k]) for k in range(entry.shape[1])]) for entry in (points, *others)]
 

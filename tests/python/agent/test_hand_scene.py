@@ -1019,6 +1019,22 @@ class Finished(Case):
         self.assertLess(front[:, 1].max(), 0.0)  # only as far as the line runs
         self.assertAlmostEqual(np.ptp(front[:, 0]), 1.6, delta=0.15)
 
+    def test_a_long_trim_follows_every_fold_of_its_hem(self) -> None:
+        """A step too long cuts across a sharp fold, and the cloth comes through the trim there."""
+        def pleat(x: Any) -> Any:
+            return 0.1 * np.abs((x / 0.4) % 2.0 - 1.0)
+
+        obj = plane("Cloth", 8.0, 320)
+        for vertex in obj.data.vertices:
+            vertex.co.z = float(pleat(vertex.co.x))
+        _ = self.do({"do": "trim", "path": [[200, 380]], "width": 4, "on": "Cloth", "name": "Hem"}, view=self.canvas(across=9.0, view="top"))
+        rings = places(bpy.data.objects["Hem"]).reshape(-1, 16, 3).mean(axis=1)
+        front = rings[(rings[:, 1] < -3.9) & (np.abs(rings[:, 0]) < 3.5)]
+        front = front[front[:, 0].argsort()]
+        at = np.linspace(-3.4, 3.4, 681)
+        off = np.interp(at, front[:, 0], front[:, 2]) - pleat(at)
+        self.assertLess(float(np.ptp(off)), 0.025)  # of folds a tenth deep
+
     def test_a_line_laid_on_a_form_has_no_steps(self) -> None:
         """A pixel is large here; the line lies where it was drawn, between them too."""
         _ = ball(radius=1.5)

@@ -189,7 +189,8 @@ def trim(work: Work, *, path: object, rim: bool = True, what: object = None, wid
     if apart is not None or count is not None:
         raise ValueError("'apart' and 'count' are for a row of things: name them with 'what'")
     around = float(np.linalg.norm(np.diff(line.places, axis=0), axis=1).sum())
-    step = min(max(0.35 * wide * pixel, around / 240.0), around / 12.0)
+    # As fine as it is wide: a longer step cuts across the folds of a hem, and the cloth comes through it there.
+    step = min(max(0.35 * wide * pixel, around / 1200.0), around / 12.0)
     places, _ahead, outward, inward = _framed(line, step, max(0.4 * wide * pixel / step, 0.5))
     if rim:  # round the whole thickness of a sheet that has one
         shells = [entry for entry in obj.modifiers if isinstance(entry, bpy.types.SolidifyModifier) and entry.show_viewport]
