@@ -217,7 +217,7 @@ def guess_markers(obj: bpy.types.Object, *, forward: Sequence[float] = (0.0, -1.
     with the joints between placed by a person's proportions. Look at those before animating.
 
     :param forward: The way the character faces (world; made horizontal).
-    :param samples: Surface points sampled (more for finer meshes; deterministic per seed).
+    :param samples: Surface points sampled at least (more for a large surface; deterministic per seed).
     :param seed: Seed of the surface sampling.
     :return: {"markers": as ``markers_from_mesh``, "guessed": the parts of the body placed by proportions, each with
         why (empty when all were found)}.

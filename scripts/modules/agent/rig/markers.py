@@ -48,6 +48,8 @@ MARKERS: tuple[str, ...] = (
 
 _SLICES = 240                  # horizontal slices over the height
 _CELLS = 120                   # occupancy cells per height, for connected pieces in a slice
+_FILLED = 8.0                  # sample points per cell of the surface: with fewer, a wide coat's ring breaks by chance
+_MOST = 1_500_000              # sample points, however large the surface
 # Proportions (Drillis & Contini segment lengths: upper arm 0.186 H, forearm 0.146 H, hand
 # 0.108 H; ankle height 0.039 H).
 _ELBOW = 0.186 / 0.440         # along shoulder -> hand tip
@@ -77,7 +79,7 @@ class _Piece:
 
 def _surface_samples(obj: bpy.types.Object, count: int, seed: int) -> Array:
     """World-space points spread evenly over the evaluated surface (its toon outline set aside),
-    and its vertices."""
+    and its vertices: ``count`` points, or as many as leave no gaps in a slice (``_FILLED``)."""
     with ExitStack() as cleanup:
         _ = outline_off(obj, cleanup)
         depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -99,6 +101,10 @@ def _surface_samples(obj: bpy.types.Object, count: int, seed: int) -> Array:
     area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
     if float(area.sum()) <= 0.0:
         raise ValueError(f"{obj.name!r} has no surface area")
+    height = float(np.ptp(co[:, 2]))
+    if height > 0.0:
+        cells = float(area.sum()) / (height / _SLICES * height / _CELLS)
+        count = max(count, int(min(_FILLED * cells, _MOST)))
     rng = np.random.default_rng(seed)
     pick = rng.choice(len(area), size=count, p=area / area.sum())
     r1, r2 = np.sqrt(rng.random(count)), rng.random(count)
@@ -460,7 +466,8 @@ def markers_from_mesh(
     give it the body mesh alone. Modifiers are applied; the object's transform is used.
 
     :param forward: The way the character faces (world; made horizontal).
-    :param samples: Surface points sampled (more for finer meshes; deterministic per seed).
+    :param samples: Surface points sampled at least (more for a large surface, as wide clothes have; deterministic per
+        seed).
     :param seed: Seed of the surface sampling.
     :return: World positions for ``MARKERS`` (``_l`` is the character's left).
     :raises TypeError: If ``obj`` is not a mesh object.
