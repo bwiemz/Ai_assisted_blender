@@ -78,6 +78,28 @@ def _filled(kind: str, thing: Thing, given: Mapping[str, object] | None, base: M
     return values
 
 
+def _of_style(kind: str, thing: Thing, given: Mapping[str, object] | None) -> dict[str, Value]:
+    """What the style of a place (``agent.themes``) says of the settings that are not given."""
+    setting = next((setting for setting in thing.settings if setting.styles), None)
+    if setting is None or not isinstance(given, Mapping) or setting.key not in given:
+        return {}
+    style = checked(kind, setting, given[setting.key])
+    from .. import themes
+
+    if themes.find(str(style)) is None:  # MIXED
+        return {}
+    known = {each.key: each for each in thing.settings}
+    return {key: checked(kind, known[key], value) for key, value in themes.settings(str(style), kind).items()}
+
+
+def _choices(setting: Setting) -> list[str]:
+    if not setting.styles:
+        return list(setting.choices)
+    from ..themes import names
+
+    return [*setting.choices, *(name for name in names() if name not in setting.choices)]
+
+
 @returns(dynamic=True)
 def describe(kind: str | None = None) -> dict[str, Any]:
     """
@@ -91,7 +113,7 @@ def describe(kind: str | None = None) -> dict[str, Any]:
     chosen = THINGS if kind is None else dict([_thing(kind)])
     return {name: {"label": thing.label, "note": thing.note, "needs": thing.needs, "settings": {
         setting.key: {"default": setting.default, **{key: value for key, value in (
-            ("low", setting.low), ("high", setting.high), ("choices", list(setting.choices)),
+            ("low", setting.low), ("high", setting.high), ("choices", _choices(setting)),
             ("only", {k: list(v) for k, v in setting.only.items()}), ("note", setting.note)) if value not in (None, [], {}, "")}}
         for setting in thing.settings}} for name, thing in chosen.items()}
 
@@ -197,6 +219,10 @@ def _remember(root: bpy.types.Object, kind: str, values: Mapping[str, Value], on
                                "seconds": round(seconds, 3), "pieces": pieces})
     if on is not None:
         root[ON] = on
+    if "style" in values and any(setting.styles for setting in THINGS[kind].settings):
+        from ..themes import carry
+
+        carry(str(values["style"]))
 
 
 # -- Making ---------------------------------------------------------------------------------------
@@ -285,7 +311,8 @@ def make(kind: str, settings: Mapping[str, Any] | None = None, *, at: Sequence[f
     Make a thing from ``THINGS``.
 
     :param kind: Its name in ``THINGS``, such as ``TOWN``.
-    :param settings: The settings to give it (``describe`` lists them); the others keep their defaults.
+    :param settings: The settings to give it (``describe`` lists them). The others are what the style of a place says
+        of them, if ``style`` is one (``agent.themes``: how a MEDITERRANEAN town's streets run), else their defaults.
     :param at: Where, in world space; None is the 3D cursor. What follows a curve or goes on a
         character is where that is.
     :param on: For what needs one, the curve it follows or the character it goes on. Without a curve
@@ -299,7 +326,7 @@ def make(kind: str, settings: Mapping[str, Any] | None = None, *, at: Sequence[f
         or settings that do not go together. Nothing is made then.
     """
     kind, thing = _thing(kind)
-    values = _filled(kind, thing, settings)
+    values = _filled(kind, thing, settings, _of_style(kind, thing, settings))
     label = _titled(thing, values) if name is None else name
     if not isinstance(cast(object, label), str) or not label:
         raise TypeError(f"name must be a non-empty string, not {shown(name)}")

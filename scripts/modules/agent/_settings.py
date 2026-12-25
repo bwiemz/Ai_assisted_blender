@@ -30,9 +30,17 @@ def checked(kind: str, setting: Setting, value: object) -> Value:
             raise TypeError(f"{what} must be true or false, not {shown(value)}")
         return value
     if isinstance(default, str):
-        if not isinstance(value, str) or value not in setting.choices:
-            raise ValueError(f"{what}: unknown {shown(value)}{suggest(str(value), setting.choices)}; one of "
-                             f"{', '.join(setting.choices)}")
+        choices: Sequence[str] = setting.choices
+        if setting.styles and isinstance(value, str) and value not in choices:
+            from .themes import find, names
+
+            own = find(value)
+            if own is not None:
+                return str(own["name"])
+            choices = [*choices, *(name for name in names() if name not in choices)]
+        if not isinstance(value, str) or value not in choices:
+            raise ValueError(f"{what}: unknown {shown(value)}{suggest(str(value), choices)}; one of "
+                             f"{', '.join(choices)}")
         return value
     if isinstance(default, tuple):
         if isinstance(value, str | bytes) or not isinstance(value, Sequence) or len(value) != 3:

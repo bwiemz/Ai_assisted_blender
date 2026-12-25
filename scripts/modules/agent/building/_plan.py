@@ -12,9 +12,11 @@ way, the facade materials and finished objects.
 from __future__ import annotations
 
 import functools
+import json
 import math
-from collections.abc import Sequence
-from typing import cast
+import zlib
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, cast
 
 import bmesh
 import bpy
@@ -24,6 +26,9 @@ from mathutils import Vector
 
 from .._uvproject import world_align
 from ..shapes.core import points, unrepeated
+
+if TYPE_CHECKING:
+    from .styles import Look
 
 Floats = npt.NDArray[np.float64]
 Colour = tuple[float, float, float, float]
@@ -38,6 +43,12 @@ TEXTURE_SIZE = 2048
 SLOT_COLOURS: dict[str, Colour] = {
     "wall": (0.72, 0.62, 0.52, 1.0), "trim": (0.86, 0.84, 0.78, 1.0), "glass": (0.16, 0.24, 0.32, 1.0),
     "frame": (0.18, 0.18, 0.2, 1.0), "sign": (0.55, 0.12, 0.1, 1.0)}
+#: The custom property on a building's mesh that says what each of its materials is on.
+_SLOTS_HELD = "agent_building_slots"
+#: What else a style colours (``styles.COLOURED``): the material it has without one, and that one's colour.
+PLAIN: dict[str, tuple[str, Colour]] = {
+    "roof": ("AgentRoof", (0.24, 0.25, 0.28, 1.0)), "street": ("AgentCity_asphalt", (0.09, 0.09, 0.1, 1.0)),
+    "pavement": ("AgentCity_pavement", (0.55, 0.54, 0.5, 1.0)), "yard": ("AgentCity_yard", (0.16, 0.22, 0.09, 1.0))}
 WELD = 1e-5  # metres: vertices this close become one
 _MOST_CORNERS = 256
 _SHARPEST = math.radians(170.0)  # the most an outline may turn at a corner
@@ -153,9 +164,60 @@ def inset(corners: Floats, d: float) -> Floats:
     return moved
 
 
-def slot_materials(created: list[bpy.types.Material]) -> list[bpy.types.Material]:
-    """The ``AgentFacade_<slot>`` materials in ``SLOTS`` order, each made when missing (and added to ``created``)."""
-    return materials([(f"AgentFacade_{slot}", SLOT_COLOURS[slot]) for slot in SLOTS], created)
+def slot_materials(created: list[bpy.types.Material], looks: Mapping[str, Look] | None = None
+                   ) -> list[bpy.types.Material]:
+    """The facades' materials in ``SLOTS`` order: ``AgentFacade_<slot>``, or one of a style's ``looks`` (``look_material``),
+    each made when missing (and added to ``created``)."""
+    return [look_material(slot, (looks or {}).get(slot), created) for slot in SLOTS]
+
+
+def look_material(slot: str, look: Look | None, created: list[bpy.types.Material]) -> bpy.types.Material:
+    """
+    The material of a slot, or of one of ``PLAIN``: the plain one all buildings share, or the one all that
+    have this look there share. Its name tells the look, so it is found again, and made when missing
+    (and added to ``created``).
+    """
+    plain, colour = PLAIN[slot] if slot in PLAIN else (f"AgentFacade_{slot}", SLOT_COLOURS[slot])
+    if look is None:
+        return materials([(plain, colour)], created)[0]
+    if look.colour is not None:
+        shown = "".join(f"{round(255.0 * encoded(v)):02X}" for v in look.colour)
+        name = f"{plain}_{shown}" + (f"_{look.glow:g}" if look.glow > 0.0 else "")
+        made = bpy.data.materials.get(name) is None
+        found = materials([(name, (*look.colour, 1.0))], created)[0]
+        if made and look.glow > 0.0:
+            shader = next(node for node in found.node_tree.nodes if node.bl_idname == "ShaderNodeBsdfPrincipled")
+            shader.inputs["Emission Color"].default_value = (*look.colour, 1.0)
+            shader.inputs["Emission Strength"].default_value = look.glow
+        return found
+    settings = json.dumps(look.settings)
+    name = f"{plain}_{look.material}" + (f"_{zlib.crc32(settings.encode()):08X}" if look.settings else "")
+    known = bpy.data.materials.get(name)
+    if known is None:
+        from ..materials import make
+
+        known = bpy.data.materials[make(look.material, dict(look.settings), name=name)["material"]]
+        created.append(known)
+    return known
+
+
+def encoded(value: float) -> float:
+    """A linear value as a screen has it."""
+    return 12.92 * value if value <= 0.0031308 else 1.055 * value ** (1.0 / 2.4) - 0.055
+
+
+def mark_slots(mesh: bpy.types.Mesh) -> None:
+    """Note what each of a building's materials is on (a slot, or the ``roof``), told by the names they were just given: for
+    when others are put in their place."""
+    begins = {**{slot: f"AgentFacade_{slot}" for slot in SLOTS}, **{slot: name for slot, (name, _colour) in PLAIN.items()}}
+    mesh[_SLOTS_HELD] = json.dumps([next((slot for slot, begin in begins.items() if material is not None
+                                          and material.name.startswith(begin)), "") for material in mesh.materials])
+
+
+def slots_of(mesh: bpy.types.Mesh) -> list[str]:
+    """What each of a building's materials is on, as ``mark_slots`` noted it; empty for another mesh."""
+    held = mesh.get(_SLOTS_HELD)
+    return cast("list[str]", json.loads(held)) if isinstance(held, str) else []
 
 
 def materials(specs: Sequence[tuple[str, Colour]], created: list[bpy.types.Material]) -> list[bpy.types.Material]:
@@ -170,7 +232,7 @@ def materials(specs: Sequence[tuple[str, Colour]], created: list[bpy.types.Mater
             material.diffuse_color = colour  # pyright: ignore[reportAttributeAccessIssue]  # stub types it as a fixed-size array
             shader = next(node for node in material.node_tree.nodes if node.bl_idname == "ShaderNodeBsdfPrincipled")
             shader.inputs["Base Color"].default_value = colour
-            shader.inputs["Roughness"].default_value = 0.12 if name.endswith("_glass") else 0.8
+            shader.inputs["Roughness"].default_value = 0.12 if "_glass" in name else 0.8
         found.append(material)
     return found
 

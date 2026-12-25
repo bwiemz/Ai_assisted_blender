@@ -28,7 +28,7 @@ import numpy as np
 import numpy.typing as npt
 
 from .._numbers import number, seeded, shown, whole
-from ..building._plan import Colour, Faces, footprint, materials
+from ..building._plan import PLAIN, Colour, Faces, footprint, materials
 from ..building.mass import mass
 from ..building.styles import resolve
 from ..parts import assign, check_name, stamp
@@ -51,7 +51,7 @@ CITY_RECORD = "agent_city"
 
 _SIDES = ("LEFT", "RIGHT", "BOTH")
 _COLOURS: dict[str, Colour] = {
-    "asphalt": (0.09, 0.09, 0.1, 1.0), "pavement": (0.55, 0.54, 0.5, 1.0), "curb": (0.7, 0.7, 0.68, 1.0),
+    "asphalt": PLAIN["street"][1], "pavement": PLAIN["pavement"][1], "curb": (0.7, 0.7, 0.68, 1.0),
     "paint": (0.95, 0.95, 0.9, 1.0), "concrete": (0.62, 0.6, 0.57, 1.0), "metal": (0.25, 0.27, 0.3, 1.0),
     "rail": (0.35, 0.33, 0.32, 1.0), "sleeper": (0.32, 0.22, 0.14, 1.0), "ballast": (0.42, 0.4, 0.38, 1.0)}
 _PAINT = (0.12, 0.01)  # a marking's width, and how far it stands above the road

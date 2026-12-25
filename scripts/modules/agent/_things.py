@@ -39,6 +39,7 @@ class Setting:
     :ivar reach: The slider's end, where ``high`` is far beyond the usual.
     :ivar metres: It is a length.
     :ivar only: Another setting -> the values of it this one matters for.
+    :ivar styles: Its choices go on with the person's own styles (``agent.themes``).
     """
 
     key: str
@@ -51,6 +52,7 @@ class Setting:
     note: str = ""
     metres: bool = False
     only: Mapping[str, tuple[Value, ...]] = field(default_factory=dict[str, tuple[Value, ...]])
+    styles: bool = False
 
 
 @dataclass(frozen=True)
@@ -133,7 +135,8 @@ _ROOM_SETTINGS = (
     Setting("lamps", "Lamps Lit", True, note="Lamps are real lights"),
     Setting("see_in", "See In", True, note="Walls and ceiling that cannot be seen from outside"))
 # The builders' own lists, written out so as not to load them (``test_create`` holds them equal).
-_STYLES = ("VICTORIAN", "MODERN", "EAST_ASIAN", "GOTHIC", "INDUSTRIAL", "COTTAGE")
+_STYLES = ("VICTORIAN", "MODERN", "EAST_ASIAN", "GOTHIC", "INDUSTRIAL", "COTTAGE", "MEDITERRANEAN", "TIMBER_FRAMED",
+           "DESERT_TOWN", "NEON_CITY", "NORDIC", "BRICK_TERRACE", "OLD_JAPAN", "ART_DECO", "DARK_GOTHIC")
 _LAYOUTS = ("GRID", "CROOKED", "RADIAL", "ORGANIC")
 _ROOFS = ("FLAT", "GABLE", "HIP", "MANSARD")
 _TREES = ("OAK", "BIRCH", "PINE", "SAKURA", "ACACIA", "PALM", "JUNGLE_TREE", "AUTUMN_OAK", "AUTUMN_BIRCH", "SNOWY_PINE",
@@ -173,7 +176,7 @@ def _town(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.
                 style=values["style"], floors=sorted((values["floors_least"], values["floors_most"])),
                 gap=values["gap"], setback=values["setback"], variety=values["variety"],
                 tree=None if values["tree"] == "NONE" else values["tree"], greenery=values["greenery"],
-                lamps=values["lamps"], seed=values["seed"], name=name)
+                lamps=values["lamps"], markings=values["markings"], seed=values["seed"], name=name)
 
 
 def _usual(value: float, least: float) -> float | None:
@@ -450,7 +453,7 @@ THINGS: dict[str, Thing] = {
         Setting("depth", "Depth", 200.0, 80.0, 2000.0, 1000.0, metres=True),
         Setting("block_length", "Block Length", 80.0, 30.0, 400.0, 200.0, metres=True, note="From street to street"),
         Setting("block_depth", "Block Depth", 60.0, 30.0, 400.0, 200.0, metres=True, note="From street to street"),
-        Setting("style", "Style", "VICTORIAN", choices=(*_STYLES, "MIXED")),
+        Setting("style", "Style", "VICTORIAN", choices=(*_STYLES, "MIXED"), styles=True),
         Setting("floors_least", "Fewest Floors", 2, 1, 40, 12),
         Setting("floors_most", "Most Floors", 4, 1, 40, 12),
         Setting("frontage", "Lot Width", 12.0, 6.0, 60.0, 30.0, metres=True, note="How wide the houses' lots are"),
@@ -459,9 +462,10 @@ THINGS: dict[str, Thing] = {
         Setting("variety", "Different Houses", 12, 1, 64, 24, note="More take longer to build"),
         Setting("tree", "Street Trees", "OAK", choices=("NONE", *_TREES)),
         Setting("greenery", "How Many", 0.5, 0.0, 1.0, only={"tree": _TREES}),
-        Setting("lamps", "Street Lamps", True), _SEED), _town, slow=True),
+        Setting("lamps", "Street Lamps", True), Setting("markings", "Road Markings", True, note="Lines painted on the streets"),
+        _SEED), _town, slow=True),
     "BUILDING": Thing("Building", "One building with doors, windows and a roof", 'MOD_BUILD', (
-        Setting("style", "Style", "VICTORIAN", choices=_STYLES),
+        Setting("style", "Style", "VICTORIAN", choices=_STYLES, styles=True),
         Setting("shape", "Shape", "RECTANGLE", choices=("RECTANGLE", "L", "T")),
         Setting("width", "Width", 14.0, 6.0, 200.0, 60.0, metres=True),
         Setting("depth", "Depth", 10.0, 6.0, 200.0, 60.0, metres=True),
