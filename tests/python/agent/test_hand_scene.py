@@ -1691,6 +1691,11 @@ class Posed(unittest.TestCase):
             self.assertLess(float(np.linalg.norm(spot)), 0.024 * self.tall, part)
         for part in ("index_03", "middle_03", "ring_03"):  # round it, to the other side
             self.assertLess(float(spots[part] @ palm) / float(np.linalg.norm(spots[part]) * np.linalg.norm(palm)), 0.6, part)
+        ends = {finger: np.array((self.figure.matrix_world @ bones[f"{finger}_02_l"].tail)[:]) for finger in ("index", "middle", "ring", "pinky")}
+        roots = {finger: np.array((self.figure.matrix_world @ bones[f"{finger}_01_l"].head)[:]) for finger in ends}
+        for one, other in (("index", "middle"), ("middle", "ring"), ("ring", "pinky")):  # side by side, as in a fist
+            apart = np.linalg.norm(ends[one] - ends[other]) / np.linalg.norm(roots[one] - roots[other])
+            self.assertLess(float(apart), 1.3, (one, other))
         _ = hand.undo()
         for wrong, why in (({"at": [x, y], "holds": "Pole", "fingers": [10, 10]}, "holds"), ({"holds": "Pole"}, "at"), ({"at": joints["knee_l"], "holds": "Pole"}, "hand")):
             with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, why):

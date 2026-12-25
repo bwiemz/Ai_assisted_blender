@@ -120,7 +120,7 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - What lies close (bodice, sleeves, gloves, stockings) is `faces` COVER: an `area` over the limb with `through`, lifted 3 to 6 mm. What
   hangs is `cloth` with `folds` (cape, coat tails, sash) or `revolve` with `pleats` (skirt), its folds modelled, not painted on.
 - A coat tail falls a hand's breadth straight down from the belt before it spreads, and a sash or a belt lies over where it begins: one that leaves the waist at once in a straight line is a plank.
-- A long glove or gauntlet ends a hand's breadth below the elbow, no wider than the arm and 4 millimetres: nearer, its mouth hides the joint once the arm bends, and the arm looks broken.
+- A long glove or gauntlet ends a hand's breadth below the elbow, no wider than the arm and 4 millimetres: nearer, its mouth hides the joint once the arm bends, and the arm looks broken. One tapered piece to the wrist, with its rims: a cuff, a band and a bracelet one behind the other cut a forearm into short pieces.
 - What sits on a forearm or a shin (sleeve, cuff, rims, stone) is tied as one `stiff` piece, and ends two fingers' breadth short of the wrist: over the wrist it tears as the hand bends. A sleeve's hem and an armband lie on the arm; a ring with air round it reads as a hoop.
 - A cuff ends in a wide flare or a clean ring. A point drawn out at the elbow looks like a second thumb.
 - What goes round (belt, cuffs, hems, collar, choker, garter) is a `band`: one line across the thing. Every hem and cuff gets one, in the accent colour, thin.
@@ -130,7 +130,7 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - Cloth falls from where it is held (shoulder, elbow, belt): few folds, long and tapering, each a pair of a sharp ridge and a soft valley.
 - What hangs in front (a cravat, a bow, a brooch) keeps the depth of the cloth it is fixed to: look from `az60` too, for from the front a bow that floats a hand's breadth away looks right.
 - A shoe is a `block` from the "top" by its sole, with its side from the "right"; a sole and a heel are two more. A boot's shaft is a third `block`, from the front and the side, FUSEd with the shoe: stacked tubes never look like one boot. Emblems, stars and seams are painted on, in the trims' colour.
-- Boots and gloves are read by their parts: a sole and a heel of another tone, a toe cap, a cuff that fits the arm. The under side of a sole is lighter than its edge and a heel ends in a small metal tip, or a raised foot is one dark slab from behind.
+- Boots and gloves are read by their parts: a sole and a heel of another tone, a toe cap, a cuff that fits the arm. A cord or a vine that winds round a pole takes the pole's name as its `depth`: without it, it winds beside it. The under side of a sole is lighter than its edge and a heel ends in a small metal tip, or a raised foot is one dark slab from behind.
 - Repeat one motif in three sizes. Put one thing on one side only.
 
 ## props

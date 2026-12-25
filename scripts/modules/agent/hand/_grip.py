@@ -32,6 +32,7 @@ _SLANT = math.tan(math.radians(14.0))  # a rod lies across a hand from the first
 _ROOT = 0.16  # how far past the knuckles the middle of a rod lies, of the first part of a finger
 _DEEP = 0.8  # and how much farther into the palm a thick one lies, of its radius
 _PRESS = 0.10  # how deep flesh gives where it touches, of its thickness
+_TOGETHER = 22.0  # degrees: how far a finger comes over to the next
 _BENDS = (92.0, 112.0, 72.0)  # how far each joint of a finger goes, in degrees
 _ALONG = np.linspace(0.12, 1.0, 5)  # where along each part of a finger it is measured
 
@@ -142,6 +143,7 @@ class Hand:
         moves: dict[str, list[tuple[Floats, float]]] = {}
         touching: list[str] = []
         rods: list[tuple[Floats, Floats, float]] = []
+        closed: dict[str, Floats] = {}
         for finger in FINGERS:
             if finger not in self.fingers:
                 continue
@@ -150,7 +152,13 @@ class Hand:
                 moves[f"{finger}_{k + 1}"] = [(self.axes[finger][k], bend)]
             if touches:
                 touching.append(finger)
-            chain = self._chain(finger, np.array([bends]), None)[0]
+            closed[finger] = self._chain(finger, np.array([bends]), None)[0]
+        # Side by side, as the fingers of a fist lie: those beside the middle one come over to it.
+        for finger, beside in (("index", "middle"), ("ring", "middle"), ("pinky", "ring")):
+            if finger in closed and beside in closed:
+                axis, degrees, closed[finger] = self._beside(finger, closed[finger], beside, closed[beside])
+                moves[f"{finger}_1"].append((axis, degrees))
+        for finger, chain in closed.items():
             rods += [(chain[k], chain[k + 1], part.thick) for k, part in enumerate(self.fingers[finger])]
         if "thumb" in self.fingers:
             thumb, touches = self._opposed(thing, self.onto(radius)[0], rods)
@@ -158,6 +166,25 @@ class Hand:
             if touches:
                 touching.append("thumb")
         return moves, touching
+
+    def _beside(self, finger: str, chain: Floats, beside: str, other: Floats) -> tuple[Floats, float, Floats]:
+        """About what and how far a bent finger turns at its root to lie against the next one, and where it is then."""
+        ahead = _unit(chain[1] - chain[0])
+        over = _unit((other[1:3] - chain[1:3]).mean(axis=0))
+        axis = np.cross(ahead, over)
+        if float(np.linalg.norm(axis)) < 0.3:
+            return self.palm, 0.0, chain
+        axis = _unit(axis)
+        steps = np.arange(0.0, _TOGETHER + 0.5, 0.5)
+        tried = chain[0] + np.einsum("nij,kj->nki", _turns(axis, steps), chain - chain[0])
+        gap = np.full(len(steps), np.inf)
+        for k in (1, 2):  # their roots always touch
+            for j in (1, 2):
+                room = (self.fingers[finger][k].thick + self.fingers[beside][j].thick) * (1.0 - 0.5 * _PRESS)
+                gap = np.minimum(gap, _between(tried[:, k], tried[:, k + 1], other[j], other[j + 1]) - room)
+        met = np.flatnonzero(gap <= 0.0)
+        best = 0 if gap[0] <= 0.0 else int(met[0]) if len(met) else int(gap.argmin())
+        return axis, float(steps[best]), tried[best]
 
     def _chain(self, finger: str, bends: Floats, swings: Floats | None) -> Floats:
         """Where the joints and the tip of a finger are at each of some bends (n, 3), the first part swung over the palm: (n, 4, 3)."""
