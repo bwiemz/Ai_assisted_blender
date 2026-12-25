@@ -32,7 +32,7 @@ __all__ = ("SIDES", "extend", "tiles")
 
 #: What ``extend`` takes from the land beside it, if it is not told otherwise. Not what is about one place or one map.
 _AS_BESIDE = ("size", "detail", "relief", "erosion", "crags", "rivers", "lakes", "waterfalls", "climate", "biomes", "caves",
-              "cave_size", "density", "most_plants", "villages", "houses", "roads", "house_style")
+              "cave_size", "density", "most_plants", "villages", "houses", "roads", "house_style", "paths")
 _NAMED = re.compile(r" X-?\d+ Y-?\d+$")
 
 

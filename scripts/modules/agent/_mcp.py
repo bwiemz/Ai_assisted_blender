@@ -74,7 +74,9 @@ __all__ = (
     "landscape_extend",
     "landscape_layer",
     "landscape_lock",
+    "landscape_path",
     "landscape_regenerate",
+    "landscape_walk",
     "library_search",
     "light",
     "look",
@@ -889,6 +891,43 @@ def landscape_layer(layer: str | None, what: str | None, area: Any, shape: Mappi
             raise ValueError("give the name of the layer to change")
         return {"layers": there}
     return dict(landscape.change_layer(layer, landscape=name, **changes))
+
+
+def landscape_path(to: Any, along: Any, remove: str | bool, name: str | None,
+                   options: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    ``agent.landscape.path``, ``remove_path``, ``places`` and ``paths``: lay footpaths over a landscape, or take them away.
+    With nothing to do: the ``places`` worth a path, and the ``paths`` there are.
+
+    :param remove: The object's name of a path to take away, or True for all of them.
+    :param options: ``path``'s others; a ``count`` of 0 lays none.
+    """
+    from . import landscape
+
+    told: dict[str, Any] = {}
+    if remove:
+        if to is not None or along is not None or options:
+            raise ValueError("remove takes a path away: lay another in a call of its own")
+        told = dict(landscape.remove_path(None if remove is True else remove, landscape=name))
+    elif to is not None or along is not None or options.get("count", 1) != 0:
+        return dict(landscape.path(to, along=along, landscape=name, **options))
+    return {**told, "places": landscape.places(name)["places"], "paths": landscape.paths(name)}
+
+
+#: How many places of a route are told.
+_ROUTE_POINTS = 40
+
+
+def landscape_walk(start: Any, to: Any, name: str | None, options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.landscape.walk``: where a character can walk on a landscape, a long route thinned."""
+    from . import landscape
+
+    told = dict(landscape.walk(start, to, landscape=name, **options))
+    route = told["route"]
+    if route is not None and len(route["points"]) > _ROUTE_POINTS:
+        points = route["points"]
+        route["points"] = [points[round(k * (len(points) - 1) / (_ROUTE_POINTS - 1))] for k in range(_ROUTE_POINTS)]
+    return told
 
 
 def animal(kind: str | None, options: Mapping[str, Any], moving: Mapping[str, Any]) -> dict[str, Any]:

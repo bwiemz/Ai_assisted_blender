@@ -48,7 +48,7 @@ from ..terrain import (
     generate,
 )
 from ._make import LANDSCAPE, all_or_nothing, keep
-from ._own import ANEW, LAYERS, LOCKS, kept_list, meant
+from ._own import ANEW, LAYERS, LOCKS, PATH_OF, kept_list, meant
 from ._stack import Stack
 from ._there import (
     _away,
@@ -367,10 +367,12 @@ class _Growth:
 
 
 def _replant(land: _Land, hf: Heightfield, free: Mask, cleared: Mask, regrown: Mask, planted: Sequence[Planting],
-             table: Mapping[str, Biome], owed: F32 | None, name: str, seed: int) -> _Growth:
+             table: Mapping[str, Biome], owed: F32 | None, name: str, seed: int,
+             off: Mapping[bpy.types.Object, Mask] | None = None) -> _Growth:
     """
     Take the plants off the ``cleared`` cells and put those of ``planted`` that stand on ``regrown`` ones there, clear of
-    those that stay, which rise and sink with the ground. ``owed``: how far it has risen since they last did.
+    those that stay, which rise and sink with the ground. ``owed``: how far it has risen since they last did. ``off``: which
+    points of the plants' objects go as well.
     """
     out = _Growth()
     rises = (hf.data - land.hf.data).astype(np.float32)
@@ -379,6 +381,8 @@ def _replant(land: _Land, hf: Heightfield, free: Mask, cleared: Mask, regrown: M
         for each in biome.plants:
             rooms[each.kind] = max(rooms.get(each.kind, 0.0), 0.5 * each.spacing)
     gone = {obj: cleared[land.cells(points)] for obj, points in land.plants.items()}
+    for obj, more_ in (off or {}).items():
+        gone[obj] = gone[obj] | more_
     kinds = {obj: str(obj[PLANTED]["kind"]) for obj in land.plants}
     # Only what stands near can be in the way.
     about = _near(regrown, max(2.0, 12.0 / hf.cell_size)) > 0.0 if regrown.any() else regrown
@@ -451,7 +455,7 @@ def _clusters(houses: Sequence[House], lying: Sequence[Road]) -> list[tuple[Floa
     for group in by_label(components(len(at), np.argwhere(np.triu(near, 1)).astype(np.int64).reshape(-1, 2))):
         middle = at[group].mean(axis=0)
         reach = float(np.linalg.norm(at[group] - middle, axis=1).max()) + 12.0
-        spots = np.concatenate([road.course[:, :2] for road in lying]) if lying else np.empty((0, 2))
+        spots = np.concatenate([np.empty((0, 2)), *(road.course[:, :2] for road in lying if not road.foot)])
         gaps = np.linalg.norm(spots - middle, axis=1)
         if len(gaps) and gaps.min() < 0.5 * reach:
             middle = spots[int(np.argmin(gaps))]
@@ -468,8 +472,8 @@ def _leaving(land: _Land, free: Mask) -> list[bpy.types.Object]:
     going = [obj for obj, house in land.houses.items() if within(np.array([house.at]))]
     if not going:
         return []
-    lanes = {obj: road.course for obj, road in land.roads.items() if within(road.course)}
-    over = [obj for obj, points in land.bridges.items() if within(points) and any(
+    lanes = {obj: road.course for obj, road in land.roads.items() if not road.foot and within(road.course)}
+    over = [obj for obj, points in land.bridges.items() if PATH_OF not in obj and within(points) and any(
         float(np.linalg.norm(course[:, :2] - points[:, :2].mean(axis=0), axis=1).min()) < 6.0 for course in lanes.values())]
     return [*going, *lanes, *over]
 
@@ -810,7 +814,8 @@ def _staying(land: _Land, free: Mask, going: Sequence[bpy.types.Object], locked:
         return bool(free[land.cells(points)].any())
 
     found = {"water": bool((free & (land.waters.kind > 0)).any()), "caves": bool((free & mouths(land)).any()),
-             "roads": any(any_in(road.course) for obj, road in land.roads.items() if obj not in going),
+             "roads": any(any_in(road.course) for obj, road in land.roads.items() if not road.foot and obj not in going),
+             "paths": any(any_in(road.course) for road in land.roads.values() if road.foot),
              "houses": any(any_in(np.array([house.at])) for obj, house in land.houses.items() if obj not in going),
              "locked areas": locked}
     return [name for name, there in found.items() if there]

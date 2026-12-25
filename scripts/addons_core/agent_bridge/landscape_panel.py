@@ -5,8 +5,8 @@
 """
 The Landscape panel (3D view sidebar, "Agent" tab): pick a kind of land, or paint a map of one, a climate
 and what is in it, and press Build (``agent.landscape``). The season and the hour change at once. In the
-panels under it one part of the land is made anew or locked, and the ground is shaped in layers. Another
-button digs a cave on its own.
+panels under it one part of the land is made anew or locked, the ground is shaped in layers, and footpaths
+are laid and shown to be walkable or not. Another button digs a cave on its own.
 """
 
 # No ``from __future__ import annotations``: Blender reads the operators' property annotations
@@ -19,6 +19,7 @@ __all__ = (
 )
 
 import json
+import math
 from typing import Any
 
 import bpy
@@ -120,6 +121,13 @@ _LAYERS_OF = (
     ("TERRACES", "Terraces", "The ground there cut into terraces"),
     ("LEVEL", "Level", "The ground there flat, to build on: at this height, or its mean height"),
 )
+_PATHS_TO = (
+    ("BEST", "The Best Places", "The caves, waterfalls, summits, lakes and villages that nothing leads to yet, and what you "
+                                "put on the land"),
+    ("SELECTED", "Selected Objects", "What is selected, from the nearest road or path"),
+    ("CURSOR", "The 3D Cursor", "Where the 3D cursor is, from the nearest road or path"),
+    ("CURVE", "Along a Curve", "One path along the active curve"),
+)
 _SIDES = (
     ("NORTH", "North", "Along Y"),
     ("WEST", "West", "Against X"),
@@ -128,7 +136,7 @@ _SIDES = (
 )
 _RECORD = "agent_landscape"  # agent.landscape._make.LANDSCAPE, without importing the package
 _SUN = "agent_daylight"  # agent.landscape.sky.RECORD
-_LOCKS, _LAYERS = "agent_locks", "agent_layers"  # agent.landscape._own's
+_LOCKS, _LAYERS, _PATH = "agent_locks", "agent_layers", "agent_path"  # agent.landscape._own's
 
 
 def _landscape(context: bpy.types.Context) -> "bpy.types.Collection | None":
@@ -207,6 +215,8 @@ class AGENT_BRIDGE_PG_landscape(bpy.types.PropertyGroup):  # type: ignore[misc]
                        description="How many roads lead out to the edge of the land")
     house_style: EnumProperty(name="Houses", items=Styles(_HOUSES).items(), default=0,  # type: ignore[valid-type]
                               description="The style of the villages' houses, or one of your own")
+    paths: IntProperty(name="Footpaths", default=0, min=0, max=24,  # type: ignore[valid-type]
+                       description="At most: they lead to its caves, waterfalls, summits and lakes")
     month: FloatProperty(name="Month", default=7.0, min=1.0, max=12.9, step=10, precision=1,  # type: ignore[valid-type]
                          update=_month_changed, description="1: January, 7: July. It snows, leaves turn and fall, as "
                                                             "far as the climate has seasons")
@@ -235,7 +245,24 @@ class AGENT_BRIDGE_PG_landscape(bpy.types.PropertyGroup):  # type: ignore[misc]
     layer_height: FloatProperty(name="Height", default=0.0, min=0.0, max=1000.0, unit='LENGTH',  # type: ignore[valid-type]
                                 description="How far it rises or sinks, or how high each terrace is; 0 for what suits "
                                             "the size of the area")
-    part_radius: FloatProperty(name="Radius", default=60.0, min=5.0, max=10000.0, unit='LENGTH',  # type: ignore[valid-type]
+    path_to: EnumProperty(name="To", items=_PATHS_TO, default="BEST",  # type: ignore[valid-type]
+                          description="Where the paths lead")
+    path_count: IntProperty(name="Paths", default=3, min=1, max=24,  # type: ignore[valid-type]
+                            description="How many at most")
+    path_width: FloatProperty(name="Width", default=1.2, min=0.4, max=4.0, unit='LENGTH')  # type: ignore[valid-type]
+    path_steepest: FloatProperty(name="Steepness", default=0.35, min=0.1, max=1.0,  # type: ignore[valid-type]
+                                 description="How steep they climb where the land lets them: 0.35 is 35 m up in 100 m. "
+                                             "The less, the more they wind")
+    path_marks: BoolProperty(name="Signposts and Cairns", default=True,  # type: ignore[valid-type]
+                             description="A signpost where one leaves a road, a cairn on a summit")
+    walk_slope: FloatProperty(name="Steepest", default=math.radians(44.0), min=math.radians(5.0),
+                              # type: ignore[valid-type]
+                              max=math.radians(80.0), subtype='ANGLE',
+                              description="The steepest ground the character walks on (Unreal's characters: 44.8 degrees)")
+    walk_wade: FloatProperty(name="Deepest", default=0.6, min=0.0, max=3.0, unit='LENGTH',  # type: ignore[valid-type]
+                             description="The deepest water the character walks through")
+    part_radius: FloatProperty(name="Radius", default=60.0, min=5.0, max=10000.0, unit='LENGTH',
+                               # type: ignore[valid-type]
                                description="How far the area reaches round the 3D cursor")
 
 
@@ -314,6 +341,7 @@ class AGENT_BRIDGE_OT_landscape(_Slow, bpy.types.Operator):  # type: ignore[misc
                 biomes=[name for name, _, _ in _BIOMES if name in given.biomes] if given.choose else None,
                 rivers=given.rivers, lakes=given.lakes, waterfalls=given.waterfalls, caves=given.caves,
                 villages=given.villages, houses=given.houses, roads=given.roads, house_style=given.house_style,
+                paths=given.paths,
                 painted=drawn, season=given.month, hour=given.hour if given.sky else None,
                 density=given.density, seed=given.seed, sky=given.sky, name=given.name.strip() or "Landscape",
                 replace=given.replace, discard_edits=self.discard_edits)
@@ -380,6 +408,7 @@ class AGENT_BRIDGE_OT_landscape_settings(bpy.types.Operator):  # type: ignore[mi
                     "roads", "house_style", "seed", "hour"):
             if key in was:
                 setattr(given, key, was[key])
+        given.paths = was.get("paths", 0)
         given.month = max(1.0, was["season"])
         given.relief = was["relief"] or 0.0
         given.sky = "hour" in was
@@ -769,6 +798,114 @@ class AGENT_BRIDGE_OT_landscape_lay(_Part, bpy.types.Operator):  # type: ignore[
         return {'FINISHED'}
 
 
+class AGENT_BRIDGE_OT_landscape_path(_Part, bpy.types.Operator):  # type: ignore[misc]
+    """Lay footpaths where feet would have worn them: round what is steep and round the trees, over streams on stones and
+    deep water by a footbridge, up the steepest on steps. The rest of the land, and what is locked, stays as it is"""
+
+    bl_idname = "agent_bridge.landscape_path"
+    bl_label = "Lay Paths"
+    bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from agent import landscape
+
+        home, given = _landscape(context), context.scene.agent_landscape
+        assert home is not None
+        where: dict[str, Any] = {"count": given.path_count}
+        if given.path_to == 'SELECTED':
+            own = [obj for obj in context.selected_objects if "agent_field" not in obj and _PATH not in obj]
+            if not own:
+                self.report({'ERROR'}, "Select what the paths are to lead to")
+                return {'CANCELLED'}
+            where = {"to": own}
+        elif given.path_to == 'CURSOR':
+            terrain = next((obj for obj in home.all_objects if "agent_field" in obj), None)
+            cursor = context.scene.cursor.location
+            at = cursor if terrain is None else terrain.matrix_world.inverted() @ cursor
+            where = {"to": (at.x, at.y)}
+        elif given.path_to == 'CURVE':
+            if context.object is None or context.object.type != 'CURVE':
+                self.report({'ERROR'}, "Select the curve the path is to follow")
+                return {'CANCELLED'}
+            where = {"along": context.object}
+        context.window.cursor_set('WAIT')
+        try:
+            made = landscape.path(**where, width=given.path_width, steepest=given.path_steepest, marks=given.path_marks,
+                                  landscape=home)
+        except (MemoryError, RuntimeError, ValueError) as error:
+            self.report({'ERROR'}, str(error) or "Not enough memory")
+            return {'CANCELLED'}
+        finally:
+            context.window.cursor_set('DEFAULT')
+        for each in made["missed"]:
+            self.report({'WARNING'}, f"No path to {each['name']}: {each['why']}")
+        for note in made["notes"]:
+            self.report({'INFO'}, note)
+        if made["paths"]:
+            self.report({'INFO'}, "Laid paths to " + ", ".join(each["to"] for each in made["paths"]))
+        return {'FINISHED'}
+
+
+class AGENT_BRIDGE_OT_landscape_path_remove(bpy.types.Operator):  # type: ignore[misc]
+    """Take this path away. The ground is as it was before, and plants grow there again"""
+
+    bl_idname = "agent_bridge.landscape_path_remove"
+    bl_label = "Remove the Path"
+    bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    path: StringProperty(options={'HIDDEN'})  # type: ignore[valid-type]
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from agent import landscape
+
+        try:
+            _ = landscape.remove_path(self.path, landscape=_landscape(context))
+        except ValueError as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class AGENT_BRIDGE_OT_landscape_walk(_Part, bpy.types.Operator):  # type: ignore[misc]
+    """Find out where a game's character can walk, and colour the ground by it. Green: it can come there. Orange: cut off.
+    Pink: it falls in and does not get out. Brown: too steep. Blue: too deep"""
+
+    bl_idname = "agent_bridge.landscape_walk"
+    bl_label = "Show Where One Can Walk"
+    bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    hide: BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})  # type: ignore[valid-type]
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from agent import landscape
+
+        given = context.scene.agent_landscape
+        shading = getattr(context.space_data, "shading", None)
+        context.window.cursor_set('WAIT')
+        try:
+            found = landscape.walk(slope=math.degrees(given.walk_slope), wade=given.walk_wade, show=not self.hide,
+                                   landscape=_landscape(context))
+        except ValueError as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        finally:
+            context.window.cursor_set('DEFAULT')
+        if self.hide:
+            if shading is not None and "walk_view" in given:
+                shading.type, shading.color_type = str(given["walk_view"]).split()
+                del given["walk_view"]
+            return {'FINISHED'}
+        if shading is not None:
+            if "walk_view" not in given:
+                given["walk_view"] = f"{shading.type} {shading.color_type}"
+            shading.type, shading.color_type = 'SOLID', 'VERTEX'
+        far = [each["name"] for each in found["places"] if not each["reached"]]
+        if far:
+            self.report({'WARNING'}, "Nobody can walk to " + ", ".join(far))
+        self.report({'INFO'}, f"{found['reachable']:.0%} of the ground one can stand on hangs together")
+        return {'FINISHED'}
+
+
 class AGENT_BRIDGE_OT_landscape_layer_change(bpy.types.Operator):  # type: ignore[misc]
     """Change this layer of the ground"""
 
@@ -930,6 +1067,7 @@ class AGENT_BRIDGE_PT_landscape(bpy.types.Panel):  # type: ignore[misc]
         row = column.row(align=True)
         row.prop(given, "house_style")
         row.operator(AGENT_BRIDGE_OT_landscape_style.bl_idname, text="", icon='WORLD')
+        column.prop(given, "paths")
         column = layout.column()
         for name in ("density", "seed", "name", "sky", "replace"):
             column.prop(given, name)
@@ -1058,6 +1196,50 @@ class AGENT_BRIDGE_PT_landscape_part(bpy.types.Panel):  # type: ignore[misc]
             row.operator(AGENT_BRIDGE_OT_landscape_unlock.bl_idname, text="", icon='X', emboss=False).area = each["name"]
 
 
+class AGENT_BRIDGE_PT_landscape_paths(bpy.types.Panel):  # type: ignore[misc]
+    """Footpaths, and where one can walk"""
+
+    bl_idname = "AGENT_BRIDGE_PT_landscape_paths"
+    bl_parent_id = "AGENT_BRIDGE_PT_landscape"
+    bl_label = "Footpaths"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Agent"
+    bl_options = {'DEFAULT_CLOSED'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return _landscape(context) is not None and not _painting(context)
+
+    def draw(self, context: bpy.types.Context) -> None:
+        given = context.scene.agent_landscape
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        home = _landscape(context)
+        assert home is not None
+        column = layout.column()
+        for name in ("path_to", "path_count", "path_width", "path_steepest", "path_marks"):
+            if name == "path_count" and given.path_to != 'BEST' or name == "path_steepest" and given.path_to == 'CURVE':
+                continue
+            column.prop(given, name)
+        layout.operator(AGENT_BRIDGE_OT_landscape_path.bl_idname, icon='ADD')
+        column = layout.column(align=True)
+        for obj in home.all_objects:
+            if _PATH in obj:
+                row, record = column.row(align=True), obj[_PATH]
+                row.label(text=f"{record['to']}, {record['length']:.0f} m", icon='CURVE_PATH')
+                row.operator(AGENT_BRIDGE_OT_landscape_path_remove.bl_idname, text="", icon='X',
+                             emboss=False).path = obj.name
+        column = layout.column(heading="Character")
+        column.prop(given, "walk_slope")
+        column.prop(given, "walk_wade")
+        row = layout.row(align=True)
+        row.operator(AGENT_BRIDGE_OT_landscape_walk.bl_idname, icon='HIDE_OFF')
+        if any("agent_field" in obj and "Walkable" in obj.data.attributes for obj in home.all_objects):
+            row.operator(AGENT_BRIDGE_OT_landscape_walk.bl_idname, text="", icon='X').hide = True
+
+
 class AGENT_BRIDGE_PT_landscape_extend(bpy.types.Panel):  # type: ignore[misc]
     """More land at its sides"""
 
@@ -1101,11 +1283,15 @@ classes = (
     AGENT_BRIDGE_OT_landscape_unlock,
     AGENT_BRIDGE_OT_landscape_lay,
     AGENT_BRIDGE_OT_landscape_layer_change,
+    AGENT_BRIDGE_OT_landscape_path,
+    AGENT_BRIDGE_OT_landscape_path_remove,
+    AGENT_BRIDGE_OT_landscape_walk,
     AGENT_BRIDGE_OT_landscape_extend,
     AGENT_BRIDGE_OT_cave,
     AGENT_BRIDGE_PT_landscape,
     AGENT_BRIDGE_PT_landscape_part,
     AGENT_BRIDGE_PT_landscape_layers,
+    AGENT_BRIDGE_PT_landscape_paths,
     AGENT_BRIDGE_PT_landscape_extend,
 )
 

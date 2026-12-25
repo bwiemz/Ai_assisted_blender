@@ -105,7 +105,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `recipes` | Sequences of steps that worked, kept under a name to be made again with other settings (below, "Recipes") |
 | `scenemap` | Where everything is, which places on floors, tables and shelves are free, and where a thing fits (below, "What is where, and what fits") |
 | `filmstrip` | An animation in one picture, many frames over a floor that stays still, and measured: sliding feet, joints that jump or shake, a broken loop (below, "Checking an animation") |
-| `landscape` | Whole landscapes in a call: mountains to islands with rivers, waterfalls, lakes, caves, the biomes of a climate with their plants, roads and villages, after a painted map if you like, through the seasons and hours, and their files for an engine (below, "Landscapes") |
+| `landscape` | Whole landscapes in a call: mountains to islands with rivers, waterfalls, lakes, caves, the biomes of a climate with their plants, roads, villages and footpaths, after a painted map if you like, through the seasons and hours, and their files for an engine (below, "Landscapes") |
 | `rocks` | Faceted stylized rocks: chiselled hulls with soft normals and box-mapped UVs |
 | `water` | Rivers on a terrain heightfield: the course along its flow, a water surface that never rises downstream, and flow and shoreline-foam maps |
 | `gameplay` | Gameplay metadata for a level: ledges, climbable surfaces, grapple points and vaults, tags, written for an engine in its axes and units |
@@ -162,8 +162,9 @@ The MCP server adds these tools to the stock set:
   how somebody in a video moves, put on a character (see below)
 - `agent_landscape` (a whole landscape, of a kind or after a map), `agent_landscape_change` (its settings,
   season and hour), `agent_landscape_regenerate` (one part of it anew), `agent_landscape_lock` (what stays),
-  `agent_landscape_layer` (the ground in layers), `agent_landscape_extend` (another beside it, without a seam)
-  and `agent_cave` (see below)
+  `agent_landscape_layer` (the ground in layers), `agent_landscape_extend` (another beside it, without a seam),
+  `agent_landscape_path` (footpaths), `agent_landscape_walk` (where a character can walk) and `agent_cave` (see
+  below)
 - `agent_landmark`: puts a castle, temple, lighthouse and more where it stands best in a landscape, and `agent_ruin` lets
   any building fall into ruin (see below)
 - `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
@@ -561,6 +562,21 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
 - **Roads and villages.** `villages`, `houses` and `roads` lay out villages on level ground near water,
   roads between them and out to the edges, with beds cut into the slopes and bridges over the rivers;
   `house_style` is any of `building.STYLES`, or a style of a place ("Styles of places", below).
+- **Footpaths.** `landscape.path()` (`agent_landscape_path`) leads paths to the places worth going to: summits, lakes,
+  waterfalls, caves, and whatever you put on the land yourself. They go as feet would: from the nearest road or path,
+  round what is steep, slantwise up the slopes, one joining another where that is shorter; up stone steps where it cannot
+  be helped, over stepping stones where the water is shallow and a footbridge where it is not. A signpost stands where
+  one leaves a road, a cairn on each summit. `path("Summit 1")`, `path("Old Tower", start="EAST")` or
+  `path(along=curve)` lay the one you mean, `steepest=0.2` makes them wind more, and `build(paths=4)` lays them with
+  the land. A path takes a little ground with it, tints it and clears the plants on it; `remove_path` puts all of that
+  back, ground and colours to the last bit unless you changed them there since. Locked areas are left alone.
+  `places()` lists the places by name. In the panel: *Footpaths*.
+- **Where one can walk.** `landscape.walk()` (`agent_landscape_walk`) says which of the places a character can get to on
+  foot, how far it is and how long it takes, which stretches are cut off, by steep ground or by water, and which are
+  traps: one can slide in and not get out. `walk("Village 1", "Summit 1")` finds the way between two. Give it your
+  game's `slope` (degrees) and `wade` (metres of water). `show=True` colours the ground by it: green can be got to,
+  orange is cut off, pink is a trap, brown is too steep, blue too deep. It looks at the ground, the waters, the
+  houses, and what paths and roads have built; rocks, trees and things of your own do not stand in its way.
 - **Changing it.** `landscape.change(villages=2)` (`agent_landscape_change`) builds it again with the
   rest as it was; what you added to its collection stays, and ground you sculpted or layered, areas you
   locked and parts made anew are not undone unless you say so. In the panel, *Take Settings of ...* brings a
@@ -616,6 +632,8 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
   `biomes.plant` lay and plant biomes, `landscape.dig` digs a cave alone or under a terrain,
   `landscape.read` gives a terrain's heightfield back after it was sculpted, and
   `landscape.remove` takes a landscape away.
+
+![A footpath, a footbridge, steps, and a land coloured by where one can walk](img/footpaths.png)
 
 ### Landmarks and ruins
 

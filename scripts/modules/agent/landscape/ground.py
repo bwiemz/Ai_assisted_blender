@@ -26,6 +26,7 @@ __all__ = (
     "grain",
     "ground_material",
     "mesh",
+    "seasoned",
 )
 
 #: The mesh's colour attribute: linear RGB of the ground, and in its alpha how much of it is rock.
@@ -96,6 +97,18 @@ def grain(nodes: Nodes, place: Any, rock: Any) -> tuple[Any, Any]:
     return factor, nodes.math('ADD', height, nodes.math('MULTIPLY', nodes.math('MULTIPLY', beds, 1.3), rock))
 
 
+def seasoned(nodes: Nodes, bare: Any, now: Any) -> Any:
+    """The ground's colour in the season it is ``now`` (``seasons.weather``): what grows on it dries in autumn and comes back
+    greener than it was; rock and sand do not."""
+    channels = nodes.add("ShaderNodeSeparateColor", {"Color": bare}).outputs
+    grown = nodes.ramp(nodes.math('SUBTRACT', channels["Green"], nodes.math('MULTIPLY', channels["Red"], 0.72)), 0.0,
+                       0.03)
+    tinted = nodes.mix(nodes.math('MULTIPLY', now["Dry"], 0.8), bare,
+                       nodes.mix(1.0, bare, (2.1, 1.12, 0.95, 1.0), 'MULTIPLY'))
+    tinted = nodes.mix(now["Fresh"], tinted, nodes.mix(1.0, bare, (0.95, 1.45, 0.8, 1.0), 'MULTIPLY'))
+    return nodes.mix(grown, bare, tinted)
+
+
 def ground_material(name: str = "Ground", origin: Sequence[float] = (0.0, 0.0)) -> bpy.types.Material:
     """Ground in the colours of the mesh's ``ground_colour``, broken up by finer grain than its
     vertices hold; where it is rock (the colour's alpha) rough and bedded. It turns with the
@@ -107,14 +120,7 @@ def ground_material(name: str = "Ground", origin: Sequence[float] = (0.0, 0.0)) 
     links = nodes.tree.links
     patches = nodes.noise(place, 0.09, 6.0, Roughness=0.62)
     now = weather(nodes, chance=patches)
-    # What grows on it dries in autumn and comes back greener than it was; rock and sand do not.
-    channels = nodes.add("ShaderNodeSeparateColor", {"Color": colour.outputs["Color"]}).outputs
-    grown = nodes.ramp(nodes.math('SUBTRACT', channels["Green"], nodes.math('MULTIPLY', channels["Red"], 0.72)), 0.0, 0.03)
-    bare = colour.outputs["Color"]
-    tinted = nodes.mix(nodes.math('MULTIPLY', now["Dry"], 0.8), bare,
-                       nodes.mix(1.0, bare, (2.1, 1.12, 0.95, 1.0), 'MULTIPLY'))
-    tinted = nodes.mix(now["Fresh"], tinted, nodes.mix(1.0, bare, (0.95, 1.45, 0.8, 1.0), 'MULTIPLY'))
-    tinted = nodes.mix(grown, bare, tinted)
+    tinted = seasoned(nodes, colour.outputs["Color"], now)
     worn = nodes.vector('SCALE', tinted, scale=factor)
     lying = nodes.math('MULTIPLY', now["Snow"], nodes.ramp(nodes.math('ADD', patches, nodes.math('MULTIPLY', now["Snow"], 0.6)),
                                                            0.45, 0.75))
