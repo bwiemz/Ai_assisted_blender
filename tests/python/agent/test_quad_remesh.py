@@ -170,18 +170,21 @@ class QuadRemeshTest(unittest.TestCase):
         self.assertGreaterEqual(float(np.mean(face_sizes(mesh_of(result)) == 4)), 0.95)
 
     def test_fin_gets_edges_of_its_own(self) -> None:
-        # Three triangles on one edge: QuadriFlow itself takes no such mesh.
+        # Three square sheets on one edge: QuadriFlow itself takes no such mesh. (Not triangles: quads leave out some of
+        # a sharp corner, how much differs from one computer to another.)
         mesh = bpy.data.meshes.new("Fin")
-        mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1)], [],
-                         [(0, 1, 2), (1, 0, 3), (0, 1, 4)])
+        mesh.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, -1, 0), (1, -1, 0), (1, 0, 1), (0, 0, 1)], [],
+                         [(0, 1, 2, 3), (1, 0, 4, 5), (0, 1, 6, 7)])
         obj = bpy.data.objects.new("Fin", mesh)
         bpy.context.scene.collection.objects.link(obj)
         with self.assertRaisesRegex(ValueError, "non-manifold"):
             _ = _agent.quad_remesh(mesh, 500)
-        made = mesh_of(agent.retopo.quad_remesh(obj, 500))
-        # All three are there (its corners come out round, from so few triangles).
-        self.assertGreater(sum(face.area for face in made.polygons), 1.05)
-        self.assertGreater(np.ptp(positions(made)[:, 2]), 0.5)
+        for seed in range(3):
+            with self.subTest(seed=seed):
+                made = mesh_of(agent.retopo.quad_remesh(obj, 500, seed=seed))
+                self.assertAlmostEqual(sum(face.area for face in made.polygons), 3.0, delta=0.06)
+                np.testing.assert_allclose((positions(made).min(axis=0), positions(made).max(axis=0)),
+                                           ((0.0, -1.0, 0.0), (1.0, 1.0, 1.0)), atol=0.02)
 
     def test_edges_with_more_than_two_faces(self) -> None:
         """Generated meshes have edges that several surfaces share: each surface gets an edge of its own."""
