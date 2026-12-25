@@ -91,7 +91,7 @@ class TableTest(unittest.TestCase):
             self.assertEqual(len(keys), len(set(keys)), kind)
             for setting in thing.settings:
                 with self.subTest(kind=kind, setting=setting.key):
-                    self.assertEqual(create._checked(kind, setting, setting.default), setting.default)
+                    self.assertEqual(create.checked(kind, setting, setting.default), setting.default)
                     self.assertLessEqual(set(setting.only), set(keys))
                     if isinstance(setting.default, int | float) and not isinstance(setting.default, bool):
                         assert setting.low is not None and setting.high is not None

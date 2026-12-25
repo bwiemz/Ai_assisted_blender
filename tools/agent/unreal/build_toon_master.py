@@ -31,7 +31,13 @@ G × ``AOTint`` and multiplies it by lerp(``GradientBottom``, ``GradientTop``, A
 (0, 0, 0, 1, 1) change nothing. With ``AlphaFromAttribute`` its opacity mask is u of
 UV channel ``AlphaUV`` (the strand-tip alpha the export bakes there), and with
 ``AlphaFromBaseColor`` that times ``BaseColor``'s alpha (lace); the export's Unreal script sets
-such an instance's blend mode to Masked, clip 0.5, so it is cut where ``toon.shade`` cuts. The colour is the
+such an instance's blend mode to Masked, clip 0.5, so it is cut where ``toon.shade`` cuts.
+Each optional part of the shading compiles only behind its static switch (``FEATURES``: the ILM's
+threshold and specular, the ramp, the rim, the highlight, the hair's shadow, the polish; ``FaceSDF``
+the face's), so an instance pays for what its asset uses: the export sets them from the contract
+(``agent.toon.feature_flags``). They are on by default, which is what an export written before them
+gets: the whole shader. A value or texture set by hand on an instance whose switch is off does
+nothing until the switch is on. The colour is the
 emissive of a Substrate Toon BSDF whose own base colour is black, times the colour of the
 scene's main directional light (the first movable or stationary one); with no such light it is
 lit from ``agent.toon``'s default direction, white. The BSDF's ToonProfile pin is a ``ToonProfile``
@@ -74,6 +80,9 @@ silhouette shot).
 renderer's sub-image grid and the particle's sub-image index pick the cell, unblended),
 translucent and unlit: its colour times the particle colour, its opacity the texture's alpha times
 the particle's.
+
+**M_AgentToonUnlit** is made by ``toon_variants.py`` alone, to be measured against M_AgentToon: the
+same graph on a Substrate Unlit BSDF. No export uses it.
 
 Every parameter of the toon contract (``agent.toon.contract``) is a parameter of M_AgentToon by
 the same name; DrawOverHair (the CPU view's drawing over hair) and ExpressionAtlas (an eye's
@@ -126,9 +135,15 @@ VECTORS = {"ShadowTint": (0.6, 0.6, 0.7, 1.0), "OutlineColor": (0.05, 0.05, 0.05
            "RampTint0": (1.0, 1.0, 1.0, 1.0), "RampTint1": (1.0, 1.0, 1.0, 1.0),
            "RampTint2": (1.0, 1.0, 1.0, 1.0), "RampTint3": (1.0, 1.0, 1.0, 1.0),
            "FaceForward": (0.0, 1.0, 0.0, 0.0), "FaceUp": (0.0, 0.0, 1.0, 0.0), "AOTintColor": (1.0, 1.0, 1.0, 1.0)}
-#: Static switches and their defaults.
+#: Static switches and their defaults: those of ``FEATURES`` on, so that an instance made by an export
+#: from before them shades as it did.
 FLAGS = {"FaceSDF": False, "DrawOverHair": False, "OutlineFromVertexColor": True, "AlphaFromAttribute": False,
-         "AlphaFromBaseColor": False}
+         "AlphaFromBaseColor": False, "UseILM": True, "UseRamp": True, "UseRim": True, "UseHighlight": True,
+         "UseHairShadow": True, "UsePolish": True}
+#: The switches that each compile one part of ``_SHADE`` in, by the input that says so there.
+FEATURES = ("UseILM", "UseRamp", "UseRim", "UseHighlight", "UseHairShadow", "UsePolish")
+#: The switch that compiles ``_RESERVED`` in: no contract's, and nothing needs it on.
+RESERVED = "ReadReserved"
 #: UV channels the face mask, the highlight UVs and the alpha may be in (Custom HLSL cannot index a
 #: channel by a parameter).
 MASK_CHANNELS = 4
@@ -149,8 +164,10 @@ VAT_VECTORS = {"OffsetX": (1.0, 0.0, 0.0, 0.0), "OffsetY": (0.0, 1.0, 0.0, 0.0),
                "NormalX": (1.0, 0.0, 0.0, 0.0), "NormalY": (0.0, 1.0, 0.0, 0.0), "NormalZ": (0.0, 0.0, 1.0, 0.0),
                "Color": (0.8, 0.8, 0.8, 1.0)}
 
-#: ``agent.toon``'s default light direction (toward the light) in Unreal's axes: Blender's
-#: (0.4, -0.6, 0.7) with y negated.
+#: The shading. A ``Use…`` input is a static switch's 1 or 0 (``FEATURES``): the compiler drops the
+#: branches of those that are 0, their texture reads too. The light direction of a scene without one
+#: is ``agent.toon``'s default (toward the light) in Unreal's axes: Blender's (0.4, -0.6, 0.7) with
+#: y negated.
 _SHADE = """
 float3 N = normalize(Parameters.WorldNormal);
 float3 V = normalize(Parameters.CameraVector);
@@ -160,8 +177,10 @@ float3 L = ResolvedView.DirectionalLightDirection;
 float3 light = ResolvedView.DirectionalLightColor.rgb;
 if (dot(L, L) < 1e-8) { L = float3(0.4, 0.6, 0.7); light = float3(1.0, 1.0, 1.0); }
 L = normalize(L);
-float4 ilm = Texture2DSample(IlmTex, IlmTexSampler, UV);
-float4 polish = Texture2DSample(PolishTex, PolishTexSampler, UV);
+float4 ilm = float4(0.0, 0.5, 0.0, 0.0);
+if (UseILM > 0.5) { ilm = Texture2DSample(IlmTex, IlmTexSampler, UV); }
+float4 polish = float4(0.0, 0.0, 0.5, 0.5);
+if (UsePolish > 0.5) { polish = Texture2DSample(PolishTex, PolishTexSampler, UV); }
 float t = ilm.g + (polish.b - 0.5) * 2.0 * RoughBreakup;
 float s = max(Softness, 1e-4);
 float lit = smoothstep(t - s, t + s, 0.5 * dot(N, L) + 0.5);
@@ -177,17 +196,24 @@ if (FaceMask > 0.5)
     float sdf = Texture2DSample(SdfTex, SdfTexSampler, suv).r;
     lit = smoothstep(theta - s, theta + s, sdf);
 }
-lit *= Texture2DSample(HairShadowTex, HairShadowTexSampler, UV).r;
-int k = (int)clamp(floor(ilm.a * max(RampCount - 1.0, 0.0) + 0.5), 0.0, 3.0);
-float3 tint = k == 0 ? Tint0 : (k == 1 ? Tint1 : (k == 2 ? Tint2 : Tint3));
+if (UseHairShadow > 0.5) { lit *= Texture2DSample(HairShadowTex, HairShadowTexSampler, UV).r; }
+float3 tint = Tint0;
+if (UseRamp > 0.5)
+{
+    int k = (int)clamp(floor(ilm.a * max(RampCount - 1.0, 0.0) + 0.5), 0.0, 3.0);
+    tint = k == 0 ? Tint0 : (k == 1 ? Tint1 : (k == 2 ? Tint2 : Tint3));
+}
 float3 colour = Texture2DSample(BaseTex, BaseTexSampler, UV).rgb * tint;
-colour = lerp(colour, float3(1.0, 1.0, 1.0), saturate(EdgeWear * polish.r));
-colour = lerp(colour, colour * AOTintColor, saturate(AOTint * polish.g));
-colour *= lerp(GradientBottom, GradientTop, polish.a);
+if (UsePolish > 0.5)
+{
+    colour = lerp(colour, float3(1.0, 1.0, 1.0), saturate(EdgeWear * polish.r));
+    colour = lerp(colour, colour * AOTintColor, saturate(AOTint * polish.g));
+    colour *= lerp(GradientBottom, GradientTop, polish.a);
+}
 float3 shaded = colour * (ShadowTint + (1.0 - ShadowTint) * lit);
-shaded += smoothstep(0.55, 0.75, 1.0 - dot(N, V)) * lit * Rim * colour;
-shaded += ilm.r * (dot(N, normalize(L + V)) > 1.0 - SpecularSize ? 1.0 : 0.0);
-shaded += Texture2DSample(HighlightTex, HighlightTexSampler, HighlightUV).r * lit;
+if (UseRim > 0.5) { shaded += smoothstep(0.55, 0.75, 1.0 - dot(N, V)) * lit * Rim * colour; }
+if (UseILM > 0.5) { shaded += ilm.r * (dot(N, normalize(L + V)) > 1.0 - SpecularSize ? 1.0 : 0.0); }
+if (UseHighlight > 0.5) { shaded += Texture2DSample(HighlightTex, HighlightTexSampler, HighlightUV).r * lit; }
 return saturate(shaded) * light + Reserved;
 """
 #: UV channel ``Channel`` (0 for none: below 0 or past the last one read).
@@ -379,7 +405,7 @@ class Graph:
     def switch(self, column, name, on, off):
         """Static switch parameter ``name``: (node, output) ``on`` when set, else ``off``."""
         node = self.node(unreal.MaterialExpressionStaticSwitchParameter, column, parameter_name=name,
-                         default_value=FLAGS[name])
+                         default_value=FLAGS.get(name, False))
         self.connect(on[0], on[1], node, "True")
         self.connect(off[0], off[1], node, "False")
         return node
@@ -419,10 +445,12 @@ def uv_channels(g, column):
     return channel
 
 
-def build_toon(textures, profile):
-    """M_AgentToon (module notes), its graph made anew: ``textures`` its texture parameters' defaults,
-    ``profile`` its ToonProfile's."""
-    material = empty_material(TOON)
+def build_toon(textures, profile, asset=TOON, unlit=False):
+    """M_AgentToon (module notes), its graph made anew, as the material ``asset``: ``textures`` its texture
+    parameters' defaults, ``profile`` its ToonProfile's. ``unlit``: the shading goes to a Substrate Unlit BSDF instead of the
+    Toon BSDF, which adds nothing to it (its base colour and specular are black) but the surface's
+    normals in the scene's buffers and the cost of being lit (``toon_variants.py``)."""
+    material = empty_material(asset)
     material.set_editor_property("two_sided", True)  # back faces shade from the side seen, as toon.shade's
     usages(material)
     g = Graph(material)
@@ -450,16 +478,20 @@ def build_toon(textures, profile):
         "Alpha": (from_attribute, ""), "BaseTex": (tex["BaseColor"], ""),
         "UV": (g.node(unreal.MaterialExpressionTextureCoordinate, 3, coordinate_index=0), "")}, output="CMOT_FLOAT1")
     g.output(g.switch(1, "AlphaFromBaseColor", (based, ""), (from_attribute, "")), "", "MP_OPACITY_MASK")
-    reserved = g.custom(2, "AgentToon reserved", _RESERVED, {
+    declared = g.custom(3, "AgentToon reserved", _RESERVED, {
         "Width": (scalar["OutlineWidth"], ""), "Colour": (vector["OutlineColor"], ""),
         "DrawOver": (g.switch(3, "DrawOverHair", (one, ""), (zero, "")), ""),
         "FromColour": (g.switch(3, "OutlineFromVertexColor", (one, ""), (zero, "")), ""),
         "AtlasTex": (tex["ExpressionAtlas"], "")}, output="CMOT_FLOAT1")
+    reserved = g.switch(2, RESERVED, (declared, ""), (zero, ""))
+    base_uv = g.node(unreal.MaterialExpressionTextureCoordinate, 2, coordinate_index=0)
+    uses = {feature: (g.switch(2, feature, (one, ""), (zero, "")), "") for feature in FEATURES}
+    # Behind the switch too: a UV channel read is an interpolator, whatever the shading does with it.
+    highlight_uv = g.switch(2, "UseHighlight", (channel(scalar["HighlightUV"], "highlight"), ""), (base_uv, ""))
     shade = g.custom(1, "AgentToon shade (agent.toon.shade)", _SHADE, {
         "BaseTex": (tex["BaseColor"], ""), "IlmTex": (tex["ILM"], ""), "SdfTex": (tex["SDF"], ""),
         "HighlightTex": (tex["Highlight"], ""), "HairShadowTex": (tex["HairShadow"], ""),
-        "HighlightUV": (channel(scalar["HighlightUV"], "highlight"), ""),
-        "UV": (g.node(unreal.MaterialExpressionTextureCoordinate, 2, coordinate_index=0), ""),
+        "HighlightUV": (highlight_uv, ""), "UV": (base_uv, ""),
         "FaceMask": (face, ""), "Softness": (scalar["ShadowSoftness"], ""),
         "SpecularSize": (scalar["SpecularSize"], ""), "Rim": (scalar["Rim"], ""),
         "RampCount": (scalar["RampCount"], ""), "MirrorU": (scalar["SDFMirrorU"], ""),
@@ -468,7 +500,12 @@ def build_toon(textures, profile):
         "Forward": (local["FaceForward"], ""), "Up": (local["FaceUp"], ""), "Reserved": (reserved, ""),
         "PolishTex": (tex["PolishMask"], ""), "EdgeWear": (scalar["EdgeWear"], ""), "AOTint": (scalar["AOTint"], ""),
         "AOTintColor": (vector["AOTintColor"], ""), "RoughBreakup": (scalar["RoughBreakup"], ""),
-        "GradientTop": (scalar["GradientTop"], ""), "GradientBottom": (scalar["GradientBottom"], "")})
+        "GradientTop": (scalar["GradientTop"], ""), "GradientBottom": (scalar["GradientBottom"], ""), **uses})
+    if unlit:
+        bsdf = g.node(unreal.MaterialExpressionSubstrateUnlitBSDF, 0)
+        g.connect(shade, "", bsdf, "EmissiveColor")
+        g.output(bsdf, "", "MP_FRONT_MATERIAL")
+        return material
     bsdf = g.node(unreal.MaterialExpressionSubstrateToonBSDF, 0)
     report(step="pins", node="SubstrateToonBSDF", inputs=list(LIBRARY.get_material_expression_input_names(bsdf)),
            types=[int(t) for t in LIBRARY.get_material_expression_input_types(bsdf)])

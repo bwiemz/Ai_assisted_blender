@@ -3082,3 +3082,26 @@ A placement's bounds now come from its instanced components. An HLOD actor the e
 Setting the layer's editor loading behaviour in memory before the level opened was also tried. It hung the editor at `load_level`, most likely on a save prompt for the changed layer. Nothing was saved.
 
 **The masters were not rebuilt again.** D124's docstrings changed `build_toon_master.py`, so its digest changed and the masters were due one rebuild. The run's last gym run, polish's, after gym and lighting, logged no rebuild.
+
+## Toon shader variants
+
+Every toon asset compiled the whole shading of `M_AgentToon`: 710 pixel instructions in Unreal, for a hero and for a plain wall. Now each optional part is behind a static switch, and an export turns on what its asset uses (`agent.toon.feature_flags`): the ILM, the ramp, the rim, the highlight, the hair's shadow and the polish, beside the face SDF's own switch. The highlight's UV channels are behind its switch too, so a prop interpolates one UV channel and not four. Each part is on by default, so an instance made by an older export shades as it did.
+
+**This has not been run in Unreal yet.** What is measured here is the shading's own code, compiled alone by DXC, the compiler Unreal uses (not its copy: the one in PyPI's compushady 0.17.5; shader model 6.6, `-O3`) with each switch's constant in place: the SPIR-V instructions, which is what Unreal's count is on Vulkan, and DXIL's.
+
+| Asset | Switches on | SPIR-V | DXIL | Texture reads |
+| --- | --- | --- | --- | --- |
+| Any, before (no face SDF) | | 152 | 248 | 5 |
+| Any, before (face SDF) | | 191 | 327 | 6 |
+| Plain building or prop, eyes, foliage | none (foliage: its alpha's) | 49 | 93 | 1 |
+| Prop with an ILM | ILM | 68 | 127 | 2 |
+| Polished building or prop | polish | 84 | 147 | 2 |
+| Clothes, skin | ILM, ramp, rim | 102 | 175 | 2 |
+| Hair | ILM, ramp, rim, highlight | 111 | 187 | 3 |
+| Face | face SDF, ILM, ramp, hair shadow | 138 | 247 | 4 |
+| Everything | all | 191 | 327 | 6 |
+
+- With every switch on the counts are those of the shading before, so an older export pays no more.
+- The polish is 35 SPIR-V instructions here. Unreal's own count went from 684 to 710 over the change that added it, so the two scales are close.
+- **The switches alone will not meet the budgets.** About 150 of the 710 are the shading. The rest is Unreal's base pass, most of it the Substrate Toon BSDF, whose base colour and specular are black here: the toon colour is all emissive. A plain wall should come to about 600, against 300.
+- `tools/agent/unreal/toon_variants.py` settles both in one run on a machine with Unreal. It reports each variant's instructions on `M_AgentToon`, and on `M_AgentToonUnlit`: the same shading on a Substrate Unlit BSDF. An unlit master (the outline's is 24 instructions) could bring every variant under its budget. It also writes no normals for the post-process outline's normal edges, ambient occlusion or Lumen to read. So no export uses it until it has been measured and looked at.

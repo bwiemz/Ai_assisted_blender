@@ -47,6 +47,7 @@ __all__ = (
     "api_reference",
     "build_node_tree",
     "checkpoint",
+    "checkup",
     "contact",
     "create",
     "critique_packet",
@@ -64,6 +65,10 @@ __all__ = (
     "landscape_build",
     "landscape_cave",
     "landscape_change",
+    "landscape_extend",
+    "landscape_layer",
+    "landscape_lock",
+    "landscape_regenerate",
     "library_search",
     "light",
     "look",
@@ -73,6 +78,7 @@ __all__ = (
     "loop_rebase",
     "loop_step",
     "loop_take_regeneration",
+    "material",
     "memory",
     "mesh_health",
     "node_schema",
@@ -712,6 +718,33 @@ def create(kind: str | None = None, object_name: str | None = None, settings: Ma
     return dict(things.make(kind, settings, at=at, on=base, name=name))
 
 
+def material(kind: str | None = None, settings: Mapping[str, Any] | None = None, objects: Sequence[str] | None = None,
+             material: str | None = None, photo: str | None = None, width: float = 1.0,
+             corners: Sequence[Sequence[float]] | None = None, slot: int | None = None, faces: Sequence[int] | None = None,
+             name: str | None = None) -> dict[str, Any]:
+    """``agent.materials``: make one of a kind or a photo, change or put on the one called ``material``, or list the kinds."""
+    from . import materials  # here, as most sessions never ask
+
+    given = [what for what in (kind, photo, material) if what is not None]
+    if len(given) > 1:
+        raise ValueError("give one of kind, photo and material: which to make, or which to change")
+    where: dict[str, Any] = {"slot": slot, "faces": faces}
+    if material is not None:
+        found: dict[str, Any] = {}
+        if settings is not None:
+            found |= materials.change(material, settings)
+        if objects is not None:
+            found |= materials.put(material, objects, **where)
+        return found or {"material": material, "settings": materials.settings(material)}
+    if photo is not None:
+        return dict(materials.from_photo(photo, width=width, settings=settings, on=objects, name=name, corners=corners, **where))
+    if kind is not None:
+        return dict(materials.make(kind, settings, on=objects, name=name, **where))
+    if settings or objects:
+        raise ValueError("give a kind or a photo to make a material of, or a material to change")
+    return dict(materials.describe())
+
+
 def pointed_at(picture: bool = True, size: int = 1024) -> dict[str, Any]:
     """``agent.pointing.look``, its picture as "png_base64" (without ``picture``, none)."""
     from . import pointing  # here, as most sessions never ask
@@ -741,6 +774,67 @@ def landscape_change(name: str | None, settings: Mapping[str, Any], discard_edit
     if not settings:
         return dict(landscape.settings_of(name))
     return dict(landscape.change(name, discard_edits=discard_edits, frame=frame, **settings))
+
+
+def landscape_extend(side: str, kind: str | None, name: str | None, settings: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.landscape.extend``: another landscape at a side of one there is, edge to edge with it."""
+    from . import landscape
+
+    return dict(landscape.extend(side, kind, landscape=name, **settings))
+
+
+def landscape_regenerate(what: str | Sequence[str], area: Any, name: str | None, options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.landscape.regenerate``: one part of a landscape made anew, the rest left as it is."""
+    from . import landscape
+
+    return dict(landscape.regenerate(what, area, landscape=name, **options))
+
+
+def landscape_lock(area: Any, area_name: str | None, unlock: str | bool, name: str | None) -> dict[str, Any]:
+    """
+    ``agent.landscape.lock``, ``unlock`` and ``locks``: the locked areas of a landscape there are after it.
+
+    :param unlock: The name of an area to unlock, or True for all of them.
+    """
+    from . import landscape
+
+    if unlock:
+        _ = landscape.unlock(None if unlock is True else unlock, landscape=name)
+    if area is not None:
+        _ = landscape.lock(area, name=area_name, landscape=name)
+    return {"locked": landscape.locks(name)}
+
+
+def landscape_layer(layer: str | None, what: str | None, area: Any, shape: Mapping[str, Any], changes: Mapping[str, Any],
+                    remove: str | None, name: str | None) -> dict[str, Any]:
+    """
+    ``agent.landscape.layer``, ``change_layer``, ``remove_layer`` and ``layers``: lay a layer over a landscape's ground,
+    change one or take it away. With none of those: the ``layers`` there are.
+
+    :param shape: ``height``, ``edge`` and ``seed`` of a layer to lay; ``strength`` is in ``changes``.
+    :param changes: ``strength``, ``on``, ``active`` and ``rename``.
+    :param remove: ``AWAY``, or ``KEEP`` for its ground to stay.
+    """
+    from . import landscape
+
+    if remove is not None:
+        _check_choice("remove", remove, ("AWAY", "KEEP"))
+        if layer is None:
+            raise ValueError("remove needs the layer's name")
+        return dict(landscape.remove_layer(layer, keep=remove == "KEEP", landscape=name))
+    there = landscape.layers(name)
+    if what is not None or (layer is not None and not changes and layer not in [each["name"] for each in there]):
+        laid = {key: value for key, value in changes.items() if key == "strength"}
+        made = landscape.layer(layer, what, area, landscape=name, **shape, **laid)
+        rest = {key: value for key, value in changes.items() if key not in laid}
+        return dict(landscape.change_layer(made["layer"], landscape=name, **rest) if rest else made)
+    if area is not None or shape:
+        raise ValueError("area, height, edge and seed shape a layer: give what it is as well")
+    if layer is None:
+        if changes:
+            raise ValueError("give the name of the layer to change")
+        return {"layers": there}
+    return dict(landscape.change_layer(layer, landscape=name, **changes))
 
 
 def animal(kind: str | None, options: Mapping[str, Any], moving: Mapping[str, Any]) -> dict[str, Any]:
@@ -845,6 +939,45 @@ def furnish(plan: str, options: Mapping[str, Any]) -> dict[str, Any]:
     from . import interior
 
     return dict(interior.furnish(resolve_object(plan), **options))
+
+
+#: How many findings of one kind are named.
+_CHECKUP_IDS = 12
+
+
+def checkup(which: str | Sequence[str] | None = None, ignore: Sequence[str] = (),
+            options: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """
+    ``agent.checkup``: what is wrong with the models, first mending what is asked.
+
+    :param which: What to mend, as ``fix`` takes it.
+    :param ignore: The ids of findings that are meant to be so.
+    :param options: What to look at and for, as ``look`` takes it.
+    """
+    from . import checkup as checks
+
+    for name in _names("ignore", ignore):
+        _ = checks.ignore(name)
+    given = dict(options or {})
+    if not which:
+        return _told_by_kind(checks.look(**given))
+    done = checks.fix(which if isinstance(which, str) else _names("which", which), **given)
+    return {"fixed": done["fixed"], "failed": done["failed"], **_told_by_kind(done["report"])}
+
+
+def _told_by_kind(report: Mapping[str, Any]) -> dict[str, Any]:
+    """A checkup's report with what is of one kind told once."""
+    kinds: dict[str, dict[str, Any]] = {}
+    for finding in report["findings"]:
+        kind = kinds.setdefault(finding["code"], {
+            "code": finding["code"], "level": finding["level"], "title": finding["title"], "note": finding["note"],
+            "fix": "", "safe": False, "ids": [], "more": 0})
+        kind["fix"], kind["safe"] = kind["fix"] or finding["fix"], kind["safe"] or finding["safe"]
+        if len(kind["ids"]) < _CHECKUP_IDS:
+            kind["ids"].append(finding["id"])
+        else:
+            kind["more"] += 1
+    return {**report, "findings": list(kinds.values())}
 
 
 def light(mood: str | None = None, options: Mapping[str, Any] | None = None, picture: bool = True,

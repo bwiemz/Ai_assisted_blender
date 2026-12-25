@@ -15,13 +15,22 @@ else's, whatever its name, and so is every other landscape.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
+from typing import Any
 
 import bpy
 
 from ._make import LANDSCAPE, PARTS, parts
 
-__all__ = ("bare", "deleted", "holders", "landscapes", "meant", "move_out", "owned", "replaced", "terrain_of")
+__all__ = ("ANEW", "LAYERS", "LOCKS", "MAPS", "bare", "deleted", "holders", "kept_list", "landscapes", "meant", "move_out", "owned", "replaced",
+           "terrain_of")
+
+#: The properties of a landscape's collection that hold its locked areas, what was made anew in it (``regions``), and
+#: its ground's layers (``layering``).
+LOCKS, ANEW, LAYERS = "agent_locks", "agent_regions", "agent_layers"
+#: The properties that hold the images of the map it was painted from.
+MAPS = ("agent_map_land", "agent_map_cover")
 
 
 def bare(name: str) -> str:
@@ -33,6 +42,12 @@ def bare(name: str) -> str:
 def landscapes() -> list[bpy.types.Collection]:
     """The collections of the file's landscapes."""
     return [c for c in bpy.data.collections if LANDSCAPE in c and c.library is None]
+
+
+def kept_list(home: bpy.types.Collection, key: str) -> list[dict[str, Any]]:
+    """What a landscape's collection holds under ``LOCKS``, ``ANEW`` or ``LAYERS``, the first first."""
+    found = json.loads(str(home.get(key, "[]")))
+    return found if isinstance(found, list) else []
 
 
 def holders(home: bpy.types.Collection) -> list[bpy.types.Collection]:

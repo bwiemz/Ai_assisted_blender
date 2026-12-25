@@ -15,6 +15,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``render``      renders with the real materials: the GPU found and used, three qualities, beauty sheets,
                   stills, animations that pick up where they stopped
 - ``memory``      where a file's memory goes; copies merged, unused data and reloadable pixels let go
+- ``checkup``     all that is wrong with the models in one list, in plain words, and how to mend each
 - ``contact``     what floats, sinks in, almost touches or z-fights; setting objects down on others
 - ``checkpoint``  in-memory checkpoints and rollback transactions
 - ``sculpt``      headless sculpt strokes and sculpt layers
@@ -39,6 +40,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``interior``    furnished rooms and homes: a kitchen, a tavern, a house of rooms, one piece of furniture; or
                   furniture for the walls there are
 - ``lighting``    a scene lit in a mood, fitted to it: golden hour, horror, a product shot; and back again
+- ``materials``   worn metal, mossy stone, wet wood, bricks, cloth ... with settings to change, or one of a photo
 - ``shots``       good camera angles of whatever the scene is, with pictures to choose from
 - ``pointing``    what the person at Blender means by "this": their selection, their viewpoint and what
                   they circled or drew an arrow to
@@ -139,6 +141,7 @@ if TYPE_CHECKING:
     from . import checkpoint as checkpoint
     from . import cinematic as cinematic
     from . import city as city
+    from . import checkup as checkup
     from . import contact as contact
     from . import create as create
     from . import critique as critique
@@ -167,6 +170,7 @@ if TYPE_CHECKING:
     from . import landscape as landscape
     from . import interior as interior
     from . import lighting as lighting
+    from . import materials as materials
     from . import shots as shots
     from . import library as library
     from . import lipsync as lipsync
@@ -214,6 +218,7 @@ __all__ = (
 
 SUBMODULES: tuple[str, ...] = (
     "health",
+    "checkup",
     "snapshot",
     "render",
     "memory",
@@ -274,6 +279,7 @@ SUBMODULES: tuple[str, ...] = (
     "landscape",
     "interior",
     "lighting",
+    "materials",
     "shots",
     "create",
     "pointing",
