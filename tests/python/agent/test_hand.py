@@ -626,6 +626,26 @@ class Painting(Case):
         self.assertGreater((ragged != other).sum(), 100)
 
 
+    def test_cut_faces_have_room_in_the_texture(self) -> None:
+        """What cuts and bevels leave is painted like the rest: a spot on the cut is a spot, and nowhere else."""
+        view = hand.look(view="front", at=(0, 0, 0), across=4.0, size=SIZE)["view"]
+        _ = self.do({"do": "add", "kind": "BOX", "metres": 2.0, "name": "Crate"},
+                    {"do": "slice", "on": "Crate", "path": [[80, 180], [240, 80]], "keep": "RIGHT", "close": True},
+                    {"do": "edges", "on": "Crate", "op": "BEVEL", "sharp": 20, "by": 6, "pieces": 1}, view=view)
+        view = hand.look(view="az-90el40", at=(-0.6, 0, 0.6), across=3.0, size=SIZE)["view"]
+        x, y = _eyes.held(view).view.project(np.array([[-0.6, 0.0, 0.75]]))[0][0]
+        _ = self.do({"do": "paint", "all": True, "colour": "#ffffff", "on": "Crate"},
+                    {"do": "paint", "path": [[float(x), float(y)]], "width": 40, "hardness": 1, "colour": "#ff0000", "on": "Crate"}, view=view)
+        for other in ("az-90el40", "front", "back", "right", "top", "bottom"):
+            seen = shown(hand.look("Crate", view=other, mode="FLAT", grid=False, at=(-0.6, 0, 0.6) if other.startswith("az") else (0, 0, 0),
+                                   across=3.0, size=SIZE))
+            red = (seen[..., 0] > 0.8) & (seen[..., 1] < 0.3)
+            if other.startswith("az"):
+                self.assertAlmostEqual(int(red.sum()), np.pi * 20 ** 2, delta=130)
+                self.assertLess(red[:, :int(x) - 24].sum() + red[:, int(x) + 24:].sum(), 5)
+            elif other in {"back", "right", "bottom"}:
+                self.assertEqual(int(red.sum()), 0, other)
+
     def test_a_flat_face_is_painted_whole(self) -> None:
         """``where`` goes by how a face is shaded: the flat top of a box is all top, its sides are none of it."""
         view = hand.look(view="three_quarter", at=(0, 0, 0), across=3.0, size=SIZE)["view"]

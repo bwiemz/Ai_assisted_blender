@@ -29,7 +29,16 @@ from ._form import offset, take_over
 from ._paint import new_material, own_material, pixel_sizes, shows_at
 from ._picture import base_socket
 from ._place import taken_out
-from ._work import Work, check_colour, flips, linear, path_arg, resampled, symmetry
+from ._work import (
+    LAID_OUT,
+    Work,
+    check_colour,
+    flips,
+    linear,
+    path_arg,
+    resampled,
+    symmetry,
+)
 
 Floats = npt.NDArray[np.float64]
 Bools = npt.NDArray[np.bool_]
@@ -716,6 +725,7 @@ def merge(work: Work, *, op: str, on: str, with_: object, cell: float | None = N
     depsgraph = bpy.context.evaluated_depsgraph_get()
     if kind in {"JOIN", "FUSE"}:
         parts: list[bpy.types.Mesh] = []
+        own = len(mesh.polygons)
         graph = bmesh.new()
         try:
             for other in others:
@@ -744,6 +754,11 @@ def merge(work: Work, *, op: str, on: str, with_: object, cell: float | None = N
                 _same_uv_name(part, mesh)
                 graph.from_mesh(part)
             graph.to_mesh(mesh)
+            if LAID_OUT in mesh:  # still laid out by hand's own rules when all that joined it is
+                whole_ = all(part.get(LAID_OUT) == len(part.polygons) for part in parts) and mesh[LAID_OUT] == own
+                mesh[LAID_OUT] = len(mesh.polygons) if whole_ else 0
+                if not all(LAID_OUT in part for part in parts):
+                    del mesh[LAID_OUT]
         finally:
             graph.free()
             for part in parts:

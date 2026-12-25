@@ -35,6 +35,7 @@ from ._eyes import held, place_at, visible
 from ._form import offset
 from ._paint import filled, noise_at, own_material
 from ._work import (
+    LAID_OUT,
     Work,
     check_colour,
     flips,
@@ -139,6 +140,7 @@ def _object(work: Work, build: _Build, name: str, *, origin: Floats | None = Non
     flat = np.clip(np.array(uvs, dtype=np.float32), 0.0, 1.0)
     layer.uv.foreach_set("vector", flat.ravel())
     _ = mesh.validate()
+    mesh[LAID_OUT] = len(mesh.polygons)
     obj = bpy.data.objects.new(name, mesh)
     obj.location = middle.tolist()
     collection = bpy.context.collection

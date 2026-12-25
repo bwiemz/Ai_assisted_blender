@@ -14,7 +14,7 @@ changes, so keeping a mesh costs only what a step then alters. Of a picture the 
 
 from __future__ import annotations
 
-__all__ = ("Journal", "Work", "check_colour", "flips", "history", "linear", "path_arg", "point_arg", "replaced", "resampled",
+__all__ = ("LAID_OUT", "Journal", "Work", "check_colour", "flips", "history", "linear", "path_arg", "point_arg", "replaced", "resampled",
            "smoothed", "symmetry")
 
 import math
@@ -37,6 +37,8 @@ Ints = npt.NDArray[np.int64]
 Bools = npt.NDArray[np.bool_]
 
 _KEPT = ".hand_kept"
+#: The property of a mesh made here: how many faces its own UVs were laid out for.
+LAID_OUT = "agent_hand_faces"
 _REACH = 14  # pixels: a point this near a thing's edge is meant to be on it
 
 

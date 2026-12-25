@@ -38,6 +38,7 @@ from ._picture import Paints, base_socket, blurred, encoded, paints_of
 from ._pixels import PAINTED, read_part, write_part
 from ._sky import FAR, SKY, colour_runs, directions, painted_sky
 from ._work import (
+    LAID_OUT,
     Work,
     check_colour,
     flips,
@@ -234,6 +235,23 @@ def _with_vertices(work: Work, obj: bpy.types.Object, colours: list[Paints], nam
     return attribute.name
 
 
+def _is_torn(obj: bpy.types.Object) -> bool:
+    """Whether some faces have no room of their own in the UV map: cuts and bevels leave such."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    active = next((layer.name for layer in mesh.uv_layers if layer.active_render), mesh.uv_layers[0].name)
+    surface = _surface(obj, {active}, hollow=False)
+    places = surface.uvs[active][surface.loops].astype(np.float64)
+    a, b = places[:, 1] - places[:, 0], places[:, 2] - places[:, 0]
+    room = 0.5 * np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0])
+    corners = surface.world[surface.tris]
+    size = 0.5 * np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
+    dense = room / np.maximum(size, 1e-30)
+    if float(size[dense < 0.01 * float(np.median(dense))].sum()) > 0.002 * float(size.sum()):
+        return True
+    covered = int((_laid_flat(places.astype(np.float32) * np.float32(_CHECKED), _CHECKED, _CHECKED)[0] >= 0).sum())
+    return float(room.sum()) * _CHECKED ** 2 > 1.03 * covered + 200.0
+
+
 def _slots(work: Work, obj: bpy.types.Object, into: str, size: int) -> list[_Slot]:
     """Where each material of an object keeps its colour, made where there is no such place yet."""
     mesh = cast(bpy.types.Mesh, obj.data)
@@ -257,6 +275,11 @@ def _slots(work: Work, obj: bpy.types.Object, into: str, size: int) -> list[_Slo
             raise ValueError(f"{obj.name!r} has {len(mesh.polygons):,} faces and no UVs: use 'into': 'VERTICES'")
         _ = _uv.unwrap(obj, seams="AUTO", texture_size=size)
         work.note(f"{obj.name!r} had no UVs: it was unwrapped by itself for a {size} pixel texture")
+    elif not any(pictured) and mesh.get(LAID_OUT, len(mesh.polygons)) != len(mesh.polygons) <= _MOST_UNWRAPPED and _is_torn(obj):
+        # A form made here was cut since, and nothing is painted by its UVs yet: they may as well be new.
+        _ = _uv.unwrap(obj, seams="AUTO", texture_size=size)
+        mesh = cast(bpy.types.Mesh, obj.data)
+        mesh[LAID_OUT] = len(mesh.polygons)
     active = next((layer.name for layer in mesh.uv_layers if layer.active_render), mesh.uv_layers[0].name)
     out: list[_Slot] = []
     plain = [index for index, entry in enumerate(paints) if entry.image is None]
