@@ -34,6 +34,7 @@ from ..schema import suggest
 from ..terrain import Heightfield, _smoothstep, terrace
 from ._make import LANDSCAPE
 from ._own import LAYERS, kept_list, meant
+from ._rules import laws
 from ._stack import Stack, follow
 from ._there import (
     _away,
@@ -338,10 +339,8 @@ def _looks(stack: Stack, land: _Land, hf: Heightfield, looks: Mapping[str, F32],
         return {}
     settings = _built_with(land.home, land.terrain, {})
     first = int(settings["seed"])
-    climate = settings["climate"]
     found = biomes_there(land, first, None)
-    laid = cover(hf, land.waters, climate=climate if isinstance(climate, str) else (float(climate[0]), float(climate[1])),
-                 biomes=settings["biomes"], regions=found or None, worn=standing(land, [], first).worn, seed=first)
+    laid = cover(hf, land.waters, **laws(settings), regions=found or None, worn=standing(land, [], first).worn, seed=first)
     return _mixed(looks, laid, land.cells(_places(stack)), share)
 
 

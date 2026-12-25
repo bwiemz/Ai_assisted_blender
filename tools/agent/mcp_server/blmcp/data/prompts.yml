@@ -78,7 +78,8 @@ initial_instructions: |
     * `agent_landscape_regenerate` - one mountain, wood or village of it anew, the rest untouched;
       `agent_landscape_lock` keeps what the person has approved; `agent_landscape_layer` shapes
       the ground in layers to turn off, weaken or take away later; `agent_landscape_extend` builds
-      another land at its side that runs on from it without a seam, for a larger world.
+      another land at its side that runs on from it without a seam, for a larger world;
+      `agent_landscape_survey` finds plants that stand where they cannot, and puts them right.
   Never guess Blender names:
     * `agent_node_schema` / `agent_rna_schema` - exact node types, sockets, properties and
       enum values of this build.

@@ -154,8 +154,8 @@ The MCP server adds these tools to the stock set:
   3D models on this computer (see below)
 - `agent_landscape` (a whole landscape, of a kind or after a map), `agent_landscape_change` (its settings,
   season and hour), `agent_landscape_regenerate` (one part of it anew), `agent_landscape_lock` (what stays),
-  `agent_landscape_layer` (the ground in layers), `agent_landscape_extend` (another beside it, without a seam)
-  and `agent_cave` (see below)
+  `agent_landscape_layer` (the ground in layers), `agent_landscape_extend` (another beside it, without a seam),
+  `agent_landscape_survey` (what grows on it, looked over and put right) and `agent_cave` (see below)
 - `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
 - `agent_furnish`: furnishes the rooms of a floor plan (a whole room or home, or one piece of furniture, is made with
   `agent_create`; see below)
@@ -546,6 +546,22 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
   the hills. `biomes=[...]` names them instead, sharing the land evenly, the fantastic ones among
   them: `AUTUMN`, `BLOSSOM`, `MUSHROOM`, `CRYSTAL`, `VOLCANIC`, `BADLANDS`. `regions` puts a biome where
   a painted grid says, and `table` takes biomes of your own (`landscape.Biome`, `landscape.Plant`).
+- **What grows minds its place.** With `ecology` (0 to 1, and 1 unless you say otherwise), two biomes on your map that
+  never meet in nature get between them what grows between them: steppe and scrub round a desert, tundra and pines round
+  the snow, and green along a river through dry land. Old trees stand within a wood and young ones along its border and
+  in its gaps; they are shorter towards the cold, on windy crests and where it is dry. Ferns grow in their shade, grass
+  and flowers in the light, bushes on the border, reeds in the shallows, and boulders lie below the crags. `transition`
+  says how many metres one biome takes to go over into the next, 0 for a cut edge; without it, that follows the climate.
+  In the panel: *Ecology* and *Transitions*, and under *What Grows on It* the button that plants a landscape there is
+  anew by them, on its ground as it is; from Python `landscape.regenerate("PLANTS", ecology=1)`. A landscape from before
+  this stays as it was until you do. With only `biomes=[...]` of yours there is no other to lie between two of them.
+
+  ![The same painted map, without ecology on the left and with it on the right](img/biome_ecology.png)
+
+- **Looked over.** `landscape.survey()` (`agent_landscape_survey`, *Look the Plants Over*) says how much of the land each
+  biome holds, where two meet that do not in nature, how much stands under trees, and which plants stand where they
+  cannot: in the air after you sculpted, in the water, on a cliff, on a road, or in a climate they do not live in.
+  `fix=True` puts those in the air back on the ground and takes the others away; the ground itself it never touches.
 - **What it makes** is in a collection of its own: the terrain, one vertex to a cell, with its colours
   in the `ground_colour` attribute; rivers and lakes in one mesh with depth, flow and foam; a sheet
   and spray for each fall; a sea; the caves; and one object of instances for each kind of plant, whose

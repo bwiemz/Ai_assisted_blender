@@ -107,6 +107,9 @@ _LAYERS_OF = (
     ("SMOOTH", "Smooth", "The ground there smoother"),
     ("TERRACES", "Terraces", "The ground there cut into terraces"),
 )
+#: Why plants stand wrong, as ``landscape.survey`` has it.
+_MISPLACED = {"OFF_GROUND": "in the air or the ground", "WATER": "in the water", "STEEP": "on ground too steep",
+              "ROAD": "on roads or at doors", "CLIMATE": "where they do not live"}
 _SIDES = (
     ("NORTH", "North", "Along Y"),
     ("WEST", "West", "Against X"),
@@ -200,6 +203,13 @@ class AGENT_BRIDGE_PG_landscape(bpy.types.PropertyGroup):  # type: ignore[misc]
                         update=_hour_changed, description="Where the sun stands, and the moon at night")
     density: FloatProperty(name="Plants", default=1.0, min=0.0, max=10.0, soft_max=3.0,  # type: ignore[valid-type]
                            description="How thickly plants and rocks stand; 0: none")
+    ecology: FloatProperty(name="Ecology", default=1.0, min=0.0, max=1.0, subtype='FACTOR',  # type: ignore[valid-type]
+                           description="How much what grows minds its place and its neighbours: old trees within a wood and "
+                                       "young ones along its border, ferns in the shade, reeds in the shallows, and between "
+                                       "a desert and a forest what grows between them in nature")
+    transition: FloatProperty(name="Transitions", default=0.0, min=0.0, soft_max=200.0, subtype='DISTANCE',  # type: ignore[valid-type]
+                              description="How wide one biome goes over into the next; 0: as the climate has it")
+    surveyed: StringProperty(options={'HIDDEN'})  # type: ignore[valid-type]
     seed: IntProperty(name="Seed", default=0, min=0,  # type: ignore[valid-type]
                       description="Another number, another land")
     sky: BoolProperty(name="Sun and Sky", default=True,  # type: ignore[valid-type]
@@ -304,7 +314,8 @@ class AGENT_BRIDGE_OT_landscape(_Slow, bpy.types.Operator):  # type: ignore[misc
                 rivers=given.rivers, lakes=given.lakes, waterfalls=given.waterfalls, caves=given.caves,
                 villages=given.villages, houses=given.houses, roads=given.roads, house_style=given.house_style,
                 painted=drawn, season=given.month, hour=given.hour if given.sky else None,
-                density=given.density, seed=given.seed, sky=given.sky, name=given.name.strip() or "Landscape",
+                transition=given.transition or None, ecology=given.ecology, density=given.density,
+                seed=given.seed, sky=given.sky, name=given.name.strip() or "Landscape",
                 replace=given.replace, discard_edits=self.discard_edits)
         except (MemoryError, RuntimeError, ValueError) as error:
             self.report({'ERROR'}, str(error) or "Not enough memory: less detail needs less")
@@ -342,12 +353,13 @@ class AGENT_BRIDGE_OT_landscape_settings(bpy.types.Operator):  # type: ignore[mi
             return {'CANCELLED'}
         given: Any = context.scene.agent_landscape
         given.name, given.replace = home.name, True
-        for key in ("kind", "size", "detail", "rivers", "lakes", "waterfalls", "caves", "density", "villages", "houses",
+        for key in ("kind", "size", "detail", "rivers", "lakes", "waterfalls", "caves", "density", "ecology", "villages", "houses",
                     "roads", "house_style", "seed", "hour"):
             if key in was:
                 setattr(given, key, was[key])
         given.month = max(1.0, was["season"])
         given.relief = was["relief"] or 0.0
+        given.transition = was.get("transition") or 0.0
         given.sky = "hour" in was
         given.choose = was["biomes"] is not None
         if given.choose:
@@ -668,6 +680,65 @@ class AGENT_BRIDGE_OT_landscape_part(_Part, bpy.types.Operator):  # type: ignore
         return {'FINISHED'}
 
 
+class AGENT_BRIDGE_OT_landscape_grow(_Part, bpy.types.Operator):  # type: ignore[misc]
+    """Plant the landscape anew by the Ecology and Transitions above, and colour its ground to match. The ground's shape, its
+    waters, roads and houses stay, and so does what is locked"""
+
+    bl_idname = "agent_bridge.landscape_grow"
+    bl_label = "Plant It Anew by These"
+    bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from agent import landscape
+
+        given = context.scene.agent_landscape
+        home = _landscape(context)
+        context.window.cursor_set('WAIT')
+        try:
+            made = landscape.regenerate("PLANTS", landscape=home, ecology=given.ecology,
+                                         transition=given.transition or "CLIMATE")
+        except (MemoryError, RuntimeError, ValueError) as error:
+            self.report({'ERROR'}, str(error) or "Not enough memory")
+            return {'CANCELLED'}
+        finally:
+            context.window.cursor_set('DEFAULT')
+        given.surveyed = ""
+        for note in made["notes"]:
+            self.report({'INFO'}, note)
+        self.report({'INFO'}, f"Planted {sum(made['plants']['planted'].values()):,} in {made['collection']} in {made['seconds']:.0f} s")
+        return {'FINISHED'}
+
+
+class AGENT_BRIDGE_OT_landscape_survey(_Part, bpy.types.Operator):  # type: ignore[misc]
+    """Look over what grows on the landscape: how much of it is wood, which biomes meet as they never do in nature, and
+    what stands in the water, in the air, on a cliff or on a road since the ground was changed"""
+
+    bl_idname = "agent_bridge.landscape_survey"
+    bl_label = "Look the Plants Over"
+    bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    fix: BoolProperty(options={'HIDDEN', 'SKIP_SAVE'},  # type: ignore[valid-type]
+                      description="Put what stands in the air back on the ground, and take away what cannot stand where it does")
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from agent import landscape
+
+        try:
+            found = landscape.survey(_landscape(context), fix=self.fix)
+        except (RuntimeError, ValueError) as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        woods = found["woods"]
+        lines = [f"INFO|{sum(found['plants'].values()):,} plants and rocks",
+                 f"INFO|{woods['share']:.0%} under {woods['trees']:,} trees, {woods['height']:g} m high"]
+        lines += [f"ERROR|{each['count']:,} {_MISPLACED[each['why']]}" for each in found["misplaced"] if not self.fix]
+        lines += [f"INFO|{found['fixed']:,} put right"] if self.fix else []
+        lines += [f"QUESTION|{' meets '.join(each['between']).replace('_', ' ').lower().capitalize()}, {each['length']:.0f} m"
+                  for each in found["borders"] if not each["natural"]]
+        context.scene.agent_landscape.surveyed = "\n".join(lines)
+        return {'FINISHED'}
+
+
 class AGENT_BRIDGE_OT_landscape_lock(_Part, bpy.types.Operator):  # type: ignore[misc]
     """Lock this area of the landscape: making an area anew leaves it exactly as it is. You can still change it by
     hand"""
@@ -887,6 +958,9 @@ class AGENT_BRIDGE_PT_landscape(bpy.types.Panel):  # type: ignore[misc]
             grid = layout.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
             grid.use_property_split = False
             grid.prop(given, "biomes")
+        column = layout.column()
+        column.prop(given, "ecology", slider=True)
+        column.prop(given, "transition")
         column = layout.column(align=True)
         for name in ("rivers", "lakes", "waterfalls", "caves"):
             column.prop(given, name)
@@ -1021,6 +1095,34 @@ class AGENT_BRIDGE_PT_landscape_part(bpy.types.Panel):  # type: ignore[misc]
             row.operator(AGENT_BRIDGE_OT_landscape_unlock.bl_idname, text="", icon='X', emboss=False).area = each["name"]
 
 
+class AGENT_BRIDGE_PT_landscape_plants(bpy.types.Panel):  # type: ignore[misc]
+    """What grows on it, looked over and put right"""
+
+    bl_idname = "AGENT_BRIDGE_PT_landscape_plants"
+    bl_parent_id = "AGENT_BRIDGE_PT_landscape"
+    bl_label = "What Grows on It"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Agent"
+    bl_options = {'DEFAULT_CLOSED'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return _landscape(context) is not None and not _painting(context)
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        layout.operator(AGENT_BRIDGE_OT_landscape_grow.bl_idname, icon='OUTLINER_OB_CURVES')
+        row = layout.row(align=True)
+        row.operator(AGENT_BRIDGE_OT_landscape_survey.bl_idname, icon='VIEWZOOM')
+        lines = [line.split("|", 1) for line in context.scene.agent_landscape.surveyed.splitlines()]
+        if any(icon == 'ERROR' for icon, _ in lines):
+            row.operator(AGENT_BRIDGE_OT_landscape_survey.bl_idname, text="Put Right").fix = True
+        column = layout.column(align=True)
+        for icon, text in lines:
+            column.label(text=text, icon=icon)
+
+
 class AGENT_BRIDGE_PT_landscape_extend(bpy.types.Panel):  # type: ignore[misc]
     """More land at its sides"""
 
@@ -1059,6 +1161,8 @@ classes = (
     AGENT_BRIDGE_OT_landscape_done,
     AGENT_BRIDGE_OT_landscape_picture,
     AGENT_BRIDGE_OT_landscape_part,
+    AGENT_BRIDGE_OT_landscape_grow,
+    AGENT_BRIDGE_OT_landscape_survey,
     AGENT_BRIDGE_OT_landscape_lock,
     AGENT_BRIDGE_OT_landscape_unlock,
     AGENT_BRIDGE_OT_landscape_lay,
@@ -1067,6 +1171,7 @@ classes = (
     AGENT_BRIDGE_OT_cave,
     AGENT_BRIDGE_PT_landscape,
     AGENT_BRIDGE_PT_landscape_part,
+    AGENT_BRIDGE_PT_landscape_plants,
     AGENT_BRIDGE_PT_landscape_layers,
     AGENT_BRIDGE_PT_landscape_extend,
 )

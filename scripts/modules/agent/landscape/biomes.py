@@ -9,13 +9,15 @@ Biomes: what grows where, and the ground under it.
 A climate gives every place a temperature (colder with height) and a moisture (from its water, the
 rain its hills catch and the lee they make). Each biome has a temperature and a moisture it is at
 home in, and holds the places nearest to them, fading into the next one. Rock on the steeps, sand
-at the water's edge and snow in the cold lie over them all.
+at the water's edge and snow in the cold lie over them all. How they go over into one another, and how
+what grows minds its place and its neighbours, is in ``_rules``.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import cast
 
 import numpy as np
@@ -32,7 +34,17 @@ from ..terrain import (
     _smoothstep,
     scatter,
 )
-from .plants import KINDS
+from ._rules import (
+    COLD,
+    WETTER,
+    Site,
+    between,
+    climate_of,
+    eased,
+    mingled,
+    widened,
+)
+from .plants import KINDS, TREES
 from .rivers import LAKE, RIVER, SEA, Waters
 
 __all__ = (
@@ -42,6 +54,7 @@ __all__ = (
     "Cover",
     "Plant",
     "cover",
+   
     "plant",
 )
 
@@ -63,6 +76,10 @@ class Plant:
     :ivar clumped: 0 (spread evenly) to 1 (in groups with bare ground between).
     :ivar water: Below 0, only within that many metres of a river or lake; above 0, no nearer than
         that; 0 anywhere dry.
+    :ivar shade: -1 (wants the open sky) to 1 (wants the shade of trees); by default what its kind likes
+        (``LIKES``). This, ``border`` and ``wild`` count where ``plant`` is asked for ``ecology``.
+    :ivar border: How much it likes the borders of woods, 0 to 1; by default what its kind likes.
+    :ivar wild: It only grows there with ``ecology``.
     """
 
     kind: str
@@ -72,6 +89,9 @@ class Plant:
     steepest: float = 35.0
     clumped: float = 0.4
     water: float = 0.0
+    shade: float | None = None
+    border: float | None = None
+    wild: bool = False
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
@@ -79,6 +99,10 @@ class Plant:
         _ = number(self.density, "Plant.density", low=0.0, high=100_000.0)
         _ = number(self.spacing, "Plant.spacing", low=0.0)
         _ = number(self.clumped, "Plant.clumped", low=0.0, high=1.0)
+        if self.shade is not None:
+            _ = number(self.shade, "Plant.shade", low=-1.0, high=1.0)
+        if self.border is not None:
+            _ = number(self.border, "Plant.border", low=0.0, high=1.0)
         low, high = self.height
         if not 0.0 < low <= high:
             raise ValueError(f"Plant.height must be a shortest and a tallest over 0, not {self.height}")
@@ -105,40 +129,56 @@ class Biome:
     natural: bool = True
 
 
+def _banks(reeds: float, *more: Plant) -> tuple[Plant, ...]:
+    """What grows in the shallows and along the water, with ``ecology``."""
+    return (Plant("REED", reeds, (1.0, 2.1), steepest=20.0, clumped=0.9, water=-5.0, wild=True), *more)
+
+
 #: The biomes there are, by name. Add to it, or give ``cover`` a table of your own.
 BIOMES: dict[str, Biome] = {
     "SNOW": Biome(-12.0, 0.5, ((0.72, 0.77, 0.83), (0.8, 0.83, 0.87)), (0.14, 0.14, 0.15),
                   (Plant("BOULDER", 5, (0.6, 2.2)),)),
     "TUNDRA": Biome(-4.0, 0.4, ((0.1, 0.095, 0.045), (0.16, 0.13, 0.075)), (0.16, 0.155, 0.15),
                     (Plant("BOULDER", 22, (0.4, 1.8)), Plant("DRY_GRASS", 700, (0.15, 0.35)),
-                     Plant("BUSH", 25, (0.3, 0.6)))),
+                     Plant("BUSH", 25, (0.3, 0.6)), Plant("BUSH", 160, (0.4, 0.9), water=-14.0, wild=True))),
     "TAIGA": Biome(3.0, 0.55, ((0.05, 0.065, 0.025), (0.085, 0.075, 0.035)), (0.15, 0.145, 0.135),
                    (Plant("PINE", 230, (8, 17), 3.2, 40.0), Plant("SNOWY_PINE", 12, (8, 15), 3.2, 40.0),
-                    Plant("BOULDER", 14, (0.5, 1.8)), Plant("FERN", 160, (0.4, 0.8)), Plant("GRASS", 300, (0.25, 0.5)))),
+                    Plant("BOULDER", 14, (0.5, 1.8)), Plant("FERN", 160, (0.4, 0.8)), Plant("GRASS", 300, (0.25, 0.5)),
+                    Plant("DEAD_TREE", 6, (5, 11), 3.0, wild=True), Plant("BUSH", 45, (0.5, 1.2), wild=True),
+                    *_banks(2500, Plant("BIRCH", 90, (6, 11), 3.0, water=-14.0, wild=True)))),
     "MEADOW": Biome(8.0, 0.45, ((0.075, 0.12, 0.028), (0.12, 0.145, 0.04)), (0.18, 0.17, 0.15),
                     (Plant("GRASS", 1300, (0.3, 0.7), clumped=0.25), Plant("FLOWERS", 260, (0.3, 0.55), clumped=0.8),
-                     Plant("PINE", 7, (6, 13), 5.0), Plant("BUSH", 14, (0.7, 1.4)), Plant("BOULDER", 7, (0.4, 1.6)))),
+                     Plant("PINE", 7, (6, 13), 5.0), Plant("BUSH", 14, (0.7, 1.4)), Plant("BOULDER", 7, (0.4, 1.6)),
+                     *_banks(4500, Plant("BIRCH", 55, (6, 11), 4.0, water=-14.0, wild=True)))),
     "FOREST": Biome(12.0, 0.65, ((0.05, 0.075, 0.02), (0.085, 0.085, 0.032)), (0.15, 0.14, 0.12),
                     (Plant("OAK", 120, (7, 13), 4.5), Plant("BIRCH", 65, (8, 13), 3.5), Plant("PINE", 18, (9, 16), 4.0),
                      Plant("BUSH", 70, (0.8, 1.8)), Plant("FERN", 330, (0.4, 0.9)), Plant("GRASS", 420, (0.25, 0.5)),
-                     Plant("BOULDER", 9, (0.4, 1.5)))),
+                     Plant("BOULDER", 9, (0.4, 1.5)), Plant("DEAD_TREE", 4, (4, 9), 3.0, wild=True),
+                     Plant("FLOWERS", 130, (0.25, 0.5), clumped=0.8, wild=True), *_banks(4000))),
     "GRASSLAND": Biome(13.0, 0.32, ((0.125, 0.135, 0.04), (0.19, 0.165, 0.065)), (0.2, 0.18, 0.145),
                        (Plant("GRASS", 1000, (0.35, 0.8), clumped=0.2), Plant("DRY_GRASS", 500, (0.35, 0.8)),
-                        Plant("BUSH", 9, (0.7, 1.5)), Plant("OAK", 2, (7, 11), 8.0), Plant("BOULDER", 5, (0.4, 1.4)))),
+                        Plant("BUSH", 9, (0.7, 1.5)), Plant("OAK", 2, (7, 11), 8.0), Plant("BOULDER", 5, (0.4, 1.4)),
+                        *_banks(4500, Plant("BIRCH", 60, (6, 11), 4.0, water=-16.0, wild=True),
+                                Plant("BUSH", 90, (0.8, 2.0), water=-16.0, wild=True)))),
     "SHRUBLAND": Biome(18.0, 0.26, ((0.17, 0.135, 0.065), (0.23, 0.17, 0.09)), (0.27, 0.225, 0.165),
                        (Plant("BUSH", 95, (0.8, 2.0), 1.4), Plant("DRY_BUSH", 95, (0.6, 1.6), 1.2),
                         Plant("DRY_GRASS", 500, (0.3, 0.6)), Plant("OAK", 5, (4, 7), 6.0),
-                        Plant("BOULDER", 16, (0.4, 1.9)))),
+                        Plant("BOULDER", 16, (0.4, 1.9)),
+                        *_banks(3500, Plant("OAK", 60, (5, 9), 4.5, water=-18.0, wild=True)))),
     "SAVANNA": Biome(25.0, 0.36, ((0.24, 0.17, 0.065), (0.3, 0.215, 0.09)), (0.25, 0.17, 0.11),
                      (Plant("ACACIA", 11, (5, 8.5), 7.0), Plant("DRY_GRASS", 1100, (0.5, 1.1), clumped=0.25),
-                      Plant("DRY_BUSH", 22, (0.7, 1.6)), Plant("BOULDER", 5, (0.5, 2.2)))),
+                      Plant("DRY_BUSH", 22, (0.7, 1.6)), Plant("BOULDER", 5, (0.5, 2.2)),
+                      *_banks(3500, Plant("ACACIA", 55, (5, 9), 5.0, water=-22.0, wild=True),
+                              Plant("BUSH", 120, (0.8, 2.0), water=-18.0, wild=True)))),
     "DESERT": Biome(27.0, 0.06, ((0.46, 0.31, 0.165), (0.53, 0.375, 0.215)), (0.36, 0.215, 0.125),
                     (Plant("CACTUS", 9, (2.0, 5.0), 4.0), Plant("DRY_BUSH", 13, (0.4, 1.1)),
-                     Plant("BOULDER", 9, (0.4, 2.4)), Plant("DEAD_TREE", 0.8, (3, 5), 10.0))),
+                     Plant("BOULDER", 9, (0.4, 2.4)), Plant("DEAD_TREE", 0.8, (3, 5), 10.0),
+                     *_banks(3000, Plant("PALM", 90, (5, 10), 3.0, water=-14.0, wild=True),
+                             Plant("GRASS", 900, (0.3, 0.7), water=-12.0, wild=True)))),
     "JUNGLE": Biome(26.5, 0.85, ((0.038, 0.065, 0.016), (0.075, 0.068, 0.026)), (0.115, 0.115, 0.09),
                     (Plant("JUNGLE_TREE", 95, (13, 23), 5.0, 42.0), Plant("PALM", 55, (6, 11), 3.5),
                      Plant("FERN", 780, (0.7, 1.7), clumped=0.2), Plant("BUSH", 150, (1.0, 2.6)),
-                     Plant("BOULDER", 7, (0.5, 1.8)))),
+                     Plant("BOULDER", 7, (0.5, 1.8)), *_banks(3500))),
     "SWAMP": Biome(17.0, 0.97, ((0.042, 0.05, 0.022), (0.065, 0.058, 0.032)), (0.12, 0.115, 0.1),
                    (Plant("REED", 1100, (1.1, 2.2), steepest=12.0, clumped=0.6), Plant("DEAD_TREE", 22, (4, 8), 4.0, 14.0),
                     Plant("BIRCH", 14, (6, 10), 4.0, 14.0), Plant("FERN", 260, (0.5, 1.0)))),
@@ -146,10 +186,12 @@ BIOMES: dict[str, Biome] = {
     "AUTUMN": Biome(10.0, 0.62, ((0.17, 0.09, 0.03), (0.125, 0.1, 0.035)), (0.15, 0.14, 0.12),
                     (Plant("AUTUMN_OAK", 110, (7, 13), 4.5), Plant("AUTUMN_BIRCH", 75, (8, 13), 3.5),
                      Plant("PINE", 14, (9, 15), 4.0), Plant("FERN", 160, (0.4, 0.8)), Plant("DRY_GRASS", 380, (0.25, 0.5)),
-                     Plant("BOULDER", 9, (0.4, 1.5))), False),
+                     Plant("BOULDER", 9, (0.4, 1.5)), Plant("DRY_BUSH", 60, (0.8, 1.7), wild=True),
+                     Plant("DEAD_TREE", 4, (4, 9), 3.0, wild=True), *_banks(3500)), False),
     "BLOSSOM": Biome(13.0, 0.55, ((0.1, 0.135, 0.035), (0.33, 0.18, 0.185)), (0.17, 0.155, 0.15),
                      (Plant("SAKURA", 75, (5, 9), 5.0), Plant("GRASS", 800, (0.25, 0.5), clumped=0.2),
-                      Plant("FLOWERS", 260, (0.3, 0.5), clumped=0.7), Plant("BOULDER", 9, (0.4, 1.5))), False),
+                      Plant("FLOWERS", 260, (0.3, 0.5), clumped=0.7), Plant("BOULDER", 9, (0.4, 1.5)),
+                      Plant("BUSH", 45, (0.7, 1.5), wild=True), *_banks(3500)), False),
     "VOLCANIC": Biome(20.0, 0.15, ((0.022, 0.02, 0.021), (0.048, 0.04, 0.038)), (0.032, 0.028, 0.029),
                       (Plant("BOULDER", 45, (0.4, 2.6), steepest=45.0), Plant("DEAD_TREE", 7, (3, 6), 6.0),
                        Plant("DRY_GRASS", 60, (0.2, 0.4)))
@@ -176,8 +218,13 @@ CLIMATES: dict[str, tuple[float, float]] = {
     "ARCTIC": (-7.0, 0.45),
 }
 
-#: Metres: what is lower than this is ground cover.
-_SMALL = 1.25
+
+#: Metres: what is lower than this is ground cover; how deep reeds stand in the water.
+_SMALL, _REEDS = 1.25, 0.45
+#: The moisture of a biome that water changes.
+_DRY = 0.38
+#: How many young trees there are to an old one, with ``ecology``.
+_YOUNG = 0.35
 _SAND: Colour = (0.52, 0.42, 0.27)
 _PEBBLES: Colour = (0.14, 0.13, 0.11)
 _SOIL: Colour = (0.17, 0.13, 0.085)
@@ -253,6 +300,8 @@ def cover(
     table: Mapping[str, Biome] | None = None,
     talus: npt.ArrayLike | None = None,
     worn: npt.ArrayLike | None = None,
+    transition: float | None = None,
+    ecology: float = 0.0,
     seed: int = 0,
 ) -> Cover:
     """
@@ -270,6 +319,11 @@ def cover(
     :param table: Biomes by name, in place of ``BIOMES``.
     :param talus: Where loose rock has slid to (``terrain.masks``' ``talus``).
     :param worn: Where feet and wheels have trodden the ground bare, 0 to 1 (``roads.Ways.worn``).
+    :param transition: How wide one biome goes over into the next, metres: 0 as cut with a knife. By default as wide as
+        the climate changes there, and as soft as ``regions`` are.
+    :param ecology: How much the biomes mind one another, 0 to 1: tongues and islands of each reach into the next, and
+        between two of ``regions`` that never meet in nature lies what grows in the climate between theirs (of ``biomes``,
+        where those are named).
     :param seed: Random seed, for the edges and the patches.
     :raises ValueError: For an unknown climate or biome, or a grid of another shape.
     """
@@ -282,6 +336,8 @@ def cover(
         warm = number(climate[0], "climate's temperature", low=-60.0, high=60.0)
         wet = number(climate[1], "climate's moisture", low=0.0, high=1.0)
     start = whole(seed, "seed", low=0)
+    rule = number(ecology, "ecology", low=0.0, high=1.0)
+    wide = None if transition is None else number(transition, "transition", low=0.0, high=10_000.0) / hf.cell_size
     if biomes is not None and (isinstance(cast(object, biomes), str) or not biomes):
         raise ValueError(f"biomes must be a list of names, not {shown(biomes)}")
     named = None if biomes is None else [str(name).upper() for name in dict.fromkeys(biomes)]
@@ -316,12 +372,32 @@ def cover(
         for _ in range(12):  # shift each until they hold about the same
             weights = _softmax(logits)
             logits -= np.log(np.maximum(weights.mean(axis=(1, 2)), 1e-4) * len(chosen))[:, None, None]
+    if wide is not None:
+        logits = widened(logits, wide)
+    if rule > 0.0 and len(chosen) > 1:
+        logits = mingled(logits, rule, start)
     weights = _softmax(logits)
     del logits
     held = {name: weights[i] for i, name in enumerate(chosen)}
-    for name, mask in fixed.items():
+    homes = {name: (biome.temperature, biome.moisture) for name, biome in known.items() if biome.natural}
+    watered = np.zeros(shape, dtype=np.float32)
+    if waters is not None and rule > 0.0 and fixed and (fresh := (waters.kind == RIVER) | (waters.kind == LAKE)).any():
+        watered = _smoothstep(0.0, 0.85, _near(fresh, max(2.0, 16.0 / hf.cell_size))) * ~fresh  # its banks, not its bed
+    for i, (name, mask) in enumerate(fixed.items()):
+        if rule > 0.0 or wide is not None:
+            apart = np.zeros(shape, dtype=np.float32)
+            if name in homes:
+                about, moist, part, _ = climate_of(held, homes)
+                apart = part * np.hypot((about - np.float32(homes[name][0])) / COLD,
+                                        (moist - np.float32(homes[name][1])) / WETTER)
+            mask = eased(mask, apart, wide, rule, side, start + 31 * i)
+            if rule > 0.0 and name in homes and homes[name][1] < _DRY and watered.any():
+                mask = mask * (1.0 - np.float32(0.7 * rule) * watered)  # green follows the water into dry land
         held = {other: (w * (1.0 - mask)).astype(np.float32) for other, w in held.items()}
         held[name] = (held[name] + mask if name in held else mask).astype(np.float32)
+    if rule > 0.0 and (fixed or named):
+        allowed = homes if named is None else {name: home for name, home in homes.items() if name in (*named, *fixed)}
+        held = between(held, allowed, rule)
     held = {name: w for name, w in held.items() if float(w.max()) > 0.02}
     total = np.sum(list(held.values()), axis=0)
     held = {name: (w / np.maximum(total, 1e-6)).astype(np.float32) for name, w in held.items()}
@@ -432,6 +508,7 @@ def plant(
     density: float = 1.0,
     keep_clear: npt.ArrayLike | None = None,
     most: int = 200_000,
+    ecology: float = 0.0,
     seed: int = 0,
 ) -> list[Planting]:
     """
@@ -442,11 +519,16 @@ def plant(
     :param keep_clear: A grid of ``hf``'s shape, True where nothing may grow (a cave's mouth, a
         road).
     :param most: The most plants in all: over it those under 1.2 m are thinned first, then the rest.
+    :param ecology: How much they mind their place and one another, 0 (each kind by itself, as thick everywhere as its biome
+        has it) to 1: trees shorter and fewer towards the cold, on windy crests and in the dry; the old within a wood, the
+        young along its border and in its gaps; ferns in the shade, grass and flowers in the light, bushes between them;
+        reeds in the shallows and trees along the water; boulders below the crags.
     :param seed: Random seed.
     """
     times = number(density, "density", low=0.0, high=10.0)
     limit = whole(most, "most", low=0, high=5_000_000)
     start = whole(seed, "seed", low=0)
+    rule = number(ecology, "ecology", low=0.0, high=1.0)
     shape = hf.data.shape
     side = max(shape)
     free = np.ones(shape, dtype=np.bool_)
@@ -456,9 +538,11 @@ def plant(
             raise ValueError(f"keep_clear has shape {blocked.shape}, not the field's {shape}")
         free &= ~blocked
     fresh = np.zeros(shape, dtype=np.bool_)
+    wadable = free
     if waters is not None:
-        free &= waters.kind == 0
         fresh = (waters.kind == RIVER) | (waters.kind == LAKE)
+        wadable = free & ((waters.kind == 0) | (fresh & (waters.depth < _REEDS)))
+        free = free & (waters.kind == 0)
     grad_y, grad_x = (np.asarray(g, dtype=np.float32) for g in np.gradient(hf.data, np.float32(hf.cell_size)))
     steep = np.degrees(np.arctan(np.hypot(grad_x, grad_y)))
     bare = 1.0 - np.maximum(0.85 * land.layers["ROCK"], np.maximum(0.93 * land.layers["SAND"], 0.75 * land.layers["SNOW"]))
@@ -467,18 +551,33 @@ def plant(
     asked: dict[str, list[tuple[Plant, F32]]] = {}
     for name, weight in land.weights.items():
         for entry in land.table[name].plants:
-            asked.setdefault(entry.kind, []).append((entry, weight))
+            if rule > 0.0 or not entry.wild:
+                asked.setdefault(entry.kind, []).append((entry, weight))
     order = sorted(asked, key=lambda kind: -max(p.spacing * 100.0 + p.height[1] for p, _ in asked[kind]))
+    site = None
+    if rule > 0.0:
+        order.sort(key=lambda kind: kind not in TREES)
+        site = _site(hf, land, rule)
     hectares = hf.extent[0] * hf.extent[1] / 10_000.0
     # Over the limit the small ones go first: a wood without its grass is still a wood.
-    counts = [sum(p.density * times * hectares * float(w.mean()) for each in asked.values() for p, w in each
-                  if (p.height[1] < _SMALL) == small) for small in (False, True)]
+    counts = [0.0, 0.0]  # the big ones and the small
+    for entry, weight in (each for kind in order for each in asked[kind]):
+        if site is None:
+            share = float(weight.mean())
+        else:  # only where it can stand
+            there = weight * _by_water(entry, fresh, hf.cell_size, rule) * (wadable if entry.kind == "REED" else free * bare)
+            there = there * (steep <= entry.steepest) * site.room(entry.kind, entry.shade, entry.border, entry.kind in TREES)
+            share = float(there.mean())
+            share *= (1.0 - 0.2 * entry.clumped) * (1.0 + _YOUNG * rule * (entry.kind in TREES))
+        counts[entry.height[1] < _SMALL] += entry.density * times * hectares * share
     thin_big = min(1.0, limit / counts[0]) if counts[0] > 0.0 else 1.0
     thin_small = min(1.0, max(0.0, limit - counts[0]) / counts[1]) if counts[1] > 0.0 else 1.0
     made: list[Planting] = []
     taken, room = np.empty((0, 3)), np.empty(0)  # what stands with a space of its own, and half that
     rng = np.random.default_rng((start, 71))
     for number_, kind in enumerate(order):
+        if site is not None and made and kind not in TREES and not site.crowns.any():
+            made, taken, room = _wooded(site, made, free & (steep < 36.0), taken, room, start)
         points: list[Floats] = []
         heights: list[Floats] = []
         for index, (entry, weight) in enumerate(asked[kind]):
@@ -487,11 +586,19 @@ def plant(
             # Rocks lie where nothing grows.
             mask = mask * (bare if kind not in ("BOULDER", "CRYSTAL", "MUSHROOM") else np.maximum(bare, 0.45))
             mask = mask * (1.0 - entry.clumped + entry.clumped * _smoothstep(0.42, 0.6, clump) * 1.6)
-            if entry.water and fresh.any():
-                near = _near(fresh, max(1.0, abs(entry.water) / hf.cell_size)) > 0.0
-                mask = mask * (near if entry.water < 0.0 else ~near)
+            mask = mask * _by_water(entry, fresh, hf.cell_size, rule)
             each = entry.density * times * (thin_small if entry.height[1] < _SMALL else thin_big) / 10_000.0
+            if site is not None:
+                if kind == "REED":  # they stand in the shallows, whatever lies on the shore
+                    mask = weight * wadable * (steep <= entry.steepest) * _by_water(entry, fresh, hf.cell_size, rule)
+                    mask = mask * (1.0 - entry.clumped + entry.clumped * _smoothstep(0.42, 0.6, clump) * 1.6)
+                mask = np.maximum(mask * site.room(kind, entry.shade, entry.border, kind in TREES), 0.0)
+                most_of_it = max(1.0, float(mask.max()))  # there can be more than its biome has of it
+                mask, each = mask / np.float32(most_of_it), each * most_of_it
             found = scatter(hf, np.clip(mask, 0.0, 1.0), density=each, min_distance=entry.spacing, seed=start * 101 + 7 * number_ + index)
+            if site is not None:  # not a step beside where it may
+                there = (wadable if kind == "REED" else free)[site.cells(found)]
+                found = found[there & (site.at(steep, found) <= entry.steepest + 6.0)]
             if entry.spacing > 0.0:
                 found = found[_apart(found, 0.5 * entry.spacing, taken, room)]
                 taken = np.concatenate((taken, found))
@@ -511,6 +618,62 @@ def plant(
         normals /= np.linalg.norm(normals, axis=1, keepdims=True)
         made.append(Planting(kind, spots, np.concatenate(heights), normals, _bilinear(land.temperature, column, row)))
     return made
+
+
+def _by_water(entry: Plant, fresh: npt.NDArray[np.bool_], cell: float, rule: float) -> F32 | npt.NDArray[np.bool_]:
+    """Where a plant may stand for the water's sake."""
+    if not entry.water or not fresh.any():
+        return np.full(fresh.shape, not (entry.wild and entry.water < 0.0))
+    near = _near(fresh, max(1.0, abs(entry.water) / cell))
+    if entry.water > 0.0:
+        return near <= 0.0
+    return _smoothstep(0.0, 0.6, near) if rule > 0.0 else near > 0.0
+
+
+def _site(hf: Heightfield, land: Cover, rule: float) -> Site:
+    """What the places are like for what grows there."""
+    homes = {name: (biome.temperature, biome.moisture) for name, biome in land.table.items()}
+    used, wet, _, _ = climate_of(land.weights, homes)
+    # Trees put on a cold peak grow there, if a little less: the biome says they are at home.
+    return Site(hf, np.maximum(land.temperature, used - np.float32(3.0)), _smoothstep(0.12, 0.35, wet - land.moisture),
+                land.layers["ROCK"], rule)
+
+
+def _wooded(site: Site, trees: list[Planting], free: npt.NDArray[np.bool_], taken: Floats, room: Floats, seed: int
+            ) -> tuple[list[Planting], Floats, Floats]:
+    """The trees that stand as tall as they grow among one another, with young ones where there is light for them."""
+    site.roof([(each.points, each.heights) for each in trees])
+    made = [replace(each, heights=each.heights * site.grown(each.points)) for each in trees]
+    site.roof([(each.points, each.heights) for each in made])
+    hf = site.hf
+    half = 0.5 * np.array(hf.extent) - hf.cell_size
+    rng = np.random.default_rng((seed, 73))
+    for k, each in enumerate(made):
+        count = round(_YOUNG * site.rule * len(each.points))
+        if each.kind == "DEAD_TREE" or not count:
+            continue
+        of = rng.integers(0, len(each.points), count)
+        away, turn = each.heights[of] * rng.uniform(0.45, 1.6, count), rng.uniform(0.0, math.tau, count)
+        tall = each.heights[of] * rng.uniform(0.14, 0.42, count)
+        x, y = each.points[of, 0] + away * np.cos(turn), each.points[of, 1] + away * np.sin(turn)
+        spots = np.column_stack((x, y, np.zeros(count)))
+        dark = site.at(site.crowns, spots)
+        stays = (np.abs(x) < half[0]) & (np.abs(y) < half[1]) & (rng.random(count) > dark)
+        stays &= site.at(free.astype(np.float32), spots) > 0.99
+        stays[stays] = _apart(spots[stays], 0.7, taken, room)
+        spots, tall, of = spots[stays], tall[stays], of[stays]
+        spots[:, 2] = site.at(hf.data, spots)
+        made[k] = _planted(each.kind, np.concatenate((each.points, spots)), np.concatenate((each.heights, tall)), hf,
+                           np.concatenate((each.warmth, each.warmth[of])))
+        taken, room = np.concatenate((taken, spots)), np.concatenate((room, np.full(len(spots), 0.7)))
+    return made, taken, room
+
+
+def _planted(kind: str, points: Floats, heights: Floats, hf: Heightfield, warmth: Floats) -> Planting:
+    grad_y, grad_x = (np.asarray(g, dtype=np.float32) for g in np.gradient(hf.data, np.float32(hf.cell_size)))
+    column, row = points[:, 0] / hf.cell_size + 0.5 * (hf.width - 1), points[:, 1] / hf.cell_size + 0.5 * (hf.height - 1)
+    normals = np.column_stack((-_bilinear(grad_x, column, row), -_bilinear(grad_y, column, row), np.ones(len(points))))
+    return Planting(kind, points, heights, normals / np.linalg.norm(normals, axis=1, keepdims=True), warmth)
 
 
 def _apart(points: Floats, room: float, taken: Floats, taken_room: Floats) -> npt.NDArray[np.bool_]:

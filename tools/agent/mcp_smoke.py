@@ -353,7 +353,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_generate_3d", "agent_generate_status", "agent_generate_load",
                      "agent_generate_cancel", "agent_landscape", "agent_landscape_change", "agent_cave", "agent_create",
                      "agent_landscape_regenerate", "agent_landscape_lock", "agent_landscape_layer",
-                     "agent_landscape_extend",
+                     "agent_landscape_extend", "agent_landscape_survey",
                      "agent_animal", "agent_film_strip", "agent_scene_map",
                      "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at",
                      "agent_furnish", "agent_light", "agent_shots", "agent_take_shot", "agent_checkup", "agent_material"):
@@ -436,6 +436,10 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
         checks.check(3.0 < layered[0].get("moved", 0.0) <= 4.5 and layered[1].get("moved") == layered[0].get("moved")
                      and [each["name"] for each in layered[2].get("layers", [])] == ["Knoll"] and layered[3].get("layers") == [],
                      f"agent_landscape_layer lays and removes (got {json.dumps(layered)[:500]})")
+        looked = json_of(await session.call_tool("agent_landscape_survey", {"fix": True}))
+        checks.check("SNOW" in looked.get("biomes", {}) and looked.get("woods", {}).get("trees", 0) > 0
+                     and isinstance(looked.get("fixed"), int),
+                     f"agent_landscape_survey looks it over (got {json.dumps(looked)[:400]})")
         winter = json_of(await session.call_tool("agent_landscape_change", {
             "name": "Smoke Land", "settings": {"season": "WINTER"}}))
         again = json_of(await session.call_tool("agent_landscape_change", {
