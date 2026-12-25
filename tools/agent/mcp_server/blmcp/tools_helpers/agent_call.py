@@ -86,6 +86,7 @@ _FUNCTIONS: frozenset[str] = frozenset((
     "video_motion_load",
     "video_motion_start",
     "video_motion_status",
+    "weather",
 ))
 
 _JSON_SCALARS = (str, int, float, bool, type(None))

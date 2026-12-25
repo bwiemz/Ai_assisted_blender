@@ -13,7 +13,7 @@ explicit verdicts on assets for BlenderAgent's label store; its Picture to 3D pa
 (``video_panel``) has a character move like somebody in a video, one (``landscape_panel``) builds
 landscapes, the Create panel (``create_panel``) makes towns, buildings, furnished rooms, characters
 and more, Light & Camera (``light_camera_panel``) lights the scene in a mood and suggests camera
-angles, Check & Fix (``check_panel``) lists what is wrong with the models with a button to mend
+angles, Weather (``weather_panel``) makes it rain, snow or thunder, Check & Fix (``check_panel``) lists what is wrong with the models with a button to mend
 each, Materials (``materials_panel``) puts worn metal, mossy stone and the like on them with
 sliders, or makes one of a photo, the Recipes panel (``recipes_panel``) makes again what an agent
 made well, and in the Show the AI panel (``pointing_panel``) the person draws on the model to say
@@ -49,6 +49,7 @@ from bpy.props import (
 from . import mcp_to_blender_server
 from . import animal_panel, create_panel, generate_panel, landscape_panel
 from . import chat_panel, check_panel, labels_panel, light_camera_panel, materials_panel, pointing_panel, recipes_panel
+from . import video_panel, weather_panel
 
 _PORT_MIN = 1024
 _PORT_MAX = 65535
@@ -384,6 +385,7 @@ _classes = (
     *create_panel.classes,
     *animal_panel.classes,
     *light_camera_panel.classes,
+    *weather_panel.classes,
     *check_panel.classes,
     *materials_panel.classes,
     *pointing_panel.classes,
@@ -401,6 +403,7 @@ def register() -> None:
     create_panel.register()
     animal_panel.register()
     light_camera_panel.register()
+    weather_panel.register()
     check_panel.register()
     materials_panel.register()
     pointing_panel.register()
@@ -444,6 +447,7 @@ def unregister() -> None:
     pointing_panel.unregister()
     materials_panel.unregister()
     check_panel.unregister()
+    weather_panel.unregister()
     light_camera_panel.unregister()
     animal_panel.unregister()
     create_panel.unregister()

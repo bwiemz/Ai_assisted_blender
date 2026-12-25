@@ -1031,15 +1031,54 @@ def light(mood: str | None = None, options: Mapping[str, Any] | None = None, pic
     if mood == "NONE":
         return dict(lighting.clear())
     found = dict(lighting.light(mood, **(options or {})))
-    scene = bpy.context.scene
-    if picture and (scene is None or scene.camera is None):
-        found["note"] = "no picture: the scene has no camera yet (agent_shots finds good places for one)"
-    elif picture:
-        from . import render as renders
+    return {**found, **_seen(size)} if picture else found
 
-        found["png_base64"] = _drawn("agent_light_", lambda path: renders.still(
-            path, quality="DRAFT", size=size, samples=16))
-    return found
+
+def weather(kind: str | None = None, options: Mapping[str, Any] | None = None, picture: bool = True,
+            size: int = 640) -> dict[str, Any]:
+    """
+    ``agent.weather.make``, or ``change`` when only settings are given.
+
+    :param kind: "NONE" takes the weather away.
+    :param options: What ``make`` takes; ``wind`` and ``wind_from`` are settings too.
+    :param picture: Also render what the scene's camera sees, small, as ``png_base64``: at the frame that was
+        keyframed, or the scene's.
+    :return: What ``make`` or ``change`` says; without anything to do the ``kinds`` and ``settings`` there are, and the
+        ``current`` weather.
+    """
+    from . import weather as sky
+
+    given = dict(options or {})
+    if kind == "NONE":
+        return dict(sky.clear())
+    if kind is None:
+        settings = {**given.pop("settings", {}), **{key: given.pop(key) for key in ("wind", "wind_from") if key in given}}
+        if "strength" in given or (given and not settings):
+            raise ValueError(f"give a kind for {', '.join(given)}: {', '.join(sky.KINDS)}")
+        if not settings:
+            return {"kinds": {key: one.note for key, one in sky.KINDS.items()},
+                    "settings": {key: one.note for key, one in sky.SETTINGS.items()}, "current": sky.current()}
+        found = dict(sky.change(settings, **given))
+    else:
+        found = dict(sky.make(kind, **given))
+    return {**found, **_seen(size, found["frame"])} if picture else found
+
+
+def _seen(size: int, frame: int | None = None) -> dict[str, Any]:
+    """What the scene's camera sees, small, as ``png_base64``; or a ``note`` why not."""
+    from . import render as renders
+
+    scene = bpy.context.scene
+    if scene is None or scene.camera is None:
+        return {"note": "no picture: the scene has no camera yet (agent_shots finds good places for one)"}
+    now = scene.frame_current
+    try:
+        if frame is not None:
+            scene.frame_set(frame)
+        return {"png_base64": _drawn("agent_seen_", lambda path: renders.still(path, quality="DRAFT", size=size, samples=16))}
+    finally:
+        if frame is not None:
+            scene.frame_set(now)
 
 
 def _drawn(prefix: str, draw: Callable[[Path], object]) -> str:

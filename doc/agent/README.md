@@ -95,6 +95,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `lighting` | Twelve moods, from golden hour to horror and product shot, fitted to the subject, the room and the camera, and taken away again without a trace (below, "Light and camera") |
 | `shots` | Camera angles found for whatever the scene is about, as thumbnails to choose from (below, "Light and camera") |
 | `checkup` | Everything that is wrong with the models in plain words, from holes and faces inside out to floating objects and a wrong scale, each with its fix (below, "Check and fix") |
+| `weather` | Rain, thunderstorms, snow, blizzards and fog over any scene, with wet or white ground, all of it to be keyframed, and taken away again without a trace (below, "Weather") |
 | `materials` | Finished materials with settings to change: worn paint, rusty iron, mossy stone, wet wood, bricks, cloth and more, weathered as you like, or one made of a photo (below, "Materials") |
 | `recipes` | Sequences of steps that worked, kept under a name to be made again with other settings (below, "Recipes") |
 | `scenemap` | Where everything is, which places on floors, tables and shelves are free, and where a thing fits (below, "What is where, and what fits") |
@@ -163,6 +164,7 @@ The MCP server adds these tools to the stock set:
   `agent_create`; see below)
 - `agent_light`: lights the scene in a mood; `agent_shots`: camera angles for it on one sheet, and `agent_take_shot`
   takes one (see below)
+- `agent_weather`: makes it rain, storm, snow or fog over the scene, or changes its weather at a frame (see below)
 - `agent_checkup`: lists what is wrong with the models and mends it; `agent_material`: puts a finished material on
   things, makes one of a photo, or changes one (see below)
 - `agent_animal`: gives a four-legged model a skeleton, or makes a new animal, and has it walk or run (see below)
@@ -689,6 +691,39 @@ lighting.clear()
 
 The exposure indoors is measured with a very small Cycles render, up to two seconds the first time. EEVEE shows less of
 the light that walls throw back, so a room lit by its window alone is darker in it.
+
+### Weather
+
+*Weather*, in the same sidebar, makes it overcast, rain, thunder, snow, blow a blizzard or turn foggy over whatever the
+scene is, a landscape, a town or your own models; *After the Rain* leaves the wet ground and breaks the clouds.
+
+- **What falls** is before the camera wherever it goes, slants with the wind, stops at roofs and splashes where it
+  lands. Rooms stay dry, and one sees it through their windows.
+- **The ground** under the open sky gets wet, darker and shinier, with puddles on what is level and rings in them; or
+  snow settles on it, on roofs, ledges and leaves, but not under them. Your own materials do this, without being changed
+  for good; lakes and rivers are ruffled.
+- **The sky** you have clouds over and its sun goes dim, at any hour and in any mood of *Light & Camera*; a scene that has
+  no sky gets one. Lightning strikes far off and lights everything for a moment.
+
+*Strength* sets it all; below it is each number of its own, with Blender's dots for keyframes beside them. To have a
+storm come up, choose *Clear* and press *Keyframe*, go to a later frame and click *Thunderstorm*: once there is one
+keyframe, each click makes another. Nothing is simulated, so any frame can be looked at first. After adding houses
+or materials press *Fit Again*. The cross takes all of it away.
+
+```python
+from agent import weather
+
+weather.make("RAIN", strength=0.8, wind=6, wind_from=300)   # degrees clockwise from north, which is Y
+weather.make("CLEAR", frame=1)
+weather.make("STORM", strength=0.9, frame=120)              # comes up over 120 frames
+weather.change({"puddles": 1.0, "fog": 0.0})                # single numbers, from weather.SETTINGS
+weather.refresh()                                           # after something was added or moved
+weather.clear()
+```
+
+The number of drops does not grow with the scene, and a town takes three seconds or so to fit. Fog renders slowest, the
+rest hardly slower than the scene itself. Things that move, and leaves, do not keep the rain off; materials linked from
+another file stay dry and are named.
 
 ### Check and fix
 

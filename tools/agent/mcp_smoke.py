@@ -358,7 +358,8 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_landscape_extend",
                      "agent_animal", "agent_film_strip", "agent_scene_map",
                      "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at",
-                     "agent_furnish", "agent_light", "agent_shots", "agent_take_shot", "agent_checkup", "agent_material"):
+                     "agent_furnish", "agent_light", "agent_weather", "agent_shots", "agent_take_shot", "agent_checkup",
+                     "agent_material"):
             checks.check(name in tools, f"tool {name} registered")
         # What OpenAI's clients take: Codex shortens larger schemas, and passes structured results on
         # without the pictures beside them.
@@ -507,6 +508,15 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      and any(isinstance(c, ImageContent) for c in lit.content),
                      f"agent_light lights the shot that was taken (got {text_of(lit)[:300]})")
         cleared = json_of(await session.call_tool("agent_light", {"mood": "NONE"}))
+        kinds = json_of(await session.call_tool("agent_weather", {}))
+        rain = await session.call_tool("agent_weather", {"kind": "RAIN", "strength": 0.5, "settings": {"puddles": 1.0}})
+        poured = described(rain)
+        gale = json_of(await session.call_tool("agent_weather", {"wind": 20.0, "frame": 10, "picture": False}))
+        dry = json_of(await session.call_tool("agent_weather", {"kind": "NONE"}))
+        checks.check("STORM" in kinds.get("kinds", {}) and poured.get("settings", {}).get("puddles") == 1.0
+                     and any(isinstance(c, ImageContent) for c in rain.content) and gale.get("frame") == 10
+                     and dry.get("cleared") is True,
+                     f"agent_weather rains, blows and goes away (got {text_of(rain)[:300]}, {json.dumps(gale)[:200]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nfrom agent import building\nbuilding.floor_plan([(20, 0), (29, 0), (29, 7), (20, 7)], rooms=3, "
             "name='Smoke Plan')\nresult = {}")}))
