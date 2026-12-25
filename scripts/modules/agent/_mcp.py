@@ -61,6 +61,10 @@ __all__ = (
     "generate_load",
     "generate_start",
     "generate_status",
+    "hand_do",
+    "hand_guide",
+    "hand_look",
+    "hand_undo",
     "image_framing",
     "landscape_build",
     "landscape_cave",
@@ -1402,3 +1406,42 @@ def look(
 def api_reference(topic: str | None = None) -> dict[str, str]:
     """``agent.docs(topic)``: the toolkit overview, a module listing, or one function."""
     return {"topic": topic or "", "text": _docs(topic)}
+
+
+def _with_picture(found: Mapping[str, Any]) -> dict[str, Any]:
+    """An answer of ``agent.hand``, its picture as "png_base64" in place of its file."""
+    answer = dict(found)
+    path = answer.pop("picture")
+    if path:
+        answer["png_base64"] = base64.b64encode(Path(path).read_bytes()).decode("ascii")
+    return answer
+
+
+def hand_look(options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.hand.look``, its picture as "png_base64"."""
+    from . import hand  # here, as most sessions never draw
+
+    return _with_picture(hand.look(**options))
+
+
+def hand_do(steps: Sequence[Mapping[str, Any]], options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.hand.do``, its picture as "png_base64"."""
+    from . import hand
+
+    return _with_picture(hand.do(steps, **options))
+
+
+def hand_undo(count: int = 1) -> dict[str, Any]:
+    """``agent.hand.undo``."""
+    from . import hand
+
+    return dict(hand.undo(count))
+
+
+def hand_guide(topic: str | None = None) -> str:
+    """``agent.hand.guide``; its steps for "steps", or one of them by its name."""
+    from . import hand
+
+    if topic is not None and topic.lower() == "steps":
+        return hand.verbs()
+    return hand.verbs(topic) if topic in hand.VERBS else hand.guide(topic)

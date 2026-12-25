@@ -15,7 +15,7 @@ from __future__ import annotations
 __all__ = ("Part", "Sight", "View", "by_part", "find_view", "flat_view", "metres", "past_view", "pixels_of", "see")
 
 import math
-from collections.abc import Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -72,11 +72,21 @@ class View:
 
     def project(self, points: Floats) -> tuple[Floats, Floats]:
         """World points' pixels, n x 2 (NaN behind the eye), and how far in front of the eye they are."""
-        near = points @ self.world_to_view[:3, :3].T + self.world_to_view[:3, 3]
-        clip = np.column_stack([near, np.ones(len(near))]) @ self.to_clip.T
-        w = np.where(clip[:, 3] > 1e-6, clip[:, 3], np.nan)
-        x, y = 0.5 + 0.5 * clip[:, 0] / w, 0.5 - 0.5 * clip[:, 1] / w
-        return np.column_stack([x * self.width, y * self.height]), -near[:, 2]
+        # Across, up, the divisor of both, and the depth, in one product.
+        rows = np.vstack([(self.to_clip @ self.world_to_view)[[0, 1, 3]], -self.world_to_view[2]])
+        found = points @ rows[:, :3].T
+        found += rows[:, 3]
+        w = found[:, 2]
+        w[w <= 1e-6] = np.nan
+        spots = found[:, :2]
+        spots /= w[:, None]
+        spots *= (0.5 * self.width, -0.5 * self.height)
+        spots += (0.5 * self.width, 0.5 * self.height)
+        return spots.copy(), found[:, 3].copy()
+
+    def depths(self, points: Floats) -> Floats:
+        """How far in front of the eye world points are."""
+        return -(points @ self.world_to_view[2, :3] + self.world_to_view[2, 3])
 
     def pixel_size(self, depth: float) -> float:
         """How many metres a pixel spans, ``depth`` metres away."""
@@ -225,9 +235,11 @@ class _Table:
     faces: Ints  # T
     materials: Ints  # F
     slots: tuple[bpy.types.Material | None, ...]
+    #: What ``see``'s ``extra`` read from the mesh.
+    extra: Any = None
 
 
-def _table(mesh: bpy.types.Mesh) -> _Table:
+def _table(mesh: bpy.types.Mesh, extra: Callable[[bpy.types.Mesh], Any] | None = None) -> _Table:
     def read(count: int, items: Any, prop: str, kind: Any, width: int = 1) -> Any:
         out = np.empty(count * width, dtype=kind)
         if count:
@@ -241,7 +253,8 @@ def _table(mesh: bpy.types.Mesh) -> _Table:
                   normals[read(count, mesh.loop_triangles, "loops", np.int32, 3)] if count else np.zeros((0, 3, 3), np.float32),
                   read(count, mesh.loop_triangles, "vertices", np.int32, 3),
                   read(count, mesh.loop_triangles, "polygon_index", np.int32),
-                  read(len(mesh.polygons), mesh.polygons, "material_index", np.int32), tuple(mesh.materials))
+                  read(len(mesh.polygons), mesh.polygons, "material_index", np.int32), tuple(mesh.materials),
+                  None if extra is None else extra(mesh))
 
 
 def by_part(part: Ints) -> list[tuple[int, npt.NDArray[np.int64]]]:
@@ -304,9 +317,14 @@ class Sight:
         """How far in front of the eye the surface at each pixel is, infinite for none, H x W."""
         if self._depth is None:
             depth = np.full(self.part.shape, np.inf)
-            rows, columns = np.nonzero(self.part >= 0)
-            _part, _face, places, _normals = self.at(rows, columns)
-            depth[rows, columns] = self.view.project(places)[1]
+            flat = depth.ravel()
+            triangles, weights = self.triangle.reshape(-1), self.weights.reshape(-1, 2)
+            for k, here in by_part(self.part.reshape(-1)):
+                table, matrix = self.table(k), self.parts[k].matrix
+                each = self.view.depths(table.positions.astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3])
+                corners = each[table.verts[triangles[here]]]
+                b, c = weights[here, 0].astype(np.float64), weights[here, 1].astype(np.float64)
+                flat[here] = corners[:, 0] * (1.0 - b - c) + corners[:, 1] * b + corners[:, 2] * c
             self._depth = depth
         return self._depth
 
@@ -363,8 +381,8 @@ def _origins(source: bpy.types.Object, drawn: int) -> Ints | None:
         bpy.data.meshes.remove(data)
 
 
-def _gather(view: View, depsgraph: bpy.types.Depsgraph) -> list[Part]:
-    """What there is in the view, the nearest first."""
+def _gather(view: View, depsgraph: bpy.types.Depsgraph, only: Collection[int] | None = None) -> list[Part]:
+    """What there is in the view, the nearest first; ``only``: of these objects (``session_uid``)."""
     shown: dict[int, bool] = {}
     parts: list[Part] = []
     to_clip = view.to_clip @ view.world_to_view
@@ -376,6 +394,8 @@ def _gather(view: View, depsgraph: bpy.types.Depsgraph) -> list[Part]:
         original = cast(bpy.types.Object, obj.original)
         owner = cast(bpy.types.Object, instance.parent.original) if copied and instance.parent is not None else original
         key = owner.session_uid
+        if only is not None and key not in only:
+            continue
         if key not in shown:
             shown[key] = owner.visible_get() if view.space is None else bool(owner.visible_in_viewport_get(view.space))
         if not copied and (not instance.show_self or not shown[key] or owner.display_type in {'WIRE', 'BOUNDS'}):
@@ -394,11 +414,14 @@ def _gather(view: View, depsgraph: bpy.types.Depsgraph) -> list[Part]:
     return sorted(parts, key=lambda part: part.distance)
 
 
-def see(view: View, cache: dict[int, _Table] | None = None) -> Sight:
-    """What a view shows of the scene as it is now; ``cache``: an earlier ``Sight``'s, if nothing changed since."""
+def see(view: View, cache: dict[int, _Table] | None = None, *, only: Collection[int] | None = None,
+        extra: Callable[[bpy.types.Mesh], Any] | None = None) -> Sight:
+    """What a view shows of the scene as it is now; ``cache``: an earlier ``Sight``'s, if nothing changed since.
+    ``only``: just these objects (``session_uid``); ``extra``: read more from each mesh that shows (its table's
+    ``extra``), as it is freed after."""
     cache = {} if cache is None else cache
     depsgraph = bpy.context.evaluated_depsgraph_get()
-    waiting = _gather(view, depsgraph)
+    waiting = _gather(view, depsgraph, only)
     pixels = view.width * view.height
     triangle, part = np.full(pixels, -1, dtype=np.int32), np.full(pixels, -1, dtype=np.int32)
     weights = np.zeros(2 * pixels, dtype=np.float32)
@@ -432,7 +455,7 @@ def see(view: View, cache: dict[int, _Table] | None = None) -> Sight:
                 continue
             try:
                 draw(mesh, entry.matrix, index)
-                tables[index] = _table(mesh)
+                tables[index] = _table(mesh, extra)
             finally:
                 evaluated.to_mesh_clear()
         drawn.append(entry)
@@ -443,7 +466,7 @@ def see(view: View, cache: dict[int, _Table] | None = None) -> Sight:
         if mesh is not None:
             key = mesh.as_pointer()
             if key not in cache:
-                cache[key] = _table(mesh)
+                cache[key] = _table(mesh, extra)
             tables[index] = cache[key]
     for entry in drawn:
         entry.mesh = None

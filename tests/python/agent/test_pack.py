@@ -29,7 +29,7 @@ LSB16 = 1 / 65535
 
 
 def decode(path: str | Path) -> tuple[Pixels, int, int]:
-    """A PNG written by ``write_png`` (filter 0 rows): values bottom row first, bit depth, channels."""
+    """A PNG written by ``write_png``: values bottom row first, bit depth, channels."""
     data = Path(path).read_bytes()
     assert data[:8] == b"\x89PNG\r\n\x1a\n"
     width, height, depth, colour = struct.unpack(">IIBB", data[16:26])
@@ -41,8 +41,14 @@ def decode(path: str | Path) -> tuple[Pixels, int, int]:
         pos += 12 + length
     channels = {0: 1, 4: 2, 2: 3, 6: 4}[colour]
     raw = np.frombuffer(zlib.decompress(idat), dtype=np.uint8).reshape(height, -1)
-    assert (raw[:, 0] == 0).all()
-    rows = np.ascontiguousarray(raw[:, 1:])
+    rows = raw[:, 1:].copy()
+    step = channels * depth // 8
+    for y, kind in enumerate(raw[:, 0].tolist()):  # undo each row's filter (sums of bytes, modulo 256)
+        assert kind in (0, 1, 2), kind
+        if kind == 1:
+            rows[y] = np.cumsum(rows[y].reshape(-1, step), axis=0, dtype=np.uint8).ravel()
+        elif kind == 2 and y > 0:
+            rows[y] += rows[y - 1]
     values = rows.view(">u2") if depth == 16 else rows
     return values.reshape(height, width, channels)[::-1] / (2 ** depth - 1), depth, channels
 

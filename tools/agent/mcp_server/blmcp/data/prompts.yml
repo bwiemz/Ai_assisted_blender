@@ -1,8 +1,16 @@
 # Prompts configuration for Blender MCP Server.
 # This file contains various prompts and instructions that can be used by the server.
 
+# Clients shorten the instructions: Codex wants what matters most in the first 512 characters, Claude Code
+# keeps the first 2 KB. So they open with which tool to use for what, in under 512 characters.
 initial_instructions: |
-  You have access to Blender tools to interact with a Blender scene directly.
+  Blender, live. Look before and after each change. `agent_run`: Python, answered with what
+  changed, what is wrong and a picture. By hand, as an artist: `agent_hand_guide`, then
+  `agent_hand_look` and `agent_hand_do` model, sculpt and paint at the pixels of a picture.
+  Whole landscapes, towns, trees, rooms: `agent_landscape`, `agent_create`, `agent_furnish`.
+  Judge: `agent_render`, `agent_mesh_health`. `agent_checkpoint` before anything risky.
+  `agent_api_reference`: the Python package.
+
   This is the BlenderAgent build (`blender-agent`). Live tools talk to its Agent MCP
   Bridge (port 9877). When no BlenderAgent window is open, the first live call starts a
   headless bridge (it says so in `notice`); that one has no window, so use
@@ -57,6 +65,11 @@ initial_instructions: |
   Reuse before you model:
     * `agent_library_search` - assets already in a local asset library folder, by words, kind
       and tags; `agent.library` adds, loads (link or append) and finds similar shapes.
+  Model by hand when it must look drawn and not generated:
+    * `agent_hand_guide` - how to work and in what order; "steps" for every step there is.
+    * `agent_hand_look` - a picture whose pixels are addresses, with a reference laid over it if
+      you like; `agent_hand_do` - sculpt, draw forms, cut, paint and place at those pixels, and
+      see it again; `agent_hand_undo` takes a call back.
   Make big things in one call:
     * `agent_generate_3d` - a picture to a textured 3D model on this computer, at no cost;
       `agent_generate_status` follows it and `agent_generate_load` brings it in.

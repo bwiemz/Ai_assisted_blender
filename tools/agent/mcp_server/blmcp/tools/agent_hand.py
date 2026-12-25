@@ -1,0 +1,102 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+"""
+Model, sculpt and paint by hand in the connected Blender, at the pixels of its pictures (``agent.hand``).
+"""
+
+__all__ = (
+    "register",
+)
+
+import base64
+import json
+from typing import Any, Literal, cast
+
+from mcp.server.fastmcp import FastMCP, Image  # pylint: disable=import-error,no-name-in-module
+from mcp.types import ToolAnnotations  # pylint: disable=import-error,no-name-in-module
+
+from blmcp.tools_helpers.agent_call import call_agent
+
+
+def _answer(found: object) -> list[Image | str]:
+    """The picture, then the rest as JSON."""
+    if not isinstance(found, dict):
+        raise TypeError(f"expected a dict from Blender, got {type(found).__name__}")
+    told = cast("dict[str, Any]", found)
+    png = told.pop("png_base64", None)
+    text = json.dumps(told)
+    return [text] if png is None else [Image(data=base64.b64decode(str(png)), format="png"), text]
+
+
+def register(mcp: FastMCP) -> None:
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Look, To Work By Hand", readOnlyHint=True), structured_output=False)
+    def agent_hand_look(
+            view: str = "three_quarter", objects: list[str] | None = None, without: list[str] | None = None, at: list[float] | str | None = None,
+            across: float | None = None, box: list[float] | None = None, stand: list[float] | None = None,
+            toward: list[float] | str | None = None, lens: float = 50.0, size: int | list[int] = 768,
+            mode: Literal["COLOUR", "CLAY", "FLAT", "TOON", "NORMAL", "SILHOUETTE"] = "COLOUR", wire: bool = False,
+            grid: bool = True, light: list[float] | None = None, reference: dict[str, Any] | str | None = None,
+            also: list[str] | None = None) -> list[Image | str]:
+        """
+        A picture to model, sculpt and paint in with agent_hand_do: pixel numbers along its edges, and
+        a view that is kept, so that its pixels keep their meaning. Read agent_hand_guide first.
+
+        view: "front", "back", "left", "right", "top", "bottom", "three_quarter", "az30el20", "camera",
+        "person" (what the user sees), or a view had before ("v3"). at (a place or an object's name) and
+        across (metres) frame it; on an empty scene they give an empty canvas. box [left, top, right,
+        bottom] looks closer at part of the view. stand and toward look with perspective, for
+        landscapes. reference (a file's path, or {"path", "how": "OVER"|"OUTLINE"|"BESIDE", "fit":
+        "FRAME"|"SUBJECT", "opacity", "crop"}) lays a picture to work from over it and measures where
+        the outlines part. also: up to 4 more views drawn small beside it, such as ["right", "back"],
+        each with a name to work in ("also" in the answer). objects: show just these; without: leave these
+        out ("Hair*" is all whose names begin so). Returns the picture, then JSON: "view", "shows" (what is where), "notes".
+        """
+        return _answer(call_agent("hand_look", {"options": {
+            "view": view, "objects": objects, "without": without, "at": at, "across": across, "box": box, "stand": stand, "toward": toward,
+            "lens": lens, "size": size, "mode": mode, "wire": wire, "grid": grid, "light": light, "reference": reference,
+            "also": also}}))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Work By Hand", readOnlyHint=False, destructiveHint=False),
+              structured_output=False)
+    def agent_hand_do(steps: list[dict[str, Any]], view: str | None = None, on: str | None = None, mirror: str | None = None,
+                      marks: bool = False, also: list[str] | None = None) -> list[Image | str]:
+        """
+        Model, sculpt, cut and paint at the pixels [x, y] of an agent_hand_look view, then see it again
+        from there. All or nothing: if a step fails, the error names it and nothing is changed.
+
+        steps: a list of {"do": verb, ...}. Verbs: sculpt, move, bend (an elbow, a knee), outline (bring the
+        silhouette to a drawn line), detail, draw (limbs, hair locks, ribbons along a line), form (a solid from its
+        outline), block (from its front and side outlines), revolve (pots, skirts with pleats), add,
+        poly, band (belt, cuff, hem: fitted right round), cloth (a cape in folds), ridge (hills by their
+        skyline), faces (extrude, inset, COVER with cloth ...), edges,
+        slice, surface, merge, paint, gradient, sky (one to paint clouds on), toon (the cel look in the file), place, scatter, coat
+        (a crown with leaves, a wing with feathers), remove.
+        agent_hand_guide("steps") says what each takes. Lengths are pixels. Example:
+        [{"do": "draw", "path": [[300, 80], [280, 200], [310, 330]], "width": [30, 44, 4],
+        "section": "LOCK", "ends": ["ROUND", "POINT"], "onto": "Head", "name": "Lock", "mirror": "X"}]
+
+        view: default the latest. on: the object, where a step does not say ("Hair*" for a group). mirror: "X" does each
+        step on both sides. marks: draw where the steps went. also: other views to draw small beside the
+        picture, such as ["right", "back"]: a mistake there shows at once.
+        """
+        return _answer(call_agent("hand_do", {"steps": steps, "options": {"view": view, "on": on, "mirror": mirror, "marks": marks, "also": also}}))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Undo Hand Work", readOnlyHint=False, destructiveHint=True))
+    def agent_hand_undo(count: int = 1) -> dict[str, Any]:
+        """
+        Take back the last calls of agent_hand_do (up to 8), whole, as if they had not been. Better than
+        repairing a stroke that went wrong.
+        """
+        return cast("dict[str, Any]", call_agent("hand_undo", {"count": count}))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: How To Work By Hand", readOnlyHint=True), structured_output=False)
+    def agent_hand_guide(topic: str | None = None) -> str:
+        """
+        How to make a character, prop or landscape by hand so that it looks right: the order to work in,
+        proportions, hair, faces, painting, and what to check. Without a topic: how to go about it, and
+        which topics there are; read those of what you make. "steps" lists every step agent_hand_do takes
+        with its arguments, and a step's name gives that one. Read it before starting.
+        """
+        return str(call_agent("hand_guide", {"topic": topic}))

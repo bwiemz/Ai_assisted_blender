@@ -13,6 +13,9 @@ Fork of Blender Lab's MCP server (`blmcp`) for the BlenderAgent build of Blender
 * Documentation searches check for a word's letters before running a pattern, and parsed pages are
   kept in `data/pages.sqlite`, which the installer fills: a search takes about 0.1 s, also the first.
 
+* Works with other MCP clients too: `doc/agent/README.md` has the settings for Codex and the
+  ChatGPT desktop app.
+
 Install and register with `tools/agent/install.sh` (it copies this folder to
 `~/BlenderAgent/install/mcp_server` and runs `uv sync` there).
 

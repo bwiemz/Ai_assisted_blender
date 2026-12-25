@@ -37,6 +37,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
+import _agent
 import blf
 import bpy
 import imbuf
@@ -91,16 +92,18 @@ def _check_path(name: str, value: object) -> Path:
     return Path(value)
 
 
-def _rgba(pixels: npt.ArrayLike) -> npt.NDArray[np.float32]:
-    """``pixels`` (H x W grey, or H x W x 1..4) as an H x W x 4 float32 RGBA copy."""
-    array = np.array(pixels, dtype=np.float32)
+def _rgba(pixels: npt.ArrayLike, *, flip: bool = False) -> npt.NDArray[np.float32]:
+    """``pixels`` (H x W grey, or H x W x 1..4) as an H x W x 4 float32 RGBA copy, its rows the other way up with ``flip``."""
+    array = np.asarray(pixels)
     if array.ndim == 2:
         array = array[:, :, None]
     if array.ndim != 3 or not 1 <= array.shape[2] <= 4 or array.shape[0] < 1 or array.shape[1] < 1:
         raise ValueError(f"pixels must be H x W or H x W x 1..4, not shape {array.shape}")
+    if flip:
+        array = array[::-1]
     channels = array.shape[2]
     if channels == 4:
-        return array
+        return np.array(array, dtype=np.float32, order="C")
     out = np.ones((*array.shape[:2], 4), dtype=np.float32)
     if channels <= 2:
         out[..., :3] = array[..., :1]
@@ -123,17 +126,19 @@ def _set_colorspace(image: bpy.types.Image, name: str) -> None:
     settings.name = name  # pyright: ignore[reportAttributeAccessIssue]
 
 
-def _image_pixels(image: bpy.types.Image) -> npt.NDArray[np.float32]:
-    """``image``'s pixels as H x W x 4, bottom row first."""
+def _image_pixels(image: bpy.types.Image, origin: str) -> npt.NDArray[np.float32]:
+    """``image``'s pixels as H x W x 4, read where they are stored: no second array as large on the way."""
     size = np.zeros(2, dtype=np.int32)
     image.size.foreach_get(size)  # loads the file's pixels if they are not yet
     width, height = int(size[0]), int(size[1])
-    channels = image.channels
-    if width < 1 or height < 1 or not 1 <= channels <= 4:
+    if width < 1 or height < 1 or not 1 <= image.channels <= 4:
         raise ValueError(f"image {image.name!r} has no pixels (is its file missing?)")
-    flat = np.empty(width * height * channels, dtype=np.float32)
-    image.pixels.foreach_get(flat)
-    return _rgba(flat.reshape(height, width, channels))
+    data, channels, is_float = _agent.image_read(image, 0, 0, width, height)
+    if is_float:
+        return _rgba(np.frombuffer(data, dtype=np.float32).reshape(height, width, channels), flip=origin == "TOP")
+    stored = np.frombuffer(data, dtype=np.uint8).reshape(height, width, channels)
+    # As Image.pixels has it: each byte times the float nearest 1 / 255.
+    return np.multiply(stored if origin == "BOTTOM" else stored[::-1], np.float32(1.0 / 255.0), dtype=np.float32, order="C")
 
 
 def read(source: str | Path | bpy.types.Image, *, origin: str) -> npt.NDArray[np.float32]:
@@ -150,21 +155,19 @@ def read(source: str | Path | bpy.types.Image, *, origin: str) -> npt.NDArray[np
     """
     _check_origin(origin)
     if isinstance(source, bpy.types.Image):
-        bottom = _image_pixels(source)
-    else:
-        path = _check_path("source", source).expanduser()
-        if not path.is_file():
-            raise ValueError(f"{str(source)!r} is not a file")
-        image = bpy.data.images.load(str(path.absolute()), check_existing=False)
-        try:
-            # Set before the pixels load: 16-bit and float files would otherwise be converted
-            # to scene linear (and premultiplied) as they load.
-            _set_colorspace(image, "Non-Color")
-            image.alpha_mode = "STRAIGHT"
-            bottom = _image_pixels(image)
-        finally:
-            bpy.data.images.remove(image)
-    return np.ascontiguousarray(bottom if origin == "BOTTOM" else bottom[::-1])
+        return _image_pixels(source, origin)
+    path = _check_path("source", source).expanduser()
+    if not path.is_file():
+        raise ValueError(f"{str(source)!r} is not a file")
+    image = bpy.data.images.load(str(path.absolute()), check_existing=False)
+    try:
+        # Set before the pixels load: 16-bit and float files would otherwise be converted
+        # to scene linear (and premultiplied) as they load.
+        _set_colorspace(image, "Non-Color")
+        image.alpha_mode = "STRAIGHT"
+        return _image_pixels(image, origin)
+    finally:
+        bpy.data.images.remove(image)
 
 
 def write(path: str | Path, pixels: npt.ArrayLike, *, origin: str, bit_depth: int = 8) -> Path:
@@ -184,8 +187,8 @@ def write(path: str | Path, pixels: npt.ArrayLike, *, origin: str, bit_depth: in
 
     _check_origin(origin)
     target = _check_path("path", path)
-    array = np.asarray(pixels, dtype=np.float32)
-    return write_png(target, array[::-1] if origin == "TOP" else array, bit_depth=bit_depth)
+    array = np.asarray(pixels)
+    return write_png(target, array[::-1] if origin == "TOP" and array.ndim > 0 else array, bit_depth=bit_depth)
 
 
 #: How far a pixel's colour may stray from the corners' and still be background (no alpha).
@@ -283,7 +286,7 @@ def to_blender(pixels: npt.ArrayLike, name: str, *, origin: str, colorspace: str
     _check_origin(origin)
     if not _check_str("name", name):
         raise ValueError("name must not be empty")
-    array = _rgba(pixels)
+    array = _rgba(pixels, flip=origin == "TOP")
     spaces: Any = bpy.types.ColorManagedInputColorspaceSettings.bl_rna.properties["name"]
     names: list[str] = [str(item.identifier) for item in spaces.enum_items]
     if colorspace not in names:
@@ -304,8 +307,7 @@ def to_blender(pixels: npt.ArrayLike, name: str, *, origin: str, colorspace: str
         image.filepath_raw = ""
     # Before the pixels: changing a generated image's colour space regenerates its buffer.
     _set_colorspace(image, colorspace)
-    bottom = array if origin == "BOTTOM" else array[::-1]
-    image.pixels.foreach_set(np.ascontiguousarray(bottom).ravel())  # pyright: ignore[reportArgumentType] (takes any buffer)
+    image.pixels.foreach_set(array.ravel())  # pyright: ignore[reportArgumentType] (takes any buffer)
     image.update()
     return image
 
