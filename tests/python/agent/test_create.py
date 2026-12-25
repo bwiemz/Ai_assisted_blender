@@ -178,6 +178,20 @@ class MakeTest(Clean):
         self.assertEqual((blocks(), create._mark(obj)), (before, mark))
         self.assertEqual(create.settings(obj)["roof"], "HIP")
 
+    def test_things_are_named_as_they_are_returned(self) -> None:
+        house = create.make("BUILDING", {"floors": 2}, at=(0, 0, 0))
+        self.assertEqual(create.change(house["object"], {"floors": 3})["settings"]["floors"], 3)
+        self.assertEqual(create.settings(house["object"])["floors"], 3)
+        self.assertEqual([obj.name for obj in create.pieces_of(house["object"])], [house["object"]])
+        path = bpy.data.objects.new("Path", bpy.data.curves.new("Path", 'CURVE'))
+        path.data.splines.new('POLY').points.add(1)
+        path.data.splines[0].points[1].co = (4.0, 0.0, 0.0, 1.0)
+        bpy.context.scene.collection.objects.link(path)
+        self.assertEqual(create.make("RAILING", on="Path")["on"], "Path")
+        for call in (lambda: create.change("Gone"), lambda: create.make("RAILING", on="Gone")):
+            with self.assertRaisesRegex(ValueError, "no object 'Gone'"):
+                _ = call()
+
     def test_what_is_wrong_is_said(self) -> None:
         for kind, given, message in (("BUILDING", {"flors": 3}, "floors"), ("BUILDING", {"floors": 0}, "floors"),
                                      ("BUILDING", {"style": "GOTIC"}, "GOTHIC"), ("BILDING", {}, "BUILDING"),

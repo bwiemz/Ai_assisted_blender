@@ -24,6 +24,8 @@ from typing import Any
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 
+from .framing import bring_into_view
+
 _KINDS = (
     ("ALPINE", "Alpine", "High ranges between broad valleys"),
     ("MOUNTAINS", "Mountains", "Sharp crests all over"),
@@ -249,10 +251,7 @@ class _Slow:
         space = context.space_data
         if isinstance(space, bpy.types.SpaceView3D):
             space.clip_end = max(space.clip_end, 6.0 * reach)
-            window = next((r for r in context.area.regions if r.type == 'WINDOW'), None)
-            if window is not None:
-                with context.temp_override(region=window):
-                    bpy.ops.view3d.view_selected()
+            _ = bring_into_view(context, context.selected_objects, always=True)
 
 
 class AGENT_BRIDGE_OT_landscape(_Slow, bpy.types.Operator):  # type: ignore[misc]

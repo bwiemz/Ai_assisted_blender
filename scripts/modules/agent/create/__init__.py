@@ -99,7 +99,7 @@ def describe(kind: str | None = None) -> dict[str, Any]:
 # -- What a thing remembers -----------------------------------------------------------------------
 
 
-def pieces_of(obj: bpy.types.Object) -> list[bpy.types.Object]:
+def pieces_of(obj: bpy.types.Object | str) -> list[bpy.types.Object]:
     """
     All the objects of a made thing, its own first: a town's ground, then its roads, houses, trees
     and lamps. Select them all to move it.
@@ -111,9 +111,18 @@ def pieces_of(obj: bpy.types.Object) -> list[bpy.types.Object]:
     return [root, *_pieces(root)]
 
 
+def _object(given: object, what: str) -> bpy.types.Object:
+    """An object given as itself or by its name, as ``make`` returns it."""
+    found = bpy.data.objects.get(given) if isinstance(given, str) else given
+    if found is None:
+        raise ValueError(f"{what}: there is no object {given!r}")
+    if not isinstance(found, bpy.types.Object):
+        raise TypeError(f"{what} must be an object or its name, not {shown(given)}")
+    return found
+
+
 def _made(obj: object) -> tuple[bpy.types.Object, dict[str, Any], str, Thing]:
-    if not isinstance(obj, bpy.types.Object):
-        raise TypeError(f"obj must be an object, not {shown(obj)}")
+    obj = _object(obj, "obj")
     root = thing_of(obj)
     if root is None:
         raise ValueError(f"obj: {obj.name!r} was not made by agent.create")
@@ -123,7 +132,7 @@ def _made(obj: object) -> tuple[bpy.types.Object, dict[str, Any], str, Thing]:
 
 
 @returns(dynamic=True)
-def settings(obj: bpy.types.Object) -> dict[str, Any]:
+def settings(obj: bpy.types.Object | str) -> dict[str, Any]:
     """
     A made thing's settings, as ``make`` and ``change`` left them.
 
@@ -178,7 +187,7 @@ def _changed(root: bpy.types.Object, record: Mapping[str, Any]) -> bool:
     return bool(np.abs(put @ turn[:3, :3].T + turn[:3, 3] - now).max() > 0.02)
 
 
-def edited(obj: bpy.types.Object) -> bool:
+def edited(obj: bpy.types.Object | str) -> bool:
     """
     Whether a made thing's mesh, or the places of a town's houses, were changed by hand since it
     was made: making it again would lose that. Moving, turning or painting the thing does not count.
@@ -224,8 +233,8 @@ def _base(kind: str, thing: Thing, on: object, at: Vector, name: str) -> bpy.typ
         if on is not None:
             raise ValueError(f"on: a {kind} is not made on anything; leave it out")
         return None
-    if on is not None and not isinstance(on, bpy.types.Object):
-        raise TypeError(f"on must be an object, not {shown(on)}")
+    if on is not None:
+        on = _object(on, "on")
     if thing.needs == "PATH":
         if on is None:
             return _curve(thing.path, at, f"{name} Path")
@@ -280,7 +289,7 @@ def _own(built: bpy.types.Collection) -> bpy.types.Object:
 
 @returns("object", "kind", "settings", "on", "objects", "seconds")
 def make(kind: str, settings: Mapping[str, Any] | None = None, *, at: Sequence[float] | None = None,
-         on: bpy.types.Object | None = None, name: str | None = None) -> dict[str, Any]:
+         on: bpy.types.Object | str | None = None, name: str | None = None) -> dict[str, Any]:
     """
     Make a thing from ``THINGS``.
 
@@ -288,7 +297,7 @@ def make(kind: str, settings: Mapping[str, Any] | None = None, *, at: Sequence[f
     :param settings: The settings to give it (``describe`` lists them); the others keep their defaults.
     :param at: Where, in world space; None is the 3D cursor. What follows a curve or goes on a
         character is where that is.
-    :param on: For what needs one, the curve it follows or the character it goes on. Without a curve
+    :param on: For what needs one, the curve it follows or the character it goes on, or its name. Without a curve
         a short bend is made at ``at``, to be edited (then ``change`` the thing to follow it).
     :param name: The object's name; None is the thing's own (a room is called by its kind).
     :return: ``object`` (its name: a town's is its ground), ``kind``,
@@ -399,8 +408,8 @@ def _take_pieces(root: bpy.types.Object, fresh: bpy.types.Collection, record: Ma
 
 
 @returns("object", "kind", "settings", "on", "objects", "seconds")
-def change(obj: bpy.types.Object, settings: Mapping[str, Any] | None = None, *, on: bpy.types.Object | None = None,
-           force: bool = False) -> dict[str, Any]:
+def change(obj: bpy.types.Object | str, settings: Mapping[str, Any] | None = None, *,
+           on: bpy.types.Object | str | None = None, force: bool = False) -> dict[str, Any]:
     """
     Make a thing again with some settings different: the same object, its name, place, modifiers
     and children kept, and the materials you gave it; a new mesh. Shape keys, vertex groups and the
@@ -408,7 +417,7 @@ def change(obj: bpy.types.Object, settings: Mapping[str, Any] | None = None, *, 
 
     With no settings it is made as it was, which follows a curve that has been edited.
 
-    :param obj: The thing, or an object that is part of it (``thing_of``).
+    :param obj: The thing, or an object that is part of it (``thing_of``); or its name, as ``make`` returns it.
     :param settings: The settings to change.
     :param on: Another curve or character for what is made on one.
     :param force: Make it again though its mesh, or its houses' places, were edited by hand
@@ -431,7 +440,7 @@ def change(obj: bpy.types.Object, settings: Mapping[str, Any] | None = None, *, 
                          "(force=True does it)")
     started = time.perf_counter()
     place = root.matrix_world.translation.copy()
-    given = on if on is not None else cast("bpy.types.Object | None", root.get(ON))
+    given = _object(on, "on") if on is not None else cast("bpy.types.Object | None", root.get(ON))
     if thing.needs and (given is None or not given.users_scene):
         raise ValueError(f"obj: the {'curve' if thing.needs == 'PATH' else 'character'} {root.name!r} was made on is gone; "
                          "give another (on)")

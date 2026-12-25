@@ -1,0 +1,167 @@
+# First steps with BlenderAgent
+
+In about half an hour: a building, a landscape with a village, a person in clothes of their own, light, a camera and a
+picture. You need no experience with Blender. Everything works by buttons and sliders, and by asking an AI if you like.
+
+- [Get it and start it](#get-it-and-start-it)
+- [Find your way](#find-your-way)
+- [A building](#a-building)
+- [A landscape](#a-landscape)
+- [A person](#a-person)
+- [Materials](#materials)
+- [Light, camera, picture](#light-camera-picture)
+- [Ask for it](#ask-for-it)
+- [Is it all right?](#is-it-all-right)
+- [Into a game](#into-a-game)
+- [When something is wrong](#when-something-is-wrong)
+
+## Get it and start it
+
+Download the file for your system from the [releases page](https://github.com/bwiemz/Ai_assisted_blender/releases). That
+page also says how to start it on Windows, macOS and Linux, and what your computer needs. There is nothing to install,
+and a Blender you already have is left alone.
+
+## Find your way
+
+![The window after starting, with the Agent tab open at the right of the 3D view](img/guide_start.png)
+
+The large area in the middle is the 3D view. Its sidebar has the tools of this guide: point at the view, press **N** if
+the sidebar is not there, and click the *Agent* tab on its edge. A click on a panel's name folds it open or shut.
+
+| To | Do |
+|---|---|
+| Look round | Drag with the middle mouse button, or with two fingers on a trackpad |
+| Move the view sideways | The same with **Shift** held |
+| Go nearer or farther | Turn the wheel |
+| See all there is | **Home** |
+| Select something | Click it |
+| Move, turn or resize it | **G**, **R** or **S**, move the mouse, click |
+| Delete it | **X** |
+| Take back the last step | **Ctrl Z**, on macOS **Cmd Z** |
+| Save | **Ctrl S**, on macOS **Cmd S** |
+
+New things appear at the *3D cursor*, the small red and white ring: **Shift** and the right mouse button puts it somewhere else.
+
+**First, click the grey cube and press X.** Every new Blender file starts with it, and it would stand in the way.
+
+## A building
+
+Choose *Building* in the *Create* panel and press *Make Building*. Below, a panel *Change Building* has appeared, with what
+this one can be:
+
+![A building of four floors with a mansard roof, and the sliders that change it](img/guide_building.png)
+
+Set *Floors* to 4 and *Roof* to *Mansard*: the building follows at once. The arrows beside *Seed* make another one of the
+same kind. As long as it is selected its sliders are there, tomorrow too, and it keeps its place and its materials when
+you change it.
+
+The book at the top of *Create* opens this page. The other things there work alike: a town, a furnished room, a tree, stairs, a bridge that follows a curve. What takes
+longer to make waits until you press *Update*.
+
+## A landscape
+
+Start a new file for it (*File > New > General*) and delete the cube. Open the panel *Landscape*, choose the land, its size,
+how many rivers, lakes and villages, and press *Build Landscape*. It takes ten seconds to a minute.
+
+![Hills with a wood, two lakes and a road, and the settings they were built from](img/guide_landscape.png)
+
+At the top right of the view are four small balls that say how it is drawn. The first looks plain and is fast; the last one,
+*Rendered*, shows light and shadow. The first time takes a while, because Blender prepares each material once.
+
+- *Month* and *Hour*, further down, change season and daylight without building anew.
+- *A Painted Map* lets you draw where mountains, water, woods and villages go.
+- *One Part of It* makes a part anew and locks what you like.
+
+This land was *Hills*, 400 m, with one village, two roads out and *Seed* 4.
+
+## A person
+
+In a new file without the cube, choose *Character* and press *Make Character*. That takes some ten seconds. *Change Character* then
+has sliders for eyes, nose, mouth, body and more.
+
+![A person with brown hair, a top and a skirt, and the sliders of the hair](img/guide_character.png)
+
+Dress them while they are selected: choose *Clothes*, open *Clothes Settings*, set *Kind* to *Top* and press *Make Clothes*. Set it
+to *Skirt* or *Pants* and press the button again, then make *Hair*. The clothes are sewn and draped on this body, so each person's
+fit. There is a skeleton inside, and clothes and hair move with it.
+
+## Materials
+
+Select something, open *Materials*, pick a picture and press *Put on Selected*. Sliders below change its colours, how worn it
+is, and the dirt, moss or snow on it. *From a Photo...* makes a material of a picture of your own.
+
+## Light, camera, picture
+
+![A living room in the evening, with the moods and the suggested shots beside it](img/guide_shots.png)
+
+1. Open *Light & Camera* and press a mood, such as *Golden Hour* or *Cozy Evening*. Its sliders change it.
+2. Press *Suggest Shots*. It looks for good places for the camera and shows each as a small picture. Click one, and you
+   look through the camera.
+3. Press **F12** for the picture, and in its window *Image > Save As...* to keep it.
+
+## Ask for it
+
+![The chat, with a request and what was done](img/chat.png)
+
+The *Chat* tab is above *Agent*. It needs [Claude Code](https://code.claude.com/docs/en/quickstart), and says so when it is not
+there: install it, and run `claude` once in a terminal to sign in. Then say what you want as you would to a person who
+sees your scene:
+
+- "Make a small harbour town on a coast, seen in the early morning."
+- "This roof is too flat, and give the house a balcony." (with the house selected)
+- "Three crates and a barrel in front of the door, standing on the ground."
+- "Make her hair shorter and the coat dark green."
+
+It works in the file you have open, tells you what it changed, and asks before it does anything outside of it. The
+arrow beside your message goes back to how things were before it. To point at a part, select it, or press *Draw on the
+Model* in the panel *Show the AI* and circle it.
+
+Other AI programs can use the same tools: see [what the download's page says](../../tools/agent/download.md#use-it-with-claude).
+
+## Is it all right?
+
+Open *Check & Fix* and press *Check*. It lists what is wrong with the scene, worst first and in plain words: holes, faces
+inside out, things that float, missing pictures. The button under each mends it, and *Fix All* mends what can be mended without
+taking away something you meant. Say above what the scene is for: *Pictures*, *A Game* or *3D Printing*.
+
+## Into a game
+
+Blender's own *File > Export* writes FBX and glTF files, which every game engine reads. Engines cannot read Blender's
+patterns, so first bake each material to pictures: *Pictures for a Game...* in the panel *Materials*.
+
+For Unreal Engine, Unity and Godot there is more: names, levels of detail, collision, light maps and scripts that put it together
+in the engine. Ask for it in the chat ("export the crates for Unreal"), or read
+[Engine export](README.md#what-the-toolkit-covers) in the reference.
+
+## When something is wrong
+
+| You see | What helps |
+|---|---|
+| No *Agent* tab | Point at the 3D view and press **N**. Still none: *Edit > Preferences > Add-ons*, and tick *Agent MCP Bridge* |
+| *Make ...* cannot be pressed | You are in Edit Mode: press **Tab** |
+| Things look grey | Choose the third or fourth ball at the top right of the view |
+| It is slow, or the fans are loud | Choose the second ball while you work; make landscapes with less *Detail* and a smaller *Size* |
+| You are lost in the view | Press **Home**, or click something in the list at the top right and press **.** on the number pad |
+| A message about graphics when it starts | Update your graphics driver. If it goes on, it runs with another one and only draws slower |
+| The chat does not find Claude Code | Start Blender again after installing it. If that does not help, say in the chat's panel where it is |
+
+**To update**, download the new one and unpack it beside the old. Your settings are in the folder `portable`: copy it over (on
+macOS it is inside the app, in `Contents/Resources`). **To remove it**, delete its folder: there is nothing else.
+
+**Something is broken?** [Tell us](https://github.com/bwiemz/Ai_assisted_blender/issues), with what you pressed, what you
+expected, and the file that *Help > Save System Info...* writes. Have a look at that file first: it names folders on your computer.
+
+## By script
+
+All of this is also there for Blender's *Scripting* tab:
+
+```python
+import agent
+
+house = agent.create.make("BUILDING", {"floors": 4, "roof": "MANSARD"}, at=(0, 0, 0))
+agent.create.change(house["object"], {"floors": 3})
+agent.materials.make("MOSSY_STONE", {"moss": 0.4}, on=agent.create.make("ROCK", at=(12, 0, 0))["object"])
+print(agent.checkup.look()["findings"])
+```
+
+`agent.docs()` lists all there is. The [reference](README.md) goes on from here, one subject after the other.
