@@ -34,7 +34,7 @@ __all__ = (
 )
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -42,7 +42,7 @@ import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import Euler, Matrix
+from mathutils import Matrix
 
 from .. import _weights
 from .._numbers import number, shown
@@ -57,12 +57,11 @@ from ..parts import faces_of
 from ..parts import stamp as _stamp
 from ..retopo.templates import LANDMARKS, TEMPLATE_ID
 from ..rig.builder import build_rig
+from ..rig.joints import correct
 from ..rig.markers import markers_from_mesh
-from ..rig.rbf import add_pose_driver, make_corrective
 from ..skin import (
     _weight_matrix,  # pyright: ignore[reportPrivateUsage]  (skin's own reader of the bound weights)
     bind,
-    resolve_pose,
 )
 from ..toon import setup as _toon_setup
 from ..uv import pack as _pack_uvs
@@ -91,22 +90,18 @@ BODY_LANDMARKS: tuple[str, ...] = (
     "chest_L", "chest_R", "waist_L", "waist_R", "hip_L", "hip_R", "crotch",
     "knee_L", "knee_R", "ankle_L", "ankle_R", "heel_L", "heel_R",
 )
-#: The pose-space correctives: (joint, bone without its side, the motion that bends it
-#: (``agent.skin.MOTIONS``), the joint's angle in the pose in degrees). Elbows and knees are
-#: measured from straight, shoulders and hips from the limb hanging straight down; the base's rest
-#: pose already bends them (its elbows by about 38 degrees), so the bone turns by the difference (a
-#: knee's flex by negative degrees). Each side gets shape key ``rbf_<joint>_<side>`` and pose driver
-#: ``<joint>_<side>``: in the pose, the skin within half the bone's length of the joint slides along
-#: the surface toward evenly spaced (weighted by nearness to the joint), evening out the faces the
-#: bend crushes.
-CORRECTIVES: tuple[tuple[str, str, str, float], ...] = (
-    ("shoulder", "upperarm", "abduct", 90.0),
-    ("elbow", "lowerarm", "flex", 120.0),
-    ("hip", "thigh", "flex", 90.0),
-    ("knee", "calf", "flex", -120.0),
-)
-_HINGES = {"elbow": "upperarm", "knee": "thigh"}  # each hinge joint's upper bone
-_RELAX_STEPS, _RELAX_RATE = 60, 0.5  # the correctives' sliding (measured on the base, Task 150)
+#: The joints whose skin keeps its form when they bend (``agent.rig.joints.correct``): joint -> its bone without its side,
+#: how far from the joint the skin gives way in lengths of the bone, and the poses that have a shape: how the bone turns
+#: from the rest pose (``agent.skin.MOTIONS``), in degrees. Each side gets pose driver ``<joint>_<side>`` and a shape key
+#: ``rbf_<joint>_<side>_<pose>`` for each pose. Wrists, ankles, the neck and the spine need none: they bend well by
+#: their weights alone.
+CORRECTIVES: dict[str, tuple[str, float, dict[str, tuple[str, float]]]] = {
+    "shoulder": ("upperarm", 0.9, {"half_up": ("abduct", 45.0), "up": ("abduct", 90.0), "down": ("abduct", -40.0),
+                                   "half_forward": ("flex", 45.0), "forward": ("flex", 90.0), "back": ("flex", -40.0)}),
+    "elbow": ("lowerarm", 0.5, {"half": ("flex", 45.0), "bent": ("flex", 90.0)}),
+    "hip": ("thigh", 0.8, {"half": ("flex", 45.0), "forward": ("flex", 90.0), "out": ("abduct", 60.0)}),
+    "knee": ("calf", 0.5, {"half": ("flex", -60.0), "bent": ("flex", -130.0)}),
+}
 #: The materials ``agent.toon.setup`` names after the object (``<prefix>_<object name>``).
 _TOON_MATERIALS = ("AgentToon", "AgentOutline")
 _SDF_SIZE = 512
@@ -295,8 +290,8 @@ def base_character(*, name: str = "Hero", height: float = 1.65, style: str = "BA
     - the UE5 mannequin rig (``agent.rig.build_rig`` on ``agent.rig.markers_from_mesh``), named
       ``<name>_rig``, the mesh skinned to it (``agent.skin.bind``) with the head above its jaw
       line (the plane through the chin and the jaw's angles) taken whole by bone ``head``, the
-      under-jaw blending into the neck, and a pose-space corrective per :data:`CORRECTIVES` joint
-      and side (``agent.rig.make_corrective``, driven by ``agent.rig.add_pose_driver``);
+      under-jaw blending into the neck, and shapes for the skin round the shoulders, elbows, hips and
+      knees in the poses of :data:`CORRECTIVES` (``agent.rig.joints.correct``), driven by the bones;
     - parts from the bones (``head``, ``neck``, ``torso``, ``arm_L``, ``hand_L``, ``leg_L``,
       ``foot_L``, …: ``agent.parts.auto``), and ``face``: the head's faces in front of its ears and
       jaw, from below the chin to the forehead, also vertex group ``face``;
@@ -472,87 +467,10 @@ def _rigid_head(obj: bpy.types.Object, armature: bpy.types.Object, marks: dict[s
 
 
 def _correctives(obj: bpy.types.Object, armature: bpy.types.Object) -> None:
-    """A corrective per :data:`CORRECTIVES` joint and side (its notes), driven by its bone."""
-    bones = cast(bpy.types.Armature, armature.data).bones
-    world = np.array(obj.matrix_world, dtype=np.float64)
-    co = _co(cast(bpy.types.Mesh, obj.data)) @ world[:3, :3].T + world[:3, 3]
-    to_world = np.array(armature.matrix_world, dtype=np.float64)
-    scale = float(np.cbrt(abs(np.linalg.det(to_world[:3, :3]))))
-    for joint, bone, motion, angle in CORRECTIVES:
+    """The shapes of :data:`CORRECTIVES`' joints on both sides, driven by their bones."""
+    for joint, (bone, reach, poses) in CORRECTIVES.items():
         for side in ("l", "r"):
-            name = f"{bone}_{side}"
-            turn_by = float(np.copysign(abs(angle) - _rest_angle(bones, joint, bone, side), angle))
-            degrees = resolve_pose(armature, {name: (motion, turn_by)})[name]
-            turn = Euler([float(np.radians(d)) for d in degrees], 'XYZ').to_quaternion()
-            rotation = (turn.w, turn.x, turn.y, turn.z)
-            centre = to_world[:3, :3] @ np.array(bones[name].head_local[:]) + to_world[:3, 3]
-            reach = 0.5 * float(bones[name].length) * scale
-            weights = np.clip(1.0 - np.linalg.norm(co - centre, axis=1) / reach, 0.0, 1.0)
-            shape = make_corrective(obj, armature, {name: rotation}, f"rbf_{joint}_{side}",
-                                    _relaxer(cast(bpy.types.Mesh, obj.data), weights))
-            _ = add_pose_driver(armature, obj, f"{joint}_{side}", [name], [
-                {"name": "rest", "rotations": {}, "shape_key": None},
-                {"name": "bent", "rotations": {name: rotation}, "shape_key": shape.name}])
-
-
-def _scatter(index: npt.NDArray[np.int64], values: Floats, count: int) -> Floats:
-    """``values`` (N, 3) summed into ``count`` rows by ``index``."""
-    return np.stack([np.bincount(index, weights=values[:, k], minlength=count) for k in range(3)], axis=1)
-
-
-def _relaxer(mesh: bpy.types.Mesh, weights: Floats) -> Callable[[Floats], Floats]:
-    """
-    Posed positions -> the same with each vertex slid, by its weight, toward its neighbours' mean
-    along the surface (the Laplacian without its part along the vertex normal: the region evens
-    out its faces without shrinking), :data:`_RELAX_STEPS` times.
-    """
-    count = len(mesh.vertices)
-    edges = np.zeros(len(mesh.edges) * 2, dtype=np.int64)
-    mesh.edges.foreach_get("vertices", edges)
-    edges = edges.reshape(-1, 2)
-    mesh.calc_loop_triangles()
-    tris = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int64)
-    mesh.loop_triangles.foreach_get("vertices", tris)
-    tris = tris.reshape(-1, 3)
-    degree = np.maximum(np.bincount(edges.ravel(), minlength=count), 1).astype(np.float64)[:, None]
-    ends, starts = np.concatenate((edges[:, 0], edges[:, 1])), np.concatenate((edges[:, 1], edges[:, 0]))
-    # Only what the vertices that can move need, their rows numbered from 0; the last row takes the rest.
-    moved = np.nonzero(weights)[0]
-    row = np.full(count, len(moved))
-    row[moved] = np.arange(len(moved))
-    used = weights[ends] != 0.0
-    ends, starts = row[ends[used]], starts[used]
-    tris = tris[(weights[tris] != 0.0).any(axis=1)]
-    corners = row[tris.ravel()]
-    degree = degree[moved]
-    step = _RELAX_RATE * weights[moved, None]
-
-    def relax(posed: Floats) -> Floats:
-        co = np.array(posed, dtype=np.float64)
-        for _ in range(_RELAX_STEPS):
-            pull = _scatter(ends, co[starts], len(moved)) / degree - co[moved]
-            area = np.cross(co[tris[:, 1]] - co[tris[:, 0]], co[tris[:, 2]] - co[tris[:, 0]])
-            normal = _scatter(corners, np.repeat(area, 3, axis=0), len(moved) + 1)[:-1]
-            normal /= np.maximum(np.linalg.norm(normal, axis=1), 1e-12)[:, None]
-            pull -= (pull * normal).sum(axis=1)[:, None] * normal
-            co[moved] += step * pull
-        return co
-
-    return relax
-
-
-def _rest_angle(bones: bpy.types.ArmatureBones, joint: str, bone: str, side: str) -> float:
-    """``joint``'s angle at rest in degrees (:data:`CORRECTIVES`' notes), from the bones' directions."""
-    lower = bones[f"{bone}_{side}"]
-    along = np.array((lower.tail_local - lower.head_local)[:])
-    upper = _HINGES.get(joint)
-    if upper is None:
-        before = np.array((0.0, 0.0, -1.0))
-    else:
-        parent = bones[f"{upper}_{side}"]
-        before = np.array((parent.tail_local - parent.head_local)[:])
-    cosine = float(along @ before) / float(np.linalg.norm(along) * np.linalg.norm(before))
-    return float(np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0))))
+            _ = correct(obj, armature, f"{bone}_{side}", poses, name=f"{joint}_{side}", reach=reach)
 
 
 def _face_faces(obj: bpy.types.Object, marks: dict[str, int]) -> list[int]:

@@ -93,7 +93,7 @@ class ProportionsTest(unittest.TestCase):
         body = self.body
         keys = cast(bpy.types.Mesh, body.data).shape_keys
         assert keys is not None
-        names = ("Basis", "head_size", "leg_length", "rbf_knee_l")
+        names = ("Basis", "head_size", "leg_length", "rbf_knee_l_bent")
         before = {name: key(body, name) for name in names}
         bones, eye = self.bones(), shown(bpy.data.objects["Hero_Eye_L"])
         _ = proportions.set(body, heads_tall=3.0)

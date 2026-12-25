@@ -133,23 +133,45 @@ class HeroCharacterTest(unittest.TestCase):
             elbows[f"lowerarm_{side}"] = ("flex", 120.0 - rest)
         bent = skin.check_deformation(obj, armature, {"elbow_120": elbows})
         self.assertEqual(bent["poses"]["elbow_120"]["collapsed_faces"], 0, bent["poses"]["elbow_120"])
-        # The correctives: a driven shape key per joint and side.
+        # The joints' shapes: a pose driver for each on both sides, and a shape key for each of its poses.
         keys = mesh_of(obj).shape_keys
         assert keys is not None
         names = [block.name for block in keys.key_blocks]
         self.assertEqual(len([n for n in names if n.startswith("build_")]), 20)
-        joints = [f"rbf_{joint}_{side}" for joint in ("shoulder", "elbow", "hip", "knee") for side in ("l", "r")]
-        self.assertTrue(set(joints) <= set(names), names)
+        joints = {f"{joint}_{side}": [f"rbf_{joint}_{side}_{pose}" for pose in poses]
+                  for joint, (_bone, _reach, poses) in hero.character.CORRECTIVES.items() for side in ("l", "r")}
+        self.assertEqual({joint[:-2] for joint in joints}, {"shoulder", "elbow", "hip", "knee"})
+        self.assertEqual({n for n in names if n.startswith("rbf_")}, {n for made in joints.values() for n in made})
         drivers = cast(dict[str, str], cast(Any, armature["agent_rbf"]).to_dict())
-        self.assertEqual(sorted(drivers), sorted(joint[len("rbf_"):] for joint in joints))
+        self.assertEqual(sorted(drivers), sorted(joints))
         for name, value in drivers.items():
             spec = json.loads(value)
-            self.assertEqual([pose["shape_key"] for pose in spec["poses"]], [None, f"rbf_{name}"], name)
+            self.assertEqual([pose["shape_key"] for pose in spec["poses"]], [None, *joints[name]], name)
             self.assertEqual(spec["mesh"], obj.name)
         # The topology, recorded for the gate.
         self.assertEqual(self.built["topology"], hero.topology_hash(obj))
         self.assertEqual(cast(Any, obj["agent_hero"]).to_dict(), {"topology": self.built["topology"]})
         self.assertEqual(len(cast(str, self.built["topology"])), 64)
+
+    def test_joints_keep_their_form(self) -> None:
+        """Bent far, the skin round a joint stretches less and crushes fewer faces than its weights alone would have it."""
+        obj, armature = self.obj, bpy.data.objects[cast(str, self.built["armature"])]
+        keys = mesh_of(obj).shape_keys
+        assert keys is not None
+        shapes = [block for block in keys.key_blocks if block.name.startswith("rbf_")]
+        poses = {name: skin.ROM_HUMANOID[name] for name in ("arms_up", "arms_forward", "hip_flex_90", "knee_bend_140")}
+        now = skin.check_deformation(obj, armature, poses)["poses"]
+        for block in shapes:
+            block.mute = True
+        try:
+            plain = skin.check_deformation(obj, armature, poses)["poses"]
+        finally:
+            for block in shapes:
+                block.mute = False
+        for name in poses:
+            with self.subTest(pose=name):
+                self.assertLess(now[name]["p99_stretch"], plain[name]["p99_stretch"], (now[name], plain[name]))
+                self.assertLessEqual(now[name]["collapsed_faces"], plain[name]["collapsed_faces"])
 
     def test_face_part_holds_the_mouth_and_chin(self) -> None:
         """The face runs from below the chin to the forehead: every face around the mouth, chin,

@@ -59,6 +59,7 @@ from ..hair import chains, strands
 from ..parts import check_name, has_parts, stamp
 from ..parts import mask as _part_mask
 from ..parts import names as _part_names
+from ..rig.joints import follow
 from ..schema import suggest
 from ..skin import attach
 from .base import (
@@ -516,6 +517,7 @@ def _dress(hero: _Hero, torso: bpy.types.Object, calls: Mapping[str, Any],
         _ = weld_seams(obj)
         _ = clear(obj, [torso, *under], gap=_GAP)
         _ = bind_to_avatar(obj, torso, hero.armature)
+        _ = follow(obj, hero.body)
         garments[name] = obj
         made.append(obj)
     for call in cast(list[Mapping[str, object]], calls["details"]):
@@ -525,6 +527,7 @@ def _dress(hero: _Hero, torso: bpy.types.Object, calls: Mapping[str, Any],
         bone = cast(str | None, call.get("bone"))
         if bone is None:
             _ = bind_to_avatar(obj, torso, hero.armature)
+            _ = follow(obj, hero.body)
         else:
             _rigid(obj, hero.armature, bone)
         _stamp_whole(obj, cast(str | None, call.get("part")))
@@ -563,6 +566,7 @@ def _detail(call: Mapping[str, object], hero: _Hero, torso: bpy.types.Object,
     else:
         obj = _GENERATORS[generator](**options)
     _ = bind_to_avatar(obj, target, hero.armature)
+    _ = follow(obj, hero.body)
     _stamp_whole(obj, None)
     return obj
 
@@ -600,7 +604,8 @@ def fit(body: bpy.types.Object, spec: Mapping[str, Any]) -> dict[str, Any]:
       worn already, to go over) and ``drape`` (``agent.garment.drape`` arguments). Each is placed round the
       landmarks (sliders move them; the rig stays where it was built), draped, welded and skinned with ``bind_to_avatar``, on the
       body without its arms and hands where they reach beyond the torso (the shoulder caps kept),
-      so seams do not close through them. Where a body or a garment under it comes through, the cloth is pressed outward
+      so seams do not close through them, and takes the shapes of the body's skin at the joints it covers
+      (``agent.rig.joints.follow``). Where a body or a garment under it comes through, the cloth is pressed outward
       (``agent.garment.clear``); and what clothes cover, the skin and the garments under them, is drawn in as far as it
       would come through when the hero moves (``agent.garment.tuck``; ``agent.garment.untuck(body)`` puts the body back
       once the clothes are gone). Sleeves are refused: ``agent.garment.arrange`` wraps a
