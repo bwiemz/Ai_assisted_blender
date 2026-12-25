@@ -148,8 +148,13 @@ class Looking(Case):
         for wrong in ([], ["left"] * 5, 3):
             with self.assertRaisesRegex(ValueError, "also"):
                 _ = hand.look(view="front", also=wrong)
-        with self.assertRaises(ValueError):
-            _ = hand.look(view="front", also=["lefty"])
+        was, small = state(), hand.look(view="left", size=128, mode="CLAY", grid=False)["view"]
+        with self.assertRaises(ValueError):  # and nothing is done
+            _ = hand.do([{"do": "add", "kind": "BALL", "at": [50, 50], "size": 20}], view=told["view"], also=["lefty"])
+        self.assertEqual(state(), was)
+        beside = hand.look(view=told["view"], also=[small])["also"][0]["view"]
+        self.assertNotEqual(beside, small)
+        self.assertEqual(_eyes.held(small).drawn["mode"], "CLAY")
 
     def test_copies_are_named_together(self) -> None:
         first = ball("Tuft", at=(-1, 0, 0), radius=0.1)

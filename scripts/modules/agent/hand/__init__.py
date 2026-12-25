@@ -202,7 +202,7 @@ def look(objects: str | Sequence[str] | None = None, view: str = "three_quarter"
         held = _eyes.hold(closer, held.only, focus)
     held.drawn = {"mode": _mode(mode), "wire": bool(wire), "grid": bool(grid), "light": None if light is None else _place_arg(light, "light"),
                   "reference": reference_arg(reference)}
-    return _drawn(held, picture, [], also=also)
+    return _drawn(held, picture, [], others=_beside(held, also))
 
 
 def _mode(value: object) -> str:
@@ -240,16 +240,14 @@ def _beside(held: Held, also: object) -> list[Held]:
         if isinstance(name, str) and kept.get(name) in _eyes.names():
             other = _eyes.held(kept[name])
         elif isinstance(name, str) and name in _eyes.names():
-            other = _eyes.held(name)
-            seen = other.view
-            if max(seen.width, seen.height) > half:
-                other = _eyes.hold(_eyes.inner(seen, (0.0, 0.0, seen.width, seen.height), half), only, other.focus, other.sphere)
+            had = _eyes.held(name)  # that view stays as it is: this is another, of the same place
+            tall, broad = had.view.height, had.view.width
+            other = _eyes.hold(_eyes.inner(had.view, (0.0, 0.0, broad, tall), min(half, max(broad, tall))), only, had.focus, had.sphere)
         else:
             chosen = None if only is None else [obj for obj in bpy.context.scene.objects if obj.session_uid in only]
             wide = held.view.pixel_size(held.focus_depth) * held.view.width
             other = _view_of(chosen, name, held.focus.tolist(), wide, None, None, 50.0, half)
         kept[name] = other.name
-        other.only = only
         other.drawn = {**held.drawn, "reference": None, "beside": {}}
         out.append(other)
     _ = _eyes.held(held.name)  # the latest is still the one worked in
@@ -294,10 +292,9 @@ def _seen(held: Held, sight: Any) -> Any:
     return top
 
 
-def _drawn(held: Held, picture: str | None, notes: list[str], marks: Sequence[Any] = (), also: object = None) -> dict[str, Any]:
+def _drawn(held: Held, picture: str | None, notes: list[str], marks: Sequence[Any] = (), others: Sequence[Held] = ()) -> dict[str, Any]:
     """Draw a view as it was asked for, and say what is in it."""
     view, how = held.view, held.drawn
-    others = _beside(held, also)
     sight = see(view, only=held.only, extra=skin)
     covered = sight.part >= 0
     top = _seen(held, sight)
@@ -333,6 +330,8 @@ def _drawn(held: Held, picture: str | None, notes: list[str], marks: Sequence[An
     if how.get("grid", True):
         top = rulers(top, every=100 if max(view.width, view.height) <= 1200 else 200)
     if others:
+        for other in others:
+            other.only = held.only
         top, found["also"] = _with_beside(top, others)
     path = Path(picture) if picture is not None else _folder() / f"{held.name}.png"
     _ = image.write(path, top, origin="TOP")
@@ -456,6 +455,7 @@ def do(steps: Sequence[Mapping[str, Any]] | Mapping[str, Any], view: str | None 
     told: list[dict[str, Any]] = []
     if bpy.context.mode not in {'OBJECT', 'SCULPT'}:
         raise ValueError("Blender is in " + bpy.context.mode.replace("_", " ").title() + " Mode: switch to Object Mode first")
+    others = _beside(held, also)
     history.append(journal)
     for index, step in enumerate(steps):
         verb: Any = step.get("do") if isinstance(cast(object, step), Mapping) else None
@@ -480,7 +480,7 @@ def do(steps: Sequence[Mapping[str, Any]] | Mapping[str, Any], view: str | None 
     while len(history) > _KEPT:
         history.pop(0).let_go()
     if draw:
-        found = _drawn(held, picture, work.notes, work.marks if marks else (), also)
+        found = _drawn(held, picture, work.notes, work.marks if marks else (), others)
     else:
         found = {"view": held.name, "size": [held.view.width, held.view.height],
                  "metres_across": float(f"{held.view.pixel_size(held.focus_depth) * held.view.width:.4g}"), "shows": [],
