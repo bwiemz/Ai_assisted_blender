@@ -28,7 +28,7 @@ from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import bpy
 import numpy as np
@@ -65,11 +65,13 @@ from ._shared import (
 )
 from .engines import EXPORT_SETTINGS, export_asset
 
-__all__ = ("ENGINES", "KINDS", "Engine", "send", "status")
+__all__ = ("ENGINES", "KINDS", "Engine", "Sent", "deliver", "send", "status")
 
 Floats = npt.NDArray[np.float64]
 Pixels = npt.NDArray[np.float32]
 
+#: What of ``deliver`` is a setting, which it takes from the last time or by default when it is not given.
+_GIVEN = ("folder", "name", "collection", "terrain", "cell_size", "solid", "detail", "options")
 #: Beside this file: what the editors are given.
 _LINKS = Path(__file__).with_name("_link")
 #: In a level's folder, hidden from both editors: what it holds; how often it was sent, with what was written the last
@@ -173,6 +175,8 @@ class _Plan:
     failed: dict[str, str] = field(default_factory=dict[str, str])
     #: What stands where, as it is in the level's file and in those of what is scattered, by their names.
     levels: dict[str, str] = field(default_factory=dict[str, str])
+    #: What the level calls each object that stands in it by itself.
+    called: dict[str, str] = field(default_factory=dict[str, str])
     #: The files written into the level's folder.
     wrote: list[str] = field(default_factory=list[str])
 
@@ -196,10 +200,10 @@ def _project(folder: object, engine: Engine) -> Path:
                      f"the folder of one")
 
 
-def _setting(engine: Engine, given: Mapping[str, Any]) -> _Setting:
-    """The settings given, those not given as they were the last time."""
+def _setting(engine: Engine, given: Mapping[str, Any], *, anew: bool = False) -> _Setting:
+    """The settings given, those not given as they were the last time, or with ``anew`` as they are the first."""
     every = remembered()
-    was: dict[str, Any] = dict(every.get(engine.key) or {})
+    was: dict[str, Any] = {} if anew else dict(every.get(engine.key) or {})
     scope = scope_of(given["collection"], was)
     name = name_of(given["name"], was)
     folder = given["folder"] if given["folder"] is not None else was.get("folder") or None
@@ -903,6 +907,7 @@ def _things(plan: _Plan) -> tuple[list[dict[str, Any]], dict[str, list[dict[str,
 
     for standing in sorted((each for each in all_of_them if not each.holder), key=lambda each: each.name):
         out.append(thing(standing, "", taken))
+        plan.called[standing.name] = out[-1]["name"]
     held: dict[str, list[_Standing]] = {}
     for standing in all_of_them:
         if standing.holder:
@@ -1153,22 +1158,54 @@ def _planned(setting: _Setting, *, overwrite: bool, patience: float | None,
     return plan, grounds
 
 
+class Sent(NamedTuple):
+    """What ``deliver`` sent, for what is made to go with it."""
+
+    #: What ``send`` tells.
+    told: dict[str, Any]
+    #: The project's folder, and the level's in it.
+    project: Path
+    folder: Path
+    #: The level's file as the engine calls it.
+    level: str
+    #: What the level calls each object that stands in it by itself.
+    called: dict[str, str]
+    #: The models and figures by what the project calls them, and what the project holds of them.
+    models: dict[str, Model]
+    figures: dict[str, Figure]
+    state: dict[str, Any]
+    #: What was drawn for them.
+    painter: Painter
+
+
 def send(engine: str, *, overwrite: bool, dry_run: bool, patience: float | None, **given: Any) -> dict[str, Any]:
     """``sync.send`` for the ``ENGINES`` of this module."""
-    setting = _setting(ENGINES[engine], given)
+    return deliver(engine, overwrite=overwrite, dry_run=dry_run, patience=patience, **given).told
+
+
+def deliver(engine: str, *, overwrite: bool = False, dry_run: bool = False, patience: float | None = None,
+            keep: bool = True, **given: Any) -> Sent:
+    """
+    ``send``, with what it knows of the level it sent.
+
+    :param keep: Have the scene remember where it was sent and how, for the next time. If not, what it remembers of
+        that does not count here either.
+    """
+    setting = _setting(ENGINES[engine], {**dict.fromkeys(_GIVEN), **given}, anew=not keep)
     plan, grounds = _planned(setting, overwrite=overwrite, patience=patience, draw=not dry_run)
     gone = {kind: sorted(each for each in plan.before[kind] if each not in plan.state[kind]) for kind in KINDS}
     changed = any(plan.todo.values()) or any(gone.values()) or plan.state["levels"] != plan.before["levels"]
     first = plan.before["revision"] == 0
     if not dry_run:
-        remember(setting.remembered)
+        if keep:
+            remember(setting.remembered)
         installed = _install(setting)
         if changed:
             _write(plan, grounds)
         elif installed:
             put(setting.folder / _COUNT, f"{plan.state['revision']}\n".encode())
     failed = {name.split(" ", 1)[-1] for name in plan.failed} | set(plan.failed)
-    return {
+    told = {
         "engine": engine, "name": setting.name, "folder": str(setting.folder), "script": "", "command": "",
         "revision": plan.state["revision"], "changed": changed, "written": changed and not dry_run,
         "sent": {kind: [each for each in plan.todo[kind] if each not in failed] for kind in KINDS},
@@ -1178,6 +1215,8 @@ def send(engine: str, *, overwrite: bool, dry_run: bool, patience: float | None,
         "failed": plan.failed, "skipped": plan.skipped, **plan.painter.told(),
         "next": _next(setting.engine, setting.name) if first or not _answer(setting.folder) else "",
     }
+    return Sent(told, setting.project, setting.folder, setting.there, plan.called, plan.models,
+                plan.figures, plan.state, plan.painter)
 
 
 def _answer(folder: Path) -> dict[str, Any]:

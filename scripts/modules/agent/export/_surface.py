@@ -13,7 +13,7 @@ Blender draw what no engine can.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, override
 
@@ -21,8 +21,9 @@ import bpy
 
 __all__ = ("GLASS", "Fed", "Mixed", "Numbers", "Surface", "Value", "fed_by", "feeds", "principled", "product", "read", "wire")
 
-#: How see-through glass is, seen as a plain surface.
+#: How see-through glass is, seen as a plain surface; and a thin pane, which bends nothing.
 GLASS = 0.75
+_PANE = 0.88
 
 Numbers = tuple[float, ...]
 
@@ -139,20 +140,33 @@ def product(first: Value, second: Value) -> Value:
 
 
 #: Outputs that say from where, or by what kind of ray, a surface is seen.
-_SIDES = {"ShaderNodeNewGeometry": ("Backfacing", "Incoming"), "ShaderNodeLightPath": None,
-          "ShaderNodeCameraData": None}
+_SIDES: dict[str, tuple[str, ...] | None] = {
+    "ShaderNodeNewGeometry": ("Backfacing", "Incoming"), "ShaderNodeLightPath": None,
+    "ShaderNodeCameraData": None}
 
 
-def _by_view(socket: Any, depth: int = 6) -> bool:
-    """Whether what feeds ``socket`` has to do with who is looking."""
+#: Nodes that say how slanted one looks at it.
+_SLANTS: dict[str, tuple[str, ...] | None] = {"ShaderNodeFresnel": None, "ShaderNodeLayerWeight": None}
+
+
+def _fed_by_one_of(socket: Any, kinds: Mapping[str, tuple[str, ...] | None], depth: int = 6) -> bool:
+    """Whether what feeds ``socket`` comes from one of some outputs of nodes; None: of any."""
     found = feeds(socket)
     if found is None:
         return False
     node, output = found
-    names = _SIDES.get(node.bl_idname, ())
+    names = kinds.get(node.bl_idname, ())
     if names is None or output.name in names:
         return True
-    return depth > 0 and any(_by_view(each, depth - 1) for each in node.inputs)
+    return depth > 0 and any(_fed_by_one_of(each, kinds, depth - 1) for each in node.inputs)
+
+
+def _pane(clear: Surface, shine: Surface) -> Surface:
+    """Thin glass: a clear shader that shines the more, the more slanted one looks at it."""
+    tint = clear.color if isinstance(clear.color, tuple) else (1.0,)
+    lets = min(max(tint), 1.0)
+    # What little of it is seen is dark, or the light that falls on it would lie before what is behind like fog.
+    return replace(shine, color=product(clear.color, (1.0 - 0.8 * lets,)), metallic=(0.0,), opacity=(1.0 - _PANE * lets,))
 
 
 def _mix(node: Any) -> Surface | None:
@@ -160,7 +174,9 @@ def _mix(node: Any) -> Surface | None:
     if first is None or second is None:
         return None
     share = _value(node.inputs[0])
-    if isinstance(share, Fed) and _by_view(share.socket):
+    if isinstance(share, Fed) and first.clear and second.metallic == (1.0,) and _fed_by_one_of(share.socket, _SLANTS):
+        return _pane(first, second)
+    if isinstance(share, Fed) and _fed_by_one_of(share.socket, _SIDES):
         # Seen from the front by somebody: what is there and not what lets them look past it.
         return first if not first.clear else second
     if first.clear and second.clear:
@@ -242,7 +258,9 @@ def _shader(socket: Any) -> Surface | None:
             return _mix(node)
         case "ShaderNodeAddShader":
             return _add(node)
-        case "ShaderNodeBsdfTransparent" | "ShaderNodeHoldout":
+        case "ShaderNodeBsdfTransparent":
+            return Surface(_value(of["Color"]), clear=True, opacity=(0.0,))
+        case "ShaderNodeHoldout":
             return Surface(clear=True, opacity=(0.0,))
         case "ShaderNodeBsdfDiffuse" | "ShaderNodeBsdfTranslucent" | "ShaderNodeSubsurfaceScattering" | (
                 "ShaderNodeBsdfSheen") | "ShaderNodeBsdfToon":

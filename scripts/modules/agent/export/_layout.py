@@ -122,6 +122,8 @@ def lay(mesh: bpy.types.Mesh, slots: Container[int], scale: Sequence[float], den
     totals = _read(mesh.polygons, "loop_total", kind=np.int64)
     of_face = np.repeat(np.arange(len(totals)), totals)
     corners = faces[of_face]
+    if not faces.any():  # a material that the mesh has room for and no face wears
+        return Laid(np.zeros((len(of_face), 2), dtype=np.float32), corners, min(_SMALLEST, most), own=False, coarse=1.0)
     of_vertex = _read(mesh.loops, "vertex_index", kind=np.int64)
     points = (_read(mesh.vertices, "co", 3) * np.abs(np.asarray(scale, dtype=np.float64)))[of_vertex]
     crossed = _crossed(points, totals)

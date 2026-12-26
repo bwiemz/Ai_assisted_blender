@@ -626,6 +626,16 @@ class SurfaceTest(unittest.TestCase):
         self.assertEqual(found.blend, "TRANSLUCENT")
         self.assertLess(found.opacity, 1.0)
 
+    def test_thin_glass(self) -> None:
+        """What lets one through, and shines the more the more slanted one looks at it."""
+        mix = self.add("MixShader")
+        _ = self.tree.links.new(self.add("Fresnel").outputs[0], mix.inputs[0])
+        _ = self.tree.links.new(self.add("BsdfTransparent", Color=(0.2, 0.5, 0.3, 1.0)).outputs[0], mix.inputs[1])
+        _ = self.tree.links.new(self.add("BsdfAnisotropic", Roughness=0.03).outputs[0], mix.inputs[2])
+        found = self.look(mix)
+        self.assertEqual((found.blend, found.metallic), ("TRANSLUCENT", 0.0))
+        np.testing.assert_allclose((*found.color, found.opacity), (0.12, 0.3, 0.18, 0.56), atol=1e-4)
+
 
 class PanelTest(DrawnCase):
     @override

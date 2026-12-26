@@ -361,7 +361,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at",
                      "agent_furnish", "agent_light", "agent_weather", "agent_shots", "agent_take_shot", "agent_composition",
                      "agent_walk", "agent_checkup", "agent_material", "agent_styles", "agent_sync", "agent_town_district",
-                     "agent_break", "agent_break_export"):
+                     "agent_break", "agent_break_export", "agent_play"):
             checks.check(name in tools, f"tool {name} registered")
         # What OpenAI's clients take: Codex shortens larger schemas, and passes structured results on
         # without the pictures beside them.
@@ -609,6 +609,12 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                          f"agent_break_export writes it for Godot (got {json.dumps(sent)[:300]})")
         whole = json_of(await session.call_tool("agent_break", {"objects": ["Smoke Crate"], "way": "MEND"}))
         checks.check(whole.get("restored") == ["Smoke Crate"], f"agent_break mends it (got {json.dumps(whole)[:200]})")
+        said = json_of(await session.call_tool("agent_play", {"do": "MARK", "objects": ["Smoke Crate"], "does": "BREAKS"}))
+        game = json_of(await session.call_tool("agent_play", {}))
+        _ = json_of(await session.call_tool("agent_play", {"do": "MARK", "objects": ["Smoke Crate"], "does": "AUTO"}))
+        checks.check(said.get("objects") == ["Smoke Crate"] and game.get("marked") == {"Smoke Crate": "BREAKS"}
+                     and game.get("stage") == "NONE" and "WALK" in game.get("acts", {}),
+                     f"agent_play marks what breaks and says what one can do (got {json.dumps(game)[:300]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nfrom agent import building\nbuilding.floor_plan([(20, 0), (29, 0), (29, 7), (20, 7)], rooms=3, "
             "name='Smoke Plan')\nresult = {}")}))
