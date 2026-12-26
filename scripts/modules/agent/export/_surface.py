@@ -354,7 +354,7 @@ def _shader(socket: Any, inside: Inside) -> Surface | None:
         case "ShaderNodeBsdfDiffuse" | "ShaderNodeBsdfTranslucent" | "ShaderNodeSubsurfaceScattering" | (
                 "ShaderNodeBsdfSheen") | "ShaderNodeBsdfToon":
             return Surface(of("Color"), normal=_normal(node, inside))
-        case "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfGlossy" | "ShaderNodeBsdfMetallic":
+        case "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfMetallic":
             color = of("Color" if "Color" in node.inputs else "Base Color")
             return Surface(color, of("Roughness"), (1.0,), normal=_normal(node, inside))
         case "ShaderNodeBsdfGlass" | "ShaderNodeBsdfRefraction":

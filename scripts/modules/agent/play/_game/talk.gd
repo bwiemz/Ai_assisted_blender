@@ -137,7 +137,15 @@ func _do(asked: Dictionary) -> Dictionary:
 		"LOOK":
 			player.face(_point(asked["to"]) - player.camera.global_position)
 		"WALK":
-			return await _walk(_point(asked["to"]), asked["near"], asked["patience"], asked.get("reach", 0.0))
+			var thing := {}
+			if asked.has("low"):
+				var box := AABB(_point(asked["low"]), Vector3.ZERO).expand(_point(asked["high"]))
+				thing = {} if box.size.length() < 0.01 else {"name": asked["thing"], "box": box}
+			var went := await _walk(_point(asked["to"]), asked["near"], asked["patience"], asked.get("reach", 0.0), thing)
+			if went["ok"] and asked.has("look"):
+				player.face(_point(asked["look"]) - player.camera.global_position)
+				went["now"] = _now()
+			return went
 		"USE", "HIT":
 			return await _act(asked)
 		"PICTURE":
@@ -241,15 +249,14 @@ func _far(from: Vector3, to: Vector3, reach: float) -> float:
 
 
 ## Walk to a place as a player would, opening doors on the way: the way is looked for on what can be walked on.
-func _walk(to: Vector3, near: float, patience: float, reach: float) -> Dictionary:
+## ``thing``: what is there, its ``name`` and its ``box`` in the world; {} for a mere place.
+func _walk(to: Vector3, near: float, patience: float, reach: float, thing: Dictionary) -> Dictionary:
 	var player: Player = _play.player
 	var from := player.global_position
 	var far := Vector2(to.x - from.x, to.z - from.z).length()
 	player.flying = false
-	await _lay_ways(from, to)
-	var way := _way(from, to, near, reach)
-	var ends := way[way.size() - 1] if way.size() > 0 else from
-	var there := _far(ends, to, reach)
+	var way := await _look_for(to, near, reach, thing)
+	var there := _far(way[way.size() - 1] if way.size() > 0 else from, to, reach)
 	var opened: Array[String] = []
 	var on_way: Array[String] = []
 	var ran := 0.0
@@ -258,12 +265,31 @@ func _walk(to: Vector3, near: float, patience: float, reach: float) -> Dictionar
 	var next := 1
 	var last := from
 	var closest := INF
+	var swam := false
 	var hurry := 4.0 if way.size() > 0 else 1.0
 	Engine.time_scale = hurry
 	Engine.physics_ticks_per_second = int(60 * hurry)
 	Engine.max_physics_steps_per_frame = 32
 	player.running = far > 25.0
-	while next < way.size() and ran < patience:
+	var firm := _hold_firm()
+	var ashore := 0
+	while ran < patience:
+		if next >= way.size():
+			if ashore >= 3 or not player.swims() or _far(player.global_position, to, reach) <= near:
+				break
+			# Ways know nothing of climbing out of the water: straight there, then, and on from the shore.
+			ashore += 1
+			way = PackedVector3Array([player.global_position, to])
+			next = 1
+			closest = INF
+			swam = true
+		elif swam and player.is_on_floor():
+			swam = false
+			way = await _look_for(to, near, reach, thing)
+			there = _far(way[way.size() - 1] if way.size() > 0 else player.global_position, to, reach)
+			next = 1
+			closest = INF
+			continue
 		var step := way[next] - player.global_position
 		var flat := Vector3(step.x, 0.0, step.z)
 		if flat.length() < (0.12 if next == way.size() - 1 else 0.25):
@@ -286,8 +312,7 @@ func _walk(to: Vector3, near: float, patience: float, reach: float) -> Dictionar
 		if met is Door and not met.is_wide() and stuck > 0.1:
 			opened.append(met.name)
 			ran += await _open(met, player)
-			await _lay_ways(player.global_position, to)
-			way = _way(player.global_position, to, near, reach)
+			way = await _look_for(to, near, reach, thing)
 			if way.size() > 0:
 				there = _far(way[way.size() - 1], to, reach)
 			next = 1
@@ -296,8 +321,12 @@ func _walk(to: Vector3, near: float, patience: float, reach: float) -> Dictionar
 			last = player.global_position
 		elif met != null and stuck > 0.3 and not _name_of(met) in on_way:
 			on_way.append(_name_of(met))
+		if stuck > 0.8 and not firm.is_empty():  # so it has to be pushed out of the way
+			_let_loose(firm)
+			firm = []
 		if stuck > 1.5:
 			break
+	_let_loose(firm)
 	player.sent = null
 	player.running = false
 	player.velocity = Vector3.ZERO
@@ -305,7 +334,8 @@ func _walk(to: Vector3, near: float, patience: float, reach: float) -> Dictionar
 	Engine.physics_ticks_per_second = 60
 	Engine.max_physics_steps_per_frame = 8
 	var left := _far(player.global_position, to, reach)
-	var arrived := left <= near
+	var between := _between(player.global_position, to, thing)
+	var arrived := left <= near and between == null
 	var why := ""
 	if not arrived:
 		if way.size() == 0:
@@ -314,6 +344,8 @@ func _walk(to: Vector3, near: float, patience: float, reach: float) -> Dictionar
 			why = "stuck at %s" % (", ".join(on_way) if not on_way.is_empty() else "something in the way")
 		elif there > near:
 			why = "no way leads closer than %.1f m" % there
+		elif left <= near:
+			why = "%s is between" % _name_of(between)
 		elif ran >= patience:
 			why = "it took longer than %d s" % int(patience)
 		else:
@@ -322,10 +354,54 @@ func _walk(to: Vector3, near: float, patience: float, reach: float) -> Dictionar
 			"seconds": snappedf(ran, 0.1), "opened": opened, "stuck_at": on_way if stuck > 1.5 else [], "now": _now()}
 
 
-## The way to a place, or to where one comes closest to it: rather in the same room than behind its wall.
-func _way(from: Vector3, to: Vector3, near: float, reach: float) -> PackedVector3Array:
+## Have the large things that stand still stay where they are: who walks around them only brushes against them, and does
+## not take them along. Gives them, for ``_let_loose``.
+func _hold_firm() -> Array[Loose]:
+	var out: Array[Loose] = []
+	for each: Loose in _play.loose.values():
+		if each.is_at_rest() and not each.freeze and each != _play.player.held and each.is_large():
+			each.freeze = true
+			out.append(each)
+	return out
+
+
+func _let_loose(firm: Array[Loose]) -> void:
+	for each in firm:
+		if is_instance_valid(each):
+			each.freeze = false
+			each.sleeping = true
+
+
+## The way to a place from where the player is, or to where one comes closest to it. Looked for on a coarse grid, which
+## keeps off the walls, then on a fine one, which also has the gaps that are just so wide that one fits through; and up
+## steps as high as one can get up at last, or ways would lead over beds and chairs.
+func _look_for(to: Vector3, near: float, reach: float, thing: Dictionary) -> PackedVector3Array:
+	var from: Vector3 = _play.player.global_position
+	var out := PackedVector3Array()
+	for look: Array in [[false, 0.25], [true, 0.25], [false, 0.4]]:
+		if not await _lay_ways(from, to, look[0], look[1]):
+			continue
+		var way := _way(from, to, near, reach, thing)
+		if way.size() == 0:
+			continue
+		var ends := way[way.size() - 1]
+		if out.size() == 0 or _worth(ends, to, reach, thing) < _worth(out[out.size() - 1], to, reach, thing) - 0.1:
+			out = way
+		if _far(ends, to, reach) <= near and _between(ends, to, thing) == null:
+			break
+	return out
+
+
+## How good it is to end somewhere, the less the better: rather in the same room than behind its wall.
+func _worth(ends: Vector3, to: Vector3, reach: float, thing: Dictionary) -> float:
+	return _far(ends, to, reach) + (0.0 if _between(ends, to, thing) == null else 4.0)
+
+
+## The way to a place, or to where one comes closest to it, on the grid there is.
+func _way(from: Vector3, to: Vector3, near: float, reach: float, thing: Dictionary) -> PackedVector3Array:
 	var best := NavigationServer3D.map_get_path(_map, from, to, true)
-	if best.size() > 0 and _far(best[best.size() - 1], to, reach) <= near:
+	if (best.size() > 0 and _far(best[best.size() - 1], to, reach) <= near
+			and _between(best[best.size() - 1], to, thing) == null):
 		return best
 	var least := INF
 	var tried := {}
@@ -344,19 +420,39 @@ func _way(from: Vector3, to: Vector3, near: float, reach: float) -> PackedVector
 			var long := 0.0
 			for index in range(1, way.size()):
 				long += way[index].distance_to(way[index - 1])
-			var worth := _far(ends, to, reach) + (0.0 if _sees(ends, to) else 4.0) + 0.02 * long
+			var worth := _worth(ends, to, reach, thing) + 0.02 * long
 			if worth < least:
 				least = worth
 				best = way
 	return best
 
 
-## Whether one sees a place, or what is there, from where one stands.
-func _sees(from: Vector3, to: Vector3) -> bool:
-	var ray := PhysicsRayQueryParameters3D.create(from + Vector3.UP * Player.EYES, to, Player.SOLID)
-	ray.exclude = [_play.player.get_rid()]
-	var found := _play.get_world_3d().direct_space_state.intersect_ray(ray)
-	return found.is_empty() or to.distance_to(found["position"]) < 0.6
+## What stands between somebody at a place and where they want to be, or the ``thing`` there; null for nothing, when they
+## see it or what is over it: a sofa is not between them and the shelf behind it, and a wall is, however near, and so is
+## the floor that a place is on, from below.
+func _between(from: Vector3, to: Vector3, thing: Dictionary) -> Object:
+	var eyes := from + Vector3.UP * Player.EYES
+	var box: AABB = thing.get("box", AABB())
+	var aim := to + Vector3.UP * 0.1 if thing.is_empty() else box.get_center()
+	var tries: Array[Vector3] = [aim]
+	if eyes.y > aim.y:
+		tries.append(Vector3(aim.x, eyes.y, aim.z))
+	var first: Object = null
+	for there in tries:
+		var ray := PhysicsRayQueryParameters3D.create(eyes, there, Player.SOLID)
+		ray.exclude = [_play.player.get_rid()]
+		var found := _play.get_world_3d().direct_space_state.intersect_ray(ray)
+		if found.is_empty():
+			return null
+		var at: Vector3 = found["position"]
+		if thing.is_empty():
+			if at.distance_to(there) < (0.3 if eyes.y > there.y else 0.05):
+				return null
+		elif (thing["name"] != "" and _name_of(found["collider"]) == thing["name"]) or box.grow(-0.002).has_point(at):  # not the wall it hangs on
+			return null
+		if first == null:
+			first = found["collider"]
+	return first
 
 
 ## Open a door on the way, and wait until it is: how long that took, in seconds.
@@ -395,8 +491,9 @@ func _exit_tree() -> void:
 			NavigationServer3D.free_rid(each)
 
 
-## Work out where one can walk, around both ends.
-func _lay_ways(from: Vector3, to: Vector3) -> void:
+## Work out where one can walk, around both ends. ``fine``: also where one only just fits; false where that is too much.
+## ``step``: how high a step one goes up.
+func _lay_ways(from: Vector3, to: Vector3, fine: bool, step: float) -> bool:
 	var around := AABB(from, Vector3.ZERO).expand(to).grow(12.0)
 	if _region.is_valid():
 		NavigationServer3D.free_rid(_region)
@@ -405,16 +502,23 @@ func _lay_ways(from: Vector3, to: Vector3) -> void:
 		NavigationServer3D.map_set_active(_map, true)
 		_at_once("map_set_use_async_iterations", _map)
 	var wide := around.get_longest_axis_size()
-	var cell := 0.05 if wide < 45.0 else 0.2 if wide < 140.0 else 0.4
+	if fine and wide > 45.0:
+		return false
+	var cell := 0.025 if fine else 0.05 if wide < 45.0 else 0.2 if wide < 140.0 else 0.4
 	var ground := NavigationMesh.new()
 	ground.cell_size = cell
 	ground.cell_height = 0.05 if cell < 0.15 else 0.1
-	ground.agent_radius = maxf(roundf(Player.RADIUS / cell) * cell, cell)
+	# What is in the way is a cell or two wider on the grid than it is.
+	ground.agent_radius = 0.175 if fine else maxf(roundf(0.2 / cell) * cell, cell)
 	ground.agent_height = ceilf(Player.TALL / ground.cell_height) * ground.cell_height
-	ground.agent_max_climb = 0.4
+	ground.agent_max_climb = step
 	ground.agent_max_slope = 45.0
 	ground.geometry_parsed_geometry_type = NavigationMesh.PARSED_GEOMETRY_STATIC_COLLIDERS
 	ground.geometry_collision_mask = Player.SOLID
+	# On the same grid every time: a narrow gap would be there on the way to it, and gone on the way back.
+	var grid := Vector3(cell, ground.cell_height, cell)
+	var low := (around.position / grid).floor() * grid
+	around = AABB(low, (around.end / grid).ceil() * grid - low)
 	ground.filter_baking_aabb = around
 	var found := NavigationMeshSourceGeometryData3D.new()
 	NavigationServer3D.parse_source_geometry_data(ground, found, _play.level)
@@ -426,28 +530,12 @@ func _lay_ways(from: Vector3, to: Vector3) -> void:
 		var d := a + Vector3(0.0, 0.0, around.size.z)
 		found.add_faces(PackedVector3Array([a, b, c, a, c, d]), Transform3D.IDENTITY)
 	for each: Loose in _play.loose.values():  # large things that could be pushed are walked around all the same
-		var box := AABB()
-		for seen: MeshInstance3D in each.find_children("*", "MeshInstance3D", true, false):
-			var its := seen.global_transform * seen.get_aabb()
-			box = its if box.size == Vector3.ZERO else box.merge(its)
-		if box.size.y > 0.3 and maxf(box.size.x, box.size.z) > 0.25:
-			var p := box.position
-			var q := box.end
-			found.add_projected_obstruction(PackedVector3Array([Vector3(p.x, 0, p.z), Vector3(q.x, 0, p.z),
-					Vector3(q.x, 0, q.z), Vector3(p.x, 0, q.z)]), p.y, box.size.y, false)
+		if each.is_large():
+			var box := each.box()
+			_keep_off(each, found, box.position.y, box.size.y)
 	for each: Door in _play.doors.values():  # any other is opened on the way
 		if each.is_wide():
-			var corners := PackedVector2Array()
-			for shape in each.get_children():
-				if shape is CollisionShape3D:
-					for point: Vector3 in shape.shape.points:
-						var there := each.global_transform * point
-						corners.append(Vector2(there.x, there.z))
-			var outline := PackedVector3Array()
-			for corner in Geometry2D.convex_hull(corners).slice(1):
-				outline.append(Vector3(corner.x, 0.0, corner.y))
-			if outline.size() > 2:
-				found.add_projected_obstruction(outline, each.global_position.y - 0.3, 2.5, false)
+			_keep_off(each, found, each.global_position.y - 0.3, 2.5)
 	NavigationServer3D.bake_from_source_geometry_data(ground, found)
 	NavigationServer3D.map_set_cell_size(_map, ground.cell_size)
 	NavigationServer3D.map_set_cell_height(_map, ground.cell_height)
@@ -457,3 +545,19 @@ func _lay_ways(from: Vector3, to: Vector3) -> void:
 	NavigationServer3D.region_set_navigation_mesh(_region, ground)
 	for _frame in 3:
 		await get_tree().physics_frame
+	return true
+
+
+## Have ways go around a body, whose shapes are convex, as one sees it from above.
+func _keep_off(body: Node3D, ground: NavigationMeshSourceGeometryData3D, low: float, high: float) -> void:
+	var corners := PackedVector2Array()
+	for shape in body.get_children():
+		if shape is CollisionShape3D:
+			for point: Vector3 in shape.shape.points:
+				var there: Vector3 = shape.global_transform * point
+				corners.append(Vector2(there.x, there.z))
+	var outline := PackedVector3Array()
+	for corner in Geometry2D.convex_hull(corners).slice(1):
+		outline.append(Vector3(corner.x, 0.0, corner.y))
+	if outline.size() > 2:
+		ground.add_projected_obstruction(outline, low, high, false)

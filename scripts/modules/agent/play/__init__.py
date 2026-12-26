@@ -30,7 +30,7 @@ import re
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import bpy
 from mathutils import Vector
@@ -51,7 +51,7 @@ __all__ = ("ACTS", "ROLES", "STARTS", "act", "doing", "godot", "mark", "marks", 
 
 #: What the player can be made to do.
 ACTS = {
-    "WALK": "Walk to an object or a point, opening doors on the way, and say how that went",
+    "WALK": "Walk to an object, and look at it, or to a point, opening doors on the way, and say how that went",
     "STAND": "Be at a point at once",
     "LOOK": "Turn to an object or a point",
     "USE": "Open or shut a door, or pick something up or put it down",
@@ -63,6 +63,8 @@ ACTS = {
 _DETAILS = ("LOW", "NORMAL", "HIGH", "NONE")
 #: How often (s) the game is seen to while one goes on working, and for how long (s) at a time.
 _TICK, _SHARE = 0.25, 0.8
+#: The eyes of somebody who stands, over their feet.
+_EYES = Vector((0.0, 0.0, 1.62))
 
 _now: Running | None = None
 #: How the game was started, for bringing it up to date.
@@ -313,6 +315,7 @@ def status() -> dict[str, Any]:
             "now": _standing(_now.now()) if _now.alive else {}}
 
 
+@returns(*_TOLD, nested={"start": ("at", "inside", "why"), "now": ("*",), "failed": ("*",)})
 def stop() -> dict[str, Any]:
     """End the game. Its project stays, so that the next start is quick."""
     if _now is not None:
@@ -323,19 +326,18 @@ def stop() -> dict[str, Any]:
 # -- For whoever holds no mouse --------------------------------------------------------------------
 
 
-def _goal(to: object, arg: str) -> tuple[Vector, float]:
-    """A place, from a point or an object; and how large what is there is."""
+def _goal(to: object, arg: str) -> tuple[Vector, tuple[Vector, Vector] | None]:
+    """A place, from a point or the middle of an object; and the corners of that."""
     if isinstance(to, (str, bpy.types.Object)):
         obj = _resolve(to)
         corners = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
         low = Vector([min(corner[k] for corner in corners) for k in range(3)])
         high = Vector([max(corner[k] for corner in corners) for k in range(3)])
-        middle = (low + high) / 2.0
-        return Vector((middle.x, middle.y, middle.z)), max(high.x - low.x, high.y - low.y) / 2.0
+        return (low + high) / 2.0, (low, high)
     if not isinstance(to, Sequence) or len(to) != 3:
         raise ValueError(f"{arg} must be an object or a point (x, y, z), not {shown(to)}")
     x, y, z = (number(each, arg) for each in to)
-    return Vector((x, y, z)), 0.0
+    return Vector((x, y, z)), None
 
 
 @returns("ok", "why", "did", "left", "walked", "opened", "stuck_at", "filepath", "width", "height", "now",
@@ -349,7 +351,7 @@ def act(do: str, thing: bpy.types.Object | str = "", *, to: object = None, look:
     :param do: One of ``ACTS``.
     :param thing: For ``USE`` and ``HIT``: the object, within reach (2.4 m); "" for what is before the player.
     :param to: For ``WALK``, ``STAND`` and ``LOOK``: an object, its name, or a point (x, y, z) in the scene.
-    :param look: For ``STAND``: which way to look, as a direction.
+    :param look: For ``STAND``: which way to look, as a direction, or at which object.
     :param near: For ``WALK``: how near is near enough, in metres.
     :param seconds: For ``WAIT``.
     :param patience: For ``WALK``: the most seconds to be on the way, in the game's time.
@@ -369,17 +371,25 @@ def act(do: str, thing: bpy.types.Object | str = "", *, to: object = None, look:
     if do in ("WALK", "STAND", "LOOK"):
         if to is None:
             raise ValueError(f"to: say where to, for {do}")
-        goal, reach = _goal(to, "to")
+        goal, thing_there = _goal(to, "to")
         if do == "WALK":
-            wanted = reach + 0.9 if near is None and reach else 0.35 if near is None else number(near, "near", low=0.05)
+            wanted = 0.35
+            if near is not None:
+                wanted = number(near, "near", low=0.05)
+            elif thing_there is not None:
+                across = thing_there[1] - thing_there[0]
+                wanted = max(across.x, across.y) / 2.0 + 0.9
             about = {"near": wanted, "patience": number(patience, "patience", low=0.5, high=600.0)}
             answers = 30.0 + about["patience"]
-            if reach:
-                about["reach"] = 1.6  # what stands on a table is near when one stands before it
-                goal.z = min((_resolve(cast(Any, to)).matrix_world @ Vector(each)).z for each in _resolve(cast(Any, to)).bound_box)
+            if thing_there is not None:
+                about |= {"look": to_godot(goal), "low": to_godot(thing_there[0]), "high": to_godot(thing_there[1]),
+                          "thing": _now.called.get(to if isinstance(to, str) else getattr(to, "name", ""), ""),
+                          "reach": 1.6}  # what stands on a table is near when one stands before it
+                goal.z = thing_there[0].z
         about["to" if do != "STAND" else "at"] = to_godot(goal)
         if do == "STAND" and look is not None:
-            about["look"] = to_godot(_goal(look, "look")[0])
+            along = _goal(look, "look")[0]
+            about["look"] = to_godot(along if not isinstance(look, (str, bpy.types.Object)) else along - goal - _EYES)
     elif do in ("USE", "HIT"):
         name = "" if thing == "" else _resolve(thing).name
         if name and name not in _now.called:

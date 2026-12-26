@@ -42,6 +42,25 @@ func loosen(what: Node3D, shapes: Array[PackedVector3Array], about: Dictionary) 
 	sleeping = true  # it stands as it did in Blender until something touches it
 
 
+## How much room it takes now, in the world.
+func box() -> AABB:
+	var out := AABB()
+	for seen: MeshInstance3D in find_children("*", "MeshInstance3D", true, false):
+		var its := seen.global_transform * seen.get_aabb()
+		out = its if out.size == Vector3.ZERO else out.merge(its)
+	return out
+
+
+## Whether it is so large that one walks around it.
+func is_large() -> bool:
+	var size := box().size
+	return size.y > 0.3 and maxf(size.x, size.z) > 0.25
+
+
+func is_at_rest() -> bool:
+	return sleeping or (linear_velocity.length() < 0.05 and angular_velocity.length() < 0.1)
+
+
 ## The hand lets it go, so fast. That itself does not break it; what it flies into may, even at once.
 func let_go(speed: Vector3) -> void:
 	linear_velocity = speed

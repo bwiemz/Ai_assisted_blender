@@ -658,12 +658,16 @@ class GameTest(PlayCase):
         self.assertFalse(found["ok"])
         self.assertIn("no way leads closer", found["why"])
         # Something picked up, carried and put down; something thrown at the ground.
-        self.assertTrue(play.act("WALK", to="Mug")["ok"])
+        found = play.act("WALK", to="Mug")
+        self.assertEqual((found["ok"], found["now"]["before"]), (True, "Mug"))  # one looks at it
         self.assertEqual(play.act("USE", "Mug")["did"], "picked up Mug")
         self.assertEqual(play.act("WAIT", seconds=0.5)["now"]["holds"], "Mug")
         found = play.act("HIT")
         self.assertEqual((found["did"], found["now"]["holds"]), ("threw Mug", ""))
         self.assertIn("Mug", play.act("WAIT", seconds=1.5)["now"]["broken"])
+        found = play.act("STAND", to=(-2.0, -4.0, 0.0), look="Window")
+        self.assertEqual(found["now"]["before"], "Window")
+        _ = play.act("STAND", to=(-2.0, -5.5, 0.0), look=(1.0, 0.0, 0.0))
         found = play.act("USE", "Window")
         self.assertFalse(found["ok"])
         self.assertTrue(play.act("WALK", to="Window")["ok"])
@@ -682,7 +686,8 @@ class GameTest(PlayCase):
         side = [(-9.0, 0.0), (-4.0, 0.0), (0.0, -2.5), (3.0, -2.5), (3.0, 0.0), (9.0, 0.0)]
         mesh = bpy.data.meshes.new("Ground")
         mesh.from_pydata([(x, y, z) for x, z in side for y in (-4.0, 4.0)], [],
-                         [(2 * at, 2 * at + 2, 2 * at + 3, 2 * at + 1) for at in range(len(side) - 1)])
+                         [*((2 * at, 2 * at + 2, 2 * at + 3, 2 * at + 1) for at in range(len(side) - 1)),
+                          (3, 5, 7, 9), (8, 6, 4, 2)])
         mesh.materials.append(surface("Grass"))
         _ = put("Ground", mesh, 0.0, 0.0, 0.0)
         water = bpy.data.meshes.new("Pond")
@@ -756,6 +761,19 @@ class GameTest(PlayCase):
         for obj in rooms:
             found = play.act("WALK", to=obj)
             self.assertTrue(found["ok"], (obj.name, found))
+        # To and fro between rooms: through gaps just so wide that one fits through, and nothing is shoved into a doorway.
+        for name in ("Bedside Table", "Table", "Wardrobe", "Fridge", "Bench.001", "Sideboard", "Bedside Table.001", "Washbasin",
+                     "Wardrobe.001", "Bench", "Table Lamp.001", "Mug", "Bedside Table"):
+            found = play.act("WALK", to=name)
+            self.assertTrue(found["ok"], (name, found))
+        for name in ("Mirror", "Mirror.001", "Mirror.002"):  # before it, and not behind the wall it hangs on
+            found = play.act("WALK", to=name)
+            self.assertTrue(found["ok"], (name, found))
+            self.assertEqual(found["now"]["before"], name)
+        # Its walls are single sheets, seen from inside: solid from outside too.
+        middle = bpy.data.objects["Mirror"].matrix_world.translation
+        found = play.act("STAND", to=(middle.x + 1.0, middle.y, 0.0), look=(-1.0, 0.0, 0.0))
+        self.assertEqual(found["now"]["before"], "Home")
 
     def test_figures_move(self) -> None:
         _ = self.yard()

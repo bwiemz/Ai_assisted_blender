@@ -11,6 +11,7 @@ const Player := preload("player.gd")
 const Door := preload("door.gd")
 const Loose := preload("loose.gd")
 const Breakable := preload("breakable.gd")
+const Mirrors := preload("mirrors.gd")
 const Talk := preload("talk.gd")
 
 const HOME := "res://blender_play"
@@ -35,6 +36,7 @@ var fell := 0
 var _things: Node3D = null
 var _environment := Environment.new()
 var _shade := 1.0
+var _mirrors: Mirrors = null
 var _revision := ""
 var _looked := 0.0
 var _hud := CanvasLayer.new()
@@ -141,12 +143,17 @@ func _take() -> bool:
 	get_window().title = "%s - Blender" % about["title"]
 	_give_light(mode)
 	_open_ways()
+	_close_walls()
 	_plant()
 	_hang_doors()
 	_loosen()
 	_prepare_breaking(mode)
 	_move_figures()
 	_lay_floor()
+	if not _headless():
+		_mirrors = Mirrors.new()
+		_things.add_child(_mirrors)
+		_mirrors.take(level)
 	return true
 
 
@@ -196,6 +203,14 @@ func _open_ways() -> void:
 		for body: CollisionObject3D in _bodies_in(node):
 			body.collision_layer = Player.WATER
 			body.collision_mask = 0
+
+
+## A wall that is a single sheet is solid from its back too.
+func _close_walls() -> void:
+	for node: CollisionShape3D in level.find_children("*", "CollisionShape3D", true, false):
+		var sheet := node.shape as ConcavePolygonShape3D
+		if sheet != null and not sheet.backface_collision:
+			sheet.backface_collision = true
 
 
 ## Trunks and rocks one bumps into, of what grows and lies about; and small plants left out from afar.
@@ -475,6 +490,8 @@ func _physics_process(_delta: float) -> void:
 
 
 func _process(delta: float) -> void:
+	if _mirrors != null:
+		_mirrors.show_to(player.camera, _environment)
 	_help_until -= delta
 	_help.visible = _help_until > 0.0
 	_mark.visible = _mouse or not _help.visible

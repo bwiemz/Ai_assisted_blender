@@ -139,6 +139,18 @@ Open *Check & Fix* and press *Check*. It lists what is wrong with the scene, wor
 inside out, things that float, missing pictures. The button under each mends it, and *Fix All* mends what can be mended without
 taking away something you meant. Say above what the scene is for: *Pictures*, *A Game* or *3D Printing*.
 
+## Walk through it
+
+Open *Play Your Scene* and press *Play*. A window opens in which you stand in your scene: **W A S D** walks, the mouse looks
+around, **E** opens a door or picks something up, a click breaks a window or throws what you hold, **Esc** gives you the mouse
+back. The first time it takes a minute. Change something in Blender and press *Update*, and it is there too.
+
+This takes Godot, a free game engine. If you do not have it, press *Get Godot...* in the panel: it says how much it
+downloads, and asks first.
+
+If something opens, breaks or can be pushed that should not, or the other way round, select it and choose what it does in the
+last row of the panel. See [how that works](README.md#playing-the-scene).
+
 ## Into a game
 
 Blender's own *File > Export* writes FBX and glTF files, which every game engine reads. Engines cannot read Blender's

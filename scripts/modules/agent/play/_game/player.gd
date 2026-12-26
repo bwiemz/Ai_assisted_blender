@@ -7,8 +7,11 @@ extends CharacterBody3D
 
 const Door := preload("door.gd")
 
-## No wider: rooms are furnished so that somebody this wide gets everywhere.
-const RADIUS := 0.2
+## How hard (N) they push what stands in their way.
+const PUSHES := 150.0
+## A little slimmer than somebody 0.4 m wide, for whom rooms are furnished: they get everywhere, and are not held where
+## it is just so wide.
+const RADIUS := 0.18
 const TALL := 1.75
 const EYES := 1.62
 const LOW := 1.0
@@ -95,6 +98,11 @@ func look_by(across: float, up: float) -> void:
 	_turn = wrapf(_turn - across, -PI, PI)
 	_tilt = clampf(_tilt + up, -1.55, 1.55)
 	_show_view()
+
+
+## Whether they are afloat, also where they bob up at the surface.
+func swims() -> bool:
+	return not is_on_floor() and _under_water(0.7)
 
 
 func looks() -> Vector3:
@@ -281,6 +289,8 @@ func _climb(delta: float, highest: float) -> void:
 	var on := get_world_3d().direct_space_state.intersect_ray(ray)
 	if on.is_empty() or (on["normal"] as Vector3).angle_to(Vector3.UP) > floor_max_angle:
 		return
+	if there.origin.y - (on["position"] as Vector3).y > 0.05:
+		return  # the foot hangs over it, held by something higher, and would slide off again
 	var was := global_position
 	global_position = there.origin + Vector3.UP * 0.005
 	_lag -= global_position - was
@@ -302,7 +312,12 @@ func _push(moved: Vector3) -> void:
 		way.y = 0.0
 		var faster := (moved - body.linear_velocity).dot(way)
 		if faster > 0.0:
-			body.apply_impulse(way * faster * minf(body.mass, 12.0) * 0.5, touch.get_position() - body.global_position)
+			var at := touch.get_position()
+			var middle := body.global_transform * body.center_of_mass
+			if at.y < global_position.y + 0.9:  # what is low slides, and does not tip over
+				at.y = minf(at.y, middle.y)
+			var push := minf(faster * minf(body.mass, 12.0) * 0.5, PUSHES * get_physics_process_delta_time())
+			body.apply_impulse(way * push, at - body.global_position)
 
 
 func _carry(delta: float) -> void:
@@ -325,7 +340,11 @@ func _carry(delta: float) -> void:
 
 ## Whether water stands over the chest.
 func _in_water() -> bool:
-	var chest := global_position + Vector3.UP * (1.15 if not _swims else 1.35)
-	var ray := PhysicsRayQueryParameters3D.create(chest + Vector3.UP * 60.0, chest, WATER)
+	return _under_water(1.15 if not _swims else 1.35)
+
+
+func _under_water(height: float) -> bool:
+	var there := global_position + Vector3.UP * height
+	var ray := PhysicsRayQueryParameters3D.create(there + Vector3.UP * 60.0, there, WATER)
 	ray.hit_back_faces = true
 	return not get_world_3d().direct_space_state.intersect_ray(ray).is_empty()

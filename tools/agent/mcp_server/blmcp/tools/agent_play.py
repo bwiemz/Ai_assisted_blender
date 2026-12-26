@@ -49,7 +49,7 @@ def register(mcp: FastMCP) -> None:
 
         - WALK ``to`` an object or a point [x, y, z], opening doors on the way (``near``: how near is enough, metres):
           says whether it got there, and if not ``why`` and what it was ``stuck_at``.
-        - STAND at a point at once, looking along ``look``; LOOK ``to`` an object or a point.
+        - STAND at a point at once, looking along ``look``, or at the object it names; LOOK ``to`` an object or a point.
         - USE ``thing``: open or shut a door, pick something up, put it down. HIT ``thing``: break it, or throw what is
           held. Within 2.4 m; without ``thing``: what is before the player.
         - WAIT ``seconds``; RESTART: back to where it began; PICTURE: only look.

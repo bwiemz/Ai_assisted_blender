@@ -174,7 +174,7 @@ def reads(surface: Surface) -> Reads:
             _attribute(out, node)
         elif kind == "ShaderNodeTexImage":
             _image(out, node)
-        elif kind.startswith("ShaderNodeTex") or kind in _OF_THE_MESH:
+        elif node.type.startswith("TEX_") or kind in _OF_THE_MESH:
             out.mesh = True
             out.near |= kind in ("ShaderNodeBevel", "ShaderNodeAmbientOcclusion")
             if kind == "ShaderNodeObjectInfo":

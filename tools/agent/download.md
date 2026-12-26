@@ -17,6 +17,8 @@ It keeps its settings in its own `portable` folder and leaves any Blender you al
 
 The panels are in the 3D view's sidebar (press N), under *Agent*. **New here?** The [first steps](https://github.com/bwiemz/Ai_assisted_blender/blob/main/doc/agent/guide.md) go from a first building to a picture of a whole scene.
 
+**Walk through your scene:** *Play Your Scene* opens it as a small game. It takes Godot, a free game engine, which the panel gets for you if you agree.
+
 ## Use it with Claude
 
 - **Inside Blender:** with [Claude Code](https://code.claude.com/docs/en/overview) installed, the *Chat* panel finds it, and the tools, by itself.
