@@ -73,6 +73,12 @@ painting, finishing, judging. Name things so that one name with a star means a g
   ear a soft line in to a small chin, no corner where cheek and jaw meet. Judge a face as small as it will be seen, with the whole figure in the picture, and not only close by.
 - An ear that hair covers breaks the line of the cheek from the other side. From the "right", `move` it into the head: `from` and `to` the same line down the ear, `nearer` minus its own depth. From the front, with
   `through`, the cheek beside it is drawn in as well, and the jaw looks heavy.
+- Lashes: put the middle of the stroke on the skin just outside the opening, and let its `width` cover the lid's edge; a line over the opening itself sinks behind the eyeball. Three pieces: the long arc, thickest at its outer third, and
+  two short flicks at the outer corner; then a fine lower line on the outer half alone, and a thin fold above in a deeper skin tone. The shade of the lid on the eye, blue and `blend` MULTIPLY over the upper third, sets the eye into the face.
+- An eye is a story in five tones: near black at the top, the full colour in the middle, a light neighbour of it at the foot (blue to mint); a dark ring, a dark pupil, one large light up on the side the light comes from and a small one across from it.
+- A smile that is painted beats one that is cut: close the slit with `reshape` (both lips on one line) and `paint` the mouth on the smooth skin: a deep red shape, a light strip for the teeth under its upper line, a pink tongue at its foot. A slit that is only pressed shut shows as a dark line once the head tilts:
+  delete the faces inside the mouth and merge each point of the lower lip with the one above it.
+- After the last `reshape`, `finish` the face as SKIN: that draws its shadow map anew. The old one shows the old mouth and jaw as smears.
 - The corners of the mouth decide the mood: a little up, the lips a finger's breadth apart with a warm dark between them, is a smile at any size; a short flat line is a doll.
 - Keep it smooth: large SMOOTH strokes, no lumps under the light from the side (`light`). Eyes, brows and mouth are painted or thin
   forms laid on, not carved.
@@ -92,6 +98,9 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - The temple, in front of the ear, is where skin or the cap's edge shows. A lock down past the jaw covers it and frames the face.
 - The outline of the hair is what one sees. Look at it as SILHOUETTE: sides that fall like a wall look like a helmet, so on each let one or two thin locks leave it and turn out, and one small one stand up at the crown.
 - Large, middle and small about 60 : 30 : 10. A row of equal spikes is the commonest mistake, single threads the next.
+- Fringe locks are claws: five to seven, their roots close together at the whorl, wide at the forehead, ends curved all to one side, with gaps in which forehead and brows show; a thin one in each of the wider gaps. If they touch all along
+  they are a curtain, and no line you paint on them brings the gaps back.
+- One small thing worked finely tells the scale of all the rest: a braid (`section` BRAID) from the temple round to a bow at the back, laid on the outside of the locks, its beginning under one of them.
 - Then JOIN the locks of each layer, one `gradient` over `"Hair*"` with a second hue toward the tips, and `finish` HAIR, which gives it its strands, its line and its ring of light.
 - Quicker, for short hair or someone far off: `hair` makes a whole layer from its tips. The back eight to twelve, each side two or three, the fringe five to nine, with a name of its own each; look at the back from `az180el35`, the fringe from
   `az0el35`, a side from `az75el20`, where whorl and tips both show. `part` 0.55 to 0.7 for a fringe, 0.7 to 0.8 for the middle of the back. At the sides its tips lie closer together, each a little higher than the last,

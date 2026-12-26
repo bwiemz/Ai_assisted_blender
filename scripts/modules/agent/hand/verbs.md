@@ -46,7 +46,7 @@ the side from which it is out soonest, all of it one way. What a suit has under 
 ## draw
 A form swept along a line: limbs, locks of hair, horns, ribbons, branches, cables. `path` pixels `[x, y]` or `[x, y, nearer]`;
 `width` one number or several spread along it; `thick` towards the viewer, likewise (default from `section`); `section` ROUND, FLAT (a strap), LOCK
-(a lock of hair, full in front and hollow behind), BLADE, RIBBON (one sheet; `curl` bends it across); `ends` ROUND, POINT, FLAT or OPEN, or two
+(a lock of hair, full in front and hollow behind), BRAID (three strands that cross, as wide in all as `width`; `finish` HAIR paints them), BLADE, RIBBON (one sheet; `curl` bends it across); `ends` ROUND, POINT, FLAT or OPEN, or two
 of them; `onto` true or a name lays it on what shows there, `lift` pixels off it, one number or several: a LOCK follows the form as far as it goes and hangs down freely from
 its edge, in front of what is there; with a `depth` too it goes just where it is drawn, and is only shaded as part of what `onto` names; `lean` turns it about its line, in degrees, one or several;
 `tips` with LOCK: one great lock that parts into so many (2 to 12), or how far along it each ends, from the left as it hangs ([0.8, 1, 0.9]); `part` 0.55 where they part, one number or one for each gap;
@@ -185,7 +185,7 @@ What a thing is made of: its toon look, set and painted as studios do it. Darker
 SILK, LEATHER, METAL, GEM, HAIR (with a ring of light), ROCK, GLOW (shines of itself: runes, falling water), SHEER (thin over skin, `under` its colour); `corners`, `edges`, `shine` 0 to 1; `part` a colour: only what is
 painted so, for a dress with gold on it; `ring` -1 to 1, how high the light on hair lies; `line` a colour and `width` pixels of the outline; `shadow` a colour;
 `even` 0 to 1, how much of the small folds the border of the shade leaves out (cloth 0.7); `cast_on` 0 to 1, how much the shadows of other things show on it in LIT (cloth 0.3, hair 0.25, skin and
-stone 1): a costume is shaded by its own form, or it is all blots. The folds of CLOTH, SILK and LEATHER, such as the `pleats` of a skirt, are painted dark in their depth, so give them real depth. After the flat colours, instead of `toon`. JOIN many small things of one kind first.
+stone 1): a costume is shaded by its own form, or it is all blots. The folds of CLOTH, SILK and LEATHER, such as the `pleats` of a skirt, are painted dark in their depth, so give them real depth. SKIN on a face with a shadow map (from `agent_create`) draws that anew, for the form it has now: do it after every `reshape` of a face. After the flat colours, instead of `toon`. JOIN many small things of one kind first.
 
 ## pose
 Pose a figure that has a skeleton; what it wears is tied to the skin under it and comes along, so dress it first (the skin under tight clothes is then left out, so it cannot come through; a skirt hangs from the hips and goes with a leg only as far as that swings). `stance` STAND, POISE, READY, WALK, CAST, LEAP, SIT or KNEEL; then `at` a pixel on a hand, a foot, the head or the

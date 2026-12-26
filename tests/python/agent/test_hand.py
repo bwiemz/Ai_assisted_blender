@@ -23,6 +23,7 @@ import bmesh
 import bpy
 import numpy as np
 from agent import hand, image, toon, uv
+from agent._links import components
 from agent.hand import _eyes, _layout
 from agent.hand._work import history
 from mathutils import Vector
@@ -1657,6 +1658,33 @@ class Dressing(Case):
                             ({"tips": [1.0] * 13}, "2 to 12"), ({"tips": [0.05, 1.0]}, "tips")):
             with self.subTest(wrong=wrong), self.assertRaisesRegex((ValueError, TypeError), said):
                 _ = self.do({**lock, **wrong}, view=view)
+
+    def test_a_braid_is_three_strands_that_cross(self) -> None:
+        view = self.canvas()
+        braid = {"do": "draw", "section": "BRAID", "path": [[100, 200], [300, 200]], "width": 30, "thick": 20, "name": "Braid"}
+        _ = self.do(braid, view=view)
+        mesh = bpy.data.objects["Braid"].data
+        co = places(bpy.data.objects["Braid"])
+        ends = np.array([edge.vertices[:] for edge in mesh.edges])
+        piece = components(len(co), ends)
+        self.assertEqual(len(np.unique(piece)), 3)
+        size = np.ptp(co, axis=0)
+        across, off = 30.0 * size[0] / 200.0, 20.0 * size[0] / 200.0  # as wide and as thick as asked, by its length
+        self.assertAlmostEqual(size[2], across, delta=0.15 * across)
+        self.assertAlmostEqual(size[1], off, delta=0.2 * off)
+        # Along it each strand is in turn the one in front, and each comes to both sides.
+        inside = np.abs(co[:, 0] - co[:, 0].mean()) < 0.4 * size[0]
+        first = [int(piece[here][np.argmin(co[here, 1])]) for x in np.linspace(co[inside, 0].min(), co[inside, 0].max(), 40)
+                 if (here := np.flatnonzero(np.abs(co[:, 0] - x) < 0.02 * size[0])).size]
+        self.assertEqual(len(set(first)), 3)
+        for one in np.unique(piece):
+            mine = co[(piece == one) & inside, 2] - co[:, 2].mean()
+            self.assertGreater(mine.max(), 0.35 * across)
+            self.assertLess(mine.min(), -0.35 * across)
+        self.assertIn("agent_hand_flow", mesh.attributes)  # so `finish` HAIR paints its strands
+        for wrong in ({"tips": 3}, {"strands": 2}):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "only a LOCK"):
+                _ = self.do({**braid, **wrong}, view=view)
 
     def test_a_lock_with_a_depth_goes_where_it_is_drawn(self) -> None:
         _ = ball("Cap", at=(0.0, 0.0, 1.0), radius=0.6)

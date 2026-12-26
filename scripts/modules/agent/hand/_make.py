@@ -55,7 +55,7 @@ from ._work import (
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
 
-SECTIONS = ("ROUND", "FLAT", "LOCK", "BLADE", "RIBBON")
+SECTIONS = ("ROUND", "FLAT", "LOCK", "BLADE", "RIBBON", "BRAID")
 ENDS = ("ROUND", "POINT", "FLAT", "OPEN")
 SOLIDS = ("BALL", "BOX", "CYLINDER", "CONE", "PLANE", "RING")
 
@@ -325,7 +325,7 @@ def draw(work: Work, *, path: object, width: object = 40, thick: object = None, 
         raise ValueError("path has the same pixel twice in a row")
     count = len(points)
     half = 0.5 * per_point(width, "width", count, 40.0, low=0.0, high=8000.0)
-    share = {"ROUND": 1.0, "FLAT": 0.35, "LOCK": 0.4, "BLADE": 0.3, "RIBBON": 0.0}[kind]
+    share = {"ROUND": 1.0, "FLAT": 0.35, "LOCK": 0.4, "BLADE": 0.3, "RIBBON": 0.0, "BRAID": 0.55}[kind]
     deep = half * share if thick is None else 0.5 * per_point(thick, "thick", count, 1.0, low=0.0, high=8000.0)
     turn = np.radians(per_point(lean, "lean", count, 0.0, low=-3600.0, high=3600.0))
     off_ = per_point(lift, "lift", count, 0.0, low=-1e4, high=1e4)
@@ -344,7 +344,9 @@ def draw(work: Work, *, path: object, width: object = 40, thick: object = None, 
     length = float(np.linalg.norm(np.diff(every[:, :3], axis=0), axis=1).sum())
     broad = max(float(every[:, 3].max()), 1e-3)
     fine = 0.3 if kind in ("LOCK", "RIBBON") else 0.6  # these bend all along
-    pieces = min(max(4, round(length / max(fine * broad, 3.0))), 160) if steps is None else whole(steps, "steps", low=1, high=1000)
+    if kind == "BRAID":
+        fine = 2.0 * _PLAIT / 14.0
+    pieces = min(max(4, round(length / max(fine * broad, 3.0 if kind != "BRAID" else 0.5))), 160 if kind != "BRAID" else 600) if steps is None else whole(steps, "steps", low=1, high=1000)
     along = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(every[:, :3], axis=0), axis=1))))
     at = np.linspace(0.0, along[-1], pieces + 1)
     every = np.column_stack([np.interp(at, along, every[:, k]) for k in range(7)])
@@ -439,7 +441,9 @@ def draw(work: Work, *, path: object, width: object = 40, thick: object = None, 
     split = 0.6 if more else 0.98
     rng = np.random.default_rng(np.abs(np.round(points[[0, -1]].ravel() * 8.0)).astype(np.int64))
     begin = float(rng.uniform(1.0, 50.0))  # no two locks have the same strands
-    if reach is None:
+    if kind == "BRAID":
+        _plaited(build, (line, tangent, side, out), half, deep, (profile, closed), (first, last), begin)
+    elif reach is None:
         _swept(build, (line, tangent, side, out), half, deep, (profile, closed), (first, last), bent, (0.02, split), begin if kind == "LOCK" else None)
     else:
         sheet(build, (line, tangent, side, out), half, deep, *reach, (0.02, split), rng)
@@ -450,8 +454,9 @@ def draw(work: Work, *, path: object, width: object = 40, thick: object = None, 
     axes = work.mirror if mirror is None else symmetry(mirror)
     axes = "".join(axis for axis in axes if float(np.abs(line[:, "XYZ".index(axis)]).max()) > 0.35 * float(half.max()))
     obj = new_object(work, build, name, colour=colour, axes=axes, smooth=kind not in {"FLAT", "BLADE"})
-    if kind == "LOCK":
+    if kind in {"LOCK", "BRAID"}:
         obj[LOCK] = True
+    if kind == "LOCK":
         if host is not None:
             rounded(work, obj, host)
         if last == "POINT" and reach is None and (short := _knife(half / size, along[-1] - at)) is not None:
@@ -589,6 +594,24 @@ def _swept(build: Build, frame: _Frame, half: Floats, deep: Floats, section: tup
             corners = [int(v) for v in row[:-1]]
             left = 0.02 if at_start else 0.12
             build.fan(corners[::-1] if at_start else corners, None, (left, 0.91, left + 0.08, 0.99))
+
+
+_PLAIT = 2.7  # how many of its widths a plait takes until each strand is where it was
+
+
+def _plaited(build: Build, frame: _Frame, half: Floats, deep: Floats, section: tuple[Floats, bool], ends: tuple[str, str], hair: float) -> None:
+    """Three strands that cross over each other in turn along a line, together as wide and as thick as asked."""
+    line, _tangent, side, out = frame
+    gone = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1) / np.maximum(half[:-1] + half[1:], 1e-9))))
+    for k in range(3):
+        turn = 2.0 * math.pi * (gone / _PLAIT + k / 3.0)
+        # Over and under twice for each time from side to side: so each goes over the middle, and under the next.
+        place: Floats = line + (0.56 * half * np.sin(turn))[:, None] * side + (0.5 * deep * np.sin(2.0 * turn))[:, None] * out
+        ahead, _normal, _arc = frames(place, closed=False, up=None)
+        up: Floats = out - np.einsum("nk,nk->n", out, ahead)[:, None] * ahead
+        up = up / np.maximum(np.linalg.norm(up, axis=1, keepdims=True), 1e-9)
+        beside: Floats = np.cross(up, ahead)
+        _swept(build, (place, ahead, beside, up), 0.52 * half, 0.6 * deep, section, ends, 0.0, (0.02 + 0.32 * k, 0.32 + 0.32 * k), hair + 3.0 * k)
 
 
 def soften(obj: bpy.types.Object, angle: float) -> None:

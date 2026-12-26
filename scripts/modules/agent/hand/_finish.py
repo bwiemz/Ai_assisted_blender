@@ -39,7 +39,7 @@ from .._numbers import number, shown
 from ..schema import suggest
 from ._cel import LINE, look_again, one_picture
 from ._eyes import own_faces, things, visible
-from ._paint import bleed, in_pieces, noise_at, used_elsewhere
+from ._paint import bleed, in_pieces, new_image, noise_at, picture_size, used_elsewhere
 from ._picture import encoded, paints_of
 from ._pixels import PAINTED, read_part, write_part
 from ._work import CAST_ON, FLOW, HEWN, Work, box_of, check_colour, linear
@@ -482,19 +482,40 @@ def _ring(places: Floats, normals: Floats, middle: Floats, radius: float, at: fl
     if flow is not None:  # a lock that knows its own borders
         ridge = np.where(flow[:, 0] > 0.5, np.clip(1.05 - flow[:, 2] ** 0.8, 0.0, 1.0), ridge)
     wave = 0.03 * np.sin(5.0 * round_ + 0.7) + 0.02 * np.sin(11.0 * round_) + 0.1 * (strands - 0.5)  # in teeth, along the strands
-    top, foot = at + 0.07 + wave - 0.05 * (1.0 - ridge), at - 0.02 + wave - 0.17 * ridge ** 1.5
+    top, foot = at + 0.05 + wave - 0.05 * (1.0 - ridge), at + wave - 0.13 * ridge ** 1.5
     inside = _eased(np.clip((top - up) / 0.02, 0.0, 1.0)) * _eased(np.clip((up - foot) / 0.03, 0.0, 1.0))
     return np.where((ridge > 0.12) & (away > 0.6 * radius), inside, 0.0)
 
 
-def _side(places: Floats, normals: Floats, middle: Floats) -> Floats:
-    """The side of each lock that is turned away, 0 to 1: a clean border along it, nearer to its ridge on the side away from the
-    face, so that a lock looks full whatever the light on the whole head is."""
+def _away(places: Floats, normals: Floats, middle: Floats) -> Floats:
+    """How much each place of a lock is turned to the side that is away from the face, -1 to 1."""
     out_from = places - middle
     round_ = np.arctan2(out_from[:, 0], -out_from[:, 1])
-    aside = np.einsum("nk,nk->n", normals, np.column_stack([np.cos(round_), np.sin(round_), np.zeros(len(round_))]))
-    away = aside * np.where(round_ < 0.0, -1.0, 1.0)
+    aside: Floats = np.einsum("nk,nk->n", normals, np.column_stack([np.cos(round_), np.sin(round_), np.zeros(len(round_))]))
+    return aside * np.where(round_ < 0.0, -1.0, 1.0)
+
+
+def _side(away: Floats) -> Floats:
+    """The side of each lock that is turned away, 0 to 1: a clean border along it, nearer to its ridge on the side away from the
+    face, so that a lock looks full whatever the light on the whole head is."""
     return _eased(np.clip((np.where(away > 0.0, away, 0.6 * -away) - 0.36) / 0.07, 0.0, 1.0))
+
+
+def _brushed(flow: Floats, radius: float, texel: float, seed: float, share: float) -> Floats:
+    """Lines drawn along a lock, 0 to 1: a few long ones, each thin at both ends as a brush leaves it, and none beside the next."""
+    def chance(*of: Any) -> Any:
+        return np.modf(np.abs(np.sin(sum((entry * by for entry, by in zip(of, (12.9898, 78.233, 37.719), strict=False)), seed * 4.1414)) * 43758.5453))[0]
+
+    wide = 0.055 * radius
+    lane = np.floor(flow[:, 0] / wide)
+    long = radius * (0.7 + 1.3 * chance(lane, 1.0))
+    run = flow[:, 1] / (long / share) + chance(lane, 2.0)
+    turn = np.floor(run)
+    on = (run - turn) / share
+    middle = lane + 0.5 + 0.55 * (chance(lane, 3.0, turn) - 0.5) + 0.08 * np.sin(5.0 * on + 6.0 * chance(lane, 4.0))
+    thick = np.maximum(0.0055 * radius * (0.5 + chance(lane, 5.0, turn)), 0.6 * texel) * np.sqrt(np.sin(np.pi * np.clip(on, 0.0, 1.0)))
+    off = np.abs(flow[:, 0] - middle * wide)
+    return np.where((on < 1.0) & (flow[:, 0] > 0.5), np.clip((thick - off) / max(1.7 * texel, 1e-9) + 0.5, 0.0, 1.0) * np.clip(4.0 * thick / max(texel, 1e-9), 0.0, 1.0), 0.0)
 
 
 def _flow(laid: _Laid) -> Floats | None:
@@ -599,7 +620,10 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
         mesh = work.editable(obj)
         before = toon.settings_of(obj)
         settings = {} if before is None else before.to_dict()
-        if not isinstance(settings.get("base_color"), str):
+        if before is not None and before.sdf and not isinstance(before.base_color, str) and mesh.uv_layers.get(before.uv_map or "") is not None:
+            # A face of one plain colour: its picture is laid out as that of its shadows is, for both are looked up by one map.
+            settings["base_color"] = new_image(work, obj, picture_size(work, obj), encoded(np.array(before.base_color[:3]))).name
+        elif not isinstance(settings.get("base_color"), str):
             if not len(mesh.polygons):
                 raise ValueError(f"on: {obj.name!r} has no faces")
             name_ = one_picture(work, obj, mesh, None)
@@ -628,6 +652,8 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
         if laid is not None:
             masks = _painted(work, laid, image, name, look, only, around, reach, much, bright, gloss, skin, (middle, radius, height))
             texels += len(laid.texels)
+        if name == "SKIN" and only is None:
+            _face_anew(work, obj, settings)
         settings.update(shadow_tint=[*tint.tolist(), 1.0], shadow_softness=look.soft, specular_size=look.size, rim=look.rim)
         if masks is not None:
             settings["ilm"] = _masks(work, obj, *masks, before_name=settings.get("ilm"), partly=only is not None)
@@ -647,6 +673,31 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
         work.touch(obj, moved=False)
         done.append(obj.name)
     return {"on": done, "texels": texels}
+
+
+def _face_anew(work: Work, obj: bpy.types.Object, settings: dict[str, Any]) -> None:
+    """Draw the shadows of a face for the form it has now: the map of them that it came with is of the one it had, whose open
+    mouth or broad jaw is then a smear on this one."""
+    from .. import face_sdf, normals, toon
+    from ..hero.character import FACE_NORMALS_GROUP
+
+    image, group, uv_map = bpy.data.images.get(settings.get("sdf") or ""), settings.get("face_group"), settings.get("uv_map")
+    mesh = cast(bpy.types.Mesh, obj.data)
+    if image is None or not image.size[0] or not group or obj.vertex_groups.get(group) is None or mesh.uv_layers.get(uv_map or "") is None:
+        return
+    others = (toon.settings_of(other) for other in bpy.data.objects if other != obj and other.type == 'MESH')
+    if image.library is not None or any(entry is not None and entry.sdf == image.name for entry in others):
+        image = bpy.data.images[_copied(work, image.name)]
+        settings["sdf"] = image.name
+    else:
+        work.journal.pictures.append((image, 0, 0, read_part(image, 0, 0, int(image.size[0]), int(image.size[1]))))
+    if obj.vertex_groups.get(FACE_NORMALS_GROUP) is not None:
+        _ = normals.from_proxy(obj, "ELLIPSOID", mask_group=FACE_NORMALS_GROUP)
+    turn = np.array(cast(Any, obj.matrix_world), dtype=np.float64)[:3, :3]
+    front: list[float] = (turn @ np.array(settings.get("forward", (0.0, -1.0, 0.0)), dtype=np.float64)).tolist()
+    up: list[float] = (turn @ np.array(settings.get("up", (0.0, 0.0, 1.0)), dtype=np.float64)).tolist()
+    _ = face_sdf.bake(obj, uv_map=uv_map, size=int(image.size[0]), face_group=group, image_name=image.name, forward=front, up=up)
+    image[PAINTED] = True  # so that it is kept with the file
 
 
 def _put_back(obj: bpy.types.Object, kept: dict[str, Any]) -> None:
@@ -830,7 +881,7 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
     # A lock has its own light on its ridge, whichever way it is shaded.
     rise, flatness = _by_piece(laid) if look.metal > 0.0 else (np.zeros(0), np.zeros(0))
     folds = _folds(work, laid) if look.even > 0.0 and much > 0.0 else None
-    flow = None if head[2] is None else _flow(laid)
+    flow, texel = None if head[2] is None else _flow(laid), _texel(laid)
     plain = laid.normals if head[2] is None else _laid(laid.obj, laid.uv_map, size, plain=True).normals
 
     def colour(piece: slice) -> None:
@@ -872,12 +923,22 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
             runs = None if flow is None else flow[piece]
             streak = _strands(places, head[0], head[1], runs)
             dark, pale = _eased(np.clip((0.43 - streak) / 0.05, 0.0, 1.0)), _eased(np.clip((streak - 0.6) / 0.05, 0.0, 1.0))
+            away = _away(places, plain[piece], head[0])
+            side, tone = 0.8 * _side(away), np.array(look.shadow) ** 0.6
+            if runs is not None:
+                known = runs[:, 0] > 0.5
+                # Drawn, not combed: a few long lines, each with a light one beside it, and little of the fine grain.
+                dark = np.where(known, np.maximum(2.0 * _brushed(runs, head[1], texel, 1.0, 0.62), 0.35 * dark), dark)
+                pale = np.where(known, 2.2 * _brushed(runs + (0.006 * head[1], 0.0, 0.0), head[1], texel, 1.0, 0.62) + 0.5 * pale, pale)
+                # Each tip has a shade of one clean border along its sides, broad on the one that is away from the face; and it is
+                # deep where another lock lies over it.
+                border = np.clip(runs[:, 2] + 0.12 * (streak - 0.5), 0.0, 1.0)
+                begins = np.where(away > 0.0, 0.3, 0.62)
+                own = np.maximum(_eased(np.clip((border - begins) / 0.06, 0.0, 1.0)), 0.9 * _eased(np.clip((_at(hidden, texels, size) - 0.42) / 0.1, 0.0, 1.0)))
+                side = np.where(known, own + 0.45 * _eased(np.clip((runs[:, 2] - 0.9) / 0.06, 0.0, 1.0)), side)
+                tone = np.where(known[:, None], np.array(look.shadow) ** 0.8, tone)
             out = out * (1.0 + much * (dark[:, None] * (np.array(look.shadow) ** 0.45 - 1.0) + 0.1 * pale[:, None]))
-            side = _side(places, plain[piece], head[0])
-            if runs is not None:  # each tip is deeper toward its borders, and a fine line parts it from the next
-                border = np.clip(runs[:, 2] + 0.25 * (streak - 0.5), 0.0, 1.0)
-                side = np.where(runs[:, 0] > 0.5, np.maximum(0.5 * side, 0.8 * _eased(np.clip((border - 0.5) / 0.12, 0.0, 1.0)) + 0.9 * _eased(np.clip((runs[:, 2] - 0.86) / 0.08, 0.0, 1.0))), side)
-            out = out * (1.0 + 0.8 * much * side[:, None] * (np.array(look.shadow) ** 0.6 - 1.0))
+            out = out * (1.0 + much * side[:, None] * (tone - 1.0))
             sheen = _ring(places, plain[piece], head[0], head[1], head[2], streak, runs)[:, None]
             light = np.clip(out * 1.35 + 0.16 * (1.0 - out), 0.0, 1.0)  # of its own colour: a white one is a hole
             out = out + 0.85 * sheen * (light - out)

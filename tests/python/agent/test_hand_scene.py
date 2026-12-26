@@ -991,6 +991,54 @@ class Finished(Case):
         lock = lock - lock.mean(axis=0, keepdims=True).mean() - (lock.mean(axis=1, keepdims=True) - lock.mean())
         self.assertGreater(float(np.abs(np.diff(lock, axis=1)).mean()), 2.0 * float(np.abs(np.diff(lock, axis=0)).mean()))
 
+    def test_hair_is_drawn_with_few_long_lines(self) -> None:
+        """Lines as a brush leaves them, wide apart, and not a comb's: most of a lock is one calm tone, and its side a deeper one."""
+        view = self.canvas()
+        _ = self.do({"do": "draw", "section": "LOCK", "path": [[200, 40], [200, 200], [200, 360]], "width": [200, 240, 200], "name": "Lock", "colour": "#8890d0"},
+                    {"do": "finish", "on": "Lock", "kind": "HAIR", "shine": 0, "corners": 0.75, "ring": -1}, view=view)
+        lock = self.seen(view, mode="FLAT")[150:300, 100:300].mean(axis=-1)
+        middle = lock[:, 60:140]
+        self.assertLess(float((np.abs(middle - np.median(middle)) > 0.05).mean()), 0.2)
+        side = min(float(np.median(self.seen(view, mode="FLAT")[150:300, x:x + 10].mean(axis=-1))) for x in (90, 300))
+        self.assertGreater(float(np.median(middle)), 1.08 * side)
+
+    def test_the_shadows_of_a_face_are_of_the_form_it_has(self) -> None:
+        """A face that was given another form since its shadow map was made gets a new one with ``finish``; and has the old one again after ``undo``."""
+        from agent import face_sdf
+        from agent.hero.character import FACE_NORMALS_GROUP
+
+        obj = ball("Face", radius=1.0)
+        mesh = obj.data
+        layer = mesh.uv_layers.new(name="FaceSDF")
+        verts = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", verts)
+        layer.uv.foreach_set("vector", (0.5 + 0.45 * places(obj)[verts][:, [0, 2]]).astype(np.float32).ravel())
+        front = np.flatnonzero(places(obj)[:, 1] < 0.01).tolist()
+        for name in ("skin", FACE_NORMALS_GROUP):
+            obj.vertex_groups.new(name=name).add(front, 1.0, 'REPLACE')
+        first = face_sdf.bake(obj, uv_map="FaceSDF", size=64, face_group="skin", image_name="Shadows")
+        _ = toon.setup(obj, sdf=first.name, face_group="skin", uv_map="FaceSDF")
+
+        def drawn() -> Any:
+            return np.array(bpy.data.images[str(toon.settings_of(obj).sdf)].pixels[:]).reshape(64, 64, 4)[..., 0]
+
+        was = drawn()
+        view = self.canvas()
+        _ = self.do({"do": "finish", "on": "Face", "kind": "SKIN"}, view=view)
+        np.testing.assert_allclose(drawn(), was, atol=0.06)  # nothing was changed
+        _ = hand.undo()
+        for vert in obj.data.vertices:
+            vert.co.y *= 0.3
+        obj.data.update()
+        _ = self.do({"do": "finish", "on": "Face", "kind": "SKIN"}, view=view)
+        now = drawn()
+        self.assertEqual(toon.settings_of(obj).uv_map, "FaceSDF")
+        # The sides of a flat face turn dark and light later and sooner than those of a round one: both nearer to the middle.
+        self.assertGreater(float(now[32, 8]), float(was[32, 8]) + 0.05)
+        self.assertLess(float(now[32, 56]), float(was[32, 56]) - 0.05)
+        _ = hand.undo()
+        np.testing.assert_allclose(drawn(), was, atol=1e-4)
+
     def test_only_the_part_of_a_colour(self) -> None:
         view = self.canvas()
         _ = self.do({"do": "add", "kind": "BALL", "at": [200, 200], "size": 300, "name": "Two", "colour": "#3040a0"},
