@@ -68,6 +68,7 @@ _DOORS = frozenset({"door", "doors", "gate", "hatch"})
 _LEAVES = frozenset({"leaf", "leaves", "foliage", "grass", "needles", "fern", "flower", "flowers", "petals", "reed",
                      "ivy"})
 _WATER = frozenset({"water", "sea", "river", "lake", "waterfall", "ocean", "pond"})
+_NO_WORDS: frozenset[str] = frozenset()
 #: What is only near water, or for it.
 _NO_WATER = frozenset({"rock", "rocks", "stone", "stones", "pebble", "pebbles", "sand", "mud", "bed", "bank", "shore",
                        "wall", "bottle", "tank", "pipe", "tower", "wheel", "lily", "grass", "wood"})
@@ -148,14 +149,14 @@ def _words(name: str) -> list[str]:
     return re.findall(r"[a-z]+", re.sub(r"([a-z])([A-Z])", r"\1 \2", name).lower())
 
 
-def _named(material: bpy.types.Material | None, words: frozenset[str], but: frozenset[str] = frozenset()) -> bool:
+def _named(material: bpy.types.Material | None, words: frozenset[str], but: frozenset[str] = _NO_WORDS) -> bool:
     """Whether a material is called one of ``words``, and none of ``but``."""
     called = set[str]() if material is None else set(_words(material.name))
     return bool(called & words) and not called & but
 
 
 def _shares(materials: Iterable[bpy.types.Material | None], areas: Floats, words: frozenset[str],
-            but: frozenset[str] = frozenset()) -> float:
+            but: frozenset[str] = _NO_WORDS) -> float:
     """How much of a surface wears a material that is called one of ``words``, and none of ``but``."""
     whole = float(areas.sum())
     return sum(float(area) for material, area in zip(materials, areas, strict=False)

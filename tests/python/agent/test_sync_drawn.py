@@ -88,7 +88,7 @@ def stacked(name: str, *materials: str, size: float = 1.0) -> bpy.types.Mesh:
 def grouped(name: str, *, weather: bool = False) -> bpy.types.NodeTree:
     """A group for shaders: one that lets a shader through, as the weather's do, or else one that is its Lower colour
     below the middle of what it is on, and its Upper one above it."""
-    tree = bpy.data.node_groups.new(name, 'ShaderNodeTree')
+    tree: Any = bpy.data.node_groups.new(name, 'ShaderNodeTree')
     add, wire = tree.nodes.new, tree.links.new
     _ = tree.interface.new_socket("Surface", in_out='OUTPUT', socket_type='NodeSocketShader')
     for each in ("Surface",) if weather else ("Lower", "Upper"):

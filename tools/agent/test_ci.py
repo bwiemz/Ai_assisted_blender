@@ -130,6 +130,22 @@ class Scripts(unittest.TestCase):
             ci.scripts()
 
 
+class Godot(unittest.TestCase):
+    """The game engine is told to the steps that follow."""
+
+    def test_where_it_is(self) -> None:
+        def got(_script: str, told: Path) -> None:
+            told.write_text("/there/Godot é", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as folder:
+            steps = Path(folder) / "env"
+            steps.write_text("A=1\n", encoding="utf-8")
+            with (mock.patch.object(ci, "in_blender", got), mock.patch.dict(os.environ, {"GITHUB_ENV": str(steps)}),
+                  contextlib.redirect_stdout(io.StringIO())):
+                ci.main(["godot"])
+            self.assertEqual(steps.read_text(encoding="utf-8"), "A=1\nAGENT_GODOT=/there/Godot é\n")
+
+
 class Runner(unittest.TestCase):
     """Which tests run where, and what is said of them."""
 
