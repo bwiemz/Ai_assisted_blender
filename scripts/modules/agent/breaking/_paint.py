@@ -18,7 +18,7 @@ from .._breakage import KINDS
 from ..ingest._colors import base_color, display_pixels, principled_of
 from ..landscape._make import Nodes
 
-__all__ = ("GRAIN", "LOCAL", "METRES", "RANDOM", "WORLD", "Paint", "random_of")
+__all__ = ("GRAIN", "LOCAL", "METRES", "RANDOM", "WORLD", "Paint", "colour_of", "random_of")
 
 #: Attributes of a piece's vertices, as they were before it broke: in the object's own space, in that without its
 #: scale, in the world; and in metres along the sides of the solid it is of, the longest first.
@@ -150,11 +150,11 @@ class Paint:
         key = (kind, 0 if material is None else material.session_uid)
         if key not in self._inside:
             name = made_of.label if material is None else material.name
-            self._inside[key] = _broken(kind, f"{name} Inside", _colour_of(material))
+            self._inside[key] = _broken(kind, f"{name} Inside", colour_of(material))
         return self._inside[key]
 
 
-def _colour_of(material: bpy.types.Material | None) -> tuple[float, float, float]:
+def colour_of(material: bpy.types.Material | None) -> tuple[float, float, float]:
     """About what colour a material is, as light."""
     if material is None:
         return 0.6, 0.6, 0.6

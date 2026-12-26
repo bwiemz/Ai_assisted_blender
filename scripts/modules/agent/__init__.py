@@ -44,6 +44,8 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``lighting``    a scene lit in a mood, fitted to it: golden hour, horror, a product shot; and back again
 - ``breaking``    walls, windows, crates or whole buildings broken into pieces that fit, how they come down, and that
                   for a game engine
+- ``play``        walk through the scene as in a game, through Godot: doors open, small things can be pushed and
+                  thrown, glass breaks
 - ``weather``     rain, storms, snow and fog over any scene, with wet or white ground; each number can be keyframed
 - ``materials``   worn metal, mossy stone, wet wood, bricks, cloth ... with settings to change, or one of a photo
 - ``shots``       good camera angles of whatever the scene is, with pictures to choose from
@@ -200,6 +202,7 @@ if TYPE_CHECKING:
     from . import normals as normals
     from . import parts as parts
     from . import pdg as pdg
+    from . import play as play
     from . import pointing as pointing
     from . import polish as polish
     from . import recipes as recipes
@@ -316,6 +319,7 @@ SUBMODULES: tuple[str, ...] = (
     "water",
     "weather",
     "breaking",
+    "play",
     "gameplay",
     "geology",
     "vehicle",

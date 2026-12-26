@@ -22,7 +22,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Vector
 
-from .._breakage import KINDS, kind_of_words
+from .._breakage import KINDS, MADE_OF, kind_of_words
 from .._materials import read_record
 from .._numbers import finite
 from ._flat import Flat, Layer
@@ -160,6 +160,9 @@ def kind_of(material: bpy.types.Material | None) -> str | None:
     """What a material is, by how it was made, how it looks and what it is called; None when nothing tells."""
     if material is None:
         return None
+    said = material.get(MADE_OF)
+    if isinstance(said, str) and (said in KINDS or not said):
+        return said or None
     record = read_record(material)
     if record is not None and record.get("kind") in _MADE:
         return _MADE[record["kind"]]

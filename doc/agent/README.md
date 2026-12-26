@@ -103,6 +103,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `checkup` | Everything that is wrong with the models in plain words, from holes and faces inside out to floating objects and a wrong scale, each with its fix (below, "Check and fix") |
 | `weather` | Rain, thunderstorms, snow, blizzards and fog over any scene, with wet or white ground, all of it to be keyframed, and taken away again without a trace (below, "Weather") |
 | `breaking` | Walls, windows, crates or whole buildings broken into closed pieces that fit, how they come down as keyframes, and files of it for a game engine (below, "Breaking things") |
+| `play` | The scene as a small game to walk about in, with solid walls, doors that open and things that break, for a person at the keyboard or an AI that says where to go (below, "Playing the scene") |
 | `materials` | Finished materials with settings to change: worn paint, rusty iron, mossy stone, wet wood, bricks, cloth and more, weathered as you like, or one made of a photo (below, "Materials") |
 | `recipes` | Sequences of steps that worked, kept under a name to be made again with other settings (below, "Recipes") |
 | `scenemap` | Where everything is, which places on floors, tables and shelves are free, and where a thing fits (below, "What is where, and what fits") |
@@ -186,6 +187,8 @@ The MCP server adds these tools to the stock set:
 - `agent_checkup`: lists what is wrong with the models and mends it; `agent_material`: puts a finished material on
   things, makes one of a photo, or changes one (see below)
 - `agent_sync`: keeps a level in Unreal, Godot or Unity the same as the scene, sending only what changed (see below)
+- `agent_play`: plays the scene as a small game, walks about in it itself, opens doors, breaks things and shows what one
+  sees there (see below)
 - `agent_animal`: gives a four-legged model a skeleton, or makes a new animal, and has it walk or run (see below)
 - `agent_recipes`, `agent_recipe_save`, `agent_recipe_make`: what worked, kept and made again with other settings (see below)
 - `agent_scene_map`: the scene's things and its free places, listed and as a numbered plan (see below)
@@ -1107,9 +1110,16 @@ after each change, until you close the file; with *Send When Saving*, whenever y
 - **What a change costs**: moving a tree sends where it is, a new colour sends that material, sculpting a rock sends the
   rock. A 400 m landscape with a village, 20,000 plants and 35 materials takes 4 s the first time and 0.8 s with nothing
   changed. Names stay as the engine first got them when you rename something in Blender.
-- **Materials** go as colours, numbers and image files. Nodes that only Blender can draw (noise, wood, brick and the
-  like, so most of the materials made here) arrive as one colour, and the answer lists them under `approximate`: bake
-  the ones that matter (*Pictures for a Game...* in *Materials*, or `texture.bake.bake_channels`).
+- **Materials** go as colours, numbers and image files. Those only Blender can draw (noise, wood, brick, wear along
+  edges, so most of the materials made here) are drawn onto pictures for Godot and Unity, model by model: colour, bumps,
+  how rough and how metallic, glow, and what is cut out. That takes seconds for a model, once; it is done again only
+  when something that shows on it changes. The models go first, in one colour, and the pictures follow while you go on
+  working. *Materials* in the panel says how fine they are: 256 pixels per metre up to 2048 wide, half or twice that, or
+  none. A furnished room takes most of a minute, a 100 m landscape one or two. Copies of one model get one look: leaves
+  whose colour differs from tree to tree get the mean. A model's own UV map is used where its faces lie on it apart; if
+  not, the copy that is sent gets another. Your scene is not touched. To Unreal such materials go as one colour, and the
+  answer lists them under `approximate`: bake the ones that matter (*Pictures for a Game...* in *Materials*, or
+  `texture.bake.bake_channels`).
 
 **Godot (4.3 or later) and Unity (2021.3 or later).** The folder is your project's. The level goes to `blender/<name>` in it
 (Unity: `Assets/Blender/<name>`), as one file to drag into a scene: `<name>.blenderlevel`. Everything stands under its
@@ -1144,11 +1154,65 @@ sync.send(engine="GODOT", folder="/games/harbour", name="Harbour")   # the first
 sync.send(engine="UNREAL", folder="//unreal", name="Harbour")
 sync.send(dry_run=True)["sent"]                   # what would go
 sync.send(options={"Hero": {"lods": False}})      # how one thing is exported, as export_asset takes it
+sync.send(detail="HIGH", patience=30)["waiting"]  # finer pictures of materials, for 30 s; call again for the rest
 sync.status()["answer"]                           # what the engine took, and could not do
 ```
 
 `tools/agent/unreal/sync.py` does the Unreal side without a window, for a build machine: `take(folder,
 "/Game/Maps/Harbour")`.
+
+### Playing the scene
+
+*Play Your Scene*, in the same sidebar, opens the scene as a small game: you walk about in it at eye level, walls and floors
+are solid, doors open, small things can be pushed, picked up and thrown, and what is brittle breaks. Press *Play*. The first
+time that takes a minute or so, as the materials are drawn for it; after a change in Blender, *Update* takes a moment and
+leaves you where you stand.
+
+It runs in [Godot](https://godotengine.org), a free game engine, 4.4 or later. If there is none on your computer, *Get
+Godot...* downloads it (about 70 MB, from Godot's own releases) once you agree; *I Have Godot...* points to yours. The scene
+does not leave your computer, and nothing in it is changed.
+
+| Keys | Do |
+|---|---|
+| **W A S D**, mouse | Walk, look around; **Shift** runs, **Space** jumps, **C** crouches. In deep water you swim |
+| **E** | Open or shut a door, pick something up, put it down |
+| Click | Hit what is before you, or throw what you hold |
+| **F** | Fly through everything, and back |
+| **R**, **H**, **Esc** | Back to the start, the keys on the screen, let go of the mouse |
+
+A game controller works too.
+
+![A bedroom made by the Create panel, as one sees it in the game: a vase before a round mirror, which shows the armchair and the lamp behind one](img/play.png)
+
+- **What each thing does** follows from its name, shape and material. What is called a door and is shaped like one turns on
+  its hinge. What is smaller than 1.7 m, lighter than 30 kg and stands on something is loose. Glass and crockery break at
+  a knock, wood and stone need more, into the pieces that `agent.breaking` cuts. One walks through leaves and grass, not
+  through trunks. The last row of the panel names what is selected and says otherwise of it: *Stays*, *Opens*, *Can Be
+  Pushed*, *Breaks*, *Walk Through*. *Begins Here* starts the game at an object.
+- **Where it begins**: at an object called *Player Start*, else at the camera, else at a free place. Or where you are looking
+  from in the 3D view, at the 3D cursor or at the active object.
+- **Sky and light** are the scene's. Without a lamp or a sky of its own it is played by daylight.
+- **It is not the render**: flat mirrors show the room, but other reflections are simpler, and glass is thin. Weather is a
+  grey sky only: rain does not fall, and the ground gets neither wet nor white. Smoke and hair are left out, and what is
+  keyframed or simulated stands still.
+- **The project** is in `play` in BlenderAgent's folder, one for each scene. For a game of your own, send the scene to a
+  project of yours with *Send to Game Engine*.
+
+An AI plays it with `agent_play`. It says where to go, and the player walks there as a person would, around the furniture
+and opening doors on the way. That shows a place at eye level, and proves that one gets through it:
+
+```python
+from agent import play
+
+play.start()["doors"]                           # what opens; also: loose, breaks, waiting, failed
+found = play.act("WALK", to="Sofa")             # or a point (x, y, z)
+found["ok"], found["why"], found["stuck_at"]    # whether it got there; if not, why, and what was in the way
+play.act("USE", "Front Door")
+play.act("HIT", "Window")["now"]["broken"]
+play.act("PICTURE", filepath="/tmp/seen.png")
+play.mark("Vase", "STAYS")                      # then play.start() again
+play.stop()
+```
 
 ### Materials
 
@@ -1493,8 +1557,9 @@ The tests use the checkout's `scripts/modules`, so a Python change needs no rein
 change needs `build.sh`, then `install.sh`. `mcp_smoke.py` and the tests bind private ports,
 never 9876 or 9877.
 
-`test_sync_project.py` also opens what it sends in Godot itself, if there is one: `AGENT_GODOT` names it, or it is on
-the `PATH`. `test_sync_unity.py` compiles the link to Unity with .NET's SDK, and is skipped without one.
+`test_sync_project.py` and `test_sync_drawn.py` also open what they send in Godot itself, and `test_play.py` walks about in
+it, if `AGENT_GODOT` names one; GitHub's machines get theirs with `ci.py godot`. `test_sync_unity.py` compiles the link to
+Unity with .NET's SDK, and is skipped without one.
 
 `run_tests.sh` runs one test file per four threads and per 6 GB of free memory at once;
 `BLENDER_AGENT_TEST_JOBS` sets another number. It is `run_tests.py`, which works on any system:
@@ -1632,6 +1697,7 @@ with them here yet.
 - **Sending to Unreal and Unity has not run in those engines yet**: what `export.sync` puts there was tried only against
   stand-ins that know the calls it makes (Unity's also compiles against Unity 2021's own assemblies). Sending to Godot
   was tried in Godot 4.3, 4.5 and 4.8.
+- **Wet ground and snow stay in Blender**: a scene that is sent to an engine, or played, looks as it does without weather.
 - **Guided retopology** does not match ZRemesher. It is QuadriFlow with loop guides and a
   density map: good quads, but edge flow follows the guides you give it.
 - **The layer stack is built from node groups.** Blender's Texture Layer System is unreleased.
