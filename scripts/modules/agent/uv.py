@@ -704,6 +704,47 @@ def _skyline(sizes: Floats, order: Ints) -> Floats | None:
     return None if placed is None else np.frombuffer(placed, dtype=np.float64).reshape(-1, 2)
 
 
+def place_islands(points: Floats, counts: Ints, margin: float, *, rotate: bool = True) -> tuple[float, Floats] | None:
+    """
+    Islands placed in the 0..1 square, their bounding rectangles ``margin`` apart, all scaled alike, as large as fits
+    (to within 0.1 %): the scale, and where their points are then; None where they fit at no scale.
+
+    :param points: The first island's points, then the second's ...
+    :param counts: How many points each has.
+    :param rotate: Turn each island to its smallest bounding rectangle, lying flat.
+    """
+    offsets = np.concatenate(([0], np.cumsum(counts)))
+    owner = np.repeat(np.arange(len(counts)), counts)
+    if rotate:
+        turns = [(math.cos(angle), math.sin(angle)) for angle in _uprights(points, offsets).tolist()]
+        c, s = np.array(turns)[owner].T
+        points = np.stack((points[:, 0] * c - points[:, 1] * s, points[:, 0] * s + points[:, 1] * c), axis=1)
+    points = points - np.minimum.reduceat(points, offsets[:-1], axis=0)[owner]
+    extents = np.maximum.reduceat(points, offsets[:-1], axis=0)
+    order = np.lexsort((-extents[:, 0], -extents[:, 1]))  # the tallest first, then the widest
+
+    # The largest scale that fits (bisection on the skyline packing).
+    area = float((extents[:, 0] * extents[:, 1]).sum())
+    largest = float(extents.max())
+    high = min(1.0 / largest if largest > 0.0 else math.inf, 1.0 / math.sqrt(area) if area > 0.0 else math.inf)
+    high = high if finite(high) else 1.0
+    best: tuple[float, Floats] | None = None
+    low, scale = 0.0, high  # first try the bound itself
+    for _step in range(60):
+        placed = _skyline(extents * scale + margin, order)
+        if placed is not None:
+            best, low = (scale, placed), scale
+        else:
+            high = scale
+        if high - low <= high * 1e-3:  # within 0.1 % of the largest scale
+            break
+        scale = (low + high) * 0.5
+    if best is None:
+        return None
+    scale, placed = best
+    return scale, points * scale + placed[owner] + margin * 0.5
+
+
 @returns("utilization", "scale", "islands", "texel_density")
 def pack(objects: Sequence[bpy.types.Object], uv_map: str | None = None, *, texture_size: int = 2048,
          margin_px: int = 8, rotate: bool = True, keep_density: bool = True) -> dict[str, Any]:
@@ -747,41 +788,16 @@ def pack(objects: Sequence[bpy.types.Object], uv_map: str | None = None, *, text
     corners = [np.concatenate([island.corners for island in each]) if each else np.zeros(0, np.int64) for each in found]
     points = np.concatenate([data.uvs[of] for data, of in zip(datas, corners, strict=True)])
     counts = np.array([len(island.corners) for island in every], dtype=np.int64)
-    offsets = np.concatenate(([0], np.cumsum(counts)))
     owner = np.repeat(np.arange(len(every)), counts)
     if not keep_density and ratio > 0.0:
         points = points * np.array([math.sqrt(ratio / (island.uv_area / island.area_3d))
                                     if island.uv_area > 0.0 and island.area_3d > 0.0 else 1.0
                                     for island in every])[owner, None]
-    if rotate:
-        turns = [(math.cos(angle), math.sin(angle)) for angle in _uprights(points, offsets).tolist()]
-        c, s = np.array(turns)[owner].T
-        points = np.stack((points[:, 0] * c - points[:, 1] * s, points[:, 0] * s + points[:, 1] * c), axis=1)
-    points = points - np.minimum.reduceat(points, offsets[:-1], axis=0)[owner]
-    extents = np.maximum.reduceat(points, offsets[:-1], axis=0)
     margin = margin_px / size
-    order = np.lexsort((-extents[:, 0], -extents[:, 1]))  # the tallest first, then the widest
-
-    # The largest scale that fits (bisection on the skyline packing).
-    area = float((extents[:, 0] * extents[:, 1]).sum())
-    largest = float(extents.max())
-    high = min(1.0 / largest if largest > 0.0 else math.inf, 1.0 / math.sqrt(area) if area > 0.0 else math.inf)
-    high = high if finite(high) else 1.0
-    best: tuple[float, Floats] | None = None
-    low, scale = 0.0, high  # first try the bound itself
-    for _step in range(60):
-        placed = _skyline(extents * scale + margin, order)
-        if placed is not None:
-            best, low = (scale, placed), scale
-        else:
-            high = scale
-        if high - low <= high * 1e-3:  # within 0.1 % of the largest scale
-            break
-        scale = (low + high) * 0.5
-    if best is None:
+    found_place = place_islands(points, counts, margin, rotate=rotate)
+    if found_place is None:
         raise ValueError(f"{len(every)} islands with {margin_px} px margins do not fit in a {size} px texture")
-    scale, placed = best
-    laid = points * scale + placed[owner] + margin * 0.5
+    scale, laid = found_place
     start = 0
     for data, of in zip(datas, corners, strict=True):
         data.uvs[of] = laid[start:start + len(of)]

@@ -34,7 +34,7 @@ func _get_resource_type() -> String:
 
 
 func _get_format_version() -> int:
-	return 1
+	return 2
 
 
 func _get_priority() -> float:
@@ -104,6 +104,8 @@ func _import(source: String, save_path: String, _options: Dictionary, _variants:
 			continue
 		node.name = thing["name"]
 		node.transform = _place(thing["place"])
+		if thing["of"] != "":
+			node.set_meta(&"of", thing["of"])  # which model it shows
 		parents[thing["parent"]].add_child(node)
 		node.owner = root
 		if thing["kind"] == "group":

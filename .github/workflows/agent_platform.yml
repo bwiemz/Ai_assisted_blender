@@ -175,6 +175,8 @@ jobs:
           fail-on-cache-miss: true
       - run: python tools/agent/ci.py scripts
       - uses: ./.github/actions/agent-graphics
+      - name: Get the game engine that some tests play in
+        run: python tools/agent/ci.py godot
       - name: Tests
         run: python tools/agent/run_tests.py --only blender --shard ${{ matrix.shard }}/${{ strategy.job-total }} --jobs 3
         env:

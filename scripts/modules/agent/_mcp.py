@@ -97,6 +97,7 @@ __all__ = (
     "node_schema",
     "pairwise_packet",
     "pairwise_resolve",
+    "play",
     "pointed_at",
     "qa_sheet",
     "recipe_make",
@@ -1236,6 +1237,43 @@ def break_export(broken: str, out_dir: str, options: Mapping[str, Any] | None = 
     from . import breaking
 
     return dict(breaking.export(broken, out_dir, **(options or {})))
+
+
+def play(do: str | None = None, options: Mapping[str, Any] | None = None, picture: bool = True) -> dict[str, Any]:
+    """
+    ``agent.play``: play the scene, and walk about in it.
+
+    :param do: ``START``, ``STOP``, ``MARK``, or one of ``agent.play.ACTS``.
+    :param options: What ``start``, ``mark`` or ``act`` takes.
+    :param picture: Also what the player sees after it, as ``png_base64``.
+    :return: What the module says; without anything to do how things stand, what the player can do (``acts``), what
+        things can (``roles``), where the game can begin (``starts``) and what was ``marked``.
+    """
+    from . import play as game
+
+    given = dict(options or {})
+    seen: dict[str, Any] = {}
+    if do is None:
+        if given:
+            raise ValueError("do: say what to do")
+        return {**game.status(), "acts": game.ACTS, "roles": {key: role.note for key, role in game.ROLES.items()},
+                "starts": {key: note for key, (_title, note) in game.STARTS.items()}, **game.marks()}
+    if do == "STOP":
+        return dict(game.stop())
+    if do == "MARK":
+        return dict(game.mark(_names("objects", given.pop("objects", None)), **given))
+    if do == "START":
+        found = dict(game.start(given.pop("where", "AUTO"), **given))
+        if found["stage"] != "PLAYING":
+            return found
+    elif do == "PICTURE":
+        found, picture = {}, True
+    else:
+        found = dict(game.act(do, given.pop("thing", ""), **given))
+    if not picture:
+        return found
+    png = _drawn("agent_play_", lambda path: seen.update(game.act("PICTURE", filepath=str(path), size=(960, 540))))
+    return {**(found or {"now": seen["now"]}), "png_base64": png}
 
 
 def _seen(size: int, frame: int | None = None) -> dict[str, Any]:

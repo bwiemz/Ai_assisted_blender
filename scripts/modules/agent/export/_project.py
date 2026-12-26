@@ -28,18 +28,20 @@ from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import bpy
 import numpy as np
 import numpy.typing as npt
 
 from .._numbers import number, shown
+from ._drawn import Group, Sheet, able
 from ._fingerprint import Print, digest
 from ._gathered import EXPORTED, Figure, Model, Placed, gather, snapshot
 from ._glb import Glb
 from ._lands import colours_of
-from ._looks import Look, Picture, look, stamp
+from ._looks import Look, Picture, stamp
+from ._painter import Painter, numbers_of, waiting_of
 from ._shared import (
     SYNC_FORMAT,
     Names,
@@ -48,6 +50,7 @@ from ._shared import (
     at_origin,
     chosen,
     compared,
+    detail_of,
     name_of,
     options_of,
     patiently,
@@ -62,11 +65,13 @@ from ._shared import (
 )
 from .engines import EXPORT_SETTINGS, export_asset
 
-__all__ = ("ENGINES", "KINDS", "Engine", "send", "status")
+__all__ = ("ENGINES", "KINDS", "Engine", "Sent", "deliver", "send", "status")
 
 Floats = npt.NDArray[np.float64]
 Pixels = npt.NDArray[np.float32]
 
+#: What of ``deliver`` is a setting, which it takes from the last time or by default when it is not given.
+_GIVEN = ("folder", "name", "collection", "terrain", "cell_size", "solid", "detail", "options")
 #: Beside this file: what the editors are given.
 _LINKS = Path(__file__).with_name("_link")
 #: In a level's folder, hidden from both editors: what it holds; how often it was sent, with what was written the last
@@ -134,6 +139,8 @@ class _Setting:
     name: str
     side: float
     solid: bool
+    #: How finely materials that only Blender can draw are drawn onto pictures: one of ``DETAIL``, or ``NONE``.
+    detail: str
     scope: str | None
     options: dict[str, dict[str, Any]]
     #: The same, for the scene to remember.
@@ -154,6 +161,7 @@ class _Plan:
     models: dict[str, Model]
     figures: dict[str, Figure]
     skipped: dict[str, list[str]]
+    painter: Painter
     lights: list[Placed] = field(default_factory=list[Placed])
     empties: list[Placed] = field(default_factory=list[Placed])
     #: Each entry as it will be in the state, and the names that are to be written.
@@ -167,6 +175,8 @@ class _Plan:
     failed: dict[str, str] = field(default_factory=dict[str, str])
     #: What stands where, as it is in the level's file and in those of what is scattered, by their names.
     levels: dict[str, str] = field(default_factory=dict[str, str])
+    #: What the level calls each object that stands in it by itself.
+    called: dict[str, str] = field(default_factory=dict[str, str])
     #: The files written into the level's folder.
     wrote: list[str] = field(default_factory=list[str])
 
@@ -190,10 +200,10 @@ def _project(folder: object, engine: Engine) -> Path:
                      f"the folder of one")
 
 
-def _setting(engine: Engine, given: Mapping[str, Any]) -> _Setting:
-    """The settings given, those not given as they were the last time."""
+def _setting(engine: Engine, given: Mapping[str, Any], *, anew: bool = False) -> _Setting:
+    """The settings given, those not given as they were the last time, or with ``anew`` as they are the first."""
     every = remembered()
-    was: dict[str, Any] = dict(every.get(engine.key) or {})
+    was: dict[str, Any] = {} if anew else dict(every.get(engine.key) or {})
     scope = scope_of(given["collection"], was)
     name = name_of(given["name"], was)
     folder = given["folder"] if given["folder"] is not None else was.get("folder") or None
@@ -208,12 +218,14 @@ def _setting(engine: Engine, given: Mapping[str, Any]) -> _Setting:
     solid = was.get("solid", True) if given["solid"] is None else given["solid"]
     if not isinstance(solid, bool):
         raise TypeError(f"solid must be true or false, not {shown(solid)}")
+    detail = detail_of(given["detail"], was)
     options = options_of(json.loads(was.get("options") or "{}") if given["options"] is None else given["options"],
                               _OPTIONS)
     kept = {**every, "engine": engine.key, engine.key: {
-        "folder": str(folder), "name": name, "cell_size": side, "solid": solid, "collection": scope or "",
-        "options": json.dumps(options, default=str)}}
-    return _Setting(engine, project, project.joinpath(*engine.home, name), name, side, solid, scope, options, kept)
+        "folder": str(folder), "name": name, "cell_size": side, "solid": solid, "detail": detail,
+        "collection": scope or "", "options": json.dumps(options, default=str)}}
+    return _Setting(engine, project, project.joinpath(*engine.home, name), name, side, solid, detail, scope, options,
+                    kept)
 
 
 def _there(engine: Engine, name: str) -> str:
@@ -234,8 +246,8 @@ def _read(folder: Path) -> dict[str, Any]:
     if not path.is_file():
         if folder.is_dir() and any(folder.iterdir()):
             raise ValueError(f"{folder} is there already and not from here: send under another name")
-        return {"revision": 0, "levels": {}, "unused": {}, **{kind: {} for kind in KINDS}}
-    return read_state(path)
+        return {"revision": 0, "levels": {}, "unused": {}, "drawn": {}, **{kind: {} for kind in KINDS}}
+    return {"drawn": {}, **read_state(path)}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -383,8 +395,9 @@ def _godot_material(name: str, entry: Mapping[str, Any], at: str) -> str:
         file = entry["pictures"].get(what)
         if file is None:
             return False
-        files.append(file)
-        lines.append(f'{ {"base": "albedo"}.get(what, what) }_texture = ExtResource("{len(files)}")')
+        if file not in files:
+            files.append(file)
+        lines.append(f'{ {"base": "albedo"}.get(what, what) }_texture = ExtResource("{files.index(file) + 1}")')
         return True
 
     if entry["blend"] != "OPAQUE":
@@ -430,26 +443,109 @@ def _godot_import(entry: Mapping[str, Any], path: str) -> str:
             "detect_3d/compress_to=0\n")
 
 
+def _paint(plan: _Plan, key: str, what: Sheet | Group, name: str, pictures: _Pictures, *, index: int = 0,
+           two_sided: bool) -> dict[str, Any]:
+    """
+    The entry of a material that is drawn onto pictures.
+
+    :param key: What the painter calls what is drawn, and ``index``, on which of its sets of pictures this is.
+    :param name: What the material is called.
+    """
+    painter = plan.painter
+    asked = painter.asked[key]
+    channels = what.channels if isinstance(what, Sheet) else painter.wraps(key)[index].channels
+    entry = _material(name, numbers_of(what.seen, channels), pictures, two_sided)
+    entry["blend"] = painter.blend(key, index, what.seen)
+    if isinstance(what, Sheet):
+        entry["repeats"] = [round(each, 5) for each in what.repeats]
+    for of, file in painter.pictures(key, index):
+        source = pictures.add(f"drawn:{key} {file}", digest(asked.print, file), ".png",
+                              lambda file=file: painter.drawn[key][file], srgb=of in ("base", "emission"),
+                              normal=of == "normal")
+        if of != "surface":
+            entry["pictures"][of] = source
+        elif plan.setting.engine.key == "UNITY":
+            entry["pictures"]["mask"] = source
+        else:
+            entry["pictures"] |= {"roughness": source, "metallic": source}
+            entry["channels"] = {"roughness": 1, "metallic": 2}
+    return entry
+
+
+#: What of a material's entry is worked out from the rest.
+_WORKED_OUT = ("file", "hash", "print", "text")
+
+
+def _gone() -> bytes:
+    raise ValueError("its file is gone, and it could not be drawn again")
+
+
+def _as_before(plan: _Plan, name: str, pictures: _Pictures) -> tuple[str, dict[str, Any]]:
+    """A material as it was the last time, with its pictures, and its key among the entries."""
+    was = plan.before["materials"][name]
+    files = {entry["file"]: entry for entry in plan.before["pictures"].values()}
+    entry = {key: value for key, value in was.items() if key not in _WORKED_OUT}
+    entry["pictures"] = {}
+    for what, file in was["pictures"].items():
+        source = files[file]["sources"][0]
+        _ = pictures.found.setdefault(source, ({**files[file], "file": Path(file).suffix}, _gone))
+        entry["pictures"][what] = source
+    return entry["sources"][0].removeprefix("material:"), entry
+
+
+def _held(plan: _Plan, name: str) -> bool:
+    """Whether a model or figure stays as it was: what is drawn for it has to wait."""
+    figure = plan.figures.get(name)
+    keys = [name] if figure is None else [plan.painter.part_of(name, figure, obj) for obj in figure.meshes]
+    return any(plan.painter.held(key) for key in keys) and name in {**plan.before["models"], **plan.before["figures"]}
+
+
+def _worn(plan: _Plan, name: str) -> list[tuple[str, list[bpy.types.Material | None]]]:
+    """What a model or figure wears, by what the painter calls it: a figure's meshes each by itself."""
+    if name in plan.models:
+        return [(name, plan.models[name].materials)]
+    figure = plan.figures[name]
+    return [(plan.painter.part_of(name, figure, obj), [slot.material for slot in obj.material_slots])
+            for obj in figure.meshes]
+
+
 def _plan_materials(plan: _Plan, grounds: Mapping[str, tuple[bpy.types.Object, Pixels]]) -> dict[str, str]:
     """Each material as a plain surface, and the images those take; what each is called, by its name in Blender
-    (``ground:<model>`` for the one a landscape's ground is given)."""
-    before, state, setting = plan.before, plan.state, plan.setting
+    (``ground:<model>`` for the one a landscape's ground is given, ``drawn:<what its file calls it>`` for one that is
+    drawn onto a model)."""
+    before, state, setting, painter = plan.before, plan.state, plan.setting, plan.painter
     engine = setting.engine
     behind = {material.name_full for name, model in plan.models.items() if name not in grounds
               for index, material in enumerate(model.materials) if material is not None and index in model.open}
-    used: dict[str, bpy.types.Material] = {}
-    for material in (*(each for name, model in plan.models.items() if name not in grounds for each in model.materials),
-                     *(slot.material for figure in plan.figures.values() for mesh in figure.meshes
-                       for slot in mesh.material_slots)):
-        if material is not None:
-            used[material.name_full] = material
     pictures = _Pictures(engine, plan.failed)
     entries: dict[str, dict[str, Any]] = {}
+    used: dict[str, bpy.types.Material] = {}
+    for name in (*plan.models, *plan.figures):
+        if name in grounds:
+            continue
+        if _held(plan, name):
+            was = before["models"].get(name) or before["figures"][name]
+            entries |= [_as_before(plan, each, pictures) for each in was["slots"].values()]
+            continue
+        for key, materials in _worn(plan, name):
+            drawn = painter.slots(key)
+            used |= {material.name_full: material for index, material in enumerate(materials)
+                     if material is not None and index not in drawn}
+            for count, (slot, index, group) in enumerate(painter.groups(key), 1):
+                entries[f"drawn:{slot}"] = {**_paint(plan, key, group, slot, pictures, index=index,
+                                                     two_sided=group.two_sided),
+                                            "sources": [f"drawn:{key} {count}" if count > 1 else f"drawn:{key}"]}
+    shown = {entry["sources"][0]: name for name, entry in before["materials"].items()}
     for name in sorted(used):
-        seen = look(used[name])
-        entries[name] = _material(name, seen, pictures, name in behind and not seen.culled)
+        seen, sheet = painter.look(used[name]), painter.sheet(name)
+        two_sided = name in behind and not seen.culled
+        if painter.held(f"material:{name}") and f"material:{name}" in shown:
+            entries |= [_as_before(plan, shown[f"material:{name}"], pictures)]
+            continue
+        entries[name] = (_material(name, seen, pictures, two_sided) if sheet is None
+                         else _paint(plan, f"material:{name}", sheet, name, pictures, two_sided=two_sided))
         entries[name]["sources"] = [f"material:{name}"]
-        if seen.approximate:
+        if seen.approximate and sheet is None:
             plan.approximate[used[name].name] = seen.approximate
     for name, (_terrain, colours) in grounds.items():
         key = pictures.add(f"ground:{name}", digest(stamp(colours.tobytes()), colours.shape), ".png",
@@ -459,16 +555,16 @@ def _plan_materials(plan: _Plan, grounds: Mapping[str, tuple[bpy.types.Object, P
     # The pictures first: a material's file names theirs.
     found = [(key, *pictures.found[key]) for key in sorted(pictures.found)]
     files = Names(before["pictures"])([(entry["sources"], Print(**entry["print"])) for _key, entry, _make in found])
-    called: dict[str, str] = {}
+    lies: dict[str, str] = {}
     state["pictures"] = {}
     for file, (key, entry, make) in zip(files, found, strict=True):
         entry["file"] = f"pictures/{file}{entry['file']}"
-        called[key] = entry["file"]
+        lies[key] = entry["file"]
         state["pictures"][file] = entry
         plan.make[f"pictures {file}"] = make
     plan.todo["pictures"] = _changed(plan, "pictures")
     for entry in entries.values():
-        entry["pictures"] = {what: called[key] for what, key in entry["pictures"].items()}
+        entry["pictures"] = {what: lies[key] for what, key in entry["pictures"].items()}
         entry["hash"] = digest({key: value for key, value in entry.items() if key != "sources"})
         entry["print"] = Print(entry["hash"], entry["hash"]).as_dict()
     names = Names(before["materials"])([(entry["sources"], Print(**entry["print"])) for entry in entries.values()])
@@ -483,6 +579,11 @@ def _plan_materials(plan: _Plan, grounds: Mapping[str, tuple[bpy.types.Object, P
         state["materials"][name] = entry
         plan.make[f"materials {name}"] = text.encode
     plan.todo["materials"] = _changed(plan, "materials")
+    state["drawn"] = {key: {"print": asked.print, "files": [lies[f"drawn:{key} {file}"] for file in painter.files(key)],
+                            "through": painter.through.get(key, [])} for key, asked in painter.asked.items()}
+    state["drawn"] |= {key: before["drawn"][key] for key in (*painter.waiting, *painter.failed)
+                       if key in before["drawn"]}
+    state["waiting"] = painter.waiting
     return dict(zip(entries, names, strict=True))
 
 
@@ -554,7 +655,21 @@ def _lay(mesh: bpy.types.Mesh, terrain: bpy.types.Object, name: str) -> bpy.type
     return material
 
 
-def _plan_assets(plan: _Plan, assets: Mapping[str, tuple[list[str], Print]], called: Mapping[str, str],
+def _slots_of(plan: _Plan, name: str, found: Mapping[str, str]) -> tuple[dict[str, str], list[str]]:
+    """The materials of a model or figure in the engine, by what its file calls them; and what that has to do with what
+    is drawn for it."""
+    slots: dict[str, str] = {}
+    layouts: list[str] = []
+    for key, materials in _worn(plan, name):
+        drawn = plan.painter.slots(key)
+        slots |= {each.name: found[each.name_full] for index, each in enumerate(materials)
+                  if each is not None and index not in drawn}
+        slots |= {slot: found[f"drawn:{slot}"] for slot, _index, _group in plan.painter.groups(key)}
+        layouts += [wrap.layout for wrap in plan.painter.wraps(key)]
+    return slots, layouts
+
+
+def _plan_assets(plan: _Plan, assets: Mapping[str, tuple[list[str], Print]], found: Mapping[str, str],
                  grounds: Container[str]) -> None:
     """The entries of models and figures, and which of them are to be exported."""
     before, suffix = plan.before, plan.setting.engine.suffix
@@ -563,15 +678,14 @@ def _plan_assets(plan: _Plan, assets: Mapping[str, tuple[list[str], Print]], cal
         for name in held:
             sources, made = assets[name]
             was = before[kind].get(name)
-            if kind == "models":
-                worn = [] if name in grounds else plan.models[name].materials
-            else:
-                worn = [slot.material for mesh in plan.figures[name].meshes for slot in mesh.material_slots]
-            slots = ({f"Ground of {name}": called[f"ground:{name}"]} if name in grounds
-                     else {each.name: called[each.name_full] for each in worn if each is not None})
+            if was is not None and name not in grounds and _held(plan, name):
+                plan.state[kind][name] = was
+                continue
+            slots, layouts = (({f"Ground of {name}": found[f"ground:{name}"]}, []) if name in grounds
+                              else _slots_of(plan, name, found))
             # What the file says beside the mesh: which materials it wears, and whether it is solid. Not in the print,
             # by which a thing that was renamed is known.
-            worn_as = digest(sorted(slots.items()), _solid(plan.setting, sources) if kind == "models" else None)
+            worn_as = digest(sorted(slots.items()), _solid(plan.setting, sources) if kind == "models" else None, *layouts)
             entry: dict[str, Any] = {"sources": sources, "print": made.as_dict(), "worn": worn_as,
                                      "hash": digest(made.exact, worn_as),
                                      "file": f"{kind}/{name}{suffix}", "files": [f"{kind}/{name}{suffix}"],
@@ -657,6 +771,8 @@ def _write_assets(plan: _Plan, grounds: Mapping[str, tuple[bpy.types.Object, Pix
                     mesh = meshes.pop(source)
                     if name in grounds:
                         made.append(_lay(mesh, grounds[name][0], f"Ground of {name}"))
+                    elif plan.painter.wraps(name):
+                        made += plan.painter.dress(name, mesh)
                     with stand_in(scene, name, mesh, plan.models[name].owner) as stand:
                         _export(plan, "models", name, [stand])
         finally:
@@ -664,7 +780,7 @@ def _write_assets(plan: _Plan, grounds: Mapping[str, tuple[bpy.types.Object, Pix
             bpy.data.batch_remove(made)
     for name in plan.todo["figures"]:
         figure = plan.figures[name]
-        with at_origin(figure):
+        with at_origin(figure), plan.painter.dressed(name, figure):
             _export(plan, "figures", name, [figure.armature, *figure.meshes])
 
 
@@ -791,6 +907,7 @@ def _things(plan: _Plan) -> tuple[list[dict[str, Any]], dict[str, list[dict[str,
 
     for standing in sorted((each for each in all_of_them if not each.holder), key=lambda each: each.name):
         out.append(thing(standing, "", taken))
+        plan.called[standing.name] = out[-1]["name"]
     held: dict[str, list[_Standing]] = {}
     for standing in all_of_them:
         if standing.holder:
@@ -992,8 +1109,10 @@ def _tidy(plan: _Plan) -> None:
 # ---------------------------------------------------------------------------------------------
 
 
-def _planned(setting: _Setting, overwrite: bool) -> tuple[_Plan, dict[str, tuple[bpy.types.Object, Pixels]]]:
-    """The scene read, and set beside what the project holds."""
+def _planned(setting: _Setting, *, overwrite: bool, patience: float | None,
+             draw: bool) -> tuple[_Plan, dict[str, tuple[bpy.types.Object, Pixels]]]:
+    """The scene read, and set beside what the project holds. What has to be drawn for that is, while ``patience``
+    lasts, unless ``draw`` is false."""
     before = _read(setting.folder)
     if before["revision"] and before["scope"] != setting.scope:
         what = "the whole scene" if before["scope"] is None else f"the collection {before['scope']!r}"
@@ -1008,15 +1127,29 @@ def _planned(setting: _Setting, overwrite: bool) -> tuple[_Plan, dict[str, tuple
           for each, figure in zip(sources, seen.figures, strict=True))]
     names = Names({**before["unused"], **before["models"], **before["figures"]})(assets)
     skipped = {why: what for why, what in seen.skipped.items() if why != "lights are made in the engine"}
+    painter = Painter(setting.detail if able() else "NONE",
+                      {key: each["print"] for key, each in before["drawn"].items()},
+                      {key: each["through"] for key, each in before["drawn"].items()}, setting.engine.key == "UNITY")
     plan = _Plan(setting, before, dict(zip(names[:len(seen.models)], seen.models, strict=True)),
-                 dict(zip(names[len(seen.models):], seen.figures, strict=True)), skipped,
+                 dict(zip(names[len(seen.models):], seen.figures, strict=True)), skipped, painter,
                  lights=seen.lights, empties=seen.empties)
     plan.state = {"format": SYNC_FORMAT, "version": 1, "exported": EXPORTED, "engine": setting.engine.key,
                   "name": setting.name, "revision": before["revision"], "scope": setting.scope, "solid": setting.solid,
                   "cell_size": setting.side}
-    grounds = {name: found for name, model in plan.models.items() if (found := _ground(model)) is not None}
-    called = _plan_materials(plan, grounds)
-    _plan_assets(plan, dict(zip(names, assets, strict=True)), called, grounds)
+    # Without drawing, a landscape's ground still has its colours.
+    grounds = {name: found for name, model in plan.models.items()
+               if painter.detail == "NONE" and (found := _ground(model)) is not None}
+    prints = dict(zip(names, assets, strict=True))
+    for name, model in plan.models.items():
+        if name not in grounds:
+            painter.model(name, model, prints[name][1], before["models"].get(name))
+    for name, figure in plan.figures.items():
+        painter.figure(name, figure)
+    if draw:
+        painter.draw(lambda key: all((setting.folder / file).is_file() for file in before["drawn"][key]["files"]),
+                     patience)
+    plan.failed |= {f"the look of {key.removeprefix('material:')}": why for key, why in painter.failed.items()}
+    _plan_assets(plan, prints, _plan_materials(plan, grounds), grounds)
     if not overwrite:
         _spare(plan)
     else:
@@ -1025,31 +1158,65 @@ def _planned(setting: _Setting, overwrite: bool) -> tuple[_Plan, dict[str, tuple
     return plan, grounds
 
 
-def send(engine: str, *, overwrite: bool, dry_run: bool, **given: Any) -> dict[str, Any]:
+class Sent(NamedTuple):
+    """What ``deliver`` sent, for what is made to go with it."""
+
+    #: What ``send`` tells.
+    told: dict[str, Any]
+    #: The project's folder, and the level's in it.
+    project: Path
+    folder: Path
+    #: The level's file as the engine calls it.
+    level: str
+    #: What the level calls each object that stands in it by itself.
+    called: dict[str, str]
+    #: The models and figures by what the project calls them, and what the project holds of them.
+    models: dict[str, Model]
+    figures: dict[str, Figure]
+    state: dict[str, Any]
+    #: What was drawn for them.
+    painter: Painter
+
+
+def send(engine: str, *, overwrite: bool, dry_run: bool, patience: float | None, **given: Any) -> dict[str, Any]:
     """``sync.send`` for the ``ENGINES`` of this module."""
-    setting = _setting(ENGINES[engine], given)
-    plan, grounds = _planned(setting, overwrite)
+    return deliver(engine, overwrite=overwrite, dry_run=dry_run, patience=patience, **given).told
+
+
+def deliver(engine: str, *, overwrite: bool = False, dry_run: bool = False, patience: float | None = None,
+            keep: bool = True, **given: Any) -> Sent:
+    """
+    ``send``, with what it knows of the level it sent.
+
+    :param keep: Have the scene remember where it was sent and how, for the next time. If not, what it remembers of
+        that does not count here either.
+    """
+    setting = _setting(ENGINES[engine], {**dict.fromkeys(_GIVEN), **given}, anew=not keep)
+    plan, grounds = _planned(setting, overwrite=overwrite, patience=patience, draw=not dry_run)
     gone = {kind: sorted(each for each in plan.before[kind] if each not in plan.state[kind]) for kind in KINDS}
     changed = any(plan.todo.values()) or any(gone.values()) or plan.state["levels"] != plan.before["levels"]
     first = plan.before["revision"] == 0
     if not dry_run:
-        remember(setting.remembered)
+        if keep:
+            remember(setting.remembered)
         installed = _install(setting)
         if changed:
             _write(plan, grounds)
         elif installed:
             put(setting.folder / _COUNT, f"{plan.state['revision']}\n".encode())
     failed = {name.split(" ", 1)[-1] for name in plan.failed} | set(plan.failed)
-    return {
+    told = {
         "engine": engine, "name": setting.name, "folder": str(setting.folder), "script": "", "command": "",
         "revision": plan.state["revision"], "changed": changed, "written": changed and not dry_run,
         "sent": {kind: [each for each in plan.todo[kind] if each not in failed] for kind in KINDS},
         "unchanged": {kind: len(plan.state[kind]) - sum(each in plan.state[kind] for each in plan.todo[kind])
                       for kind in KINDS},
         "gone": gone, "renamed": plan.renamed, "approximate": plan.approximate, "kept": plan.kept,
-        "failed": plan.failed, "skipped": plan.skipped,
+        "failed": plan.failed, "skipped": plan.skipped, **plan.painter.told(),
         "next": _next(setting.engine, setting.name) if first or not _answer(setting.folder) else "",
     }
+    return Sent(told, setting.project, setting.folder, setting.there, plan.called, plan.models,
+                plan.figures, plan.state, plan.painter)
 
 
 def _answer(folder: Path) -> dict[str, Any]:
@@ -1075,5 +1242,5 @@ def status(engine: str, folder: object = None, name: object = None) -> dict[str,
     state, answer = read_state(path / _HELD), _answer(path)
     return {"engine": engine, "name": state["name"], "folder": str(path), "script": "", "command": "",
             "revision": state["revision"], "holds": {kind: len(state[kind]) for kind in KINDS},
-            "unused": sorted(state["unused"]), "answer": answer,
+            "unused": sorted(state["unused"]), "waiting": waiting_of(state), "answer": answer,
             "next": "" if answer else _next(ENGINES[engine], state["name"])}

@@ -31,6 +31,8 @@ def register(mcp: FastMCP) -> None:
         cell_size: float | None = None,
         options: dict[str, dict[str, Any]] | None = None,
         overwrite: bool = False,
+        detail: Literal["LOW", "NORMAL", "HIGH", "NONE"] | None = None,
+        patience: float = 60.0,
     ) -> dict[str, Any]:
         """
         Keep a level in Unreal, Godot or Unity the same as the scene: writes only what changed since the last time, for
@@ -45,15 +47,21 @@ def register(mcp: FastMCP) -> None:
         ``collection``: only what is in it; "" is all that is seen. ``terrain``: what a landscape's ground becomes in
         Unreal. ``solid``: whether one can bump into the models in Godot and Unity (by default yes). ``cell_size``:
         metres. ``options``: how to export one thing, by the name of its mesh, object or armature, as ``export_asset``
-        takes it. ``overwrite``: also write the materials somebody changed in Godot (``kept``). What is left out stays
-        as it was the last time.
+        takes it. ``overwrite``: also write the materials somebody changed in Godot (``kept``). ``detail``: how finely
+        materials that only Blender can draw (wood grain, noise, wear) are drawn onto pictures for Godot and Unity;
+        NONE gives them one colour. What is left out stays as it was the last time.
+
+        Drawing takes seconds for each model, once: ``patience`` is the most to spend on it in this call. While
+        ``waiting`` is not empty, SEND again; what waits looks as it did, or has one colour, until then.
 
         Tell the person what ``next`` says (what to do in the engine the first time; for Unreal its ``command``, which
         with " watch" after it takes every later SEND by itself), what ``failed`` and what is ``approximate``
-        (materials whose nodes only Blender draws: the engine gets one colour; bake those that matter).
+        (materials the engine gets in one colour, as their nodes are only drawn by Blender: in Unreal bake those that
+        matter).
         """
         given: dict[str, Any] = {
             "engine": engine, "folder": folder, "name": name, "collection": collection, "terrain": terrain,
-            "solid": solid, "cell_size": cell_size, "options": options, "overwrite": overwrite or None}
+            "solid": solid, "cell_size": cell_size, "options": options, "overwrite": overwrite or None,
+            "detail": detail, "patience": patience if action == "SEND" else None}
         return cast("dict[str, Any]", call_agent("sync", {
             "action": action, "options": {key: value for key, value in given.items() if value is not None}}))

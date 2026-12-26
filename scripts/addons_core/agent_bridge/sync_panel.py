@@ -38,6 +38,10 @@ _ENGINES = (("UNREAL", "Unreal", "Unreal Engine 5"), ("GODOT", "Godot", "Godot 4
 _TITLES = {key: title for key, title, _about in _ENGINES}
 _TERRAINS = (("LANDSCAPE", "Unreal Landscape", "Closed over the mouths of caves"),
              ("MESH", "Static Mesh", "Open at the mouths of caves, in one colour"))
+_DETAILS = (("LOW", "Coarse", "128 pixels per metre, up to 1024 wide"),
+            ("NORMAL", "Normal", "256 pixels per metre, up to 2048 wide"),
+            ("HIGH", "Fine", "512 pixels per metre, up to 4096 wide: slow, and much memory in the game"),
+            ("NONE", "One Colour", "Not drawn: the colour the 3D view shows"))
 #: In the folder a scene is sent to: what it holds, and what the engine said.
 _FILES = {"UNREAL": ("sync.json", "unreal.json")}
 _LINK_FILES = (".link/state.json", ".link/engine.json")
@@ -105,6 +109,16 @@ def _set_terrain(self: Any, value: int) -> None:
     _set("terrain")(self, _TERRAINS[value][0])
 
 
+def _detail(self: Any) -> int:
+    keys = [key for key, _title, _about in _DETAILS]
+    kept = _own(self.id_data).get("detail")
+    return keys.index(kept if kept in keys else "NORMAL")
+
+
+def _set_detail(self: Any, value: int) -> None:
+    _set("detail")(self, _DETAILS[value][0])
+
+
 def _on_save(self: Any) -> bool:
     return bool(_kept(self.id_data).get(_ON_SAVE))
 
@@ -139,6 +153,10 @@ class AGENT_BRIDGE_PG_sync(bpy.types.PropertyGroup):  # type: ignore[misc]
     solid: BoolProperty(  # type: ignore[valid-type]
         name="Solid", description="Whether one can walk on the models in the game and bump into them",
         get=_get("solid", True), set=_set("solid"))
+    detail: EnumProperty(  # type: ignore[valid-type]
+        name="Materials", description="How finely materials that only Blender can draw (wood grain, noise, wear) are "
+                                      "drawn onto pictures for the game. Only what changed is drawn again",
+        items=_DETAILS, get=_detail, set=_set_detail)
     on_save: BoolProperty(  # type: ignore[valid-type]
         name="Send When Saving", description="Send what changed whenever this file is saved",
         get=_on_save, set=_set_on_save)
@@ -152,13 +170,21 @@ class AGENT_BRIDGE_PG_sync(bpy.types.PropertyGroup):  # type: ignore[misc]
 # -- Sending --------------------------------------------------------------------------------------
 
 
+def _in_steps(engine: str) -> bool:
+    """Whether materials are drawn while one goes on working, and not all in one go."""
+    return engine != "UNREAL" and not bpy.app.background
+
+
 def _send(scene: bpy.types.Scene, dry_run: bool = False) -> dict[str, Any] | str:
-    """What ``agent.export.sync.send`` says, or why it could not be done."""
+    """What ``agent.export.sync.send`` says, or why it could not be done. Materials that are still to be drawn are, one
+    after the other, while one goes on working (``_tick``)."""
     from agent.export import sync
 
+    engine = _engine(scene)
+    in_steps = _in_steps(engine) and not dry_run
     _live.sending = True
     try:
-        _last[scene.name] = sync.send(engine=_engine(scene), dry_run=dry_run)
+        _last[scene.name] = sync.send(engine=engine, dry_run=dry_run, patience=_PATIENCE if in_steps else None)
         if bpy.context.view_layer is not None:
             bpy.context.view_layer.update()  # what sending touched is told of now, and not taken for a change
     except (MemoryError, OSError, RuntimeError, TypeError, ValueError) as error:
@@ -166,7 +192,30 @@ def _send(scene: bpy.types.Scene, dry_run: bool = False) -> dict[str, Any] | str
     finally:
         _live.sending = False
         _folders.clear()
+    if in_steps:
+        _go_on(scene, _last[scene.name])
     return _last[scene.name]
+
+
+def _go_on(scene: bpy.types.Scene, result: dict[str, Any] | str) -> None:
+    """See to it that what waits to be drawn is."""
+    waiting = [] if isinstance(result, str) else result["waiting"]
+    if not waiting:
+        _live.drawing, _live.drawn = "", 0
+        return
+    if _live.drawing != scene.name:
+        _live.drawing, _live.drawn = scene.name, 0
+    _live.drawn += 0 if isinstance(result, str) else len(result["drawn"])
+    _start_ticking()
+
+
+def _draw_more(scene: bpy.types.Scene) -> None:
+    """Draw some of what waits, and leave what the panel says of the last send."""
+    was = _last.get(scene.name)
+    now = _send(scene)
+    if isinstance(was, dict) and isinstance(now, dict):
+        _last[scene.name] = {**was, "waiting": now["waiting"], "approximate": now["approximate"],
+                             "failed": {**was["failed"], **now["failed"]}}
 
 
 def _told(result: dict[str, Any]) -> str:
@@ -214,6 +263,17 @@ class AGENT_BRIDGE_OT_sync_send(bpy.types.Operator):  # type: ignore[misc]
         did = "Up to date" if not result["changed"] else "Would send" if self.dry_run else "Sent"
         failed = f"; {len(result['failed'])} failed" if result["failed"] else ""
         self.report({'WARNING' if failed else 'INFO'}, f"{did}: {_told(result)}{failed}")
+        return {'FINISHED'}
+
+
+class AGENT_BRIDGE_OT_sync_stop(bpy.types.Operator):  # type: ignore[misc]
+    """Leave the rest of the materials for the next time the scene is sent"""
+
+    bl_idname = "agent_bridge.sync_stop"
+    bl_label = "Stop Drawing Materials"
+
+    def execute(self, _context: bpy.types.Context) -> set[str]:
+        _live.drawing = ""
         return {'FINISHED'}
 
 
@@ -271,6 +331,9 @@ class _Live:
     took: float = 0.0
     #: When the engine last answered.
     answered: int = 0
+    #: The scene materials of which are being drawn, and how many were.
+    drawing: str = ""
+    drawn: int = 0
     #: How many objects were seen, and the mode it was in.
     seen: int = 0
     mode: str = 'OBJECT'
@@ -280,15 +343,21 @@ _live = _Live()
 #: How long (s) nothing has to change, and how much longer than a send takes.
 _REST, _SHARE = 0.6, 3.0
 _TICK = 0.2
+#: How long (s) to draw materials for in one go: Blender does nothing else meanwhile.
+_PATIENCE = 1.0
 
 
 def _set_live(scene: bpy.types.Scene, on: bool) -> None:
     if on:
         _live.scene, _live.changed, _live.took, _live.mode = scene.name, time.monotonic() - _REST, 0.0, 'OBJECT'
-        if not bpy.app.timers.is_registered(_tick):
-            bpy.app.timers.register(_tick, first_interval=_TICK, persistent=True)
+        _start_ticking()
     elif _live.scene == scene.name:
         _live.scene = ""
+
+
+def _start_ticking() -> None:
+    if not bpy.app.timers.is_registered(_tick):
+        bpy.app.timers.register(_tick, first_interval=_TICK, persistent=True)
 
 
 @persistent
@@ -315,22 +384,28 @@ def _busy() -> bool:
 
 
 def _tick() -> float | None:
-    """Send the scene once nothing has changed for a while; None once that is not asked for any more."""
-    if not _live.scene:
+    """Send the scene once nothing has changed for a while, and draw what waits for it; None once neither is asked for
+    any more."""
+    name = _live.scene or _live.drawing
+    if not name:
         return None
-    window = next((each for each in bpy.context.window_manager.windows if each.scene.name == _live.scene), None)
+    window = next((each for each in bpy.context.window_manager.windows if each.scene.name == name), None)
     if window is None:
         return _TICK
     with bpy.context.temp_override(window=window):
         was, _live.mode = _live.mode, bpy.context.mode
         if was != _live.mode == 'OBJECT':
             _live.changed = time.monotonic()  # what was painted or sculpted says nothing by itself
-        if (_live.changed and time.monotonic() - _live.changed >= max(_REST, _SHARE * _live.took)
-                and _live.mode == 'OBJECT' and not _busy()):
-            _live.changed, start = 0.0, time.monotonic()
-            _ = _send(window.scene)
-            _live.took = time.monotonic() - start
-            _redraw()
+        if _live.mode == 'OBJECT' and not _busy():
+            if (_live.scene and _live.changed
+                    and time.monotonic() - _live.changed >= max(_REST, _SHARE * _live.took)):
+                _live.changed, start = 0.0, time.monotonic()
+                _ = _send(window.scene)
+                _live.took = min(time.monotonic() - start, _PATIENCE)
+                _redraw()
+            elif _live.drawing == name and not (_live.scene and _live.changed):
+                _draw_more(window.scene)
+                _redraw()
     held = _where(window.scene)
     answered = 0 if held is None else _times(_engine(window.scene), held)[1]
     if answered != _live.answered:
@@ -438,7 +513,11 @@ class AGENT_BRIDGE_PT_sync(bpy.types.Panel):  # type: ignore[misc]
             column.prop(settings, "project", placeholder="Choose the project's folder")
         column.prop(settings, "name_there", placeholder=Path(bpy.data.filepath).stem or "Level")
         column.prop_search(settings, "collection", bpy.data, "collections")
-        column.prop(settings, "terrain" if engine == "UNREAL" else "solid")
+        if engine == "UNREAL":
+            column.prop(settings, "terrain")
+        else:
+            column.prop(settings, "detail")
+            column.prop(settings, "solid")
         column = layout.column(align=True)
         column.prop(settings, "live")
         column.prop(settings, "on_save")
@@ -450,6 +529,15 @@ class AGENT_BRIDGE_PT_sync(bpy.types.Panel):  # type: ignore[misc]
         if last is not None:
             _draw_last(layout.column(align=True), last)
         held = _held(scene)
+        if _live.drawing == scene.name:
+            waiting = len(last["waiting"]) if isinstance(last, dict) else 0
+            row = layout.row(align=True)
+            row.progress(text=f"Drawing materials: {_live.drawn} of {_live.drawn + waiting}",
+                         factor=_live.drawn / max(_live.drawn + waiting, 1))
+            row.operator("agent_bridge.sync_stop", text="", icon='X')
+        elif held is not None and held["waiting"]:
+            _wrapped(layout.column(align=True),
+                     f"Still in one colour or as they were: {_some(held['waiting'])}. Send again to draw them", 'INFO')
         if held is not None:
             _draw_answer(layout, held)
 
@@ -464,7 +552,7 @@ def _draw_last(column: bpy.types.UILayout, last: dict[str, Any] | str) -> None:
         _wrapped(column, f"{name}: {why}", 'ERROR')
     if last["kept"]:
         _wrapped(column, f"Changed in {_TITLES[last['engine']]} and left so: {_some(sorted(last['kept']))}", 'INFO')
-    if last["approximate"]:
+    if last["approximate"] and not last["waiting"]:
         _wrapped(column, f"In one colour, as only Blender can draw their nodes: {_some(sorted(last['approximate']))}",
                  'INFO')
 
@@ -508,12 +596,13 @@ def _forget(*_args: object) -> None:
     _last.clear()
     _read.clear()
     _folders.clear()
-    _live.scene = ""
+    _live.scene = _live.drawing = ""
 
 
 classes = (
     AGENT_BRIDGE_PG_sync,
     AGENT_BRIDGE_OT_sync_send,
+    AGENT_BRIDGE_OT_sync_stop,
     AGENT_BRIDGE_OT_sync_copy,
     AGENT_BRIDGE_PT_sync,
 )

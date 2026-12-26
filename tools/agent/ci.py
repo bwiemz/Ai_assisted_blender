@@ -10,6 +10,7 @@ machines run (``.github/workflows``), and what you can run to see what they see:
     python3 tools/agent/ci.py fetch     Blender's libraries for this system, at the pinned commit
     python3 tools/agent/ci.py build     configure, compile and install, without this source's scripts
     python3 tools/agent/ci.py scripts   put this source's scripts into that install
+    python3 tools/agent/ci.py godot     get the game engine that some tests play in
     python3 tools/agent/ci.py server    install the MCP server, with the API reference of that install
     python3 tools/agent/ci.py package   make the download: that install, its settings and an MCP server
     python3 tools/agent/ci.py smoke     use the download's MCP server from end to end
@@ -281,6 +282,18 @@ def reference(target: Path) -> None:
     in_blender("tools/agent/agent_api_rst.py", target)
 
 
+def godot() -> None:
+    """Get Godot as the panel does, and tell the steps that follow, on GitHub's machines, where it is."""
+    with tempfile.TemporaryDirectory() as folder:
+        told = Path(folder) / "godot.txt"
+        in_blender("tools/agent/get_godot.py", told)
+        path = told.read_text(encoding="utf-8")
+    print(f"AGENT_GODOT={path}")
+    if os.environ.get("GITHUB_ENV"):
+        with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8", newline="\n") as steps:
+            _ = steps.write(f"AGENT_GODOT={path}\n")
+
+
 def server() -> None:
     """Install the MCP server beside the build: a copy, so that it outlives this checkout."""
     target = ROOT / "install" / "mcp_server"
@@ -356,7 +369,7 @@ def smoke() -> None:
 
 def main(args: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Build this source from nothing.")
-    steps = {"fetch": fetch, "scripts": scripts, "server": server, "package": package, "smoke": smoke}
+    steps = {"fetch": fetch, "scripts": scripts, "godot": godot, "server": server, "package": package, "smoke": smoke}
     parser.add_argument("steps", nargs="+", choices=("key", "build", *steps))
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help="compilers to run at once")
     chosen = parser.parse_args(args)
