@@ -9,7 +9,7 @@ delete, give a thickness or a colour, and cut one form with another."""
 
 from __future__ import annotations
 
-__all__ = ("edges", "faces", "merge", "slice_", "surface")
+__all__ = ("edges", "faces", "fewer", "merge", "slice_", "surface")
 
 import math
 from collections.abc import Callable, Sequence
@@ -19,10 +19,12 @@ import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
+from mathutils.kdtree import KDTree
 
 from .. import sculpt as _sculpt
 from .. import uv
 from .._numbers import number, shown, whole
+from .._outline import OUTLINE_MODIFIER
 from .._strokes import inside
 from ..retopo import quad_remesh
 from ..schema import suggest
@@ -30,7 +32,7 @@ from ._carry import carried, is_pictured
 from ._eyes import things
 from ._form import offset, take_over
 from ._layout import lay_out
-from ._paint import new_material, own_material, pixel_sizes, shows_at
+from ._paint import new_material, own_material, pixel_sizes, shell_of, shows_at
 from ._picture import base_socket
 from ._place import taken_out
 from ._work import (
@@ -181,7 +183,7 @@ def _edges_near(work: Work, obj: bpy.types.Object, path: object, near: float, *,
         shows = np.ones(len(ends), dtype=np.bool_)
     else:
         slack = 4.0 * np.broadcast_to(np.asarray(pixel_sizes(work.view, depths)), depths.shape)
-        seen = shows_at(work, obj, spots, depths, slack)
+        seen = shows_at(work, obj, spots, depths, slack + shell_of(obj))
         shows = seen[ends[:, 0]] & seen[ends[:, 1]]
     reach = number(near, "near", low=0.5, high=500.0)
     middle, half = 0.5 * (a + b), 0.5 * np.linalg.norm(b - a, axis=1)
@@ -264,10 +266,12 @@ def _pixel(work: Work, obj: bpy.types.Object) -> float:
 def faces(work: Work, *, op: str, at: object = None, area: object = None, path: object = None, everything: bool = False,
           width: float = 20, by: float | None = None, times: int = 1, scale: float | None = None, grow: int = 0,
           like: str | None = None, through: bool = False, each: bool = False, to: object = None, colour: object = None,
-          name: str | None = None, on: str | None = None, mirror: object = None) -> dict[str, Any]:
+          taut: float = 0.0, open_: object = None, name: str | None = None, on: str | None = None, mirror: object = None) -> dict[str, Any]:
     """Work on faces: EXTRUDE, INSET, DELETE, COVER, SEPARATE, COLOUR and so on."""
     kind = _one_of(op, "op", FACE_OPS)
     group = None if like is None else _one_of(like, "like", ("ISLAND", "FLAT"))
+    if open_ is not None and kind != "COVER":
+        raise ValueError(f"open goes with op COVER, not {kind}: it is what the new sheet leaves free")
     first = at if at is not None else area if area is not None else path
     obj = work.target(np.zeros((1, 2)) if first is None else _first(first), on)
     mesh = cast(bpy.types.Mesh, obj.data)
@@ -284,6 +288,10 @@ def faces(work: Work, *, op: str, at: object = None, area: object = None, path: 
     axes = work.mirror if mirror is None else symmetry(mirror)
     if axes and not everything:
         chosen = _mirrored(mesh, chosen, axes)
+        if neat is not None:  # the halves need not be cut into the same faces: what the mirrored outline runs over, beside those
+            beside = np.ones(len(chosen), dtype=np.bool_) if through else _grown(mesh, chosen, 2, None)
+            for sign in flips(axes)[1:]:
+                chosen |= beside & _touched(work, obj, neat, through=True, sign=sign)
     picked = np.flatnonzero(chosen).tolist()
     pixel = _pixel(work, obj)
     reach = None if by is None else number(by, "by", low=-1e5, high=1e5) * pixel
@@ -300,7 +308,8 @@ def faces(work: Work, *, op: str, at: object = None, area: object = None, path: 
         result["made"] = _separated(work, obj, picked, name)
         return result
     if kind == "COVER":
-        result["made"] = _cover(work, obj, picked, 4.0 if by is None else number(by, "by", low=-1e5, high=1e5), name, colour, neat, axes)
+        result["made"] = _cover(work, obj, picked, 4.0 if by is None else number(by, "by", low=-1e5, high=1e5), name, colour, neat, axes,
+                                 number(taut, "taut", low=0.0, high=1.0), _outlines(open_, "open"))
         return result
 
     way: Any = None
@@ -360,7 +369,7 @@ def faces(work: Work, *, op: str, at: object = None, area: object = None, path: 
                 if size is not None:
                     _scaled(found, size ** (1.0 / turns))
 
-    _graph(work, obj, change)
+    _graph(work, obj, change, topology=kind != "DELETE")  # what is left keeps its place in every shape key
     result["faces"] = len(cast(bpy.types.Mesh, obj.data).polygons)
     return result
 
@@ -374,17 +383,22 @@ def _mirrored(mesh: bpy.types.Mesh, chosen: Bools, axes: str) -> Bools:
     centres = np.empty(3 * len(mesh.polygons), dtype=np.float32)
     mesh.polygons.foreach_get("center", cast(Any, centres))
     places = centres.reshape(-1, 3).astype(np.float64)
-    size = max(float(np.ptp(places, axis=0).max()), 1e-9)
-    keys = {tuple(entry): k for k, entry in enumerate(np.round(places / size * 2e4).astype(np.int64).tolist())}
+    if not chosen.any():
+        return chosen.copy()
+    near = 2e-3 * max(float(np.ptp(places, axis=0).max()), 1e-9)
+    taken = np.flatnonzero(chosen)
+    low, high = places[taken].min(axis=0) - near, places[taken].max(axis=0) + near
     out = chosen.copy()
+    tree = KDTree(len(places))
+    for k, place in enumerate(places.tolist()):
+        tree.insert(place, k)
+    tree.balance()
     for sign in flips(axes)[1:]:
-        for entry in np.round(places[chosen] * sign / size * 2e4).astype(np.int64).tolist():
-            found = keys.get(tuple(entry))
-            if found is None:
-                away = np.linalg.norm(places - np.array(entry) * size / 2e4, axis=1)
-                found = int(away.argmin()) if away.min() < 2e-3 * size else None
-            if found is not None:
-                out[found] = True
+        # Asked of the faces over there, not of the chosen ones: two of those may have the same counterpart, and that leaves a hole.
+        across = places * sign
+        for k in np.flatnonzero(~out & ((across >= low) & (across <= high)).all(axis=1)).tolist():
+            _place, found, away = tree.find(across[k].tolist())
+            out[k] = found is not None and away is not None and away < near and bool(chosen[found])
     return out
 
 
@@ -450,6 +464,8 @@ def _of_faces(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: st
     finally:
         graph.free()
     made.update()
+    if LAID_OUT in cast(bpy.types.Mesh, obj.data):
+        made[LAID_OUT] = -1  # laid out by hand's own rules, but for more than it is now
     new.matrix_world = obj.matrix_world.copy()
     collection = bpy.context.collection
     assert collection is not None
@@ -457,19 +473,27 @@ def _of_faces(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: st
     return work.made(new)
 
 
-def _touched(work: Work, obj: bpy.types.Object, line: Floats, *, through: bool) -> Bools:
-    """The faces that have any part inside an outline, those that show there or all."""
+def _touched(work: Work, obj: bpy.types.Object, line: Floats, *, through: bool, sign: Floats | None = None) -> Bools:
+    """The faces that have any part inside an outline, those that show there or all. ``sign``: as if the thing were mirrored so."""
     mesh = cast(bpy.types.Mesh, obj.data)
     world = work.world(obj, mesh)
+    if sign is not None:
+        matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
+        world = (world - matrix[:3, 3]) @ np.linalg.inv(matrix[:3, :3]).T * sign @ matrix[:3, :3].T + matrix[:3, 3]
     spots, depths = work.view.project(world)
-    within = inside(np.nan_to_num(spots, nan=-1e9), cast(Any, line))
+    shown_ = np.isfinite(spots).all(axis=1)
     if not through:
-        within &= shows_at(work, obj, spots, depths, 0.01 * float(np.ptp(world, axis=0).max()))
+        shown_ &= shows_at(work, obj, spots, depths, 0.01 * float(np.ptp(world, axis=0).max()) + shell_of(obj))
+    within = inside(np.nan_to_num(spots, nan=-1e9), cast(Any, line)) & shown_
     corners = np.empty(len(mesh.loops), dtype=np.int32)
     mesh.loops.foreach_get("vertex_index", cast(Any, corners))
     starts = np.empty(len(mesh.polygons), dtype=np.int32)
     mesh.polygons.foreach_get("loop_start", cast(Any, starts))
-    out = np.logical_or.reduceat(within[corners], starts)
+    # With a corner in it, or an edge that it runs across: of a face it only clips no corner need be inside.
+    onward = np.arange(1, len(corners) + 1)
+    onward[np.append(starts[1:], len(corners)) - 1] = starts
+    a, b = corners, corners[onward]
+    out = np.logical_or.reduceat(within[a] | (_crossed(spots[a], spots[b], line) & (shown_[a] | shown_[b])), starts)
     if not through:  # and those larger than the outline, which have no corner in it
         rows, columns = np.nonzero(work.parts_of(obj))
         under = inside(cast(Any, np.column_stack([columns + 0.5, rows + 0.5])), cast(Any, line))
@@ -477,8 +501,34 @@ def _touched(work: Work, obj: bpy.types.Object, line: Floats, *, through: bool) 
     return out
 
 
-def _cut_to(work: Work, obj: bpy.types.Object, line: Floats, axes: str) -> None:
-    """Trim a sheet to an outline in the picture, straight through; ``axes``: and to its mirrored counterpart."""
+def _crossed(a: Floats, b: Floats, line: Floats) -> Bools:
+    """Which of the stretches from ``a`` to ``b`` a closed outline runs across."""
+    out = np.zeros(len(a), dtype=np.bool_)
+    low, high = np.minimum(a, b), np.maximum(a, b)
+    near = np.flatnonzero((high >= line.min(axis=0)).all(axis=1) & (low <= line.max(axis=0)).all(axis=1))  # none that is not a number
+    for start, end in zip(np.roll(line, 1, axis=0), line, strict=True):
+        left = near[~out[near] & (high[near] >= np.minimum(start, end)).all(axis=1) & (low[near] <= np.maximum(start, end)).all(axis=1)]
+        one, other, way, ahead = a[left] - start, b[left] - start, end - start, b[left] - a[left]
+        sides = (one[:, 0] * way[1] - one[:, 1] * way[0]) * (other[:, 0] * way[1] - other[:, 1] * way[0])
+        first = one[:, 1] * ahead[:, 0] - one[:, 0] * ahead[:, 1]
+        last = (a[left, 1] - end[1]) * ahead[:, 0] - (a[left, 0] - end[0]) * ahead[:, 1]
+        out[left[(sides < 0.0) & (first * last < 0.0)]] = True
+    return out
+
+
+def _outlines(value: object, arg: str) -> list[Floats]:
+    """One outline or several, each three pixels or more."""
+    if value is None:
+        return []
+    many = isinstance(value, (list, tuple)) and bool(value) and isinstance(value[0], (list, tuple)) and bool(value[0]) and isinstance(value[0][0], (list, tuple))
+    return [path_arg(line, arg, least=3) for line in (cast(Any, value) if many else [value])]
+
+
+def _cut_to(work: Work, obj: bpy.types.Object, line: Floats, axes: str, *, hole: bool = False) -> None:
+    """Trim a sheet to an outline in the picture, straight through; ``axes``: and to its mirrored counterpart.
+
+    ``hole``: take out what is inside it instead, and only of the side that is turned to the viewer.
+    """
     mesh = cast(bpy.types.Mesh, obj.data)
     matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
     back = np.linalg.inv(matrix)
@@ -496,12 +546,26 @@ def _cut_to(work: Work, obj: bpy.types.Object, line: Floats, axes: str) -> None:
         count = np.array([len(face.verts) for face in found], dtype=np.int64)
         return seen([vert.co[:] for face in found for vert in face.verts], sign), np.cumsum(count) - count
 
+    def turned_here(found: Sequence[Any], sign: Floats) -> Bools:
+        """Which faces are turned to the viewer."""
+        middles = np.array([face.calc_center_median()[:] for face in found], dtype=np.float64).reshape(-1, 3) * sign
+        normals = np.array([face.normal[:] for face in found], dtype=np.float64).reshape(-1, 3) * sign
+        world = middles @ matrix[:3, :3].T + matrix[:3, 3]
+        spots, depths = work.view.project(world)
+        beyond = work.view.project(world + 1e-3 * _pixel(work, obj) * (normals @ back[:3, :3]))[1]
+        return np.isfinite(spots).all(axis=1) & (beyond < depths)
+
     graph = bmesh.new()
     try:
         graph.from_mesh(mesh)
+        old, usual = set(graph.verts), float(np.median([edge.calc_length() for edge in graph.edges])) if len(graph.edges) else 0.0
         for sign in sides:
             # Only faces the outline runs over are cut, each along the whole of the lines that cross it.
             border = list(graph.faces)
+            if hole:
+                border = [face for face, here in zip(border, turned_here(border, sign).tolist(), strict=True) if here]
+                if not border:
+                    continue
             spots, starts = laid(border, sign)
             low, high = np.minimum.reduceat(spots, starts), np.maximum.reduceat(spots, starts)
             ends = np.roll(line, 1, axis=0)
@@ -534,12 +598,16 @@ def _cut_to(work: Work, obj: bpy.types.Object, line: Floats, axes: str) -> None:
         middles = [face.calc_center_median()[:] for face in graph.faces]
         kept = np.zeros(len(middles), dtype=np.bool_)
         for sign in sides:
-            kept |= inside(seen(middles, sign), cast(Any, line))
+            within = inside(seen(middles, sign), cast(Any, line))
+            kept |= within & turned_here(list(graph.faces), sign) if hole else within
+        if hole:
+            kept = ~kept
         if not kept.any():
             raise ValueError("area: nothing is left inside that outline")
         _ = bmesh.ops.delete(graph, geom=cast(Any, [face for face, stays in zip(graph.faces, kept.tolist(), strict=True) if not stays]), context='FACES')
         rim = [vert for vert in graph.verts if vert.is_boundary]
         _ = bmesh.ops.remove_doubles(graph, verts=rim, dist=fine)
+        _swept(graph, old, 0.3 * usual)
         graph.normal_update()
         graph.to_mesh(mesh)
     finally:
@@ -548,8 +616,26 @@ def _cut_to(work: Work, obj: bpy.types.Object, line: Floats, axes: str) -> None:
     work.touch(obj)
 
 
+def _swept(graph: bmesh.types.BMesh, old: set[Any], near: float) -> None:
+    """Take the splinters out that a cut leaves beside it: they have no way of their own, and would be shaded and painted as they please.
+    What lies nearly on the new edge goes onto it, and what was made inside (not ``old``) and is nearly one becomes one; the edge stays."""
+    onto: dict[Any, Any] = {}
+    for vert in graph.verts:
+        if vert.is_boundary:
+            continue
+        beside = [(edge.calc_length(), edge.other_vert(vert)) for edge in vert.link_edges]
+        beside = [(long, other) for long, other in beside if other.is_boundary and long < near]
+        if beside:
+            onto[vert] = min(beside, key=lambda pair: pair[0])[1]
+    if onto:
+        bmesh.ops.weld_verts(graph, targetmap=onto)
+    made = [vert for vert in graph.verts if vert not in old and not vert.is_boundary]
+    if made:
+        _ = bmesh.ops.remove_doubles(graph, verts=made, dist=near)
+
+
 def _cover(work: Work, obj: bpy.types.Object, picked: Sequence[int], lift: float, name: str | None, colour: object,
-           neat: Floats | None, axes: str) -> str:
+           neat: Floats | None, axes: str, taut: float, holes: Sequence[Floats] = ()) -> str:
     """Lay a new sheet over faces, ``lift`` pixels off them, such as a sleeve over an arm; what is below stays."""
     view, mesh = work.view, cast(bpy.types.Mesh, obj.data)
     scale = float(np.cbrt(abs(obj.matrix_world.to_3x3().determinant())))
@@ -557,14 +643,46 @@ def _cover(work: Work, obj: bpy.types.Object, picked: Sequence[int], lift: float
     depths = view.project(work.world(obj, mesh))[1] if view.perspective else np.ones(len(mesh.vertices))
     known = np.where(np.isfinite(depths) & (depths > 0.0), depths, 0.0)
     new = _of_faces(work, obj, picked, name or f"{obj.name} cover", known * view.pixel_size(1.0) * lift / max(scale, 1e-12))
+    if taut > 0.0:
+        _drawn_taut(cast(bpy.types.Mesh, new.data), taut, 0.7 * max(lift, 0.0) * _pixel(work, new))
     if neat is not None:
         _cut_to(work, new, neat, axes)
+    for hole in holes:
+        _cut_to(work, new, hole, axes, hole=True)
     if colour is not None:
         mesh = cast(bpy.types.Mesh, new.data)
         mesh.materials.clear()
         mesh.materials.append(new_material(work, new.name, check_colour(colour)))
         mesh[LAID_OUT] = 0  # its share of the picture under it is too small: it is laid out anew when painted
     return new.name
+
+
+def _drawn_taut(mesh: bpy.types.Mesh, taut: float, slack: float) -> None:
+    """Pull a sheet tight, as cloth is: small bumps under it no longer show, up to ``slack`` high, and it spans hollows."""
+    count = len(mesh.vertices)
+    co, normals = np.empty(3 * count, dtype=np.float32), np.empty(3 * count, dtype=np.float32)
+    mesh.vertices.foreach_get("co", cast(Any, co))
+    start = co.reshape(-1, 3).astype(np.float64)
+    places = _evened(mesh, start, round(120 * taut))
+    ends, corners = np.empty(2 * len(mesh.edges), dtype=np.int32), np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.edges.foreach_get("vertices", cast(Any, ends))
+    mesh.loops.foreach_get("edge_index", cast(Any, corners))
+    a, b = ends.reshape(-1, 2).T
+    many = np.maximum(np.bincount(ends, minlength=count), 1)
+    free = np.ones(count)
+    free[ends.reshape(-1, 2)[np.bincount(corners, minlength=len(mesh.edges)) < 2]] = 0.0
+    mesh.vertices.foreach_set("co", cast(Any, places.astype(np.float32).ravel()))
+    mesh.update()
+    mesh.vertex_normals.foreach_get("vector", cast(Any, normals))
+    out = normals.reshape(-1, 3).astype(np.float64)
+    height = np.maximum(np.einsum("nk,nk->n", start - places, out) - slack, 0.0)  # never through what it lies on
+    places += (free * height)[:, None] * out
+    for _round in range(round(90 * taut)):
+        near = np.column_stack([np.bincount(a, places[b, k], count) + np.bincount(b, places[a, k], count) for k in range(3)])
+        hollow = np.einsum("nk,nk->n", near / many[:, None] - places, out)
+        places += (0.6 * free * np.maximum(hollow, 0.0))[:, None] * out
+    mesh.vertices.foreach_set("co", places.astype(np.float32).ravel())
+    mesh.update()
 
 
 def _separated(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: str | None) -> str:
@@ -734,6 +852,20 @@ def slice_(work: Work, *, path: object, keep: str = "BOTH", close: bool = True, 
 # -- Whole things ---------------------------------------------------------------------------------
 
 
+def _has_corners(mesh: bpy.types.Mesh) -> bool:
+    """Whether a mesh turns sharply at more than a stray place, as a box does and cloth does not."""
+    if not len(mesh.polygons):
+        return False
+    corners, normals, faces = np.empty(len(mesh.loops), dtype=np.int32), np.empty(3 * len(mesh.vertices), dtype=np.float32), np.empty(3 * len(mesh.polygons), dtype=np.float32)
+    sizes = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", cast(Any, corners))
+    mesh.vertices.foreach_get("normal", cast(Any, normals))
+    mesh.polygons.foreach_get("normal", cast(Any, faces))
+    mesh.polygons.foreach_get("loop_total", cast(Any, sizes))
+    turned = np.einsum("nk,nk->n", normals.reshape(-1, 3)[corners], np.repeat(faces.reshape(-1, 3), sizes, axis=0)) < 0.9
+    return float(turned.mean()) > 0.02
+
+
 def surface(work: Work, *, op: str, on: str | None = None, at: object = None, angle: float = 40, levels: int = 2, thick: float = 4,
             axis: str = "X", texture: int = 2048, times: int = 5, faces: int = 5000, mirror: object = None) -> dict[str, Any]:
     """The surface of a whole thing: SMOOTH or FLAT shading, a live SUBSURF, a SHELL's thickness, a live MIRROR, APPLY
@@ -768,7 +900,7 @@ def surface(work: Work, *, op: str, on: str | None = None, at: object = None, an
     elif kind in {"REDUCE", "QUADS"}:
         many = whole(faces, "faces", low=8, high=1_000_000)
         axes = work.mirror if mirror is None else symmetry(mirror)
-        _fewer(work, obj, many, quads=kind == "QUADS", alike="X" in axes)
+        fewer(work, obj, many, quads=kind == "QUADS", alike="X" in axes)
     elif kind == "APPLY":
         if mesh.shape_keys is not None:
             raise ValueError(f"{obj.name!r} has shape keys, which applying modifiers would lose")
@@ -790,21 +922,35 @@ def surface(work: Work, *, op: str, on: str | None = None, at: object = None, an
         added: Any = obj.modifiers.new(label, cast(Any, {"SUBSURF": 'SUBSURF', "SHELL": 'SOLIDIFY', "MIRROR": 'MIRROR'}[kind]))
         if kind == "SUBSURF":
             added.levels = added.render_levels = whole(levels, "levels", low=0, high=5)
+            added.use_custom_normals = mesh.has_custom_normals  # a face keeps the shading it was given
         elif kind == "SHELL":
             added.thickness, added.offset = number(thick, "thick", low=0.0, high=1e4) * _pixel(work, obj), 0.0
-            added.use_even_offset = True
+            # Walls keep their thickness round corners; cloth has none, and a fold of it in a pose would shoot out as a spike.
+            added.use_even_offset = _has_corners(mesh)
+            _rim_sharp(cast(bpy.types.Mesh, obj.data))
         else:
             chosen = symmetry(axis)
             for k in range(3):
                 added.use_axis[k] = "XYZ"[k] in chosen
             added.use_clip = True
+        if (line := obj.modifiers.find(OUTLINE_MODIFIER)) >= 0:  # the line is drawn round the form that is shown
+            obj.modifiers.move(len(obj.modifiers) - 1, line)
         work.journal.ways.append(lambda: _dropped(obj, label))
     work.touch(obj)
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
     return {"on": obj.name, "faces": len(cast(bpy.types.Mesh, obj.data).polygons), "faces_shown": len(cast(bpy.types.Mesh, evaluated.data).polygons)}
 
 
-def _fewer(work: Work, obj: bpy.types.Object, many: int, *, quads: bool, alike: bool) -> None:
+def _rim_sharp(mesh: bpy.types.Mesh) -> None:
+    """Mark open edges sharp: a sheet given a thickness is then lit up to its edge as the sheet is, not as its rim."""
+    met = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("edge_index", cast(Any, met))
+    sharp = np.empty(len(mesh.edges), dtype=np.bool_)
+    mesh.edges.foreach_get("use_edge_sharp", cast(Any, sharp))
+    mesh.edges.foreach_set("use_edge_sharp", sharp | (np.bincount(met, minlength=len(mesh.edges)) == 1))
+
+
+def fewer(work: Work, obj: bpy.types.Object, many: int, *, quads: bool, alike: bool) -> None:
     """Give an object about ``many`` faces, the same form and its paint; ``alike``: the same on both sides of its X axis."""
     mesh = cast(bpy.types.Mesh, obj.data)
     if mesh.shape_keys is not None:

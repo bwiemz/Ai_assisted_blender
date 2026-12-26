@@ -14,8 +14,8 @@ the first pixel to the last), SNAKE_HOOK, NUDGE, LAYER, MASK; `width` 60; `stren
 `invert` true digs in; `falloff` SMOOTH, SPHERE, ROOT, SHARP, LINEAR or CONSTANT; `on`; `mirror`.
 
 ## move
-Take hold of a place and pull it, what is round it following softly. `from`, `to` pixels; `width` 120, how much follows; `nearer`
-pixels towards the viewer as well; `through` true takes the back along too (for whole limbs and silhouettes); `on`; `mirror`. For large soft changes: a nose,
+Take hold of a place, or of a whole line, and pull it, what is round it following softly. `from`, `to` a pixel each, or two paths that run the same way: the lid, the brow or
+the lips as they are, and as they should be (one point of a lid makes a dent, the line moves all of it); `width` 120, how much follows; `nearer` pixels towards the viewer as well; `through` true takes the back along too (for whole limbs and silhouettes); `on`; `mirror`. For large soft changes: a nose,
 a cheekbone or a lip is `detail` LOCAL and then `sculpt` DRAW.
 
 ## bend
@@ -27,17 +27,36 @@ limb there); `with` names of what goes along: glove, cuff, sleeve; `on`; `mirror
 Bring the edge of a thing to a line drawn beside it: the way to match a silhouette. `path` pixels where the edge should be;
 `width` 120, how far in the form follows; `strength` 1; `smooth` false keeps corners; `on`; `mirror`. Says how far off the edge was and is.
 
+## reshape
+Give a thing another form with all its lines at once: a face, a leg, a boot. `lines` a list of `{"from": path, "to": path, "nearer": pixels}`: `from` where a line is
+now (left out: the thing's edge across from `to`, for a silhouette or a profile), `to` where it goes (left out: it stays there, for `nearer` alone), `nearer` one number, or one for
+each point of the line, towards the viewer. What lies between the lines follows evenly, with none of the dents that one `move` beside the other leaves; so give the lines that must not change
+too, in `stay` (a pixel, a line or several lines). `width` 200, how far out from the lines it is felt (the head's back stays while the face changes); `with` names of what goes along, such as eyes, lashes and a fringe; `on`; `mirror`.
+A profile from the "right", then the cheeks and the sockets from the front with `nearer`.
+
 ## detail
 A finer mesh. `how` SUBDIVIDE (`times`), REMESH (even faces of `size` pixels, joins what overlaps, keeps its paint), LOCAL (only within
 `width` of the pixel `at`, faces of `size` pixels); `on` or `at`.
 
+## clear
+Bring one thing out of another that it passes through, in the pose the figure is in: hair out of a sleeve or a shoulder, a skirt off a thigh. `on` what gives way, `of` what stays,
+a name or several each: a lining, a hem or a trim goes with the cloth it lies on, so name them together; `lift` 3 pixels off it; `soft` 80, how far what is beside goes along; `deep` 60, how deep in it may lie: what is deeper is left alone. A long piece, such as a lock, goes to
+the side from which it is out soonest, all of it one way. What a suit has under a skirt comes through it at the hips: do not clear the skirt of it, which pushes its waist out over the belt; `faces` DELETE that strip of the suit, as nobody sees it. Look afterwards from the front and the back.
+
 ## draw
 A form swept along a line: limbs, locks of hair, horns, ribbons, branches, cables. `path` pixels `[x, y]` or `[x, y, nearer]`;
 `width` one number or several spread along it; `thick` towards the viewer, likewise (default from `section`); `section` ROUND, FLAT (a strap), LOCK
-(a lock of hair, full in front and hollow behind), BLADE, RIBBON (one sheet; `curl` bends it across); `ends` ROUND, POINT, FLAT or OPEN, or two
-of them; `onto` true or a name lays it on what shows there, `lift` off it: a LOCK follows the form as far as it goes and hangs down freely from
-its edge, in front of what is there; `lean` turns it about its line, in degrees, one or several;
-`depth` a name or a pixel to be as far off as, `nearer` pixels from there; `steps`, `sides`; `smooth` false keeps corners; `name`; `colour`; `mirror`.
+(a lock of hair, full in front and hollow behind), BRAID (three strands that cross, as wide in all as `width`; `finish` HAIR paints them), BLADE, RIBBON (one sheet; `curl` bends it across); `ends` ROUND, POINT, FLAT or OPEN, or two
+of them; `onto` true or a name lays it on what shows there, `lift` pixels off it, one number or several: a LOCK follows the form as far as it goes and hangs down freely from
+its edge, in front of what is there; with a `depth` too it goes just where it is drawn, and is only shaded as part of what `onto` names; `lean` turns it about its line, in degrees, one or several;
+`tips` with LOCK: one great lock that parts into so many (2 to 12), or how far along it each ends, from the left as it hangs ([0.8, 1, 0.9]); `part` 0.55 where they part, one number or one for each gap;
+`strands` with LOCK: so many thin ones beside it; `depth` a name or a pixel to be as far off as, `nearer` pixels from there; `steps`, `sides`; `smooth` false keeps corners; `name`; `colour`; `mirror`.
+
+## hair
+A layer of hair in clumps, by their tips: a fringe, a side, the back. One lock to each of `tips`, from the parting or whorl `from` (a pixel, or a line across
+which the roots stand). Neighbours share their border down to where they `part` (0 to 1 of their length, one number or one a lock; 0.6), so that no scalp shows.
+`bend` sways each to the right (below 0 left), one or several; left out, they fall in soft waves of their own; `under` false leaves out the second, shorter layer that fills the gaps; `lift` pixels off the head; `thick` 1;
+`vary` 0 to 1 how uneven; `strands` so many thin ones beside each; `onto` the cap; `name`; `colour`; `seed`; `mirror`. It is one object with the head's own round shading. Order: back, sides, fringe.
 
 ## form
 A solid from its outline. `outline` pixels all round; `profile` ROUND (blown up like a cushion) or FLAT (a plate, `rim` pixels of
@@ -46,7 +65,8 @@ rounding); `thick` pixels in all (default: as thick as it is wide); `back` 1 the
 
 ## block
 A solid from its outlines in two views: how to start a head, a torso, a boot, a rock. `outline` pixels all round in this view (front);
-`side` pixels all round in `side_view` (the name of a view from the right or left, had with the same `at` and `across`); `square` 0 round
+`side` pixels all round in `side_view` (the name of a view from the right or left, had with the same `at` and `across`); in a view from the 'top', `outline` is what is seen from above
+and gives a foot, a shoe or a car its form lengthways; `square` 0 round
 to 1 boxy across; `rows` 24 and `around` 24 rings and columns of faces; `smooth` false keeps corners; `name`; `colour`; `mirror`: draw one
 half, from the middle round to the middle again, or a thing apart from it, such as a boot, to have two.
 
@@ -54,7 +74,7 @@ half, from the middle round to the middle again, or a thing apart from it, such 
 A form turned on an axis: vases, columns, domes, hats, wheels. `profile` pixels down one side; `axis` two pixels (default: straight down
 from the profile's innermost); `sides` 32; `deep` 0.6 squashes it front to back; `close` false leaves the ends open, for a collar, a
 sleeve or a bell (default: closed, but open with `pleats`); `pleats` how many folds round it, for a skirt
-or a cape, `fold` pixels deep at the far end; `smooth`; `nearer`; `depth` (default: the middle of what shows on the axis, so that it goes round it); `name`; `colour`; `mirror`.
+or a cape, `fold` pixels deep at the far end, `vary` 0 to 1 makes them uneven in width, depth and where they begin, and round, as in falling cloth (0.5; pressed pleats: 0; `seed`); `smooth`; `nearer`; `depth` (default: the middle of what shows on the axis, so that it goes round it); `name`; `colour`; `mirror`.
 
 ## add
 A simple solid, square to the world. `kind` BALL (even squares: good to sculpt), BOX, CYLINDER, CONE, PLANE, RING; `at` a pixel; `size` pixels,
@@ -74,15 +94,38 @@ A cloth that hangs: cape, coat tails, scarf's end, banner, curtain, apron. `line
 where it passes, its hem last (`[x, y, nearer]` to billow); `folds` how many, opening toward the hem, `fold` pixels deep; `onto` the name of what it is held by (or true): it then
 lies over all that shows there, `lift` 6 off it. Draw it from the side you see it best from, a cape from the back. `depth`; `nearer`; `thick` 3; `seed`; `name`; `colour`; `mirror`.
 
+## trim
+A strap or a cord along the open edge of a cloth, mitred at its corners: all of the edge nearest to one pixel, `path` `[[x, y]]`, or the stretch of it that a longer `path` runs beside; or, with `rim` false, along `path` as drawn on a form: hems, piping, seams, a harness. `width` 10; `thick`; `section` FLAT, ROUND
+or BLADE; `lift` off it. With `what`, one name or several in turn, a row of small things there instead: studs, tassels, lace, buttons, beads, a chain's links; `count` or `apart` pixels;
+`size` 1; `turn` degrees; `hang` true lets them hang down, false lays them square to it. `on`; `name`; `colour`; `mirror`. For one right round a thing `band` is simpler.
+
 ## ridge
 Raise a ground mesh into hills or mountains whose top follows a line drawn in the picture. `skyline` pixels; `away` metres from the viewer, or a
 pixel of the ground to be as far as; `width` pixels from foot to foot; `sharp` 0 to 1; `rough` 0 to 1; `on` the ground; `seed`.
 
+## land
+Shape a ground mesh from any view. An `area` or a `path` of `width` 60; `by` metres up, or down below 0 (a lake's bed, a sunken path, a knoll), or `to` a pixel of it: level with the ground there; `soft` 40 pixels over
+which it goes over into what is round it; `rough` 0 to 1; `smooth` false keeps corners; `on` the ground; `seed`. From `view: "top"` a pixel is a place on a map.
+
+## rock
+Hew a `form` or `block` that has about the right outline into rock: blocks that lie in layers, with flat sides that thin flakes came off, level tops to plant on, ledges, worn beds and broken corners; what could not stand is left out. `on` one name or several; `size` 60 pixels, how large
+the middle blocks are: a cliff four to six of them high also gets gullies from its top to its foot, blocks three times as large on the buttresses between them and small ones in them, and keeps the outline you drew; with `size` about as wide as the thing
+itself it is one boulder: a few broad sides, shoulders aslant, `ledges` where pieces are gone; `ledges` 0 tall columns to 1 low slabs; `strata` 0 to 1, how much hard and soft beds run on through all blocks at one height, as in a real cliff; `rough` 0 to 1, how uneven; `faces` in all; `seed`. Then `finish` ROCK, then `paint` with `where` UP for grass on its ledges.
+
+## water
+Fill a hollow of a ground with water. `at` a pixel of its shore, not of its bottom; `rise` metres higher or lower than the ground is there (-0.5 leaves a bank); `colour` where it is shallow,
+`deep`, `foam`; `clear` metres down to which the bed shows; `shore` metres of foam; `on` the ground; `texture`; `name`; `seed`. LIT mirrors in it, breaks it in foam round whatever stands in it now,
+and wets stone and sand just above it, `shore` wide.
+
+## fall
+Water that falls over a cliff. `path` from its lip down to where it lands (drawn from above the rock's edge, it begins at the edge; `lip` in the answer says where: set stones and grass on both sides of it, as where a stream comes out); `width` 40 pixels, or several along it; `on` the cliff: it follows the rock, and springs off what stands out;
+`colour`, `deep`; `strands` 26; `foam` 1, at its foot (0 for one far off); `mist` 1, over its foot, in LIT pictures (up to 3); `name`; `seed`. After the `water` it lands in, which it then churns up.
+
 ## faces
 Work on faces. Choose them with `at` pixels, `area` an outline, `path` a stroke of `width` 20, or `all` true; then `grow` rings more
 (or fewer, below 0), or `like` FLAT (all that lie flat with them) or ISLAND (all joined to them); `through` takes the hidden ones too.
-`op` EXTRUDE (`by` pixels out, or `to` a pixel; `times`, `scale` of the new end; `each` face by itself), INSET (`by`), SCALE (`scale`), DELETE,
-COVER (a new sheet over them that ends just where `area` is drawn, `by` 4 pixels off, `name`, `colour`: a sleeve, a stocking, a bodice; then `surface` SHELL for its thickness), SEPARATE
+`op` EXTRUDE (`by` pixels out, or `to` a pixel; `times`, `scale` of the new end; `each` face by itself), INSET (`by`), SCALE (`scale`), DELETE (with shape keys too, which the others would break),
+COVER (a new sheet over them that ends just where `area` is drawn, `by` 4 pixels off, `name`, `colour`: a sleeve, a stocking, a bodice; `taut` 0 to 1 draws it smooth over what is under it, as cloth and not as skin; `open` an outline or several that it leaves free on the side turned to you, cut just there: a coat's front, a neckline, a slit; then `surface` SHELL for its thickness), SEPARATE
 (the chosen faces become a thing called `name`),
 DISSOLVE, SUBDIVIDE (`times`), SMOOTH, FLAT, FLIP, COLOUR (`colour`); `on`; `mirror`. Each step finds its faces anew: after an EXTRUDE towards you
 the same pixel is on the new end, and after one to the side maybe on another face.
@@ -109,23 +152,48 @@ Put forms together. `op` JOIN (one object; pieces keep their outlines in TOON), 
 Colour on a surface, into its texture (made and unwrapped if there is none) or its vertices. One of `path` (a stroke), `area` (an outline to
 fill) or `all` true; `colour`; `width` 30, or several spread along the path; `hardness` 0.7; `opacity` 1; `pressure`; `taper` true thins both ends; `softness` pixels an area's edge fades over;
 `blend` MIX, MULTIPLY, SCREEN, OVERLAY, ADD, BLUR; `grain` 0 to 1 breaks it up like a dry brush (`grain_size`); `where` UP, DOWN, SIDE, CAVITY or EDGE only;
-`dabs` makes a stroke of separate round dabs of many sizes, thrown that share of the width to its sides (0.2 to 0.6: clouds, leaves, moss, freckles; `seed`);
+`dabs` makes a stroke of separate round dabs of many sizes, thrown that share of the width to its sides (0.2 to 0.6: leaves, moss, pebbles, freckles; `dab` pixels, how large, where the stroke is wide; `seed`);
 `facing` degrees, such as 60: only what is turned no further away from you, so that nothing smears round the side; `spill` true lets a stroke's width
-run on over parts in front of or behind the one its line is on; `through` paints what is hidden too, straight through to the back; `into` AUTO, TEXTURE, VERTICES; `texture` 2048; `smooth` false keeps corners; `on`; `mirror`; `seed`.
+run on over parts in front of or behind the one its line is on; `through` paints what is hidden too, straight through to the back; `into` AUTO, TEXTURE, VERTICES; `texture` pixels wide (by itself as fine as this view and the thing's size need); `own` true first gives it a copy of a picture that other things are painted in as well, such as two eyes; `smooth` false keeps corners; `on`; `mirror`; `seed`.
 
 ## sky
 A sky behind everything, to paint on. `colours` from the horizon up to overhead: one or more, or `[share, colour]` pairs (0 the horizon, 1 overhead); `strength` 1, its light
-in a render; `texture` 4096. It shows in views with perspective. Then `paint` and `gradient` with `on` SKY, or whose first pixel is on the sky, paint it: clouds, a sun, stars.
+in a render; `texture` 4096. It shows in views with perspective. Then `paint` and `gradient` with `on` SKY, or whose first pixel is on the sky, paint it: a sun, stars, haze.
+
+## cloud
+A cloud painted on the sky, billow on billow, lit from where the scene's light stands. `path` its flat foot, from end to end; `high` pixels, one number or several along it, so that it has a tower and low ends;
+`kind` BILLOW (heaps) or WISP (thin streaks high up); `colour`, `shade`; `opacity`; `seed`. First `sky` and `light`. One large heap, two or three small ones, much of the sky clear.
+
+## light
+The light of the scene, in the pictures of mode LIT, in the file and in a render. `side` 35 degrees round from behind you to the right (below 0 to the left) and `height` 45 up, or `at` the pixel of the sky where the sun
+stands; `colour`; `strength` 1; `shade` what is left of a colour in the shade; `haze` metres at which air has taken half of a colour (a valley 400 to 1000; 0 none), `haze_colour` (left out: the sky's); `glow` 0.25;
+`vivid` 0 to 1, stronger colours in the end; `clouds` 0 to 1, how much of the land lies in the shadow of clouds (0.35 parts a wide green; in LIT pictures only), `cloud_size` 60 metres, `cloud_seed` where; `sunlit` and `shaded`, lists of `[x, y]` or `[x, y, wide]` in
+pixels: there the clouds part, or one stands before the sun, whatever the seed (`[]` for none); `off` true. What is left out stays as it was.
 
 ## gradient
 A run of colours over all of a thing, or an `area` of it. `from`, `to` pixels; `colours` two or more, or `[share, colour]` pairs; `round` true runs
-outwards from `from`; and `opacity`, `blend`, `grain`, `grain_size`, `where`, `facing` (with `area`), `through` (true here, unless there is an `area`), `smooth`, `softness`, `into`, `texture`, `on`, `mirror`, `seed` as for paint.
+outwards from `from`; and `opacity`, `blend`, `grain`, `grain_size`, `where`, `facing` (with `area`), `through` (true here, unless there is an `area`), `smooth`, `softness`, `into`, `texture`, `own`, `on`, `mirror`, `seed` as for paint.
 
 ## toon
 The toon look as part of the things themselves: a material with two bands of light and a drawn outline, in the file, in a render and for a game engine. Until then, TOON is only a way
 of looking. `on` one name or several (`"*"` is everything); `width` pixels of the outline (default 2 mm on a person); `line` its colour; `shadow` what shadows are tinted with; `soft` 0 to 1, the
 edge between light and shadow; `rim` 0 to 1, a light rim; `off` true takes it away. You can paint on afterwards. A thing of several colours gets them in one picture: `texture` is its width, by
 default as wide as those it had, or fit for its size.
+
+## finish
+What a thing is made of: its toon look, set and painted as studios do it. Darker corners, light worn edges, the shadow's own tint, a line in a deep tone of the colour, and the shine of its kind. `on` one name or several; `kind` SKIN, CLOTH,
+SILK, LEATHER, METAL, GEM, HAIR (with a ring of light), ROCK, GLOW (shines of itself: runes, falling water), SHEER (thin over skin, `under` its colour); `corners`, `edges`, `shine` 0 to 1; `part` a colour: only what is
+painted so, for a dress with gold on it; `ring` -1 to 1, how high the light on hair lies; `line` a colour and `width` pixels of the outline; `shadow` a colour;
+`even` 0 to 1, how much of the small folds the border of the shade leaves out (cloth 0.7); `cast_on` 0 to 1, how much the shadows of other things show on it in LIT (cloth 0.3, hair 0.25, skin and
+stone 1): a costume is shaded by its own form, or it is all blots. The folds of CLOTH, SILK and LEATHER, such as the `pleats` of a skirt, are painted dark in their depth, so give them real depth. SKIN on a face with a shadow map (from `agent_create`) draws that anew, for the form it has now: do it after every `reshape` of a face. After the flat colours, instead of `toon`. JOIN many small things of one kind first.
+
+## pose
+Pose a figure that has a skeleton; what it wears is tied to the skin under it and comes along, so dress it first (the skin under tight clothes is then left out, so it cannot come through; a skirt hangs from the hips and goes with a leg only as far as that swings). `stance` STAND, POISE, READY, WALK, CAST, LEAP, SIT or KNEEL; then `at` a pixel on a hand, a foot, the head or the
+hips and `to` the pixel it goes to, `nearer` pixels as well; `toward` a pixel the elbow or knee of that limb points at; for a hand `fingers` the pixel they point at and `palm` the one it faces: places
+in the picture like `to`, not steps from the wrist, `[x, y]` or `[x, y, nearer]` than the wrist (a hand on the hip: `fingers` past the belly, `palm` on the body, `hands` RELAXED), or `holds` a thing it takes hold of, a staff, a hilt, a rope: put that where it is to be first, then `at` the hand and `to` a pixel on the thing (default its nearest place);
+the hand turns to it, each finger closes until it touches and the thumb goes over the front, and it tells which are `touching`. It is not tied, but a later `pose` takes it for clothing unless `wear` says what to tie (`[]` nothing). `turn` parts by their motions, such as `{"forearm_l": ["flex", 40], "head": [["twist", 15], ["tilt", 5]]}`;
+`hands` OPEN, RELAXED, GRACEFUL, SPREAD, FIST, GRIP, POINT or PEACE, or `{"L": ..., "R": ...}`; `wear` names to tie, where it does not find them; `stiff` names that keep their shape at a joint, such as metal or a boot's cuff, those of a list in the list as one piece: `[["Cuff", "CuffRim", "Sleeve"], "Badge"]`; `rest` true first puts it back as it was built; `on`.
+It tells where the joints are in the picture: a hand's or a foot's can be given as `at` even where a sleeve hides it. What is posed can still be touched up as it is seen: `move`, `bend`, `outline`, `clear` and `sculpt` work where the picture shows it, on both sides with `mirror`.
 
 ## place
 Move, turn and size things. `on` one name or several; `to` a pixel its middle goes to (or what is at `from` does), staying as far off as it was; `rest` true
@@ -141,8 +209,8 @@ Copies of things over the ground that shows. `what` names; `area` an outline or 
 Many copies of a small thing all over a form, as one mesh shaded as the form is: leaves on a crown, feathers, fur, scales, shingles, petals. `what` names (draw it
 large and flat with `poly` or `form`, its root down); `on` the form, all of it, or an `area` or `path` (with `width`) of it; `count` 300; `size` [0.8, 1.2]; `tilt` 0 flat on it
 to 1 standing; `toward` UP, DOWN or `[dx, dy]` in the picture, else every way; `turn` degrees at random; `where` UP, DOWN or SIDE; `apart` metres; `lift` pixels;
-`colours` FORM (each takes the form's paint where it grows: paint the form first) or OWN; `vary` 0.3, how far off it takes it from; `shade` 1 lit as the form, 0 each as
-itself; `through`; `name`; `seed`.
+`colours` FORM (each takes the form's paint where it grows: paint the form first) or OWN; `vary` 0.3, how far off it takes it from; `tips` a colour each turns to at its tip, `tipped` 0.5 how far (grass: without it, blades vanish in the ground they are coloured by); `drifts` 0 to 1 how far tall and short patches
+alternate, as in a meadow (0.6); `shade` 1 lit as the form, 0 each as itself; `through`; `name`; `seed`.
 
 ## remove
 Take things out of the scene. `on` one name or several.

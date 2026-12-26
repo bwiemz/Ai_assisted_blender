@@ -23,6 +23,7 @@ import numpy.typing as npt
 
 from .. import uv
 from .._links import components
+from ._work import HEWN
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -32,6 +33,12 @@ Bools = npt.NDArray[np.bool_]
 _FEW = 3000
 #: The least share of the surface a piece of the UV map may have before it joins one beside it.
 _LEAST = 0.004
+#: The same for a piece that is only there because what it was in folded over itself.
+_SPECK = 3e-5
+#: The area of a piece by its outline's square, below which it is a needle; a round one has 0.08, a strip ten times as long as wide 0.02.
+_NEEDLE = 0.002
+#: How much of the texture a layout covers at least; else it is laid out anew, by looking at each piece from its side.
+_FILLED = 0.15
 _CHECKED = 1024  # texels: how finely it is looked whether a layout lies over itself
 
 
@@ -87,16 +94,22 @@ def overlapping(mesh: bpy.types.Mesh, uv_map: str, charts: Ints) -> Ints:
 def lay_out(obj: bpy.types.Object, size: int) -> int:
     """Give an object's mesh a new UV map for a texture ``size`` pixels wide; how many pieces it has."""
     mesh = cast(bpy.types.Mesh, obj.data)
-    if len(mesh.polygons) <= _FEW:
-        return int(uv.unwrap(obj, seams="AUTO", texture_size=size)["islands"])
+    if len(mesh.polygons) <= _FEW and HEWN not in mesh:
+        told = uv.unwrap(obj, seams="AUTO", texture_size=size)
+        if float(told["utilization"]) >= _FILLED:
+            return int(told["islands"])
     edges, faces, normals, areas, lengths = _around(obj, mesh)
+    if HEWN in mesh:  # its faces are planes: seen from its side, each lies as it is, which no unfolding does better
+        charts = _charts(faces, normals, areas, lengths, rounds=0, least=3e-4)
+        return _pressed(obj, charts, faces, normals * areas[:, None], size, slant=0.5)
     charts = _charts(faces, normals, areas, lengths, rounds=round(0.12 * len(normals) ** 0.5), least=_LEAST)
-    pieces = 0
+    pieces, filled = 0, 0.0
     for attempt in range(3):
         cut = np.zeros(len(mesh.edges), dtype=np.bool_)
         cut[edges] = charts[faces[:, 0]] != charts[faces[:, 1]]
         cast(Any, mesh.edges).foreach_set("use_seam", cut)
-        pieces = int(uv.unwrap(obj, seams="KEEP", texture_size=size)["islands"])
+        told = uv.unwrap(obj, seams="KEEP", texture_size=size)
+        pieces, filled = int(told["islands"]), float(told["utilization"])
         name = next((layer.name for layer in mesh.uv_layers if layer.active), mesh.uv_layers[0].name)
         folded = np.isin(charts, overlapping(mesh, name, charts))
         if attempt == 2 or not folded.any():
@@ -105,7 +118,43 @@ def lay_out(obj: bpy.types.Object, size: int) -> int:
         finer = _charts(faces, normals, areas, lengths, rounds=2 if attempt == 0 else 0, least=0.0)
         charts = np.where(folded, len(charts) + finer, charts)
         charts = components(len(charts), faces[charts[faces[:, 0]] == charts[faces[:, 1]]])
+        charts = _joined(charts, faces, areas, lengths, least=_SPECK, needles=True)
+    if filled < _FILLED:  # a piece was blown up in unfolding, and has left the others no room
+        pieces = _pressed(obj, charts, faces, normals * areas[:, None], size)
     return pieces
+
+
+def _looks(charts: Ints, sides: Floats) -> tuple[Ints, Floats]:
+    """Each face's piece, counted from 0, and which way each piece looks."""
+    ids, which = np.unique(charts, return_inverse=True)
+    looks = np.column_stack([np.bincount(which, sides[:, k], len(ids)) for k in range(3)])
+    return which, looks / np.maximum(np.linalg.norm(looks, axis=1, keepdims=True), 1e-12)
+
+
+def _pressed(obj: bpy.types.Object, charts: Ints, faces: Ints, sides: Floats, size: int, *, slant: float = 0.2) -> int:
+    """Lay each piece out as it is seen from the side it looks to, which always comes out; how many pieces there are. ``slant``: how
+    far its faces may turn from there, as the share of their width that is still seen."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    places = _read(mesh.vertices, "co", np.float32, 3).astype(np.float64) @ np.array(cast(Any, obj.matrix_world), dtype=np.float64)[:3, :3].T
+    which, looks = _looks(charts, sides)
+    for _ in range(3):  # what is turned away from the side its piece is seen from is a piece of its own
+        away = np.einsum("nk,nk->n", sides, looks[which]) < slant * np.linalg.norm(sides, axis=1)
+        parts = 2 * which + away
+        which, looks = _looks(components(len(which), faces[parts[faces[:, 0]] == parts[faces[:, 1]]]), sides)
+    aside = np.cross(np.eye(3)[np.argmin(np.abs(looks), axis=1)], looks)
+    aside /= np.maximum(np.linalg.norm(aside, axis=1, keepdims=True), 1e-12)
+    above = np.cross(looks, aside)
+    of_corner = np.repeat(which, _read(mesh.polygons, "loop_total", np.int32))
+    corners = places[_read(mesh.loops, "vertex_index", np.int32)]
+    flat = np.column_stack([np.einsum("nk,nk->n", corners, axis[of_corner]) for axis in (aside, above)])
+    flat -= flat.min(axis=0)
+    flat /= max(float(flat.max()), 1e-12)
+    flat[:, 0] += 1.5 * of_corner  # each by itself, not touching the next
+    if not mesh.uv_layers:
+        _ = mesh.uv_layers.new(name="UVMap")
+    name = next((layer.name for layer in mesh.uv_layers if layer.active), mesh.uv_layers[0].name)
+    cast(Any, mesh.uv_layers[name].uv).foreach_set("vector", flat.astype(np.float32).ravel())
+    return int(uv.pack([obj], name, texture_size=size)["islands"])
 
 
 def _around(obj: bpy.types.Object, mesh: bpy.types.Mesh) -> tuple[Ints, Ints, Floats, Floats, Floats]:
@@ -138,9 +187,22 @@ def _charts(faces: Ints, normals: Floats, areas: Floats, lengths: Floats, *, rou
         looks = beside / 4.0
     ways = np.argmax(np.column_stack([looks, -looks]), axis=1)
     charts = components(count, faces[ways[faces[:, 0]] == ways[faces[:, 1]]])
+    return _joined(charts, faces, areas, lengths, least=least)
+
+
+def _joined(charts: Ints, faces: Ints, areas: Floats, lengths: Floats, *, least: float, needles: bool = False) -> Ints:
+    """Pieces with less than a share of the whole surface joined to the one they share most edge with; ``needles``: also those that
+    are hardly wider than a line, which do not unfold."""
+    count = len(charts)
     for _ in range(12):
         room = np.bincount(charts, areas, minlength=count)
-        small = room[charts] < least * float(areas.sum())
+        lost = room < least * float(areas.sum())
+        if needles:
+            ours = charts[faces]
+            apart = np.where(ours[:, 0] != ours[:, 1], lengths, 0.0)
+            round_ = np.bincount(ours[:, 0], apart, count) + np.bincount(ours[:, 1], apart, count)
+            lost |= room < _NEEDLE * round_ ** 2
+        small = lost[charts]
         ours = charts[faces]
         beside = np.concatenate([ours, ours[:, ::-1]])
         cross = (beside[:, 0] != beside[:, 1]) & small[np.concatenate([faces[:, 0], faces[:, 1]])]

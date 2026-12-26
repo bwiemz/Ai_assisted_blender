@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 """
-Rigging: body markers and a UE5-mannequin rig builder, secondary bone chains (from curves or
+Rigging: body and finger markers and a UE5-mannequin rig builder, secondary bone chains (from curves or
 hair cards) with spring bones and collision capsules, ARKit-52 and anime face shapes and view-angle
 correctives for template heads,
 RBF pose-space correctives, joints whose skin keeps its form when they bend (``joints``), and ragdolls, joint limits, cloth masks and retarget chains for game engines.
@@ -15,6 +15,7 @@ from . import (
     builder,
     chains,
     face_shapes,
+    fingers,
     joints,
     markers,
     physics,
@@ -43,6 +44,7 @@ from .face_shapes import (
     drive_view_correctives,
     view_corrective_table,
 )
+from .fingers import bind_fingers, finger_markers
 from .markers import MARKERS, markers_from_mesh
 from .physics import Body, Joint, cloth_mask, export_physics, joint_limits, ragdoll
 from .rbf import (
@@ -86,6 +88,7 @@ __all__ = (
     "add_chain",
     "add_pose_driver",
     "add_view_correctives",
+    "bind_fingers",
     "build_rig",
     "builder",
     "chains",
@@ -101,6 +104,8 @@ __all__ = (
     "export_pose_drivers",
     "export_springbones",
     "face_shapes",
+    "finger_markers",
+    "fingers",
     "fit_capsules",
     "joint_limits",
     "joints",

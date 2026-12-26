@@ -21,6 +21,8 @@
 
 #include "BLI_array.hh"
 #include "BLI_math_constants.hh"
+#include "BLI_math_vector.hh"
+#include "BLI_math_vector_types.hh"
 #include "BLI_task.hh"
 #include "BLI_vector.hh"
 
@@ -1240,6 +1242,81 @@ static PyObject *py_tex_distance(PyObject * /*self*/, PyObject *args, PyObject *
 
 /** \} */
 
+/* -------------------------------------------------------------------- */
+/** \name Noise at places in space
+ * \{ */
+
+/** Two layers, so that what is masked by it breaks up as dry paint does. */
+static double noise_layer(const double3 &at)
+{
+  const double3 cell = math::floor(at);
+  double3 f = at - cell;
+  f = f * f * (double3(3.0) - 2.0 * f);
+  /* 32 bits wide, so that sums and products wrap round. */
+  const uint32_t primes[3] = {73856093u, 19349663u, 83492791u};
+  const uint32_t first = uint32_t(int64_t(cell.x)) * primes[0] +
+                         uint32_t(int64_t(cell.y)) * primes[1] +
+                         uint32_t(int64_t(cell.z)) * primes[2];
+  double total = 0.0;
+  for (int corner = 0; corner < 8; corner++) {
+    const uint32_t x = corner & 1, y = corner >> 1 & 1, z = corner >> 2;
+    uint32_t key = first + primes[0] * x + primes[1] * y + primes[2] * z;
+    key = (key ^ (key >> 15)) * 0x2C1B3C6Du;
+    key = (key ^ (key >> 12)) * 0x297A2D39u;
+    const double value = double((key ^ (key >> 15)) & 0xFFFFu) / 65535.0;
+    total += value * (x ? f.x : 1.0 - f.x) * (y ? f.y : 1.0 - f.y) * (z ? f.z : 1.0 - f.z);
+  }
+  return total;
+}
+
+PyDoc_STRVAR(
+    /* Wrap. */
+    py_noise_at_doc,
+    ".. function:: noise_at(points, seed)\n"
+    "\n"
+    "   Smooth noise at places in space, its lumps about 1 wide, with a finer layer on it.\n"
+    "   Places run in parallel.\n"
+    "\n"
+    "   :arg points: Float64, 3 per place, finite.\n"
+    "   :arg seed: Another number gives another noise.\n"
+    "   :type seed: int\n"
+    "   :return: Float64 per place, 0 to 1.\n"
+    "   :rtype: bytes\n");
+static PyObject *py_noise_at(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *py_points = nullptr;
+  int seed = 0;
+  if (!PyArg_ParseTuple(args, "Oi:noise_at", &py_points, &seed)) {
+    return nullptr;
+  }
+  PyBuf buffer;
+  if (!buffer.acquire(py_points, 'd', -1, "points")) {
+    return nullptr;
+  }
+  if (buffer.size() % 3 != 0) {
+    return value_error("points must have 3 numbers per place");
+  }
+  const Span<double3> points = buffer.span<double>().cast<double3>();
+  for (const double3 &point : points) {
+    /* Farther out there are no fractions left to blend by, and no whole numbers to hash. */
+    if (!(math::reduce_max(math::abs(point)) < 1e12)) {
+      return value_error("points must be finite numbers nearer than 1e12");
+    }
+  }
+  Array<double> values(points.size());
+  Py_BEGIN_ALLOW_THREADS;
+  threading::parallel_for(points.index_range(), 4096, [&](const IndexRange range) {
+    for (const int64_t i : range) {
+      values[i] = 0.65 * noise_layer(points[i] + double3(17.0 * seed)) +
+                  0.35 * noise_layer(points[i] * 2.3 + double3(17.0 * (double(seed) + 1.0)));
+    }
+  });
+  Py_END_ALLOW_THREADS;
+  return bytes_from(values.as_span());
+}
+
+/** \} */
+
 #ifdef __GNUC__
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Wcast-function-type"
@@ -1255,6 +1332,7 @@ PyMethodDef tex2d_methods[] = {
      (PyCFunction)py_tex_flood_fill,
      METH_VARARGS | METH_KEYWORDS,
      py_tex_flood_fill_doc},
+    {"noise_at", py_noise_at, METH_VARARGS, py_noise_at_doc},
     {"mask_fill_holes", (PyCFunction)py_mask_fill_holes, METH_VARARGS, py_mask_fill_holes_doc},
     {"tex_slope_blur",
      (PyCFunction)py_tex_slope_blur,
