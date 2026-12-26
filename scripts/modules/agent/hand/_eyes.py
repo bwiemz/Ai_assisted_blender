@@ -11,7 +11,7 @@ means the same place when something is done there. Pixels are (x, y) from the pi
 
 from __future__ import annotations
 
-__all__ = ("Held", "beside", "direct", "forget", "framed", "free", "held", "hold", "inner", "names", "place_at",
+__all__ = ("Held", "beside", "direct", "forget", "framed", "free", "held", "hold", "inner", "names", "own_faces", "place_at",
            "scene_bounds", "things", "through", "visible")
 
 import itertools
@@ -28,6 +28,7 @@ import numpy.typing as npt
 from .._eye import View, _camera_view, find_view  # pyright: ignore[reportPrivateUsage]
 from .._numbers import finite, shown
 from ..schema import suggest
+from ..snapshot import SKIP_ATTRIBUTE
 
 Floats = npt.NDArray[np.float64]
 
@@ -141,6 +142,17 @@ def visible() -> list[bpy.types.Object]:
 
 
 # -- Making views ---------------------------------------------------------------------------------
+
+
+def own_faces(mesh: bpy.types.Mesh, triangles: npt.NDArray[Any]) -> npt.NDArray[np.bool_]:
+    """Which triangles of an object as it shows are its own, by their vertices: a toon outline is a copy of its surface round it, turned
+    inside out, with the same UVs. Paint, light and what grows on a form have to do with the form alone."""
+    extra = cast(Any, mesh.attributes.get(SKIP_ATTRIBUTE))
+    if extra is None or extra.domain != 'POINT':
+        return np.ones(len(triangles), dtype=np.bool_)
+    left = np.empty(len(mesh.vertices), dtype=np.bool_)
+    extra.data.foreach_get("value", left)
+    return ~left[triangles].any(axis=1)
 
 
 def scene_bounds(objects: Iterable[bpy.types.Object]) -> tuple[Floats, Floats] | None:

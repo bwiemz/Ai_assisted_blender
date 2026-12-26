@@ -421,7 +421,7 @@ def check_weights(mesh_obj: bpy.types.Object, armature_obj: bpy.types.Object, *,
 #: - ``twist``: about the bone itself (positive turns the front to the character's left, for a
 #:   bone pointing up).
 #: - ``tilt``: toward the character's left.
-#: - ``curl``: toward the palm (fingers, a wrist), on rigs with ``index_01`` and ``pinky_01``
+#: - ``curl``: toward the palm (fingers, a wrist; a thumb: over it), on rigs with ``index_01`` and ``pinky_01``
 #:   bones; else as ``flex``.
 #:
 #: The character's front is from its ``foot`` toward its ``ball`` bones (else -Y), up is +Z, and
@@ -521,6 +521,14 @@ class _Skeleton:
             return None
         return -normal.normalized() if side == "_l" else normal.normalized()
 
+    def _across(self, bone: bpy.types.Bone, side: str, palm: Vector) -> Vector:
+        """Which way a finger curls: toward the palm, and a thumb over it, to the foot of the ring finger."""
+        hand, ring = self.bones.get("hand" + side), self.bones.get("ring_01" + side)
+        if hand is None or ring is None or not bone.name.startswith("thumb"):
+            return palm
+        over = ring.head_local + 0.3 * (ring.head_local - hand.head_local).length * palm - bone.head_local
+        return over.normalized() if over.length > 1e-9 else palm
+
     def axis(self, bone: bpy.types.Bone, motion: str) -> Vector:
         """The armature-space axis about which a positive angle gives ``motion``."""
         d = self.direction(bone)
@@ -536,7 +544,7 @@ class _Skeleton:
             return axis.normalized() if axis.length >= _DEGENERATE else self.forward.copy()
         if motion == "curl":
             palm = self.palm(side) if side else None
-            axis = _cross(d, palm) if palm is not None else Vector()
+            axis = _cross(d, self._across(bone, side, palm)) if palm is not None else Vector()
             if axis.length >= _DEGENERATE:
                 return axis.normalized()
         return self.flex_axis(bone)

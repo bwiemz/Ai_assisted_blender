@@ -57,6 +57,7 @@ from ..parts import faces_of
 from ..parts import stamp as _stamp
 from ..retopo.templates import LANDMARKS, TEMPLATE_ID
 from ..rig.builder import build_rig
+from ..rig.fingers import bind_fingers, finger_markers
 from ..rig.joints import correct
 from ..rig.markers import markers_from_mesh
 from ..skin import (
@@ -347,8 +348,10 @@ def base_character(*, name: str = "Hero", height: float = 1.65, style: str = "BA
         mesh.polygons.foreach_set("use_smooth", np.ones(len(mesh.polygons), dtype=bool))
         _unwrap(obj, faces_of(obj, "neck"))  # join_neck's part "neck" is the bridge, until the bones' parts
         obj["agent_landmarks"] = marks
-        armature = build_rig(markers_from_mesh(obj), name=f"{obj.name}_rig")
+        markers = markers_from_mesh(obj)
+        armature = build_rig({**markers, **finger_markers(obj, markers)}, name=f"{obj.name}_rig")
         _ = bind(obj, armature, max_influences=_BIND_INFLUENCES)
+        _ = bind_fingers(obj, armature, max_influences=_BIND_INFLUENCES)
         _rigid_head(obj, armature, marks)
         _correctives(obj, armature)
         _ = _auto_parts(obj, by=["BONE"])
@@ -477,7 +480,8 @@ def _correctives(obj: bpy.types.Object, armature: bpy.types.Object) -> None:
 def _face_faces(obj: bpy.types.Object, marks: dict[str, int]) -> list[int]:
     """
     The head's faces in front of its ears and jaw, from below the chin to the forehead: from parts
-    ``head`` and ``neck``, as the skin gives the lips and chin to the neck's bones.
+    ``head`` and ``neck``, as the skin gives the lips and chin to the neck's bones. The neck behind the
+    chin, and the hollow under the jaw, are no part of it: the chin casts its shadow there.
     """
     mesh = cast(bpy.types.Mesh, obj.data)
     co = _co(mesh)
@@ -489,6 +493,9 @@ def _face_faces(obj: bpy.types.Object, marks: dict[str, int]) -> list[int]:
     top = float(co[marks["forehead"], 2])
     head = np.union1d(faces_of(obj, "head"), faces_of(obj, "neck"))
     keep = (centres[head, 1] < plane) & (centres[head, 2] > chin - 0.5 * (mouth - chin)) & (centres[head, 2] < top)
+    front, back = (co[marks[k], :2] for k in ("neck_front", "neck_back"))
+    off = np.linalg.norm(centres[head, :2] - 0.5 * (front + back), axis=1) / max(float(np.linalg.norm(front - back)), 1e-9)
+    keep &= (off > 0.75) | (centres[head, 2] > mouth)
     return cast(list[int], head[keep].tolist())
 
 

@@ -1,7 +1,7 @@
 # Working by hand
 
 You draw on pictures. `look` gives one whose pixels are addresses; `do` works at those pixels and shows the result from the same
-place; `undo` takes a call back. What looks right comes from many small corrections, each judged with your own eyes, so:
+place, on this scale: LIT is how it will look in a game, CLAY its form alone; `undo` takes a call back. What looks right comes from many small corrections, each judged with your own eyes, so:
 
 1. Look. Say to yourself the one thing that is most wrong: first in the silhouette, then in the big forms, then in the small.
 2. Read the pixels of that place off the picture, and correct it with a few steps.
@@ -10,7 +10,7 @@ place; `undo` takes a call back. What looks right comes from many small correcti
 Never do ten things unseen. Never add detail to a form that is still wrong. Go round: a form is right only when it is right from
 the front, the side, the back and three quarters; `also: ["right", "back"]` draws those beside each picture, small, so that a mistake there shows at once.
 Things face the "front" view, toward -Y; "right" sees their left cheek. Pictures after `do` are drawn as the view was last looked at: CLAY while you shape,
-TOON or FLAT while you paint. Read the topics of what you are making, each with `guide(topic)`: order, character, face, hair, creature, clothes, props, landscape,
+TOON or FLAT while you paint, LIT once there is a `light`. Read the topics of what you are making, each with `guide(topic)`: order, character, face, hair, creature, clothes, props, landscape,
 painting, finishing, judging. Name things so that one name with a star means a group (`Hair1`, `Hair2`: `"Hair*"`), and hide what is in the way with `without: ["Hair*"]`.
 
 ## order
@@ -30,9 +30,31 @@ painting, finishing, judging. Name things so that one name with a star means a g
   above the middle. Small hands and feet for a youth; a neck thinner than a real one; a waist well in from ribs and hips.
 - The figure reads in curves that never face each other: where one side bulges, the other is flatter or bulges elsewhere.
 - From the side it is an S: chest forward, belly back, thighs forward, calves back.
-- Pose it before you dress it: weight on one leg, the hips tipped down to the free side and the shoulders the other way, the free knee `bend` a little and that foot set out
-  and forward, elbows never straight, wrists and fingers curved. Straight parallel legs and level shoulders look like a doll.
+- To start a hero, do not build a body from balls: `agent_create` (or `agent.hero`) gives a well made one with a skeleton and a face to work on; then everything that makes it
+  someone is by hand, in this order: clothes close to the skin, what hangs, trims, the face, hair, small things, `finish`, `light`, `pose`.
+- A figure with a skeleton is dressed as it stands and posed last with `pose`: a `stance`, then one or two pulls with `at` and `to`, then `hands`. What takes the
+  stiffness out of STAND or POISE: the hips a hand's breadth further over the standing foot, both feet put back where they were (`at` and `to` the same), the free knee `toward` the other and the viewer, the chest and the head each `tilt` 4 to 6 to that side.
+  Shares that worked: `turn` the pelvis `tilt` -4, spine_01 3, spine_03 7, the head -9; the hips 8 pixels over the standing foot and 6 up in a picture 1.8 m across, until that leg is straight. A foot's `flex` lowers its toes, `abduct` swings them out, `twist`
+  only rolls it; heel up, the ball bends back as far as the foot goes down. Then look from the "right" whether both soles are on one line.
+  Livelier: the free foot a foot's length back and out, its heel up (`to` 26 pixels aside and 12 up in a picture 1.8 m across, `nearer` -50), the knee `toward` the viewer.
+  Two legs that slant the same way look like stilts, and knees that touch look knock-kneed. A foot that points at the viewer is a stub: turn its toes 25 degrees off that line. Between the two: the free foot a little out from under its own hip (33 pixels aside of it there, `nearer` -20, its toes `flex`
+  -41 and the ball 41) and its knee pulled 70 pixels `toward` the standing leg and to the viewer. Show the figure on some ground: without a shadow under its soles any figure hangs in the air. A bent forearm lies in the picture, elbow, wrist and hand side by side: one that points at the viewer covers its own elbow and looks like a stump. A hand that offers something reads best open and
+  low before the hip, `palm` up; a staff stands on the ground beside
+  the feet, a hand's breadth further out than the hip, and is held with `holds` at the height of the ribs, the elbow `toward` a place below and behind: so the arm bends by a third to a half, and not like a hose. Any other
+  is posed before it is dressed: weight on one leg, the hips tipped down to the free side and the shoulders the other way, the free knee `bend` a little and that foot set out
+  and forward, elbows never straight, wrists and fingers curved. Straight parallel legs and level shoulders look like a doll, and so does a head that tilts alone: hips 14 degrees one way, waist and chest 9 and 11 the other, the head only 6.
+- Hands carry the pose. Say where they look, not how they turn: `at` the wrist, `to` where it goes, `toward` for the elbow, `fingers` and `palm`, then `hands`. A hand on the hip has its `fingers`
+  forward past the belly and its `palm` on the body, the wrist a palm's depth `nearer` than the hip, and is looked at from the side too, or its fingers sink in. Locks in front frame what is worn on the chest and leave it free.
+- A bent elbow or knee is round as rubber until its bone shows. Look square at the bend and `reshape` its outer edge: the back of the upper arm and the under side of the forearm run on nearly straight, and the point lies
+  just inside of where the two would meet; the inner edge is given as `stay`. A soft red (opacity 0.35) on the point and none of the hair's shadows on it make it skin.
+- A hand for gloves is slim: the palm as long as the middle finger, fingers that taper to a soft point, and a thumb that reaches the middle of the index finger's first bone, or it cannot close over a hilt. What it holds is as thick as two of its fingers, no more.
 - Shoulders are not balls stuck on: start the arm well inside the chest, FUSE it with the torso, or cover the joint with a sleeve or a pauldron.
+- An arm is no pipe: it swells below the shoulder and again below the elbow, is narrow just above the elbow and at the wrist, and its two sides swell at different heights. A leg likewise: the calf's outer side is fullest higher
+  than its inner one. Small `move`s of 2 to 4 millimetres from the front are enough.
+- Legs that read as pipes get their form from `reshape`: from the front the outer and the inner edge of the whole leg, from the "right" its front and back. In shares of the thigh's greatest width, which is in its upper third: just above
+  the knee 0.6, below the knee 0.55, the calf 0.68, the ankle 0.32. A boot's shaft and cuff follow the calf at 5 millimetres, or it is a bucket.
+- A boot is a foot first: a `block` from the side and the top with the heel raised, an arch and a toe that ends in a soft point; a waisted sole under it, a heel of its own; the shaft a second `block`, FUSED with it. Look at it
+  from the side: one must see daylight under the arch. A toe cap in the colour of the sole makes it a shoe, one of gold a toy. Then `faces` DELETE the bare foot in it, once the body is bound, or it shines through.
 - Body under clothes: model it only where it shows. Leave a gap of 5 to 10 mm between skin and cloth, or it shines through.
 
 ## face
@@ -42,19 +64,51 @@ painting, finishing, judging. Name things so that one name with a star means a g
   three quarters; that line makes or breaks an anime face, so check it from `az30` and `az45` more often than from the front.
 - Start from one `block` of the whole skull and jaw, sockets as wide shallow dents. Paint eyes, brows and blush on one side with
   `mirror: "X"`; an upper lash is one stroke whose `width` list swells in the middle ([3, 11, 14, 10, 2]).
+- To give a face other forms, `reshape` it with all lines of a view at once, in this order: from the front the jaw from ear to chin, both lids and the mouth, with the eyes in `with`; from the "right" the profile
+  (forehead, the dip between the eyes, the nose's point, the lip, the chin, the way back under it); from `az-40` the cheek: in at the eye, out below it, by a few pixels. Judge it bare, in CLAY, from three sides, before anything is painted.
+- One line alone is changed with `move`: a path for `from` (the upper lid as it is) and one for `to` (as it should be), `width` about the height of the
+  eye. Calm: the upper lid flatter, its outer end lower, the lower lid up a little. Then a few strokes and no more: a dark lash line of its own (`draw`, `onto`, thickest at two
+  thirds, a short flick at the end), brows thin and a little inward, `paint` blush low on the cheeks with `hardness` 0 at 0.3 `opacity`, a short line for the nose, a warm darker one for the mouth.
+- The iris is large: the upper lid cuts it and the lower one touches it; a whole ring of white round it stares, and so does a pupil wider than a third of it. Large irises look cross-eyed when both point straight ahead: turn each a little outward. Lower the lash's inner end, lift the outer one. Then the jaw in one `move`: from the
+  ear a soft line in to a small chin, no corner where cheek and jaw meet. Judge a face as small as it will be seen, with the whole figure in the picture, and not only close by.
+- An ear that hair covers breaks the line of the cheek from the other side. From the "right", `move` it into the head: `from` and `to` the same line down the ear, `nearer` minus its own depth. From the front, with
+  `through`, the cheek beside it is drawn in as well, and the jaw looks heavy.
+- Lashes: put the middle of the stroke on the skin just outside the opening, and let its `width` cover the lid's edge; a line over the opening itself sinks behind the eyeball. Three pieces: the long arc, thickest at its outer third, and
+  two short flicks at the outer corner; then a fine lower line on the outer half alone, and a thin fold above in a deeper skin tone. The shade of the lid on the eye, blue and `blend` MULTIPLY over the upper third, sets the eye into the face.
+- An eye is a story in five tones: near black at the top, the full colour in the middle, a light neighbour of it at the foot (blue to mint); a dark ring, a dark pupil, one large light up on the side the light comes from and a small one across from it.
+- A smile that is painted beats one that is cut: close the slit with `reshape` (both lips on one line) and `paint` the mouth on the smooth skin: a deep red shape, a light strip for the teeth under its upper line, a pink tongue at its foot. A slit that is only pressed shut shows as a dark line once the head tilts:
+  delete the faces inside the mouth and merge each point of the lower lip with the one above it.
+- After the last `reshape`, `finish` the face as SKIN: that draws its shadow map anew. The old one shows the old mouth and jaw as smears.
+- The corners of the mouth decide the mood: a little up, the lips a finger's breadth apart with a warm dark between them, is a smile at any size; a short flat line is a doll.
 - Keep it smooth: large SMOOTH strokes, no lumps under the light from the side (`light`). Eyes, brows and mouth are painted or thin
   forms laid on, not carved.
 
 ## hair
-- A cap a little larger than the skull, then locks on it, in this order: back, sides, fringe, then a few loose ones. `draw` them `onto` the cap: from its edge on they hang by
-  themselves. Draw back and sides from the "top" view or `az180el40`, the fringe from `az0el40`, where whorl and tips both show; look at each from the side.
-- A lock is `draw` with section LOCK, wide in its upper third and pointed (`width` [30, 44, 26, 3]), its path an S or C and never
-  straight. Start it from the whorl or the parting. Neighbours overlap by a third.
-- Three sizes: a few large locks make the shape, middle ones break its edge, thin ones fall across. About 60 : 30 : 10. No two next to
-  each other alike in length, width or curve: a row of equal spikes is the commonest mistake.
-- The outline of the hair is what one sees. Look at it as SILHOUETTE.
-- Colour: one `gradient` over `"Hair*"`, dark at the roots to light at the tips. The sheen is one bright band round the head a third of the way down, broken at each lock: on each lock a short
-  upright wedge or two, wide at the top and pointed below, not a curved dash, which looks like an eyebrow. Then a darker line or two down the large locks (`width` [0, 4, 0]).
+- A cap first: `faces` COVER over the skull with `through`, 4 pixels off it and in the hair's colour. Everything else lies over it, `onto` it, and starts at the whorl or the parting:
+  a layer that starts lower than the crown looks like a lid.
+- Good hair is about a dozen great locks, not fifty ropes. Each is one sheet a quarter to a third of the head wide that parts only near its end: `draw` LOCK with `tips` 2 or 3 and
+  `part` 0.55 to 0.7. All of it is shaded as one round form, with fine strands painted along each lock by `finish`; ropes side by side, each with a light and a dark side of its own, look like noodles.
+- In this order: an under-layer over the nape a tone darker than the rest, five to seven `tips`, so that one looks into depth and not at the neck; the back in three such locks, the middle one
+  longest and over the other two; each side one, over the ear; each temple one, from the parting past the cheek to the collar: what goes on down to the chest hides the shoulders and all that is worn there, so let one thin lock do it, on one side only; the fringe three or four; then six or eight thin ones of one tip over the seams between them.
+- Draw each where it is seen from outside: the back from `az180el8`, a side from `az78el8`, a temple from `az40`, the fringe from the front. A lock with a `depth` goes just where its path does, each point as much `nearer`
+  as its third number says: so it leaves the head in a curve of its own, out over the ear, in at the neck, out again at its end, and not as a cloth that clings.
+- Widths as [0.3, 0.85, 1, 1, 0.95, 0.95, 1, 0.95, 0.8, 0.6, 0.4] of the widest for a sheet with tips (it stays wide; the tips do the narrowing), [0.1, 0.7, 1, 1, 0.9, 0.6, 0] for one of a single tip; `thick` about a third.
+  A path is an S, at the end a C; never straight, and never so that a point lies above the one before it.
+- Tips make the fringe: never level nor all alike. The middle one longest, down between the eyes; those beside it to the brows; the outer ones along the cheeks. No eye is covered, no ear bare from the side.
+- The temple, in front of the ear, is where skin or the cap's edge shows. A lock down past the jaw covers it and frames the face.
+- The outline of the hair is what one sees. Look at it as SILHOUETTE: sides that fall like a wall look like a helmet, so on each let one or two thin locks leave it and turn out, and one small one stand up at the crown.
+- Large, middle and small about 60 : 30 : 10. A row of equal spikes is the commonest mistake, single threads the next.
+- Fringe locks are claws: five to seven, their roots close together at the whorl, wide at the forehead, ends curved all to one side, with gaps in which forehead and brows show; a thin one in each of the wider gaps. If they touch all along
+  they are a curtain, and no line you paint on them brings the gaps back.
+- One small thing worked finely tells the scale of all the rest: a braid (`section` BRAID) from the temple round to a bow at the back, laid on the outside of the locks, its beginning under one of them.
+- Then JOIN the locks of each layer, one `gradient` over `"Hair*"` with a second hue toward the tips, and `finish` HAIR, which gives it its strands, its line and its ring of light.
+- Quicker, for short hair or someone far off: `hair` makes a whole layer from its tips. The back eight to twelve, each side two or three, the fringe five to nine, with a name of its own each; look at the back from `az180el35`, the fringe from
+  `az0el35`, a side from `az75el20`, where whorl and tips both show. `part` 0.55 to 0.7 for a fringe, 0.7 to 0.8 for the middle of the back. At the sides its tips lie closer together, each a little higher than the last,
+  `part` 0.5: two far apart there make one broad leaf that hangs beside the figure.
+- After the pose: hair hangs. Where the head leans, `bend` each large lock back by the same angle, so that it falls straight down. Back hair and
+  sides go behind the shoulders again with `move`, from the "right"; then `clear` the locks in front `of` the sleeves and the jacket (not the back hair: what is in a shoulder would come out in front of it), and a
+  skirt or coat of the thighs. A lock that cuts through a sleeve looks like a torn sleeve.
+- Long hair hangs behind the arms: from the "right", `move` what reaches the shoulders back by a hand's breadth, or it cuts through them when the figure is posed.
 
 ## creature
 - Decide the pose first and draw its one long curve: from the nose over the back to the tail's tip. Then proportions: for a cute one the head is as large as the
@@ -74,9 +128,22 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - Large quiet areas against small busy ones: detail belongs at collar, cuffs, belt, hem and one shoulder. Leave the rest plain.
 - What lies close (bodice, sleeves, gloves, stockings) is `faces` COVER: an `area` over the limb with `through`, lifted 3 to 6 mm. What
   hangs is `cloth` with `folds` (cape, coat tails, sash) or `revolve` with `pleats` (skirt), its folds modelled, not painted on.
+- First the body under them: a waist, a ribcage, a chest seen from the front and the side. Cloth drawn over a tube stays a tube, whatever is painted on it.
+- A coat or a jacket is one sheet right round (COVER with `through`, `taut` 1), its front left `open` in one curve from the neck to the belt: in two halves it gapes at the side. Lapels are a second COVER on it with a notch and a peak,
+  a seam runs from the armpit past the chest to the belt, and two folds start where it is pulled: at the armpit, above the belt.
+- Its skirts are a `revolve` seen from the "right" on an axis that leans back, with some 20 uneven `pleats` (`vary` 0.5, `fold` as deep as a twentieth of its length or more: they must show in the hem and the outline, or it is a lampshade with stripes) and a wide flare; then COVER it `by` 0 with an `area` that leaves the front away in one curve down to a low point behind,
+  once more from the "back" with a slit `open`, and a lining `by` -2. A belt lies over where it begins; edge it with one cord round its rim, seen from both sides: a ROUND `trim` 7 wide with `lift` -3.
+- A long glove or gauntlet leaves a hand's breadth of bare forearm below the elbow, no wider than the arm and 4 millimetres, its mouth flared by 10 at most: nearer to the elbow or wider, it hides the joint once the arm bends, and the arm looks like a hose in a pipe; much shorter, it is a mere wristband. Its colours are painted on one tapered piece: a cuff, a band and a bracelet one behind the other cut a forearm short.
+- What sits on a forearm or a shin (sleeve, cuff, rims, stone) is tied as one `stiff` piece, and ends two fingers' breadth short of the wrist: over the wrist it tears as the hand bends. A sleeve's hem and an armband lie on the arm; a ring with air round it reads as a hoop.
+- A cuff ends in a wide flare or a clean ring. A point drawn out at the elbow looks like a second thumb.
 - What goes round (belt, cuffs, hems, collar, choker, garter) is a `band`: one line across the thing. Every hem and cuff gets one, in the accent colour, thin.
-- Every edge has thickness: `surface` SHELL, or a `band` or a trim drawn along it (section FLAT, `onto`). Trims, buckles and seams make it look made.
+- Every edge has thickness: `surface` SHELL. Along every open edge a `trim` in the accent metal, 3 to 6 mm wide; that alone makes a costume look made. Then two or three
+  small rich things where one looks: a brooch at the collar, a buckle, a row of buttons (`trim` with `what`), a chain with a charm, a bow or an ornament in the hair.
+- Then `finish` each by what it is made of: METAL trims, CLOTH or SILK, LEATHER boots and gloves, GEM stones. Three or four materials that answer light differently are half of the look of such games.
 - Cloth falls from where it is held (shoulder, elbow, belt): few folds, long and tapering, each a pair of a sharp ridge and a soft valley.
+- What hangs in front (a cravat, a bow, a brooch) keeps the depth of the cloth it is fixed to. With a pixel as `depth` each lands on the one made before it: give all of them one pixel beside them, where the cloth shows. Look from `az60` too, for from the front a bow that floats a hand's breadth away looks right.
+- A shoe is a `block` from the "top" by its sole, with its side from the "right"; a sole and a heel are two more. A boot's shaft is a third `block`, from the front and the side, FUSEd with the shoe: stacked tubes never look like one boot. Emblems, stars and seams are painted on, in the trims' colour.
+- Boots and gloves are read by their parts: a sole and a heel of another tone, a toe cap, a cuff that fits the arm. A cord or a vine that winds round a pole takes the pole's name as its `depth`: without it, it winds beside it. The under side of a sole is lighter than its edge and a heel ends in a small metal tip, or a raised foot is one dark slab from behind.
 - Repeat one motif in three sizes. Put one thing on one side only.
 
 ## props
@@ -88,25 +155,41 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - Nothing floats and nothing only touches: push things a little into what they stand on.
 
 ## landscape
-- Compose from a standing eye (`stand`, `toward`, 1.7 m up, lens 24 to 35), as a painter would, and work in that view; check from the top.
-- Three depths that differ in value: near and dark with crisp detail, the middle ground lit, where the eye goes, the far one pale and bluish with
-  hardly any detail. Then one landmark, off the middle, against the brightest part of the sky, and a path or river that leads to it.
-- The sky is a third of the picture: `sky` early, pale and warm at the horizon and deep overhead. A cloud is three layers of `paint` with `dabs`, the
-  same path each time: a blue-grey one, a pale one a little up toward the sun, a white one smaller and further up; its foot flat, its top in big and
-  small bulges. One large heap, two or three small ones, much of the sky clear, and a few thin streaks (`width` [2, 20, 2], `hardness` 0, `grain`).
-- Ground first (`ridge` far, middle and near, each with its own skyline: long slopes, one main peak, lower ones beside it, never even
-  waves), then cliffs (`draw`, `form`, `slice`), then trees and rocks (`scatter` in uneven groups: a big one, two middle, several small;
-  leave clear ground between groups), then paths, then paint (`paint` with `where` UP for grass and snow, SIDE for rock).
-- Far mountains are painted, not sculpted: SMOOTH their lumps away, then a `gradient` from pale blue-green at the foot to violet-blue on top; on each
-  flank away from the sun one large `area` of a darker blue with a toothed edge along the ridge; five to ten narrow ribs that run down and end in a point,
-  dark on one side and a few pale on the other; snow as an `area` whose lower edge hangs in long teeth, white in the sun and pale violet in the shade. All
-  with `smooth` false: curves melt a mountain. Last a pale haze at the foot, `opacity` 0.6 with a wide `softness`.
-- One picture over a whole valley is blurred at your feet. Where one stands or walks, lay a piece of its own: `faces` COVER with the path or clearing as
-  `area` and `by` 0.6, then paint that: two darker wheel tracks, a light middle, a few `dabs` for stones, a ragged green edge, and small rocks along it.
+The order that works, each step looked at in LIT before the next:
+
+1. A PLANE of 600 to 900 metres with `cells` 450 as ground. Compose from an eye 2 to 5 metres up (`stand`, `toward`, lens 24 to 35) that looks a little down on the middle ground: from there a
+   lake, a path and a valley show as shapes; from a low eye they are lines. Work in that view; shape the ground from the "top", where a pixel is a place on a map.
+2. `land`: a lake's bed 4 to 6 metres down with coves and a tongue of land, never an oval; low hills behind; knolls near by. Then `sky`, `light` (from the side, 35 to 45 up, so that every rock has
+   a bright and a dark side; `haze`; `vivid` 0.1 to 0.25) and `cloud`.
+3. Cliffs as frame: one tall at a side, cut by the picture's edge, another lower across from it, each a `form` with an uneven stepped outline; behind them two to four pale pillars or mountains, bluer the
+   farther. Then `rock`, `size` a quarter to a sixth of the cliff's height, `ledges` 0.3, `strata` 0.8 (its layers run on through all of it, and few blocks stick out): try four or five `seed`s in CLAY and keep the one with the best outline, and `finish` ROCK (`edges` 0.4 for the far ones).
+4. `water`, `at` a pixel of the shore; foam finds what you put into it afterwards. A `fall` needs a source: hew the cliff as two or three forms
+   of other heights that stand side by side (`rock` each, its own `size` and `seed`), JOIN them, and start its path back in the notch between them, higher than its lip. A thin one far off.
+5. One landmark, off the middle, against the bright sky, a quarter to a third of the picture high, darker or lighter than what is behind it. Give it a view of its own to build it in (`stand` the same, a long lens):
+   hewn blocks with gaps, three sizes, one part broken, steps at its foot; `finish` ROCK for stone, METAL for inlays, GLOW for signs, and a core in facets of four tones with thin white lines along their edges.
+   Behind a ring of separate stones a plain dark slab, or the sky shows as slivers between them.
+6. Where one stands: `faces` SEPARATE the near ground as a thing of its own, `detail` SUBDIVIDE it twice, and paint it from the "top" with `through`: three greens laid over each other with `grain` 1 and a large
+   `grain_size` (20 to 70 pixels), sand along the shore, a path that winds in an S to the water, wider and narrower, its edges and pebbles in `dabs`.
+7. `coat` it with a tuft of five or six blades, drawn as `poly` from close by: `tilt` 0.93, `toward` UP, `turn` 180, `vary` 0.35, `tips` a light yellow-green (or the blades vanish in the ground
+   they take their colour from), 8,000 to 10,000 on each side of the path and as many again near by, none on the path, `drifts` 0.6 so that
+   it is not mown. Ivy the same way: single leaves, `toward` DOWN along a few `path`s that branch, not all over a wall, and one `do` for each, as a stroke that misses the rock takes back all of its call. Longer clumps at the foot of stones and knolls. Flowers in drifts of one colour each (`scatter` along a `path`), not evenly.
+8. Trees in groups of three to seven at different sizes: on ledges (`where` FLAT), behind the landmark, at the far shore, one large at the picture's edge. Boulders (`form`, then `rock` with `size` as wide as they are: one mass, not a heap) in the shallows and along the shore, `sink` a little;
+   those on the near bank as high as a person's hip or more, or the grass before them hides them all.
+   `paint` `where` UP with green on the rocks: grass on ledges ties them to the land.
+9. Lead the eye: a path that ends at the shore wants to go on, as slabs or a jetty through the water to the landmark's steps, in pairs of posts that get smaller, a few of them broken or gone.
+10. Shadows of clouds (`light` with `clouds`) part a wide green, but the near ground and the figure stand in sun: `sunlit` keeps the landmark and the way to it bright, `shaded` lays the edges of the near
+    ground in shadow: the eye goes to the brightest warm place. A great mass near by never lies in shadow as a whole: a cliff that fills a third of the picture is a grey wall then, however well it
+    is hewn. Let the sun reach it at a slant (`side` 10 to 30 on the other side than the cliff stands). Then `cloud_seed` for the rest.
+11. A figure on a knoll near by, for scale, about a sixth of the picture high.
+
+What makes it look poor: one green everywhere; even waves and rows; a straight path; a landmark as small as a tree; the same tree many times; blurred ground at one's feet.
+
+- Three depths that differ in value: near and dark with crisp detail, the middle ground lit, where the eye goes, the far one pale and bluish with hardly any detail.
+- Mountains far off (`ridge`, each range its own skyline: long slopes, one main peak) are painted, not sculpted: SMOOTH their lumps away, then a `gradient` from pale blue-green at the foot to
+  violet-blue on top; on each flank away from the sun one large `area` of a darker blue with a toothed edge along the ridge; snow as an `area` whose lower edge hangs in long teeth. All with `smooth` false.
 - Trees are a few clear balls of leaf on a visible trunk, dark below and light on top, not a cloud of noise. Join five to eight balls of three sizes, `gradient`
   over all of them at once from dark blue-green at the bottom to yellow-green on top, draw one spray of five to seven leaves with `poly`, and `coat` the crown
-  with 500 to 900 of it. Then JOIN crown, leaves and trunk. Make two or three kinds, and shrubs: one tree repeated shows at once.
-- No bare flat ground: a low rise in the foreground, a change of colour every few metres, and the edge between path and grass broken by tufts.
+  with 500 to 900 of it. Then JOIN crown, leaves and trunk. Make three or four kinds, and shrubs: one tree repeated shows at once.
 
 ## painting
 - Flat colours first, for the whole thing, and judge them together (`look` mode FLAT). Few hues: one leads, one supports, one small accent.
@@ -120,8 +203,11 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - `grain` 0.2 to 0.4 on stone, wood and ground takes the plastic look off. None on skin and metal.
 
 ## finishing
-- TOON is only a way of looking: the file has plain materials until the step `toon` gives everything (`"*"`) its bands of light and its outline. Do it last, and render to see it.
+- `finish` each thing by its material, then `light`, then look in LIT: this is where flat colours become a game's picture. TOON is only a way of looking: the file has plain materials until `finish`, or the
+  plain step `toon`, gives things their bands of light and their outline.
+- Large things and many small ones take their time: JOIN the stones of a wall or the locks of hair first, and `finish` them once.
 - Fewer things: JOIN all locks to one, a garment with its trims to one, left and right to one. A character is five to ten things, not sixty.
+- `light` stands where it was put: a picture of the back is lit from the front unless you give `light` again in that view.
 - A fused or sculpted form has far more faces than a game wants. When its shape is right, `surface` QUADS for what bends (a head 3,000 to 6,000 faces, a body 6,000 to
   12,000, a tail 1,500) and REDUCE for what does not (a rock 200 to 800, a lantern 1,500 to 3,000); the paint stays. Look again: thin tips and creases suffer first.
 - Paint fine things after that, not before: a new mesh takes the old paint from a picture of the same size, and each time a little sharpness goes.
@@ -131,4 +217,7 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - SILHOUETTE from four sides: interesting and readable without the inside?
 - CLAY with `light` from the side: lumps, dents, faceting?
 - FLAT: do light, middle and dark make three clear groups?
+- Is it better than before? Keep the last picture and lay both side by side. Ask someone who has not made it which one is better, part by part (pose, arms, hair, face, lines), and ask twice with the
+  order turned round: the one seen second tends to win, so only what holds in both orders counts. That tells more than a mark out of ten, which differs by a whole one between two judges of
+  one picture. Keep what won, and put back what was better before.
 - Then `agent.health.report`, `agent_render` with real light, and `agent.contact` for things that float. Say plainly what is still not right.

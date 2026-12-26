@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-__all__ = ("band", "cloth")
+__all__ = ("band", "cloth", "evenly", "softened", "swept", "walked")
 
 import math
 from collections.abc import Sequence
@@ -21,16 +21,16 @@ import numpy.typing as npt
 
 from .._numbers import number, shown, whole
 from .._strokes import inside
-from ..snapshot import SKIP_ATTRIBUTE
-from ._eyes import place_at
+from ._build import Build
+from ._eyes import own_faces, place_at
 from ._faces import surface
 from ._make import (
-    Build,
     depth_of,
     faced_out,
     new_object,
     section_of,
     soften,
+    spans,
     told_of,
     with_nearer,
 )
@@ -69,12 +69,7 @@ def _outer(obj: bpy.types.Object) -> tuple[Floats, Ints, Floats]:
         mesh.loop_triangles.foreach_get("vertices", cast(Any, verts))
         mesh.loop_triangles.foreach_get("loops", cast(Any, loops))
         mesh.corner_normals.foreach_get("vector", cast(Any, normals))
-        kept = np.ones(corners // 3, dtype=np.bool_)
-        extra = cast(Any, mesh.attributes.get(SKIP_ATTRIBUTE))
-        if extra is not None and extra.domain == 'POINT':  # a toon outline
-            left = np.empty(count, dtype=np.bool_)
-            extra.data.foreach_get("value", left)
-            kept = ~left[verts.reshape(-1, 3)].any(axis=1)
+        kept = own_faces(mesh, verts.reshape(-1, 3))
     finally:
         evaluated.to_mesh_clear()
     matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
@@ -84,7 +79,7 @@ def _outer(obj: bpy.types.Object) -> tuple[Floats, Ints, Floats]:
             turned.reshape(-1, 3, 3)[kept])
 
 
-def _walked(links: dict[int, list[int]]) -> list[tuple[list[int], bool]]:
+def walked(links: dict[int, list[int]]) -> list[tuple[list[int], bool]]:
     """The chains that links between points make, and whether each comes back to its start."""
     left = set(links)
     out: list[tuple[list[int], bool]] = []
@@ -148,7 +143,7 @@ def _rings(work: Work, obj: bpy.types.Object, line: Floats) -> tuple[list[_Ring]
     seen, far = work.view.project(places)
     size = work.view.pixel_size(float(np.median(far)))
     flat = np.column_stack([(seen - line[0]) @ along, far / size])
-    found = [_Ring(places[chain], faced[chain], closed, flat[chain]) for chain, closed in _walked(links) if len(chain) > 2]
+    found = [_Ring(places[chain], faced[chain], closed, flat[chain]) for chain, closed in walked(links) if len(chain) > 2]
     return _under_line(obj, found, length), (laid, along, off)
 
 
@@ -185,17 +180,17 @@ def _hull(points: Floats) -> Floats:
     return np.array(halves[0] + halves[1])
 
 
-def _evenly(points: Floats, *others: Floats, closed: bool, step: float) -> list[Floats]:
+def evenly(points: Floats, *others: Floats, closed: bool, step: float) -> list[Floats]:
     """Points along a chain a ``step`` apart, and what goes with them."""
     if closed:
         points, others = np.concatenate([points, points[:1]]), tuple(np.concatenate([entry, entry[:1]]) for entry in others)
     far = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))))
-    many = min(max(math.ceil(far[-1] / max(step, 1e-12)), 24), 240)
+    many = min(max(math.ceil(far[-1] / max(step, 1e-12)), 24), 1200)
     at = np.linspace(0.0, far[-1], many, endpoint=not closed)
     return [np.column_stack([np.interp(at, far, entry[:, k]) for k in range(entry.shape[1])]) for entry in (points, *others)]
 
 
-def _softened(values: Floats, wide: float, *, closed: bool) -> Floats:
+def softened(values: Floats, wide: float, *, closed: bool) -> Floats:
     """Values along a chain, each the mean of those within ``wide`` places of it, the near ones counting more."""
     reach = max(int(2.0 * wide), 1)
     shares = np.exp(-0.5 * (np.arange(-reach, reach + 1) / max(wide, 0.3)) ** 2)
@@ -231,15 +226,15 @@ def band(work: Work, *, path: object, width: float = 14, thick: float | None = N
         around = float(np.linalg.norm(np.diff(ring.places, axis=0), axis=1).sum())
         step = min(max(0.35 * wide * size, around / 240.0), around / 40.0)
         if taut and ring.closed:
-            flat = _evenly(_hull(ring.flat), closed=True, step=step / size)[0]
+            flat = evenly(_hull(ring.flat), closed=True, step=step / size)[0]
             spots = line[0] + flat[:, :1] * along + np.interp(flat[:, 0], laid[:, 0], laid[:, 1])[:, None] * off
             places = place_at(work.view, spots, flat[:, 1] * size)
-            outward = _softened(places - places.mean(axis=0), 1.0, closed=True)
+            outward = softened(places - places.mean(axis=0), 1.0, closed=True)
         else:
-            places, outward = _evenly(ring.places, ring.normals, closed=ring.closed, step=step)
-            outward = _softened(outward, max(0.3 * wide * size / step, 0.5), closed=ring.closed)
+            places, outward = evenly(ring.places, ring.normals, closed=ring.closed, step=step)
+            outward = softened(outward, max(0.3 * wide * size / step, 0.5), closed=ring.closed)
         ahead = np.roll(places, -1, axis=0) - np.roll(places, 1, axis=0) if ring.closed else np.gradient(places, axis=0)
-        ahead = _softened(ahead, 0.7, closed=ring.closed)
+        ahead = softened(ahead, 0.7, closed=ring.closed)
         ahead /= np.maximum(np.linalg.norm(ahead, axis=1, keepdims=True), 1e-12)
         if taut and ring.closed:  # square to the band and to the way the thing is cut
             across = np.cross(ahead, outward).mean(axis=0)
@@ -251,27 +246,28 @@ def band(work: Work, *, path: object, width: float = 14, thick: float | None = N
         middle = places + outward * (size * (out + 0.35 * deep))
         x, y = 0.5 * wide * profile[:, 0], 0.5 * deep * profile[:, 1]
         y = y + abs(up_by) * 0.5 * (1.0 + math.copysign(1.0, up_by) * profile[:, 0])
-        rows = middle[:, None] + size * (x[None, :, None] * rim[:, None] + y[None, :, None] * outward[:, None])
-        table = np.arange(len(places) * sides).reshape(len(places), sides) + build.add(rows)
-        table = np.column_stack([table, table[:, 0]])
-        if ring.closed:
-            table = np.concatenate([table, table[:1]])
-        low, high = count / len(rings), (count + 1) / len(rings)
-        build.grid(table.T, (0.02, 0.02 + 0.8 * low, 0.98, 0.8 * high))
-        if not ring.closed:
-            build.fan([int(v) for v in table[0, :-1]][::-1], None, (0.02, 0.86, 0.1, 0.96))
-            build.fan([int(v) for v in table[-1, :-1]], None, (0.12, 0.86, 0.2, 0.96))
+        swept(build, middle, size * x[:, None, None] * rim + size * y[:, None, None] * outward, ring.closed, (count, len(rings)))
     axes = work.mirror if mirror is None else symmetry(mirror)
-    axes = "".join(axis for axis in axes if not _spans(centre[:, "XYZ".index(axis)]))
+    axes = "".join(axis for axis in axes if not spans(centre[:, "XYZ".index(axis)]))
     made = new_object(work, build, name, colour=colour, axes=axes)
     faced_out(made)
     soften(made, 40.0)
     return {**told_of(work, made), "round": obj.name}
 
 
-def _spans(values: Floats) -> bool:
-    """Whether something lies on both sides of the middle already, so that its other half is there."""
-    return bool(min(-values.min(), values.max()) > 0.15 * max(np.ptp(values), 1e-12))
+def swept(build: Build, middle: Floats, off: Floats, closed: bool, part: tuple[int, int]) -> None:
+    """A strap along a line: ``off``, for each point round its section, how far that is off each place of the line. ``part``: which
+    of how many it is, for its place in the UV map."""
+    sides, count = off.shape[:2]
+    table = np.arange(count * sides).reshape(count, sides) + build.add((middle + off).transpose(1, 0, 2))
+    table = np.column_stack([table, table[:, 0]])
+    if closed:
+        table = np.concatenate([table, table[:1]])
+    low, high = part[0] / part[1], (part[0] + 1) / part[1]
+    build.grid(table.T, (0.02, 0.02 + 0.8 * low, 0.98, 0.8 * high))
+    if not closed:
+        build.fan([int(v) for v in table[0, :-1]][::-1], None, (0.02, 0.86, 0.1, 0.96))
+        build.fan([int(v) for v in table[-1, :-1]], None, (0.12, 0.86, 0.2, 0.96))
 
 
 # -- Hanging --------------------------------------------------------------------------------------
@@ -353,12 +349,32 @@ def cloth(work: Work, *, lines: object, folds: int = 0, fold: float | None = Non
     table = np.arange((rows + 1) * columns).reshape(rows + 1, columns) + build.add(places)
     build.grid(table[::-1], (0.02, 0.02, 0.98, 0.98))
     axes = work.mirror if mirror is None else symmetry(mirror)
-    axes = "".join(axis for axis in axes if not _spans(places[:, :, "XYZ".index(axis)].ravel()))
+    axes = "".join(axis for axis in axes if not spans(places[:, :, "XYZ".index(axis)].ravel()))
     made = new_object(work, build, name, colour=colour, axes=axes)
     work.marks += [line[:, :2] for line in level]
     if number(thick, "thick", low=0.0, high=1e4) > 0.0:
         _ = surface(work, op="SHELL", on=made.name, thick=thick)
     return told_of(work, made)
+
+
+def _wide(values: Floats, reach: int) -> Floats:
+    """The most within so many places, every way."""
+    out = values.copy()
+    for axis in (0, 1):
+        width = [(reach, reach) if k == axis else (0, 0) for k in range(2)]
+        padded = np.pad(out, width, mode="edge")
+        out = np.lib.stride_tricks.sliding_window_view(padded, 2 * reach + 1, axis=axis).max(axis=-1)
+    return out
+
+
+def _soft(values: Floats, reach: int) -> Floats:
+    """The mean within so many places, every way, nearer ones counting more."""
+    share = np.concatenate([np.arange(1, reach + 2), np.arange(reach, 0, -1)]).astype(np.float64)
+    out = values
+    for axis in (0, 1):
+        width = [(reach, reach) if k == axis else (0, 0) for k in range(2)]
+        out = np.lib.stride_tricks.sliding_window_view(np.pad(out, width, mode="edge"), 2 * reach + 1, axis=axis) @ (share / share.sum())
+    return out
 
 
 def _over(work: Work, spots: Floats, depths: Floats, gap: float) -> Floats:
@@ -370,6 +386,14 @@ def _over(work: Work, spots: Floats, depths: Floats, gap: float) -> Floats:
     shows = within & covered[np.where(within, row, 0), np.where(within, column, 0)]
     surface_ = np.where(shows, work.sight.depth[np.where(within, row, 0), np.where(within, column, 0)], np.inf).reshape(depths.shape)
     least = np.maximum(depths - surface_ + gap, 0.0)  # how far each place must come out, as it was drawn
+    # It spans what stands out, dents and all, and from the edge of a ledge it falls on down instead of going back in under it.
+    reach = max(2, depths.shape[1] // 14)
+    out = _wide(least, reach)
+    grid = spots.reshape(*depths.shape, 2)
+    falls = view.pixel_size(float(np.median(depths))) * np.linalg.norm(np.diff(grid, axis=0), axis=2)
+    for row in range(1, len(out)):  # it hangs near to straight down
+        out[row] = np.maximum(out[row], out[row - 1] - 0.08 * falls[row - 1])
+    least = np.maximum(_soft(out, reach), least)
     out = least
     for _round in range(80):  # and what lies between comes with it, as cloth is drawn from one to the next
         padded = np.pad(out, 1, mode="edge")

@@ -31,12 +31,17 @@ from .._eye import View
 from .._numbers import number, shown, whole
 from ..schema import suggest
 from ..shapes.core import frames
+from ._build import Build
 from ._eyes import held, place_at, visible
 from ._form import offset
 from ._paint import filled, noise_at, own_material
+from ._sheet import rounded, sheet
 from ._work import (
+    FLOW,
     LAID_OUT,
+    LOCK,
     Work,
+    box_of,
     check_colour,
     flips,
     path_arg,
@@ -44,12 +49,13 @@ from ._work import (
     resampled,
     smoothed,
     symmetry,
+    through,
 )
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
 
-SECTIONS = ("ROUND", "FLAT", "LOCK", "BLADE", "RIBBON")
+SECTIONS = ("ROUND", "FLAT", "LOCK", "BLADE", "RIBBON", "BRAID")
 ENDS = ("ROUND", "POINT", "FLAT", "OPEN")
 SOLIDS = ("BALL", "BOX", "CYLINDER", "CONE", "PLANE", "RING")
 
@@ -61,54 +67,6 @@ def _one_of(value: object, arg: str, options: Sequence[str]) -> str:
 
 
 # -- Meshes ---------------------------------------------------------------------------------------
-
-
-class Build:
-    """Vertices, faces and UVs being put together."""
-
-    def __init__(self) -> None:
-        self.verts: list[Floats] = []
-        self.faces: list[list[int]] = []
-        self.uvs: list[tuple[float, float]] = []
-        self.count: int = 0
-
-    def add(self, verts: Floats) -> int:
-        """Add vertices; the index of the first."""
-        self.verts.append(np.asarray(verts, dtype=np.float64).reshape(-1, 3))
-        first, self.count = self.count, self.count + len(self.verts[-1])
-        return first
-
-    def face(self, corners: Sequence[int], uvs: Sequence[tuple[float, float]]) -> None:
-        self.faces.append(list(corners))
-        self.uvs.extend(uvs)
-
-    def grid(self, index: Ints, box: tuple[float, float, float, float], *, across: Floats | None = None, along: Floats | None = None) -> None:
-        """Quads over a table of vertices (rows x columns), their UVs filling a box (left, bottom, right, top)."""
-        rows, columns = index.shape
-        u = np.linspace(0.0, 1.0, columns) if across is None else across
-        v = np.linspace(0.0, 1.0, rows) if along is None else along
-        u, v = box[0] + u * (box[2] - box[0]), box[1] + v * (box[3] - box[1])
-        for r in range(rows - 1):
-            for c in range(columns - 1):
-                corners = [index[r, c], index[r, c + 1], index[r + 1, c + 1], index[r + 1, c]]
-                places = [(u[c], v[r]), (u[c + 1], v[r]), (u[c + 1], v[r + 1]), (u[c], v[r + 1])]
-                kept = [k for k in range(4) if corners[k] != corners[k - 1]]
-                if len({int(corners[k]) for k in kept}) >= 3:
-                    self.face([int(corners[k]) for k in kept], [places[k] for k in kept])
-
-    def fan(self, ring: Sequence[int], centre: int | None, box: tuple[float, float, float, float]) -> None:
-        """Close a ring: one face, or triangles to a centre."""
-        turn = np.linspace(0.0, 2.0 * math.pi, len(ring), endpoint=False)
-        mid = (0.5 * (box[0] + box[2]), 0.5 * (box[1] + box[3]))
-        spots = [(mid[0] + 0.5 * (box[2] - box[0]) * math.cos(a), mid[1] + 0.5 * (box[3] - box[1]) * math.sin(a)) for a in turn]
-        if centre is None:
-            self.face(list(ring), spots)
-            return
-        for k in range(len(ring)):
-            self.face([ring[k - 1], ring[k], centre], [spots[k - 1], spots[k], mid])
-
-    def points(self) -> Floats:
-        return np.concatenate(self.verts) if self.verts else np.zeros((0, 3))
 
 
 def new_object(work: Work, build: Build, name: str, *, origin: Floats | None = None, smooth: bool = True, colour: object = None,
@@ -141,6 +99,12 @@ def new_object(work: Work, build: Build, name: str, *, origin: Floats | None = N
     layer.uv.foreach_set("vector", flat.ravel())
     _ = mesh.validate()
     mesh[LAID_OUT] = len(mesh.polygons)
+    if build.flow:
+        runs = np.zeros((count, 3), dtype=np.float32)
+        for first, flow in build.flow.items():
+            runs[first:first + len(flow)] = flow
+        own = cast(Any, mesh.attributes.new(FLOW, 'FLOAT_VECTOR', 'POINT'))
+        own.data.foreach_set("vector", np.tile(runs, (len(verts), 1)).ravel())
     obj = bpy.data.objects.new(name, mesh)
     obj.location = middle.tolist()
     collection = bpy.context.collection
@@ -151,6 +115,11 @@ def new_object(work: Work, build: Build, name: str, *, origin: Floats | None = N
     if colour is not None:
         _ = own_material(work, obj, 0, check_colour(colour))
     return obj
+
+
+def spans(values: Floats) -> bool:
+    """Whether something lies on both sides of the middle already, so that its other half is there."""
+    return bool(min(-values.min(), values.max()) > 0.15 * max(np.ptp(values), 1e-12))
 
 
 def told_of(work: Work, obj: bpy.types.Object) -> dict[str, Any]:
@@ -197,6 +166,29 @@ def _depth_round(work: Work, axis: Floats) -> float:
     return work.held.focus_depth if not found else depth_of(work, axis, work.sight.parts[max(set(found), key=found.count)].owner.name)
 
 
+def _leaning(work: Work, spots: Floats, along: Floats, name: str | None) -> tuple[float, float] | None:
+    """How far off the middle of a limb is along an axis drawn over it: at its start, and how much further for each pixel. None
+    where it goes round nothing. An arm held forward leads its sleeve forward, though that does not show from the front."""
+    if name is None:
+        found = work.parts_at(spots)
+        if not found:
+            return None
+        obj = work.sight.parts[max(set(found), key=found.count)].owner
+    else:
+        obj = work.named(name)
+    if obj.type != 'MESH':
+        return None
+    middles = [work.middle_of(obj, spot) for spot in spots]
+    known = [k for k, middle in enumerate(middles) if middle is not None]
+    if len(known) < 3:
+        return None
+    far, at = work.view.project(np.array([middles[k] for k in known]))[1], along[known]
+    # The slope between any two, and the middle one of those: a hand or a hip among them does not turn it.
+    a, b = np.triu_indices(len(at), 1)
+    slope = float(np.median((far[b] - far[a]) / (at[b] - at[a])))
+    return float(np.median(far - slope * at)), slope
+
+
 def per_point(value: object, arg: str, count: int, default: float, *, low: float, high: float) -> Floats:
     """One number for all points, or some spread evenly over them."""
     if value is None:
@@ -234,52 +226,96 @@ def section_of(kind: str, sides: int) -> tuple[Floats, bool]:
 _STEEP = 2.0  # pixels away from the viewer for each along the line: a lock no longer lies on what falls off faster
 
 
+def _borne(work: Work, spots: Floats, good: npt.NDArray[np.bool_], normals: Floats, depths: Floats, width: float, size: float) -> npt.NDArray[np.bool_]:
+    """Where a form bears hair that runs over it: from its root to where the form ends, turns under, goes behind something
+    or drops away. Further on it is only in the way. Depths and ``width`` are in pixels, ``size`` metres each."""
+    out = good & (np.nan_to_num(normals[:, 2]) > -0.1) & np.isfinite(depths)
+    rows, columns = np.floor(spots[:, 1]).astype(int), np.floor(spots[:, 0]).astype(int)
+    within = (rows >= 0) & (rows < work.view.height) & (columns >= 0) & (columns < work.view.width)
+    before = np.where(within, work.bare().depth[np.where(within, rows, 0), np.where(within, columns, 0)], np.inf) / size
+    out &= ~(np.nan_to_num(depths, nan=np.inf) - before > 0.6 * width)
+    first = int(np.flatnonzero(good)[0])
+    out[:first + 1] = True  # its root is on the form, though it be drawn a little past the crown
+    # As far as the form goes on as it faces, and not where another part of it shows behind.
+    across, up, back = (np.nan_to_num(normals) @ work.view.view_to_world[:3, :3]).T
+    step = np.diff(spots, axis=0)
+    slope = (across[:-1] * step[:, 0] - up[:-1] * step[:, 1]) / np.maximum(np.abs(back[:-1]), 0.05)
+    whole_ = np.where(good, depths, np.inf)
+    after = np.minimum(np.minimum(whole_[1:], np.append(whole_[2:], np.inf)), np.append(whole_[3:], (np.inf, np.inf)))  # not at one bad pixel
+    drops = after - np.where(good, depths, 0.0)[:-1] > 3.0 * np.abs(slope) + 0.4 * width
+    drops[:first + 1] = False
+    out[1:] &= ~drops
+    ends = np.flatnonzero(~out[:-1] & ~out[1:]).tolist() + (np.flatnonzero(drops) + 1).tolist()
+    if ends:
+        out[min(ends):] = False
+    return out
+
+
 def _hanging(work: Work, spots: Floats, depths: Floats, good: npt.NDArray[np.bool_], normals: Floats,
-             width: float, size: float) -> tuple[Floats, npt.NDArray[np.bool_]]:
-    """How far off a lock of hair is along its line, in pixels, and where it lies on the form: it follows the form until that
-    ends, falls away or turns under; from there it goes on as it was going and sinks to hang straight down, in front of
-    what it meets, until the form comes up to it again."""
-    out, on = depths.copy(), good.copy()
+             width: float, size: float, reach: float) -> tuple[Floats, npt.NDArray[np.bool_]]:
+    """How far off a lock of hair is along its line, in pixels, and where it lies on the form. It lies where the form bears it,
+    hangs straight down where that ends or turns under, never runs into what is there, and bends as little as all that allows."""
+    count = len(spots)
     steps = np.diff(spots, axis=0)
     far = np.maximum(np.linalg.norm(steps, axis=1), 1e-6)
-    along = np.concatenate(([0.0], np.cumsum(far)))
     turn = work.view.view_to_world[:3, :3]
     # How fast what hangs straight down goes away from the viewer, for each pixel along the line.
     falls = -(steps[:, 0] * turn[2, 0] - steps[:, 1] * turn[2, 1]) / far
     sinks = -float(work.view.direction[2])
     plumb = np.where(falls > 0.05, np.clip(sinks / np.maximum(falls, 0.05), -_STEEP, _STEEP), _STEEP if sinks > 0.5 else 0.0)
-    under = np.nan_to_num(normals[:, 2]) < -0.1
-    going, free = 0.0, False
-    for k in range(int(np.flatnonzero(good)[0]) + 1, len(out)):
-        step = float(far[k - 1])
-        fall = float(depths[k] - out[k - 1]) / step
-        lies = good[k] and not (under[k] and falls[k - 1] > 0.0)
-        if lies and fall <= (going + 1e-6 if free else _STEEP):
-            free = False
-            continue
-        if not free:
-            back = min(int(np.searchsorted(along, along[k - 1] - 0.5 * width)), k - 1)
-            run = float(along[k - 1] - along[back])
-            going = min(max(float(out[k - 1] - out[back]) / run, -1.0), _STEEP) if back < k - 1 and run > 0.0 else float(plumb[k - 1])
-            free = True
-        going += (float(plumb[k - 1]) - going) * (1.0 - math.exp(-step / max(1.5 * width, 1.0)))
-        out[k], on[k] = out[k - 1] + going * step, False
-    if not on.all():  # not through a face or a shoulder under it
-        host, work.alone = work.alone, None
-        rows, columns = np.floor(spots[:, 1]).astype(int), np.floor(spots[:, 0]).astype(int)
+    # What is in its way: the form it lies on, and whatever else shows there, under its middle and a little beside it.
+    around = work.bare().depth
+    beside = np.column_stack([-np.gradient(spots[:, 1]), np.gradient(spots[:, 0])])
+    beside /= np.maximum(np.linalg.norm(beside, axis=1, keepdims=True), 1e-9)
+    lies = _borne(work, spots, good, normals, depths, width, size)
+    nearest = np.where(lies, depths, np.inf)
+    level = np.interp(np.arange(count), np.flatnonzero(lies), depths[lies])
+    for aside in (0.0, -0.3, 0.3):
+        rows, columns = np.floor((spots + aside * width * beside)[:, ::-1]).astype(int).T
         within = (rows >= 0) & (rows < work.view.height) & (columns >= 0) & (columns < work.view.width)
-        shows = np.where(within, work.sight.depth[np.where(within, rows, 0), np.where(within, columns, 0)], np.inf) / size
-        work.alone = host
-        pushed = np.where(~on & (out - shows > 0.0) & (out - shows < width), out - shows, 0.0)
-        shares = np.exp(-0.5 * ((along[:, None] - along) / max(0.7 * width, 1.0)) ** 2)
-        out -= (shares * pushed).max(axis=1)  # and rising to it gently, from where it still lay
-    return out, on
+        shows = np.where(within, around[np.where(within, rows, 0), np.where(within, columns, 0)], np.inf) / size
+        shows = np.where(level - shows < min(2.5 * width, reach), shows, np.inf)  # an arm held before it is not under it
+        nearest = np.minimum(nearest, shows + (0.0 if aside == 0.0 else 0.15 * width))
+    # The least of: how far from where it would lie, how far from plumb where it hangs, and how much it bends.
+    step = float(np.hypot(far, np.diff(np.where(lies, depths, level))).mean())
+    second = np.zeros((max(count - 2, 0), count))
+    for k in range(count - 2):
+        second[k, k:k + 3] = (1.0, -2.0, 1.0)
+    free = ~(lies[1:] & lies[:-1])
+    bend = np.where(free[1:] | free[:-1], (width / step) ** 4, (0.35 * width / step) ** 4)
+    hang = (width / step) ** 4 / (1.3 * width / step) ** 2
+    slope = (np.eye(count, k=1) - np.eye(count))[:-1][free]
+    known = np.where(lies, depths, 0.0)
+    matrix = np.diag(np.where(lies, 1.0, 1e-9)) + (second.T * bend) @ second + hang * slope.T @ slope
+    wanted = known + hang * slope.T @ (plumb * far)[free]
+    out = np.linalg.solve(matrix, wanted)
+    stiff = 1e4 * float(np.diag(matrix).max())
+    held_ = np.zeros(count, dtype=np.bool_)
+    for _round in range(40):  # what it would run into bears it, as long as it presses on that
+        presses = wanted - matrix @ out  # how strongly each place would sink further
+        now = np.where(held_, presses > 0.0, out > nearest + 1e-3) & np.isfinite(nearest)
+        if (now == held_).all():
+            break
+        held_ = now
+        out = np.linalg.solve(matrix + stiff * np.diag(held_.astype(np.float64)), wanted + stiff * np.where(held_, nearest, 0.0))
+    return out, lies
+
+
+def _edge_near(work: Work, spot: Floats, host: bpy.types.Object | None, reach: float) -> Floats | None:
+    """The pixel of a thing that is nearest to a spot beside it; None if it is farther than ``reach``."""
+    rows, columns = np.nonzero(work.parts_of(host))
+    if not len(rows):
+        return None
+    pixels = np.column_stack([columns, rows]) + 0.5
+    away = np.linalg.norm(pixels - spot, axis=1)
+    nearest = int(np.argmin(away))
+    return pixels[nearest] if away[nearest] <= reach else None
 
 
 def draw(work: Work, *, path: object, width: object = 40, thick: object = None, section: str = "ROUND", ends: object = "ROUND",
-         name: str = "Form", onto: object = None, lift: float | None = None, depth: object = None, nearer: float = 0.0,
-         lean: object = None, sides: int | None = None, steps: int | None = None, smooth: bool = True, curl: float = 0.0, colour: object = None,
-         mirror: object = None) -> dict[str, Any]:
+         name: str = "Form", onto: object = None, lift: object = None, depth: object = None, nearer: float = 0.0,
+         lean: object = None, sides: int | None = None, steps: int | None = None, smooth: bool = True, curl: float = 0.0, strands: int = 0,
+         tips: object = None, part: object = None, colour: object = None, mirror: object = None) -> dict[str, Any]:
     """A form along a line: ``width`` across (one number, or several along it), ``thick`` towards the viewer."""
     kind = _one_of(section, "section", SECTIONS)
     flat, ahead = with_nearer(cast("Sequence[Any]", path), "path")
@@ -289,57 +325,100 @@ def draw(work: Work, *, path: object, width: object = 40, thick: object = None, 
         raise ValueError("path has the same pixel twice in a row")
     count = len(points)
     half = 0.5 * per_point(width, "width", count, 40.0, low=0.0, high=8000.0)
-    share = {"ROUND": 1.0, "FLAT": 0.35, "LOCK": 0.4, "BLADE": 0.3, "RIBBON": 0.0}[kind]
+    share = {"ROUND": 1.0, "FLAT": 0.35, "LOCK": 0.4, "BLADE": 0.3, "RIBBON": 0.0, "BRAID": 0.55}[kind]
     deep = half * share if thick is None else 0.5 * per_point(thick, "thick", count, 1.0, low=0.0, high=8000.0)
     turn = np.radians(per_point(lean, "lean", count, 0.0, low=-3600.0, high=3600.0))
+    off_ = per_point(lift, "lift", count, 0.0, low=-1e4, high=1e4)
     caps = [ends, ends] if isinstance(ends, str) else list(cast("Sequence[object]", ends))
     if len(caps) != 2:
         raise ValueError("ends must be one of " + ", ".join(ENDS) + ", or two of them: the start's and the end's")
     first, last = (_one_of(entry, "ends", ENDS) for entry in caps)
+    reach = _reaches(tips, part, kind)
 
     # Everything runs along one soft line.
-    every = np.column_stack([points, ahead, half, deep, turn])
+    every = np.column_stack([points, ahead, half, deep, turn, off_])
     if smooth and count > 2:
         soft = smoothed(every[:, :3])
-        at = np.concatenate([np.linspace(k, k + 1, 8, endpoint=False) for k in range(count - 1)] + [np.array([count - 1.0])])
-        every = np.column_stack([soft, *(np.interp(at, np.arange(count), every[:, k]) for k in range(3, 6))])
+        run = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(soft, axis=0), axis=1))))
+        every = np.column_stack([soft, through(run, run[::len(run) // (count - 1)], every[:, 3:])])
     length = float(np.linalg.norm(np.diff(every[:, :3], axis=0), axis=1).sum())
     broad = max(float(every[:, 3].max()), 1e-3)
-    pieces = min(max(4, round(length / max(0.6 * broad, 3.0))), 160) if steps is None else whole(steps, "steps", low=1, high=1000)
+    fine = 0.3 if kind in ("LOCK", "RIBBON") else 0.6  # these bend all along
+    if kind == "BRAID":
+        fine = 2.0 * _PLAIT / 14.0
+    pieces = min(max(4, round(length / max(fine * broad, 3.0 if kind != "BRAID" else 0.5))), 160 if kind != "BRAID" else 600) if steps is None else whole(steps, "steps", low=1, high=1000)
     along = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(every[:, :3], axis=0), axis=1))))
     at = np.linspace(0.0, along[-1], pieces + 1)
-    every = np.column_stack([np.interp(at, along, every[:, k]) for k in range(6)])
-    spots, ahead, half, deep, turn = every[:, :2], every[:, 2], every[:, 3], every[:, 4], every[:, 5]
+    every = np.column_stack([np.interp(at, along, every[:, k]) for k in range(7)])
+    spots, ahead, half, deep, turn, off_ = every[:, :2], every[:, 2], every[:, 3], every[:, 4], every[:, 5], every[:, 6]
 
     toward = -work.view.direction
     up = np.broadcast_to(toward, (len(spots), 3)).copy()
-    if onto is not None and onto is not False:
+    host = None
+    lies_on = onto is not None and onto is not False
+    if lies_on and not (kind == "LOCK" and depth is not None):
         host = work.alone = None if onto is True else work.named(onto)
         places, normals = work.places(spots, host)
         good = np.isfinite(places).all(axis=1)
+        if kind == "LOCK" and not good.any() and (edge := _edge_near(work, spots[0], host, 0.3 * length)) is not None:
+            spots[0] = edge  # it falls right beside the head: from its edge, then
+            places, normals = work.places(spots, host)
+            good = np.isfinite(places).all(axis=1)
         if not good.any():
             raise ValueError("onto: the line is not on " + ("anything" if host is None else repr(host.name)))
+        if kind == "LOCK":  # as many steps where it goes over the crown, away from the viewer, as where it is seen from the side
+            off = np.zeros(len(spots))
+            off[good] = work.view.project(places[good])[1]
+            off[:int(np.flatnonzero(good)[0])] = off[int(np.flatnonzero(good)[0])]
+            scale = work.view.pixel_size(float(np.median(off[good])))
+            lies = _borne(work, spots, good, normals, off / scale, 2.0 * broad, scale)
+            off = np.interp(np.arange(len(spots)), np.flatnonzero(lies), off[lies]) / scale
+            along = np.concatenate(([0.0], np.cumsum(np.hypot(np.linalg.norm(np.diff(spots, axis=0), axis=1), np.diff(off)))))
+            if steps is None:
+                pieces = min(max(4, round(float(along[-1]) / max(fine * broad, 3.0))), 160)
+            at = np.linspace(0.0, along[-1], pieces + 1)
+            every = np.column_stack([np.interp(at, along, every[:, k]) for k in range(7)])
+            spots, ahead, half, deep, turn, off_ = every[:, :2], every[:, 2], every[:, 3], every[:, 4], every[:, 5], every[:, 6]
+            places, normals = work.places(spots, host)
+            good = np.isfinite(places).all(axis=1)
+            if not good.any():
+                raise ValueError("onto: the line only touches " + ("something" if host is None else repr(host.name)))
         depths = np.interp(np.arange(len(spots)), np.flatnonzero(good), work.view.project(places[good])[1])
         size = work.view.pixel_size(float(np.median(depths)))
         gone_on = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(spots, axis=0), axis=1))))
         if kind == "LOCK":
-            depths, good = _hanging(work, spots, depths / size, good, normals, 2.0 * broad, size)
+            most = math.inf if host is None else 0.2 * float(np.subtract(*box_of(host)[::-1]).max()) / size  # a shoulder bears it, an arm does not
+            depths, good = _hanging(work, spots, depths / size, good, normals, 2.0 * broad, size, most)
             depths = depths * size
         line = work.on_plane(spots, cast(Any, depths))
         # What lies on a bumpy thing turns with the form under it, not with each bump.
-        near = np.exp(-0.5 * ((gone_on[:, None] - gone_on[good]) / max(0.5 * broad, 1.0)) ** 2) + 1e-30 * (
-            1.0 / (1.0 + np.abs(gone_on[:, None] - gone_on[good])))
-        up = near @ normals[good]
+        faced, there, gentle = normals[good], gone_on[good], 0.5 * broad
+        if kind == "LOCK":  # what hangs does not turn under with a nape or a chin: it faces away from the head
+            faced = np.where(good[:, None], np.nan_to_num(normals), 0.0)
+            faced = faced * (1.0, 1.0, 0.0) + np.maximum(faced * (0.0, 0.0, 1.0), 0.0)
+            if not good.all():
+                upto = np.flatnonzero(good)[np.searchsorted(np.flatnonzero(good), np.flatnonzero(~good)).clip(1, int(good.sum())) - 1]
+                away = faced[upto] if host is None else (line[~good] - 0.5 * np.sum(box_of(host), axis=0)) * (1.0, 1.0, 0.0)
+                faced[~good] = away / np.maximum(np.linalg.norm(away, axis=1, keepdims=True), 1e-9)
+            there, gentle = gone_on, 1.5 * broad
+        near = np.exp(-0.5 * ((gone_on[:, None] - there) / max(gentle, 1.0)) ** 2) + 1e-30 * (1.0 / (1.0 + np.abs(gone_on[:, None] - there)))
+        up = near @ faced
         up /= np.maximum(np.linalg.norm(up, axis=1, keepdims=True), 1e-9)
-        raised = 0.5 * deep if lift is None else np.full(len(spots), number(lift, "lift", low=-1e4, high=1e4))
+        raised = 0.5 * deep if lift is None else off_
         line = line + up * (size * (raised + ahead))[:, None]
     else:
         far = depth_of(work, points, depth)
         size = work.view.pixel_size(far)
         # Nearer the viewer along the way it is seen, so that it stays under its own line.
         line = work.on_plane(spots, far - size * ahead)
+        if lies_on:  # just where it is drawn: of the head it only takes which way is out
+            host = work.target(points, None if onto is True else str(onto), edit=False)
+            low, high = box_of(host)
+            away = line - 0.5 * (low + high)
+            away[:, 2] = np.maximum(away[:, 2], 0.0)
+            up = away / np.maximum(np.linalg.norm(away, axis=1, keepdims=True), 1e-9)
         if lift is not None:
-            line = line + toward * size * number(lift, "lift", low=-1e4, high=1e4)
+            line = line + up * (size * off_)[:, None]
     tangent, _normal, _arc = frames(line, closed=False, up=None)
     out = up - np.einsum("nk,nk->n", up, tangent)[:, None] * tangent
     short = np.linalg.norm(out, axis=1) < 0.05
@@ -355,12 +434,126 @@ def draw(work: Work, *, path: object, width: object = 40, thick: object = None, 
     half, deep = half * size, deep * size
     bent = number(curl, "curl", low=-4.0, high=4.0)
 
+    build = Build()
+    more = whole(strands, "strands", low=0, high=24)
+    if more and kind != "LOCK":
+        raise ValueError("strands: only a LOCK has thin ones beside it")
+    split = 0.6 if more else 0.98
+    rng = np.random.default_rng(np.abs(np.round(points[[0, -1]].ravel() * 8.0)).astype(np.int64))
+    begin = float(rng.uniform(1.0, 50.0))  # no two locks have the same strands
+    if kind == "BRAID":
+        _plaited(build, (line, tangent, side, out), half, deep, (profile, closed), (first, last), begin)
+    elif reach is None:
+        _swept(build, (line, tangent, side, out), half, deep, (profile, closed), (first, last), bent, (0.02, split), begin if kind == "LOCK" else None)
+    else:
+        sheet(build, (line, tangent, side, out), half, deep, *reach, (0.02, split), rng)
+    if more:
+        for j in range(more):
+            _swept(build, *_strand((line, tangent, side, out), half, deep, j, rng), section_of(kind, max(6, round_ // 2)), ("POINT", "POINT"), 0.0,
+                   (split + 0.02 + (0.36 / more) * j, split + 0.02 + (0.36 / more) * (j + 0.9)), begin + 1.0 + j)
+    axes = work.mirror if mirror is None else symmetry(mirror)
+    axes = "".join(axis for axis in axes if float(np.abs(line[:, "XYZ".index(axis)]).max()) > 0.35 * float(half.max()))
+    obj = new_object(work, build, name, colour=colour, axes=axes, smooth=kind not in {"FLAT", "BLADE"})
+    if kind in {"LOCK", "BRAID"}:
+        obj[LOCK] = True
+    if kind == "LOCK":
+        if host is not None:
+            rounded(work, obj, host)
+        if last == "POINT" and reach is None and (short := _knife(half / size, along[-1] - at)) is not None:
+            work.note(f"the tip narrows within {shown(short[0])} pixels from a width of {shown(short[1])}, like a knife's; as a brush leaves it, it does so over "
+                      + f"{3 * short[1]} or more: give the path a few more points there, and `width` falling numbers")
+    if smooth and (where := _folded(line, tangent, half)) is not None:
+        work.note(f"near [{spots[where, 0]:.0f}, {spots[where, 1]:.0f}] the path turns back so sharply that {obj.name!r} folds over itself: look at the points there, one may lie "
+                  + "before the one it follows")
+    if kind in {"FLAT", "BLADE"} or "FLAT" in {first, last}:
+        soften(obj, 40.0)
+    work.marks.append(spots)
+    return told_of(work, obj)
+
+
+def _reaches(tips: object, part: object, kind: str) -> tuple[Floats, Floats] | None:
+    """How far along a lock each of its tips ends, and where each two of them part; None for a lock with one tip."""
+    if tips is None or (isinstance(tips, int) and tips == 1):
+        if part is not None:
+            raise ValueError("part: it says where the `tips` of a LOCK part; give 2 or more of them")
+        return None
+    if kind != "LOCK":
+        raise ValueError("tips: only a LOCK parts into tips")
+    if isinstance(tips, (Sequence, np.ndarray)) and not isinstance(tips, str):
+        if not 2 <= len(tips) <= 12:
+            raise ValueError(f"tips: how far along the lock each of 2 to 12 tips ends, not {len(tips)} numbers")
+        reach = np.array([number(entry, "tips", low=0.1, high=1.0) for entry in tips])
+    else:
+        count = whole(tips, "tips", low=1, high=12)
+        reach = 1.0 - np.array([0.26, 0.0, 0.16, 0.08, 0.3, 0.04, 0.2, 0.1, 0.28, 0.02, 0.18, 0.12])[:count]
+    parts = per_point(part, "part", len(reach) - 1, 0.55, low=0.05, high=0.95)
+    late = parts > np.minimum(reach[1:], reach[:-1]) - 0.08
+    if late.any():
+        raise ValueError(f"part: tips {int(np.argmax(late))} and {int(np.argmax(late)) + 1} (from 0) would part after one of them has ended: "
+                         + "it must be 0.08 or more before the shorter one's end")
+    return reach, parts
+
+
+def _folded(line: Floats, tangent: Floats, half: Floats) -> int | None:
+    """Where a form is wider than the bend it takes, if anywhere; not at its ends, where it is thin or closed."""
+    step = np.linalg.norm(np.diff(line, axis=0), axis=1)
+    turned = np.arccos(np.clip(np.einsum("nk,nk->n", tangent[1:], tangent[:-1]), -1.0, 1.0))
+    tight = turned * 0.5 * (half[1:] + half[:-1]) / np.maximum(step, 1e-12)
+    inner = np.flatnonzero((turned > math.radians(25.0)) & (tight > 1.2))
+    inner = inner[(inner > 0) & (inner < len(step) - 1)]
+    return int(inner[np.argmax(tight[inner])]) if len(inner) else None
+
+
+def _knife(half: Floats, left: Floats) -> tuple[int, int] | None:
+    """How short the tip of a lock is for its width, both in pixels; None for one that is slender."""
+    wide = 0.6 * float(half.max())
+    full = np.flatnonzero(half >= wide)
+    short = float(left[min(int(full[-1]) + 1, len(half) - 1)])
+    return (round(short), round(2.0 * wide)) if wide > 6.0 and short < 2.4 * wide else None
+
+
+_Frame = tuple[Floats, Floats, Floats, Floats]  # places along a line, and the way on, across and out at each
+
+
+def _strand(frame: _Frame, half: Floats, deep: Floats, index: int, rng: np.random.Generator) -> tuple[_Frame, Floats, Floats]:
+    """A thin strand of a lock: it starts within it, goes along beside the others and leaves it towards the tip."""
+    line, _tangent, side, out = frame
+    count = len(line)
+    at = np.linspace(rng.uniform(0.12, 0.55), rng.uniform(0.76, 1.0), max(round(0.75 * count), 6)) * (count - 1)
+    own = np.linspace(0.0, 1.0, len(at))
+
+    def between(values: Floats) -> Floats:
+        return np.column_stack([np.interp(at, np.arange(count), column) for column in values.reshape(count, -1).T])
+
+    room, depth = between(half)[:, 0], between(deep)[:, 0]
+    broad = float(half.max())
+    which = (1.0 if index % 2 else -1.0) * rng.uniform(0.3, 0.75)
+    across = which * room * (0.7 + 0.3 * np.sin(own * rng.uniform(2.0, 4.5) + rng.uniform(0.0, 6.0)))
+    across = across + math.copysign(broad, which) * rng.uniform(0.25, 0.8) * own ** 2.5
+    thin = broad * rng.uniform(0.2, 0.38) * np.clip(np.minimum(own / 0.3, (1.0 - own) / 0.62), 0.0, 1.0) ** 0.75
+    over = depth * np.sqrt(np.clip(1.0 - (across / np.maximum(room, 1e-9)) ** 2, 0.0, 1.0)) + 0.1 * thin
+    places = between(line) + between(side) * across[:, None] + between(out) * over[:, None]
+    tangent: Floats = frames(places, closed=False, up=None)[0]
+    out_: Floats = between(out)
+    out_ -= np.einsum("nk,nk->n", out_, tangent)[:, None] * tangent
+    out_ /= np.maximum(np.linalg.norm(out_, axis=1, keepdims=True), 1e-12)
+    beside: Floats = np.cross(out_, tangent)
+    return (places, tangent, beside, out_), thin, 0.6 * thin
+
+
+def _swept(build: Build, frame: _Frame, half: Floats, deep: Floats, section: tuple[Floats, bool], ends: tuple[str, str], bent: float,
+           columns: tuple[float, float], hair: float | None = None) -> None:
+    """Sweep a cross-section along a line; its UVs lie between two columns of the picture. ``hair``: it is a lock, whose strands
+    are to be painted, and where among all strands they begin."""
+    line, tangent, side, out = frame
+    profile, closed = section
+    first, last = ends
+
     def ring(k: int, scale: float = 1.0, ahead: float = 0.0) -> Floats:
         x, y = profile[:, 0] * half[k] * scale, profile[:, 1] * (deep[k] if closed else 0.0) * scale
         y = y + (bent * profile[:, 1] * half[k] * scale if not closed else bent * (1.0 - profile[:, 0] ** 2) * half[k] * scale)
         return line[k] + ahead * tangent[k] + x[:, None] * side[k] + y[:, None] * out[k]
 
-    build = Build()
     rows: list[Floats] = []
     start_tip = end_tip = None
     order = range(len(line))
@@ -377,18 +570,22 @@ def draw(work: Work, *, path: object, width: object = 40, thick: object = None, 
         reach = float(min(half[k], max(deep[k], 0.3 * half[k])))
         rows += [ring(k, math.cos(a), math.sin(a) * reach) for a in np.radians((22.5, 45.0, 67.5))]
         end_tip = line[k] + tangent[k] * reach
-    table = np.array([np.arange(len(profile)) + build.add(row) for row in rows])
-    around = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(np.concatenate([profile, profile[:1]]) if closed else profile, axis=0), axis=1))))
     gone = np.concatenate(([0.0], np.cumsum([float(np.linalg.norm(b.mean(axis=0) - a.mean(axis=0))) for a, b in itertools.pairwise(rows)])))
+    flows: list[Floats | None] = [None] * len(rows)
+    if hair is not None:
+        across = hair + profile[:, 0] * float(half.max())
+        flows = [np.column_stack([across, np.full(len(profile), far), np.abs(profile[:, 0]) ** 2]) for far in gone]
+    table = np.array([np.arange(len(profile)) + build.add(row, flow) for row, flow in zip(rows, flows, strict=True)])
+    around = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(np.concatenate([profile, profile[:1]]) if closed else profile, axis=0), axis=1))))
     gone = gone / max(float(gone[-1]), 1e-12) if len(rows) > 1 else np.zeros(1)
-    box = (0.02, 0.1, 0.98, 0.9)
+    box = (columns[0], 0.1, columns[1], 0.9)
     if closed:
         table = np.column_stack([table, table[:, 0]])
     build.grid(table, box, across=around / around[-1], along=gone)
     u = box[0] + around / around[-1] * (box[2] - box[0])
     for at_start, tip, row, edge, beyond in ((True, start_tip, table[0], box[1], 0.02), (False, end_tip, table[-1], box[3], 0.98)):
         if tip is not None:
-            point = build.add(tip)
+            point = build.add(tip, None if hair is None else np.array([[hair, 0.0 if at_start else float(np.linalg.norm(line[-1] - line[0])), 0.5]]))
             for c in range(len(row) - 1):
                 pair = [int(row[c + 1]), int(row[c]), point] if at_start else [int(row[c]), int(row[c + 1]), point]
                 spots_ = [(u[c + 1], edge), (u[c], edge)] if at_start else [(u[c], edge), (u[c + 1], edge)]
@@ -397,13 +594,24 @@ def draw(work: Work, *, path: object, width: object = 40, thick: object = None, 
             corners = [int(v) for v in row[:-1]]
             left = 0.02 if at_start else 0.12
             build.fan(corners[::-1] if at_start else corners, None, (left, 0.91, left + 0.08, 0.99))
-    axes = work.mirror if mirror is None else symmetry(mirror)
-    axes = "".join(axis for axis in axes if float(np.abs(line[:, "XYZ".index(axis)]).max()) > 0.35 * float(half.max()))
-    obj = new_object(work, build, name, colour=colour, axes=axes, smooth=kind not in {"FLAT", "BLADE"})
-    if kind in {"FLAT", "BLADE"} or "FLAT" in {first, last}:
-        soften(obj, 40.0)
-    work.marks.append(spots)
-    return told_of(work, obj)
+
+
+_PLAIT = 2.7  # how many of its widths a plait takes until each strand is where it was
+
+
+def _plaited(build: Build, frame: _Frame, half: Floats, deep: Floats, section: tuple[Floats, bool], ends: tuple[str, str], hair: float) -> None:
+    """Three strands that cross over each other in turn along a line, together as wide and as thick as asked."""
+    line, _tangent, side, out = frame
+    gone = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1) / np.maximum(half[:-1] + half[1:], 1e-9))))
+    for k in range(3):
+        turn = 2.0 * math.pi * (gone / _PLAIT + k / 3.0)
+        # Over and under twice for each time from side to side: so each goes over the middle, and under the next.
+        place: Floats = line + (0.56 * half * np.sin(turn))[:, None] * side + (0.5 * deep * np.sin(2.0 * turn))[:, None] * out
+        ahead, _normal, _arc = frames(place, closed=False, up=None)
+        up: Floats = out - np.einsum("nk,nk->n", out, ahead)[:, None] * ahead
+        up = up / np.maximum(np.linalg.norm(up, axis=1, keepdims=True), 1e-9)
+        beside: Floats = np.cross(up, ahead)
+        _swept(build, (place, ahead, beside, up), 0.52 * half, 0.6 * deep, section, ends, 0.0, (0.02 + 0.32 * k, 0.32 + 0.32 * k), hair + 3.0 * k)
 
 
 def soften(obj: bpy.types.Object, angle: float) -> None:
@@ -444,6 +652,31 @@ def _blown(mask: npt.NDArray[np.bool_]) -> Floats:
     return np.sqrt(np.maximum(height, 0.0))
 
 
+def _apart(places: Floats, others: Floats) -> Floats:
+    """How far each place is from the nearest of some others."""
+    away = np.full(len(places), np.inf)
+    for part in np.array_split(np.arange(len(others)), max(1, len(others) * len(places) // 4_000_000)):
+        away = np.minimum(away, np.linalg.norm(places[:, None] - others[part][None], axis=2).min(axis=1))
+    return away
+
+
+def _beside(border: Floats, rows: Floats) -> Floats:
+    """Places in rows that run within a closed line, so far off it each; none where the line's other side is nearer than that."""
+    ahead = np.roll(border, -1, axis=0) - border
+    ahead /= np.maximum(np.linalg.norm(ahead, axis=1, keepdims=True), 1e-9)
+    across = np.column_stack([-ahead[:, 1], ahead[:, 0]])
+    ax, ay = border.T
+    if float((ax * np.roll(ay, -1) - np.roll(ax, -1) * ay).sum()) < 0.0:  # which way round it was drawn
+        across = -across
+    inward = across + np.roll(across, 1, axis=0)
+    inward /= np.maximum(0.5 * (inward ** 2).sum(axis=1, keepdims=True), 0.25)  # farther in at a corner, to be as far off both sides
+    out = [np.empty((0, 2))]
+    for row in rows:
+        places = border + row * inward
+        out.append(places[_apart(places, border) > 0.97 * row])
+    return np.concatenate(out)
+
+
 def form(work: Work, *, outline: object, thick: float | None = None, back: float = 1.0, profile: str = "ROUND", rim: float = 6,
          name: str = "Form", cell: float | None = None, depth: object = None, nearer: float = 0.0, smooth: bool = True,
          colour: object = None, mirror: object = None) -> dict[str, Any]:
@@ -472,16 +705,20 @@ def form(work: Work, *, outline: object, thick: float | None = None, back: float
     thickest = 2.0 * peak / scale  # that of a ball, for a round outline
     half = 0.5 * (thickest if thick is None and kind == "ROUND" else number(12 if thick is None else thick, "thick", low=0.0, high=1e5))
 
-    # The inside: a square grid, kept a little off the border.
+    # Along the border, rows that run beside it, closer to each other where the form turns faster; inside a square grid. A rim
+    # that is cut out of the grid alone is ragged.
+    soft = max(number(rim, "rim", low=0.0, high=1e4), 0.0) if kind == "FLAT" else 0.0
+    many = min(max(round(2.0 * soft / grid), 2), 4)
+    rows = soft * (1.0 - np.cos(np.linspace(0.0, 0.5 * math.pi, many + 1)[1:])) if kind == "FLAT" else grid * np.array((0.2, 0.7))
+    beside = _beside(border, rows[rows > 0.02 * grid])
+    beside = beside[cover.at(beside) > 0.5]
     gx, gy = np.arange(edge[:, 0].min(), edge[:, 0].max(), grid) + 0.5 * grid, np.arange(edge[:, 1].min(), edge[:, 1].max(), grid) + 0.5 * grid
     inner = np.array(np.meshgrid(gx, gy)).reshape(2, -1).T
     inner = inner[cover.at(inner) > 0.99]
     if len(inner):
-        away = np.full(len(inner), np.inf)
-        for part in np.array_split(np.arange(len(border)), max(1, len(border) * len(inner) // 4_000_000)):
-            away = np.minimum(away, np.linalg.norm(inner[:, None] - border[part][None], axis=2).min(axis=1))
-        inner = inner[away > 0.55 * grid]
-    flat = np.concatenate([border, inner])
+        away = _apart(inner, np.concatenate([border, beside]))
+        inner = inner[away > 0.6 * grid]
+    flat = np.concatenate([border, beside, inner])
     ring = [(k, (k + 1) % len(border)) for k in range(len(border))]
     spots_, _edges, faces, origin, _oe, _of = delaunay_2d_cdt([Vector(p) for p in flat.tolist()], ring, [], 1, 1e-5)
     found = np.array([spot[:] for spot in spots_], dtype=np.float64)
@@ -495,10 +732,7 @@ def form(work: Work, *, outline: object, thick: float | None = None, back: float
 
     high = between(found) / peak
     if kind == "FLAT":
-        gap = np.full(len(found), np.inf)
-        for part in np.array_split(np.arange(len(border)), max(1, len(border) * len(found) // 4_000_000)):
-            gap = np.minimum(gap, np.linalg.norm(found[:, None] - border[part][None], axis=2).min(axis=1))
-        share = np.clip(gap / max(number(rim, "rim", low=0.0, high=1e4), 1e-6), 0.0, 1.0)
+        share = np.clip(_apart(found, border) / max(soft, 1e-6), 0.0, 1.0)
         high = np.sqrt(np.clip(share * (2.0 - share), 0.0, 1.0))
     high = np.where(on_border, 0.0, high)
     if _doubled(found):
@@ -535,8 +769,7 @@ def form(work: Work, *, outline: object, thick: float | None = None, back: float
             u = 0.02 + 0.96 * np.array((k, k + 1)) / len(loop)
             build.face([front + b, front + a, int(other[a]), int(other[b])], [(u[1], 0.56), (u[0], 0.56), (u[0], 0.52), (u[1], 0.52)])
     axes = work.mirror if mirror is None else symmetry(mirror)
-    axes = "".join(axis for axis in axes if float(np.abs(middle[:, "XYZ".index(axis)]).min()) > 1e-3 * size * wide
-                   and (middle[:, "XYZ".index(axis)] > 0.0).all() == (middle[:, "XYZ".index(axis)][0] > 0.0))
+    axes = "".join(axis for axis in axes if not spans(middle[:, "XYZ".index(axis)]))
     obj = new_object(work, build, name, colour=colour, axes=axes)
     _quads(obj)
     if kind == "FLAT":
@@ -627,19 +860,21 @@ def _completed(points: Floats, view: View, axes: str) -> Floats:
 def block(work: Work, *, outline: object, side: object, side_view: str, square: float = 0.0, rows: int = 24, around: int = 24,
           smooth: bool = True, name: str = "Form", colour: object = None, mirror: object = None) -> dict[str, Any]:
     """A solid from its outlines in two views square to each other: rings from top to bottom, as wide as the one and as
-    deep as the other says."""
+    deep as the other says. Seen from above, they run from back to front: a foot has its form from its sole and its side."""
     first, second = work.view, held(side_view).view
     turns = [view.view_to_world[:3, :3] for view in (first, second)]
     up = turns[0][:, 1]
-    if first.perspective or second.perspective or abs(float(turns[0][:, 2] @ turns[1][:, 2])) > 0.02 or float(up @ turns[1][:, 1]) < 0.999:
-        raise ValueError("block needs two views without perspective, square to each other and both upright, such as 'front' and 'right': "
+    lies = abs(float(up @ turns[1][:, 0])) > 0.999  # what is up in this view runs across in the other
+    if first.perspective or second.perspective or abs(float(turns[0][:, 2] @ turns[1][:, 2])) > 0.02 or not (lies or float(up @ turns[1][:, 1]) > 0.999):
+        raise ValueError("block needs two views without perspective and square to each other, such as 'front' and 'right', or 'top' and 'right': "
                          "'outline' in this one, 'side' in 'side_view'")
+    across = (turns[0][:, 0], turns[1][:, 1 if lies else 0])
     axes = work.mirror if mirror is None else symmetry(mirror)
     lines: list[Floats] = []
-    for arg, given, view, turn in (("outline", outline, first, turns[0]), ("side", side, second, turns[1])):
+    for arg, given, view, way in (("outline", outline, first, across[0]), ("side", side, second, across[1])):
         points = _completed(path_arg(given, arg, least=3), view, axes)
         places = place_at(view, smoothed(points, closed=True) if smooth else points, 1.0)
-        lines.append(np.column_stack([places @ turn[:, 0], places @ up]))
+        lines.append(np.column_stack([places @ way, places @ up]))
     tops, lows = [float(line[:, 1].max()) for line in lines], [float(line[:, 1].min()) for line in lines]
     if min(tops[0] - lows[0], tops[1] - lows[1]) <= 0.0:
         raise ValueError("block: an outline has no height")
@@ -652,7 +887,7 @@ def block(work: Work, *, outline: object, side: object, side_view: str, square: 
     turn = np.linspace(0.0, 2.0 * math.pi, cells, endpoint=False)
     power = 2.0 / (2.0 + 6.0 * number(square, "square", low=0.0, high=1.0))
     x, y = np.sign(np.cos(turn)) * np.abs(np.cos(turn)) ** power, np.sign(np.sin(turn)) * np.abs(np.sin(turn)) ** power
-    right, back = turns[0][:, 0], turns[1][:, 0]
+    right, back = across
     build = Build()
 
     def ring(k: int) -> Floats:
@@ -674,9 +909,26 @@ def block(work: Work, *, outline: object, side: object, side_view: str, square: 
     return told_of(work, obj)
 
 
+def _pleated(round_: int, many: int, vary: float, seed: int) -> tuple[Floats, Floats, Floats]:
+    """Round a form with pleats: the angle of each corner, how far in it lies (0 a crest, 1 the deepest valley), and how far down that begins."""
+    if not many:
+        return np.linspace(0.0, 2.0 * math.pi, round_, endpoint=False), np.zeros(round_), np.zeros(round_)
+    chance = np.random.default_rng(seed)
+    widths = 1.0 + 0.5 * vary * chance.uniform(-1.0, 1.0, many)
+    edges = 2.0 * math.pi * np.concatenate(([0.0], np.cumsum(widths))) / widths.sum()
+    deep = 1.0 - 0.6 * vary * chance.uniform(0.0, 1.0, many)
+    starts = np.where(np.arange(many) % 3 == 1, 0.5 * vary * chance.uniform(0.0, 1.0, many), 0.0)
+    phase = np.arange(round_) * (many / round_)
+    pleat = np.floor(phase + 1e-9).astype(np.int64)
+    within = phase - pleat
+    valley = (pleat + (within > 0.5)) % many
+    wave = (1.0 - vary) * np.abs(2.0 * within - 1.0) + vary * (0.5 + 0.5 * np.cos(2.0 * math.pi * within))  # pressed pleats are sharp, falling cloth is round
+    return edges[pleat] + (edges[pleat + 1] - edges[pleat]) * within, wave * deep[valley], starts[valley]
+
+
 def revolve(work: Work, *, profile: object, axis: object = None, sides: int = 32, deep: float = 1.0, name: str = "Form",
             depth: object = None, nearer: float = 0.0, smooth: bool = True, close: bool | None = None, pleats: int = 0,
-            fold: float | None = None, colour: object = None, mirror: object = None) -> dict[str, Any]:
+            fold: float | None = None, vary: float = 0.0, seed: int = 0, colour: object = None, mirror: object = None) -> dict[str, Any]:
     """A form turned on an axis from the line of its side: vases, columns, domes, skirts, hats, wheels."""
     points = path_arg(profile, "profile", least=2)
     round_ = whole(sides, "sides", low=3, high=1024)
@@ -697,22 +949,34 @@ def revolve(work: Work, *, profile: object, axis: object = None, sides: int = 32
     if signed.max() > 1.0 and signed.min() < -1.0:
         raise ValueError("profile crosses the axis: draw only one side of the form")
     away = np.abs(signed)
-    far = depth_of(work, points, depth) if depth is not None else _depth_round(work, ends[0] + np.linspace(along.min(), along.max(), 9)[:, None] * way)
+    if len(line) > len(points):  # a soft line swings out past its points: next to nothing on a vase, twice its width on a pole
+        drawn = np.abs((points - ends[0]) @ np.array((-way[1], way[0])))
+        each = (len(line) - 1) // (len(points) - 1)
+        low, high = np.repeat(np.minimum(drawn[:-1], drawn[1:]), each), np.repeat(np.maximum(drawn[:-1], drawn[1:]), each)
+        away[:-1] = np.clip(away[:-1], 0.9 * low, 1.1 * high)
+    marks = np.linspace(along.min(), along.max(), 9)
+    spots = ends[0] + marks[:, None] * way
+    leans = _leaning(work, spots, marks, depth if isinstance(depth, str) else None) if depth is None or isinstance(depth, str) else None
+    far, slope = leans if leans is not None else (depth_of(work, points, depth) if depth is not None else _depth_round(work, spots), 0.0)
     size = work.view.pixel_size(far)
     base = work.on_plane(ends[:1], far - size * number(nearer, "nearer", low=-1e5, high=1e5))[0]
     ahead = work.step(way, far)[0]
     ahead = ahead / np.linalg.norm(ahead)
     toward = -work.view.direction
     side = np.cross(ahead, toward)
-    turn = np.linspace(0.0, 2.0 * math.pi, round_, endpoint=False)
+    if slope:  # its length as drawn, its way as the limb goes
+        slope = min(max(slope / size, -1.5), 1.5)
+        ahead = ahead - slope * toward
+        toward = np.cross(side, ahead) / np.linalg.norm(ahead)
+    turn, waves, begins = _pleated(round_, many, number(vary, "vary", low=0.0, high=1.0), whole(seed, "seed", low=0, high=1_000_000))
     squash = number(deep, "deep", low=0.0, high=100.0)
     build = Build()
     rows: list[Any] = []
     gone = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(np.column_stack([along, away]), axis=0), axis=1))))
     # Cloth held at its start: the folds open towards the end, crests out and valleys in.
-    waves = np.abs(2.0 * ((turn * many / (2.0 * math.pi)) % 1.0) - 1.0) if many else np.zeros(round_)
     deepest = 0.18 * float(away.max()) if fold is None else number(fold, "fold", low=0.0, high=1e4)
-    folds = deepest * np.power(gone / max(float(gone[-1]), 1e-9), 0.8)
+    share = gone / max(float(gone[-1]), 1e-9)
+    folds = deepest * np.power(np.clip((share[:, None] - begins) / (1.0 - begins), 0.0, 1.0), 0.8)
     for step, reach, inward in zip(along, away, folds, strict=True):
         middle = base + ahead * step * size
         if reach < 0.75:

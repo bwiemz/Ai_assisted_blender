@@ -1,0 +1,2020 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+# pyright: reportPrivateUsage=false, reportAttributeAccessIssue=false, reportOptionalMemberAccess=false
+# pyright: reportArgumentType=false
+
+"""
+``agent.hand`` where it makes a game's picture: ground, rock, water, clouds and light; what things are made of; trims; and
+figures that are posed.
+"""
+
+import importlib
+import math
+import unittest
+from typing import Any, ClassVar, override
+
+import bmesh
+import bpy
+import numpy as np
+from agent import hand, hero, image, toon
+from agent.hand import _eyes, _finish
+from agent.hand._work import LAID_OUT, history
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+
+SIZE = 400
+
+
+def empty() -> None:
+    for obj in list(bpy.data.objects):
+        bpy.data.objects.remove(obj)
+    for group in (bpy.data.meshes, bpy.data.materials, bpy.data.images, bpy.data.armatures, bpy.data.worlds):
+        for entry in list(group):
+            group.remove(entry)
+    for key in [key for key in dict(bpy.context.scene.items()) if key.startswith("agent_hand")]:
+        del bpy.context.scene[key]
+    bpy.context.scene.compositing_node_group = None
+    history.clear()
+    _eyes.forget()
+
+
+def ball(name: str = "Ball", at: tuple[float, float, float] = (0.0, 0.0, 0.0), radius: float = 1.0) -> bpy.types.Object:
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=64, ring_count=32, radius=radius, location=at)
+    obj = bpy.context.object
+    assert obj is not None
+    obj.name = name
+    return obj
+
+
+def plane(name: str = "Ground", size: float = 20.0, cuts: int = 80) -> bpy.types.Object:
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=cuts, y_subdivisions=cuts, size=size)
+    obj = bpy.context.object
+    assert obj is not None
+    obj.name = name
+    return obj
+
+
+def places(obj: bpy.types.Object) -> Any:
+    """The vertices in the world."""
+    mesh = obj.data
+    flat = np.empty(3 * len(mesh.vertices), dtype=np.float32)
+    mesh.vertices.foreach_get("co", flat)
+    matrix = np.array(obj.matrix_world)
+    return flat.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3]
+
+
+def shown(told: dict[str, Any]) -> Any:
+    """The picture of an answer, rows from the top."""
+    return image.read(told["picture"], origin="TOP")
+
+
+class Case(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        empty()
+
+    def do(self, *steps: dict[str, Any], **options: Any) -> dict[str, Any]:
+        options.setdefault("draw", False)
+        return hand.do(list(steps), **options)
+
+    def canvas(self, across: float = 4.0, view: str = "front", at: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> str:
+        return str(hand.look(view=view, at=at, across=across, size=SIZE)["view"])
+
+    def seen(self, view: str | None = None, mode: str = "LIT", **options: Any) -> Any:
+        if view is not None:
+            options["view"] = view
+        return shown(hand.look(mode=mode, grid=False, **options))[..., :3]
+
+
+class Lit(Case):
+    """The step light and the mode LIT."""
+
+    def test_the_sun_stands_where_it_is_put(self) -> None:
+        _ = ball()
+        view = self.canvas()
+        for side, brighter in ((80, slice(260, 285)), (-80, slice(115, 140))):
+            with self.subTest(side=side):
+                told = self.do({"do": "light", "side": side, "height": 20}, view=view)["steps"][0]
+                self.assertEqual(np.sign(told["sun"][0]), np.sign(side))
+                seen = self.seen(view)
+                darker = slice(400 - brighter.stop, 400 - brighter.start)
+                self.assertGreater(seen[195:205, brighter].mean(), seen[195:205, darker].mean() + 0.1)
+
+    def test_a_thing_casts_a_shadow(self) -> None:
+        _, _ = plane(size=10.0), ball(at=(0.0, 0.0, 1.5), radius=0.5)
+        view = self.canvas(view="top", across=8.0)
+        before = self.seen(view)[200, 240:330].mean(axis=-1)
+        self.assertLess(np.ptp(before), 0.12)
+        _ = self.do({"do": "light", "side": -90, "height": 45}, view=view)  # from the left: the shadow lies to the right
+        row = self.seen(view)[200].mean(axis=-1)
+        self.assertLess(row[270], row[370] - 0.15)
+        self.assertAlmostEqual(row[30], row[370], delta=0.06)
+
+    def test_little_of_a_shadow_shows_on_cloth(self) -> None:
+        """A costume is shaded by its own form, not by what hangs before it; stone takes every shadow."""
+        _, _ = plane(size=10.0, cuts=8), ball(at=(0.0, 0.0, 1.5), radius=0.5)
+        view = self.canvas(view="top", across=8.0)
+        _ = self.do({"do": "light", "side": -90, "height": 45}, view=view)
+        depth = {}
+        for name, how in (("stone", {"kind": "ROCK"}), ("cloth", {"kind": "CLOTH"}), ("asked", {"kind": "CLOTH", "cast_on": 1})):
+            _ = self.do({"do": "finish", "on": "Ground", "corners": 0, "edges": 0, **how}, view=view)
+            row = self.seen(view)[200].mean(axis=-1)
+            depth[name] = 1.0 - float(row[270] / row[370])
+            _ = hand.undo()
+            self.assertNotIn("agent_hand_cast_on", bpy.data.objects["Ground"])
+        self.assertGreater(depth["stone"], 0.25)
+        self.assertLess(depth["cloth"], 0.5 * depth["asked"])
+        self.assertGreater(depth["asked"], 0.1)
+
+    def test_clouds_cast_shadows_on_the_land(self) -> None:
+        _ = plane(size=10.0)
+        view = self.canvas(view="top", across=8.0)
+        _ = self.do({"do": "light", "side": -40, "height": 45}, view=view)
+        clear = self.seen(view).mean(axis=-1)
+        told = self.do({"do": "light", "clouds": 0.5, "cloud_size": 3, "cloud_seed": 2}, view=view)["steps"][0]
+        self.assertEqual(told["clouds"], 0.5)
+        clouded = self.seen(view).mean(axis=-1)
+        dark = clouded < clear - 0.05
+        self.assertGreater(float(dark.mean()), 0.15)
+        self.assertLess(float(dark.mean()), 0.85)
+        self.assertLess(float(np.abs(clouded - clear)[~dark].mean()), 0.02)
+        _ = self.do({"do": "light", "clouds": 0}, view=view)
+        np.testing.assert_allclose(self.seen(view).mean(axis=-1), clear, atol=1e-3)
+
+    def test_the_shadows_of_clouds_lie_where_they_are_wanted(self) -> None:
+        _ = plane(size=10.0)
+        view = self.canvas(view="top", across=8.0)
+        _ = self.do({"do": "light", "side": -40, "height": 45}, view=view)
+        clear = self.seen(view).mean(axis=-1)
+        sunny, shady = [[100, 100, 100], [300, 300, 60]], [[300, 100, 100], [100, 300, 60]]
+
+        def shadow() -> Any:
+            return self.seen(view).mean(axis=-1) < clear - 0.05
+
+        for seed in range(3):
+            _ = self.do({"do": "light", "clouds": 0.5, "cloud_size": 3, "cloud_seed": seed, "sunlit": sunny, "shaded": shady}, view=view)
+            dark = shadow()
+            for spots, wanted in ((sunny, 0.0), (shady, 1.0)):
+                for x, y, wide in spots:
+                    r = round(0.35 * wide)
+                    self.assertEqual(float(dark[y - r:y + r, x - r:x + r].mean()), wanted, (seed, x, y))
+        _ = self.do({"do": "light", "clouds": 0}, view=view)  # one cloud alone, where it was asked for
+        dark = shadow()
+        self.assertTrue(dark[100, 300] and dark[300, 100])
+        self.assertLess(float(dark.mean()), 0.35)
+        _ = self.do({"do": "light", "sunlit": [], "shaded": []}, view=view)
+        self.assertFalse(shadow().any())
+        with self.assertRaisesRegex(ValueError, "sunlit must be a list of places"):
+            _ = self.do({"do": "light", "sunlit": [100, 100]}, view=view)
+
+    def test_a_coarse_form_is_not_torn_by_its_own_shadow(self) -> None:
+        """Its flat faces lie in the shadow of one another; the round form they stand for does not."""
+        from agent._eye import see
+        from agent.hand._lit import _on_the_curve
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=12, ring_count=8, radius=1.0)
+        bpy.ops.object.shade_smooth()
+        sight = see(hand._eyes.held(self.canvas()).view)
+        rows, columns = np.nonzero(sight.part >= 0)
+        part, _face, spots, _normals = sight.at(rows, columns)
+        out = _on_the_curve(sight, rows, columns, part, spots, np.zeros(len(rows), dtype=np.bool_))
+        before, after = (np.linalg.norm(entry, axis=1) for entry in (spots, out))
+        self.assertGreater(float((after - before).min()), -1e-6)
+        self.assertLess(float(np.abs(after - 1.0).mean()), 0.4 * float(np.abs(before - 1.0).mean()))
+
+    def test_the_border_of_a_shadow_is_drawn_in_one_line(self) -> None:
+        """Teeth finer than the brush are not in it, and it stays where it is."""
+        from agent.hand._lit import _drawn
+        count = 240
+        depth = np.full((count, count), 1.0, dtype=np.float32)  # how high what the sun sees first is, over a ground at 1
+        for row in range(count):
+            depth[row, :110 + 20 * (row // 6 % 2)] = 5.0
+        y, x = (entry.ravel().astype(np.float32) for entry in np.mgrid[60:180, 60:180])
+        level = np.zeros((len(x), 2), dtype=np.float32)
+        fine = _drawn(depth, x, y, np.ones(len(x), dtype=np.float32), np.full(len(x), 1.5, dtype=np.float32), level, 0.01).reshape(120, 120)
+        broad = _drawn(depth, x, y, np.ones(len(x), dtype=np.float32), np.full(len(x), 24.0, dtype=np.float32), level, 0.01).reshape(120, 120)
+        border = {name: 180.0 - lit.sum(axis=1) for name, lit in (("fine", fine), ("broad", broad))}
+        self.assertGreater(float(np.ptp(border["fine"])), 12.0)
+        self.assertLess(float(np.ptp(border["broad"])), 6.0)
+        self.assertAlmostEqual(float(border["broad"].mean()), float(border["fine"].mean()), delta=4.0)
+
+    def test_air_takes_what_is_far(self) -> None:
+        _, _ = ball("Near", at=(-1.5, 10.0, 0.0)), ball("Far", at=(30.0, 200.0, 0.0), radius=20.0)
+        for name in ("Near", "Far"):
+            _ = self.do({"do": "paint", "all": True, "on": name, "colour": "#402010"}, view=self.canvas())
+        eye = {"stand": (0, 0, 0), "toward": (0, 10, 0), "lens": 35, "size": SIZE}
+        view = str(hand.look(**eye)["view"])
+        _ = self.do({"do": "sky", "colours": ["#ffffff", "#80a0ff"], "texture": 512}, {"do": "light", "side": 20, "height": 30, "glow": 0}, view=view)
+        clear = self.seen(view)
+        told = self.do({"do": "light", "haze": 100, "haze_colour": "#c0d0ff"}, view=view)
+        self.assertEqual(told["steps"][0]["haze"], 100)
+        hazy = self.seen(view)
+        near = hand._eyes.held(view).view.project(np.array([[-1.5, 9.0, 0.0], [30.0, 180.0, 0.0]]))[0].astype(int)
+        change = [float(np.abs(hazy[y - 3:y + 3, x - 3:x + 3] - clear[y - 3:y + 3, x - 3:x + 3]).mean()) for x, y in near]
+        self.assertGreater(change[1], 4 * change[0])
+        self.assertGreater(hazy[near[1][1], near[1][0], 2], 0.5)
+
+    def test_what_is_left_out_stays(self) -> None:
+        view = self.canvas()
+        _ = self.do({"do": "light", "side": 30, "height": 20, "glow": 0.7, "vivid": 0.3}, view=view)
+        first = self.do({"do": "light", "colour": "#ffd0a0"}, view=view)["steps"][0]
+        self.assertEqual((first["glow"], first["vivid"]), (0.7, 0.3))
+        sun = first["sun"]
+        self.assertEqual(self.do({"do": "light", "haze": 0}, view=view)["steps"][0]["sun"], sun)
+
+    def test_it_is_in_the_file_and_goes_again(self) -> None:
+        scene = bpy.context.scene
+        before = scene.view_settings.view_transform, scene.world, len(bpy.data.lights)
+        view = self.canvas()
+        told = self.do({"do": "light", "side": 30, "height": 20, "glow": 0.5}, view=view)["steps"][0]
+        suns = [obj for obj in scene.objects if obj.type == 'LIGHT']
+        self.assertEqual(len(suns), 1)
+        bpy.context.view_layer.update()
+        toward = np.array(suns[0].matrix_world)[:3, 2]
+        np.testing.assert_allclose(toward, told["sun"], atol=0.01)
+        self.assertIsNotNone(scene.compositing_node_group)
+        _ = self.do({"do": "light", "off": True}, view=view)
+        self.assertEqual((scene.view_settings.view_transform, len(bpy.data.lights)), (before[0], before[2]))
+        self.assertIsNone(scene.compositing_node_group)
+        _ = hand.undo(2)
+        self.assertEqual((scene.view_settings.view_transform, scene.world, len(bpy.data.lights)), before)
+        with self.assertRaisesRegex(ValueError, "no light"):
+            _ = self.do({"do": "light", "off": True}, view=view)
+
+    def test_wrong_words(self) -> None:
+        view = self.canvas()
+        for step, words in (({"at": [10, 10]}, "perspective"), ({"at": [10, 10], "side": 5}, "side"), ({"vivid": 2}, "vivid"), ({"haze": -1}, "haze")):
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, words):
+                _ = self.do({"do": "light", **step}, view=view)
+
+
+class Ground(Case):
+    """Land, rock, water, falls and clouds."""
+
+    def test_land_goes_up_and_down_where_it_is_told(self) -> None:
+        obj = plane()
+        view = self.canvas(across=20.0, view="top")
+        square = [[100, 100], [300, 100], [300, 300], [100, 300]]
+        told = self.do({"do": "land", "area": square, "by": -2, "soft": 20, "on": "Ground"}, view=view)["steps"][0]
+        self.assertAlmostEqual(told["height"][0], -2.0, delta=0.02)
+        here = places(obj)
+        inside, outside = np.abs(here[:, :2]).max(axis=1) < 3.5, np.abs(here[:, :2]).max(axis=1) > 6.5
+        np.testing.assert_allclose(here[inside, 2], -2.0, atol=0.05)
+        np.testing.assert_allclose(here[outside, 2], 0.0, atol=1e-6)
+        _ = self.do({"do": "land", "path": [[200, 0], [200, 400]], "width": 60, "to": [20, 20], "soft": 10, "on": "Ground"}, view=view)
+        here = places(obj)
+        np.testing.assert_allclose(here[np.abs(here[:, 0]) < 1.0, 2], 0.0, atol=0.05)  # as level as at that pixel, through the hollow too
+
+    def test_land_wants_a_height(self) -> None:
+        _ = plane()
+        view = self.canvas(across=20.0, view="top")
+        for step in ({"path": [[10, 10], [90, 90]]}, {"path": [[10, 10], [90, 90]], "by": 1, "to": [9, 9]}):
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, "by"):
+                _ = self.do({"do": "land", "on": "Ground", **step}, view=view)
+
+    def hewn(self, **options: Any) -> bpy.types.Object:
+        view = self.canvas(across=40.0)
+        _ = self.do({"do": "form", "profile": "FLAT", "outline": [[100, 300], [110, 120], [180, 90], [300, 110], [310, 300]], "thick": 120, "smooth": False, "name": "Cliff"},
+                    {"do": "rock", "on": "Cliff", "size": 60, **options}, view=view)
+        return bpy.data.objects["Cliff"]
+
+    def test_rock_is_whole_and_has_sharp_edges(self) -> None:
+        obj = self.hewn()
+        mesh = obj.data
+        starts = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("edge_index", starts)
+        uses = np.bincount(starts, minlength=len(mesh.edges))
+        self.assertEqual(int((uses % 2).sum()), 0)  # closed
+        self.assertGreater(float((uses == 2).mean()), 0.95)  # and simple, but where two blocks only touch
+        volume = sum(tri.area * float(tri.center.dot(tri.normal)) / 3.0 for tri in self.triangles(mesh))
+        self.assertGreater(volume, 0.0)
+        # Which way each face looks, and how much two that meet turn.
+        normals = np.empty(3 * len(mesh.polygons), dtype=np.float32)
+        mesh.polygons.foreach_get("normal", normals)
+        pairs = np.full((len(mesh.edges), 2), -1)
+        owners = np.repeat(np.arange(len(mesh.polygons)), [len(poly.vertices) for poly in mesh.polygons])
+        order = np.argsort(starts, kind="stable")
+        first = np.concatenate([[0], np.cumsum(uses)])[:-1]
+        good = uses == 2
+        pairs[good, 0], pairs[good, 1] = owners[order][first[good]], owners[order][first[good] + 1]
+        turned = np.einsum("ij,ij->i", normals.reshape(-1, 3)[pairs[good, 0]], normals.reshape(-1, 3)[pairs[good, 1]])
+        # Edges are flat or sharp, and few are in between, of which a melted lump would be full.
+        between = (turned < math.cos(math.radians(4))) & (turned > math.cos(math.radians(16)))
+        sharp = turned < math.cos(math.radians(30))
+        self.assertLess(float(between.mean()), 0.25)
+        self.assertGreater(float(sharp.mean()), 0.25)
+
+    def triangles(self, mesh: bpy.types.Mesh) -> Any:
+        mesh.calc_loop_triangles()
+        return mesh.loop_triangles
+
+    def test_rock_keeps_its_outline_and_is_the_same_again(self) -> None:
+        first = places(self.hewn(seed=3))
+        for axis, wanted in ((0, (-10.0, 11.0)), (2, (-10.0, 11.0))):  # to about half a block, which is 6 metres
+            self.assertAlmostEqual(first[:, axis].min(), wanted[0], delta=4.0)
+            self.assertAlmostEqual(first[:, axis].max(), wanted[1], delta=4.0)
+        empty()
+        np.testing.assert_allclose(places(self.hewn(seed=3)), first, atol=1e-5)
+        empty()
+        other = places(self.hewn(seed=4))
+        self.assertFalse(len(other) == len(first) and np.allclose(other, first, atol=0.1))
+
+    def front(self, obj: bpy.types.Object, heights: Any) -> Any:
+        """How far off the front of a thing is, a row for each height; NaN where a ray goes past it."""
+        rows = []
+        for z in heights:
+            row = [obj.ray_cast(obj.matrix_world.inverted() @ Vector((x, -60.0, z)), Vector((0.0, 1.0, 0.0))) for x in np.linspace(-7.0, 8.0, 40)]
+            rows.append([hit[1].y if hit[0] else math.nan for hit in row])
+        return np.array(rows)
+
+    def test_strata_run_on_through_all_blocks(self) -> None:
+        """Where the rock steps out or back, it then does so all along the cliff in one plane, which may lean a little."""
+        across, rows = np.linspace(-7.0, 8.0, 40), np.linspace(-6.0, 5.0, 90)
+        alike = []
+        for strata in (0.0, 1.0):
+            told = []
+            for seed in range(3):
+                empty()
+                steps = np.diff(self.front(self.hewn(seed=seed, size=40, strata=strata), rows), axis=0)
+                steps[~(np.abs(steps) < 1.2)] = 0.0  # from one block to the next
+                line = np.arange(len(steps))
+                shares = []
+                for lean in np.linspace(-0.2, 0.2, 21) / (rows[1] - rows[0]):
+                    level = np.stack([np.interp(line + lean * x, line, steps[:, k]) for k, x in enumerate(across)], axis=1)[10:-10]
+                    shares.append(float((level.mean(axis=1) ** 2).sum() / (level ** 2).mean(axis=1).sum()))
+                told.append(max(shares))
+            alike.append(told)
+        self.assertGreater(min(alike[1]), max(alike[0]))
+        self.assertGreater(float(np.mean(alike[1])), 1.6 * float(np.mean(alike[0])))
+
+    def test_ledges_are_cut_clean(self) -> None:
+        """No row of teeth along them: faces lie in one plane or meet sharply, before the mesh is given fewer of them."""
+        for seed in range(2):
+            with self.subTest(seed=seed):
+                empty()
+                mesh = self.hewn(seed=seed, size=40, strata=1.0, faces=200_000).data
+                graph = bmesh.new()
+                graph.from_mesh(mesh)
+                turned = np.degrees([edge.calc_face_angle(0.0) for edge in graph.edges if len(edge.link_faces) == 2])
+                graph.free()
+                self.assertLess(float(((turned > 8.0) & (turned < 60.0)).mean()), 0.28)
+
+    def test_a_cliff_has_buttresses_and_gullies(self) -> None:
+        """What stands out and what lies back does so from its foot to its top, not block by block."""
+        found = []
+        for seed in range(4):
+            empty()
+            found.append(float(np.nanstd(np.nanmean(self.front(self.hewn(seed=seed, size=30), np.linspace(-7.0, 6.0, 60)), axis=0))))
+        self.assertGreater(float(np.mean(found)), 0.54, found)
+
+    def test_a_cliff_stands_on_a_broad_foot(self) -> None:
+        for seed in range(6):
+            with self.subTest(seed=seed):
+                empty()
+                foot = self.front(self.hewn(seed=seed, size=90), [-9.0, -8.0, -7.0])
+                self.assertGreater(float(np.isfinite(foot).mean()), 0.85)
+
+    def test_a_rock_is_laid_out_without_drawing_its_paint_out(self) -> None:
+        obj = self.hewn()
+        _ = self.do({"do": "finish", "on": "Cliff", "kind": "ROCK"}, view=self.canvas(across=40.0))
+        mesh = obj.data
+        uv = np.empty(2 * len(mesh.loops), dtype=np.float32)
+        mesh.uv_layers.active.uv.foreach_get("vector", uv)
+        triangles = self.triangles(mesh)
+        loops = np.empty(3 * len(triangles), dtype=np.int32)
+        triangles.foreach_get("loops", loops)
+        verts = np.empty(3 * len(triangles), dtype=np.int32)
+        triangles.foreach_get("vertices", verts)
+        flat, real = uv.reshape(-1, 2)[loops].reshape(-1, 3, 2), places(obj)[verts].reshape(-1, 3, 3)
+        long = np.linalg.norm(np.roll(real, -1, axis=1) - real, axis=2)
+        drawn = np.linalg.norm(np.roll(flat, -1, axis=1) - flat, axis=2)
+        big = long.min(axis=1) > 0.2
+        rates = drawn[big] / long[big]
+        self.assertLess(float(np.percentile(rates.max(axis=1) / np.maximum(rates.min(axis=1), 1e-9), 95)), 3.0)
+
+    def test_the_tops_of_blocks_are_level(self) -> None:
+        """Grass and trees stand on them: they are no tents, and none is a thin slab that lies there like a hat."""
+        level, up = 0.0, 0.0
+        for seed in range(4):
+            empty()
+            mesh: Any = self.hewn(seed=seed, size=80).data
+            for poly in mesh.polygons:
+                if poly.normal.z > 0.5:
+                    up += poly.area
+                    level += poly.area * (poly.normal.z > math.cos(math.radians(15.0)))
+        self.assertGreater(level / up, 0.32)  # as tents, 0.24
+
+    def test_a_great_face_has_smaller_forms_in_it(self) -> None:
+        """Thin flakes are gone from it, their steps clean: of its front, no one plane is a blank wall."""
+        found = []
+        for seed in range(4):
+            empty()
+            depth = self.front(self.hewn(seed=seed, size=90, ledges=0.0), np.linspace(-6.0, 6.0, 60))
+            bends = np.abs(np.diff(depth, 2, axis=1))
+            found.append(float((bends[np.isfinite(bends)] > 0.02).mean()))
+        self.assertGreater(float(np.mean(found)), 0.5, found)
+
+    def test_a_boulder_is_one_mass(self) -> None:
+        """With blocks asked for as large as itself, a stone has a few broad sides, however low it is, and is no heap of small ones."""
+        low = [[50, 250], [62, 220], [130, 196], [250, 190], [340, 212], [360, 250]]
+        for seed in range(1, 4):
+            with self.subTest(seed=seed):
+                empty()
+                _ = self.do({"do": "form", "outline": low, "thick": 230, "smooth": False, "name": "Stone", "colour": "#c6b9a2"}, view=self.canvas(across=4.0))
+                stone: Any = bpy.data.objects["Stone"]
+                was = np.array(stone.dimensions[:])
+                _ = self.do({"do": "rock", "on": "Stone", "size": 200, "seed": seed}, view=self.canvas(across=4.0))
+                self.assertLess(float(np.abs(np.array(stone.dimensions[:]) / was - 1.0).max()), 0.3)
+                mesh = stone.data
+                met = np.empty(len(mesh.loops), dtype=np.int32)
+                mesh.loops.foreach_get("edge_index", met)
+                self.assertEqual(int((np.bincount(met, minlength=len(mesh.edges)) < 2).sum()), 0)  # closed
+                ways, sizes = np.empty(3 * len(mesh.polygons)), np.empty(len(mesh.polygons))
+                mesh.polygons.foreach_get("normal", ways)
+                mesh.polygons.foreach_get("area", sizes)
+                ways, whole, broad = ways.reshape(-1, 3), float(sizes.sum()), 0.0
+                for _side in range(16):  # the broadest sides, one after the other
+                    alike = ways @ ways.T > math.cos(math.radians(8.0))
+                    best = int((alike @ sizes).argmax())
+                    broad += float(sizes[alike[best]].sum()) / whole
+                    sizes[alike[best]] = 0.0
+                self.assertGreater(broad, 0.85)
+
+    def test_a_small_stone_has_room_for_its_paint(self) -> None:
+        """Of few faces, it is laid out plane by plane like a cliff: unfolded, one piece of it could take up the whole picture."""
+        outline = [[50, 250], [64, 180], [130, 80], [200, 70], [250, 140], [290, 200], [300, 250]]
+        for seed in range(1, 6):
+            with self.subTest(seed=seed):
+                empty()
+                _ = self.do({"do": "form", "outline": outline, "thick": 210, "smooth": False, "name": "Stone", "colour": "#c6b9a2"},
+                            {"do": "rock", "on": "Stone", "size": 110, "ledges": 0.55, "rough": 0.5, "seed": seed},
+                            {"do": "finish", "on": "Stone", "kind": "ROCK"},
+                            {"do": "paint", "on": "Stone", "all": True, "where": "UP", "colour": "#8fb45c", "opacity": 0.55}, view=self.canvas(across=0.4))
+                mesh = bpy.data.objects["Stone"].data
+                triangles = self.triangles(mesh)
+                loops = np.empty(3 * len(triangles), dtype=np.int32)
+                triangles.foreach_get("loops", loops)
+                flat = np.empty(2 * len(mesh.loops), dtype=np.float32)
+                mesh.uv_layers.active.uv.foreach_get("vector", flat)
+                a, b, c = np.moveaxis(flat.reshape(-1, 2)[loops].reshape(-1, 3, 2), 1, 0)
+                room = 0.5 * np.abs(np.cross(b - a, c - a)).sum()
+                self.assertGreater(float(room), 0.15)
+
+    def test_a_block_that_nothing_holds_is_taken_away(self) -> None:
+        """On a thin block it falls, and what it held; on a wide one, or between others, it stays."""
+        from agent.hand._rock import _held
+        air, base, post, head, hat, beam = range(6)
+        owner = np.full((12, 12, 14), air)
+        owner[:, :, :5] = base
+        owner[2:4, 2:4, 5:8] = post
+        owner[0:6, 0:6, 8:11] = head
+        owner[0:6, 0:6, 11:13] = hat
+        owner[8:12, 2:10, 5:9] = beam
+        kept, inside = np.array([False, True, True, True, True, True]), np.zeros(6, dtype=bool)
+        np.testing.assert_array_equal(_held(owner, kept, 1, inside), [False, True, True, False, False, True])
+        # Where the form itself has nothing under them, as under an arch, they were drawn so.
+        np.testing.assert_array_equal(_held(owner, kept, 1, ~kept), kept)
+        owner[0:6, 0:6, 5:8] = post
+        np.testing.assert_array_equal(_held(owner, kept, 1, inside), kept)
+
+    def test_no_block_hangs_in_the_air(self) -> None:
+        """Whatever is under it was drawn so or not: what touches nothing that stands, or that by a corner alone, is taken away."""
+        from agent.hand._rock import _held
+        air, base, loose, corner = range(4)
+        owner = np.full((12, 12, 14), air)
+        owner[:, :, :5] = base
+        owner[1:4, 1:4, 8:11] = loose
+        owner[6:12, 6:12, 5:8] = corner
+        owner[:6, 6:, :] = owner[6:, :6, :] = air
+        owner[6:, 6:, :5] = air
+        owner[6, 6, 4] = base
+        kept = np.array([False, True, True, True])
+        np.testing.assert_array_equal(_held(owner, kept, 1, ~kept), [False, True, False, False])
+
+    def test_rock_is_not_hewn_from_a_sheet(self) -> None:
+        _ = plane()
+        with self.assertRaisesRegex(ValueError, "sheet"):
+            _ = self.do({"do": "rock", "on": "Ground"}, view=self.canvas(across=20.0, view="top"))
+
+    def lake(self) -> tuple[str, dict[str, Any]]:
+        """A ground with a round hollow, two metres deep, looked at from its shore."""
+        obj = plane(cuts=120)
+        for vertex in obj.data.vertices:
+            away = math.hypot(vertex.co.x, vertex.co.y - 2.0)
+            vertex.co.z = -2.0 * max(1.0 - (away / 5.0) ** 2, 0.0) + 0.02 * away
+        top = self.canvas(across=20.0, view="top")
+        told = self.do({"do": "water", "at": [200, 262], "rise": -0.05, "on": "Ground", "texture": 512}, view=top)["steps"][0]
+        return top, told
+
+    def test_water_fills_a_hollow(self) -> None:
+        _top, told = self.lake()
+        self.assertGreater(told["deepest"], 1.5)
+        for span in told["metres"]:
+            self.assertTrue(8.0 < span < 11.5, told)
+        water = places(bpy.data.objects["Water"])
+        self.assertLess(np.ptp(water[:, 2]), 1e-5)
+        self.assertAlmostEqual(float(water[0, 2]), told["level"], places=3)
+
+    def test_water_mirrors_what_stands_behind_it(self) -> None:
+        _ = self.lake()
+        _ = ball("Post", at=(0.0, 9.0, 1.0), radius=1.2)
+        view = str(hand.look(stand=(0, -7, 1.6), toward=(0, 9, 0.0), lens=35, size=SIZE)["view"])
+        _ = self.do({"do": "sky", "colours": ["#e0f0ff", "#4080d0"], "texture": 512}, {"do": "paint", "all": True, "on": "Post", "colour": "#ff0000"},
+                    {"do": "light", "side": 20, "height": 40, "glow": 0}, view=view)
+        eye = hand._eyes.held(view).view
+        level = bpy.data.objects["Water"].location.z + float(bpy.data.objects["Water"].data.vertices[0].co.z)
+        x, y = (int(v) for v in eye.project(np.array([[0.0, 9.0, 2.0 * level - 1.0]]))[0][0])  # the post, turned over in the water
+        seen = self.seen(view)
+        there, beside = seen[y - 2:y + 3, x - 2:x + 3].reshape(-1, 3).mean(axis=0), seen[y - 2:y + 3, x - 150:x - 145].reshape(-1, 3).mean(axis=0)
+        self.assertGreater(there[0] - there[2], beside[0] - beside[2] + 0.1)
+
+    def test_what_far_water_mirrors_can_be_told(self) -> None:
+        """Two posts on the far shore stand in the water as two, with a gap between them."""
+        _ = self.lake()
+        for name, x in (("Left", -1.1), ("Right", 1.1)):
+            _ = ball(name, at=(x, 9.0, 1.0), radius=0.7)
+        view = str(hand.look(stand=(0, -9, 1.4), toward=(0, 9, 0.0), lens=50, size=SIZE)["view"])
+        _ = self.do({"do": "sky", "colours": ["#e0f0ff", "#4080d0"], "texture": 512}, {"do": "paint", "all": True, "on": ["Left", "Right"], "colour": "#ff0000"},
+                    {"do": "light", "side": 20, "height": 40, "glow": 0}, view=view)
+        eye = hand._eyes.held(view).view
+        level = bpy.data.objects["Water"].location.z + float(bpy.data.objects["Water"].data.vertices[0].co.z)
+        spots = eye.project(np.array([[x, 9.0, 2.0 * level - 1.0] for x in (-1.1, 0.0, 1.1)]))[0].astype(np.int64)
+        seen = self.seen(view)
+        red = [float((seen[y - 3:y + 4, x - 3:x + 4, 0] - seen[y - 3:y + 4, x - 3:x + 4, 2]).mean()) for x, y in spots]
+        self.assertGreater(min(red[0], red[2]) - red[1], 0.35, red)
+
+    def test_a_shallow_place_is_told_of(self) -> None:
+        _ = plane()
+        top = self.canvas(across=20.0, view="top")
+        _ = self.do({"do": "land", "area": [[100, 100], [300, 100], [300, 300], [100, 300]], "by": -1, "on": "Ground"}, view=top)
+        told = self.do({"do": "water", "at": [200, 200], "rise": 0.02, "on": "Ground", "texture": 256}, view=top)
+        self.assertIn("shore", " ".join(told["notes"]))
+
+    def test_water_falls_down_the_cliff(self) -> None:
+        cliff = self.hewn()
+        view = self.canvas(across=40.0)
+        told = self.do({"do": "fall", "path": [[200, 108], [205, 200], [200, 296]], "width": [20, 34], "on": "Cliff"}, view=view)["steps"][0]
+        self.assertEqual(told["on"], "Cliff")
+        fall = places(bpy.data.objects["Fall"])
+        self.assertAlmostEqual(np.ptp(fall[:, 2]), 19.0, delta=2.5)
+        # In front of the rock everywhere, and not far off it.
+        ahead = places(cliff)[:, 1].min()
+        self.assertLess(fall[:, 1].min(), ahead + 1.5)
+        self.assertTrue(toon.settings_of(bpy.data.objects["Fall"]))
+        _ = hand.undo()
+        self.assertNotIn("Fall", bpy.data.objects)
+        with self.assertRaisesRegex(ValueError, "path"):
+            _ = self.do({"do": "fall", "path": [[200, 108], [201, 109]], "on": "Cliff"}, view=view)
+
+    def test_a_fall_begins_at_the_edge_of_the_rock(self) -> None:
+        """Drawn from above it, water would hang in the air."""
+        view = self.canvas()
+        _ = self.do({"do": "add", "kind": "BOX", "at": [200, 200], "metres": [2.0, 1.0, 1.6], "name": "Cliff"}, view=view)
+        edge = float(hand._eyes.held(view).view.project(np.array([[0.0, -0.5, 0.8]]))[0][0, 1])
+        told = self.do({"do": "fall", "path": [[200, edge - 30], [200, edge + 60], [200, edge + 130]], "width": 30, "on": "Cliff", "foam": 0, "mist": 0, "strands": 0},
+                       view=view)
+        self.assertAlmostEqual(told["steps"][0]["lip"][1], edge, delta=4.0)
+        self.assertIn("edge", " ".join(told["notes"]))
+        self.assertLess(float(places(bpy.data.objects["Fall"])[:, 2].max()), 0.9)
+
+    def test_a_fall_is_white_and_blue_with_ragged_sides(self) -> None:
+        _ = self.hewn()
+        view = self.canvas(across=40.0)
+        _ = self.do({"do": "fall", "path": [[200, 108], [200, 200], [200, 296]], "width": 40, "on": "Cliff", "strands": 0, "foam": 0, "mist": 0}, view=view)
+        seen = self.seen(view, mode="FLAT")
+        inside = seen[130:260, 190:210].reshape(-1, 3)
+        blue = (inside[:, 2] - inside[:, 0]) > 0.15
+        self.assertGreater(float(blue.mean()), 0.12)
+        self.assertGreater(float((inside.min(axis=1) > 0.9).mean()), 0.12)
+        fall = places(bpy.data.objects["Fall"]).reshape(-1, 11, 3) if len(bpy.data.objects["Fall"].data.vertices) % 11 == 0 else None
+        if fall is not None:
+            self.assertGreater(float(np.ptp(fall[:, 0, 0])), 0.1)
+
+    def test_foam_is_white_and_billows(self) -> None:
+        """With every puff blue but for its top, their sides ran together into the steps of a stair."""
+        _ = self.hewn()
+        view = self.canvas(across=40.0)
+        white = []
+        for seed in range(3):
+            _ = self.do({"do": "fall", "path": [[200, 108], [200, 200], [200, 296]], "width": 60, "on": "Cliff", "strands": 0, "mist": 0, "foam": 1.5, "seed": seed}, view=view)
+            foot = int(np.ceil(float(hand._eyes.held(view).view.project(places(bpy.data.objects["Fall"]))[0][:, 1].max())))
+            inside = self.seen(view, mode="FLAT")[foot - 12:foot - 3, 185:215].reshape(-1, 3)
+            white.append(float((inside.min(axis=1) > 0.85).mean()))
+            _ = hand.undo()
+        self.assertGreater(float(np.mean(white)), 0.6, white)
+
+    def test_a_shore_is_no_dark_fold(self) -> None:
+        """Water meets the land at a slant all along its shore; that is not a corner where light is lost."""
+        ground = plane(size=40.0)
+        for vertex in ground.data.vertices:
+            vertex.co.z = -2.0 if vertex.co.xy.length < 12.0 else 0.4
+        ground.data.update()
+        eye = {"stand": (0.0, -30.0, 6.0), "toward": (0.0, 0.0, 0.0), "lens": 35, "size": (480, 270)}
+        view = str(hand.look(**eye)["view"])
+        _ = self.do({"do": "water", "at": [240, 135]}, view=view)
+        lit: Any = importlib.import_module("agent.hand._lit")
+        folds = lit.hollows
+
+        def none(sight: Any, covered: Any, normals: Any) -> Any:
+            return np.zeros_like(folds(sight, covered, normals))
+
+        try:
+            whole = self.seen(view)
+            lit.hollows = none
+            without = self.seen(view)
+        finally:
+            lit.hollows = folds
+        flat = self.seen(view, mode="FLAT")
+        water = (flat[..., 2] > flat[..., 0] + 0.2) & (np.arange(270)[:, None] > 100)
+        self.assertGreater(int(water.sum()), 2000)
+        self.assertLess(float(np.abs(whole - without)[water].mean()), 0.004)
+
+    def test_water_breaks_on_what_is_put_into_it_later(self) -> None:
+        ground = plane(size=40.0)
+        for vertex in ground.data.vertices:
+            vertex.co.z = -2.0 if vertex.co.xy.length < 12.0 else 0.4
+        ground.data.update()
+        view = str(hand.look(view="top", at=(0, 0, 0), across=16.0, size=SIZE)["view"])  # 25 pixels a metre, all of it water
+        _ = self.do({"do": "water", "at": [200, 5], "rise": 1.9, "shore": 1.0}, view=view)
+        still = self.seen(view)
+        bpy.ops.mesh.primitive_cylinder_add(vertices=48, radius=1.5, depth=4.0, location=(0.0, 0.0, 0.0))
+        post = bpy.context.object
+        assert post is not None
+        broken = self.seen(view) - still
+        self.assertGreater(float(broken[190:211, 238:242].mean()), 0.15)  # just beside it, white
+        self.assertLess(float(np.abs(broken[200, 300:380]).mean()), 0.02)  # and nothing further off
+        post.location.x += 4.0
+        bpy.context.view_layer.update()
+        moved = self.seen(view) - still
+        self.assertLess(float(np.abs(moved[200, 150:200]).mean()), 0.02)
+        self.assertGreater(float(moved[190:211, 338:342].mean()), 0.15)
+
+    def test_what_stands_just_above_water_is_wet(self) -> None:
+        ground = plane(size=40.0)
+        for vertex in ground.data.vertices:
+            vertex.co.z = -2.0 if vertex.co.xy.length < 12.0 else 0.4
+        ground.data.update()
+        top = str(hand.look(view="top", at=(0, 0, 0), across=16.0, size=SIZE)["view"])
+        told = self.do({"do": "water", "at": [200, 5], "rise": 1.9, "shore": 1.0}, view=top)["steps"][0]
+        bpy.ops.mesh.primitive_cube_add(size=4.0, location=(0.0, 0.0, told["level"]))
+        view = str(hand.look(view="front", at=(0, 0, told["level"]), across=6.0, size=SIZE)["view"])  # 67 pixels a metre
+        seen = self.seen(view).mean(axis=2)
+        self.assertLess(float(seen[190:198, 150:250].mean()), 0.85 * float(seen[90:130, 150:250].mean()))
+
+    def test_mist_stands_over_the_foot_of_a_fall(self) -> None:
+        _ = self.hewn()
+        view = self.canvas(across=40.0)
+        step = {"do": "fall", "path": [[200, 108], [205, 200], [200, 296]], "width": [20, 34], "on": "Cliff"}
+        _ = self.do({**step, "mist": 0}, view=view)
+        clear = self.seen(view)
+        _ = hand.undo()
+        _ = self.do({**step, "mist": 2}, view=view)
+        change = (self.seen(view) - clear).mean(axis=2)
+        beside = change[255:300, 150:180]  # rock left of where it lands
+        self.assertGreater(float(beside.max()), 0.08)
+        self.assertLess(float(np.abs(change[60:150, 60:140]).max()), 0.02)  # nothing of it high up
+        fall = bpy.data.objects["Fall"]
+        fall.location.x += 6.0  # it goes where the water goes
+        bpy.context.view_layer.update()
+        self.assertGreater(float((self.seen(view) - clear).mean(axis=2)[255:300, 275:300].max()), 0.05)
+
+    def test_a_cloud_stands_on_its_line(self) -> None:
+        eye = {"stand": (0, 0, 1.6), "toward": (0, 10, 4.0), "lens": 24, "size": (480, 270)}
+        _ = plane(size=4.0)
+        view = str(hand.look(**eye)["view"])
+        with self.assertRaisesRegex(ValueError, "sky"):
+            _ = self.do({"do": "cloud", "path": [[100, 120], [300, 120]]}, view=view)
+        _ = self.do({"do": "sky", "colours": ["#4080d0"], "texture": 2048}, view=view)
+        before = self.seen(view, mode="FLAT")
+        for kind, high in (("BILLOW", 70), ("WISP", 30)):
+            with self.subTest(kind=kind):
+                _ = self.do({"do": "cloud", "path": [[100, 120], [300, 120]], "high": high, "kind": kind}, view=view)
+                changed = np.abs(self.seen(view, mode="FLAT") - before).max(axis=-1) > 0.1
+                self.assertGreater(int(changed.sum()), 600)
+                rows, columns = np.nonzero(changed)
+                self.assertGreater(int(rows.min()), 120 - 1.5 * high - 6)
+                self.assertLess(int(np.percentile(rows, 98)), 134)
+                self.assertTrue(70 < columns.min() and columns.max() < 330, (columns.min(), columns.max()))
+                _ = hand.undo()
+                np.testing.assert_array_equal(self.seen(view, mode="FLAT"), before)
+
+
+class Finished(Case):
+    """What things are made of, and the trims on them."""
+
+    def test_no_seam_shows_through_a_finish(self) -> None:
+        """What a finish paints goes on past the edges of the pieces it is laid out in, or the old colour shines through there."""
+        from agent.hand import _finish
+        view = self.canvas(across=0.6)
+        ring_ = [[200 + 90 * math.cos(k * math.pi / 12), 200 + 90 * math.sin(k * math.pi / 12)] for k in range(24)]
+        _ = self.do({"do": "form", "outline": ring_, "thick": 60, "name": "Gem", "colour": "#40d0c8"}, {"do": "finish", "on": "Gem", "kind": "GEM"}, view=view)
+        obj = bpy.data.objects["Gem"]
+        settings = toon.settings_of(obj)
+        assert settings is not None and isinstance(settings.base_color, str) and isinstance(settings.ilm, str)
+        for name, channels in ((settings.base_color, 3), (settings.ilm, 1)):
+            with self.subTest(picture=name):
+                image = bpy.data.images[name]
+                size = image.size[0]
+                values = np.empty(size * size * image.channels, dtype=np.float32)
+                image.pixels.foreach_get(values)
+                values = values.reshape(size, size, -1)[..., :channels]
+                covered = np.zeros((size, size), dtype=np.bool_)
+                covered.ravel()[_finish._laid(obj, obj.data.uv_layers.active.name, size).texels] = True
+                self.assertLess(float(covered.mean()), 0.99)
+                beside = np.zeros_like(covered)
+                nearest = np.full((size, size), 9.0)
+                for down, right in ((-1, -1), (-1, 1), (1, -1), (1, 1), (0, 1), (0, -1), (1, 0), (-1, 0)):
+                    there = np.roll(covered, (down, right), axis=(0, 1)) & ~covered
+                    beside |= there
+                    off = np.abs(np.roll(values, (down, right), axis=(0, 1)) - values).max(axis=2)
+                    nearest[there] = np.minimum(nearest[there], off[there])
+                self.assertLess(float(nearest[beside].max()), 0.12)
+
+    def test_each_kind_has_its_own_look(self) -> None:
+        from agent.hand._finish import KINDS
+        view = self.canvas()
+        for kind in KINDS:
+            with self.subTest(kind=kind):
+                _ = self.do({"do": "add", "kind": "BALL", "at": [200, 200], "size": 200, "name": kind, "colour": "#a06040"}, {"do": "finish", "on": kind, "kind": kind}, view=view)
+                settings = toon.settings_of(bpy.data.objects[kind])
+                assert settings is not None
+                self.assertIsInstance(settings.base_color, str)
+                shadow = np.array(settings.shadow_tint[:3])
+                if kind == "GLOW":
+                    np.testing.assert_allclose(shadow, 1.0)
+                else:
+                    self.assertLess(float(shadow.min()), 0.9)
+                    self.assertGreater(float(np.ptp(shadow)), 0.02)  # a shade has a hue of its own
+                _ = self.do({"do": "remove", "on": kind}, view=view)
+
+    def test_metal_shines_and_cloth_does_not(self) -> None:
+        view = self.canvas()
+        light: dict[str, Any] = {"do": "light", "side": 20, "height": 40, "glow": 0}
+        found = {}
+        for kind in ("METAL", "CLOTH"):
+            _ = self.do({"do": "add", "kind": "BALL", "at": [200, 200], "size": 200, "name": kind, "colour": "#a07830"}, {"do": "finish", "on": kind, "kind": kind}, light, view=view)
+            found[kind] = float(np.percentile(self.seen(view)[120:280, 120:280].min(axis=-1), 99.5))
+            _ = self.do({"do": "remove", "on": kind}, view=view)
+        self.assertGreater(found["METAL"], found["CLOTH"] + 0.15, found)
+
+    def test_folds_are_painted_and_a_smooth_cloth_is_not(self) -> None:
+        """The light passes over pleats, so their shade is in the colours: about as dark on blue as on white, and none where they run out."""
+        view = self.canvas()
+        for name, colour, pleats in (("White", "#f4f0e8", 14), ("Blue", "#3a50c0", 14), ("Plain", "#f4f0e8", 0)):
+            with self.subTest(name=name):
+                _ = self.do({"do": "revolve", "profile": [[180, 100], [90, 300]], "axis": [[200, 60], [200, 340]], "close": False, "sides": 160, "name": name, "colour": colour,
+                             **({"pleats": pleats, "fold": 22} if pleats else {})}, {"do": "finish", "on": name, "kind": "CLOTH", "corners": 1}, view=view)
+                seen = self.seen(view, mode="FLAT").mean(axis=-1)
+                hem, waist = seen[270:285, 130:270].mean(axis=0), seen[102:105, 190:210].mean(axis=0)
+                deep = hem < 0.86 * np.percentile(hem, 90)
+                if pleats:
+                    self.assertGreater(int((np.diff(deep.astype(int)) == 1).sum()), 2)  # one shade in each pleat
+                    self.assertTrue(0.15 < float(deep.mean()) < 0.6, deep.mean())
+                    self.assertGreater(float(waist.min() / waist.max()), 0.9)
+                else:
+                    self.assertFalse(bool(deep.any()))
+                bpy.data.objects.remove(bpy.data.objects[name])
+
+    def test_a_line_between_what_is_flush_is_whole(self) -> None:
+        """Where a trim sinks into its cloth neither is in front: the line lies all along on one of them, and does not go over pixel by pixel."""
+        from agent._eye import see
+        from agent.hand._picture import _edges
+        for name, way in (("Cloth", 1.0), ("Trim", -1.0)):  # they meet in a groove, a little aslant in the picture
+            obj = plane(name, size=1.0, cuts=20)
+            for vertex in obj.data.vertices:
+                off, up = vertex.co.x + 0.5, 2.0 * vertex.co.y
+                vertex.co = (way * off + 0.04 * up, -1.5 * off, up)
+        sight = see(hand._eyes.held(self.canvas()).view)
+        covered = sight.part >= 0
+        rows, columns = np.nonzero(covered)
+        _part, _face, spots, normals = sight.at(rows, columns)
+        lined = _edges(sight, covered, spots, normals)[130:270, 180:220]
+        self.assertGreater(float(lined.any(axis=1).mean()), 0.9)
+        self.assertEqual(len(np.unique(sight.part[130:270, 180:220][lined])), 1)
+
+    def test_a_line_along_an_aslant_trim_has_no_gaps(self) -> None:
+        """With each step of an aslant border the cloth is found a little nearer or farther behind the trim: the line goes on over them all."""
+        from agent._eye import see
+        from agent.hand._picture import _edges
+        for wide, thick, off in ((8, 3, 15), (20, 4, 15), (20, 3, 30), (20, 4, 8)):
+            with self.subTest(wide=wide, thick=thick, off=off):
+                empty()
+                _ = plane("Cloth", 4.0, 20)
+                view = self.canvas(view="top")
+                _ = self.do({"do": "trim", "rim": False, "path": [[200 - off, 380], [200 + off, 20]], "width": wide, "thick": thick, "on": "Cloth", "name": "Trim"},
+                            view=view)
+                sight = see(hand._eyes.held(self.canvas(view="top")).view)
+                covered = sight.part >= 0
+                rows, columns = np.nonzero(covered)
+                _part, _face, spots, normals = sight.at(rows, columns)
+                lined = _edges(sight, covered, spots, normals)
+                trim = sight.part == next(k for k, entry in enumerate(sight.parts) if entry.owner.name == "Trim")
+                first = trim.argmax(axis=1)
+                self.assertTrue(all(lined[row, first[row] - 1:first[row] + 2].any() for row in range(60, 340)))
+
+    def test_a_dark_line_on_white_is_as_wide_when_made_smaller(self) -> None:
+        """Half a line is half as dark, wherever it falls between the pixels: else an aslant one is a row of steps."""
+        from agent.hand._lit import halved
+        for at in range(6, 10):
+            picture = np.ones((4, 16, 4), dtype=np.float32)
+            picture[:, at:at + 2, :3] = 0.0
+            small = halved(picture)
+            self.assertEqual(small.shape, (2, 8, 4))
+            self.assertAlmostEqual(float((1.0 - small[0, :, 0]).sum()), 1.0, places=5)
+            self.assertLess(float((1.0 - small[0, :, 0]).max()), 0.8)
+
+    def test_locks_part_softly_within_a_head_of_hair(self) -> None:
+        """Its outline is drawn whole; a lock that lies before another one of the same hair has half a line, and a trim a whole one."""
+        dark = {}
+        for name, kind in (("Hair", "HAIR"), ("Cloth", "CLOTH")):
+            empty()
+            view = self.canvas()
+            _ = self.do({"do": "draw", "section": "LOCK", "path": [[200, 60], [200, 340]], "width": 160, "name": name, "colour": "#c0b0e0"},
+                        {"do": "draw", "section": "LOCK", "path": [[200, 60], [200, 340]], "width": 60, "nearer": 60, "name": "Over", "colour": "#c0b0e0"},
+                        {"do": "merge", "op": "JOIN", "on": name, "with": ["Over"]}, view=view)
+            if kind == "CLOTH":
+                del bpy.data.objects[name]["agent_hand_lock"]
+            rows = []
+            for width in ({"width": 0}, {"width": 0.02}):  # without a line, and with it
+                _ = self.do({"do": "finish", "on": name, "kind": kind, "corners": 0, "edges": 0, **width}, view=view)
+                rows.append(self.seen(view)[196:204].mean(axis=(0, 2)))
+            dark[name] = [float((rows[0] - rows[1])[part].max()) for part in (slice(100, 140), slice(155, 185))]
+        self.assertGreater(dark["Hair"][0], 0.8 * dark["Cloth"][0], dark)
+        self.assertLess(dark["Hair"][1], 0.7 * dark["Cloth"][1], dark)
+        self.assertGreater(dark["Hair"][1], 0.02, dark)
+
+    def test_no_crumbs_of_ink(self) -> None:
+        """A dot or a small ring where a fold just covers itself is no line; as short a one that parts two things is."""
+        from agent.hand._picture import _crumbs
+        lined = np.zeros((400, 400), dtype=bool)
+        lined[50, 50:54] = lined[100, 50:54] = lined[150, 50:90] = True
+        lined[200:204, 200:204] = np.eye(4, dtype=bool)
+        lined[210 + np.arange(20), 300 - np.arange(20)] = True  # aslant it is one line all the same
+        lined[300:306, 300:306] = True
+        lined[301:305, 301:305] = False  # twenty dots, but they reach no farther than six
+        apart = np.zeros_like(lined)
+        apart[100, 52] = True
+        gone = lined & _crumbs(lined, apart)
+        self.assertEqual(sorted(set(np.nonzero(gone)[0].tolist())), [50, *range(200, 204), *range(300, 306)])
+        self.assertTrue(_crumbs(lined)[100, 50:54].all())  # where nothing is said to be parted, it is one as well
+        np.testing.assert_array_equal(_crumbs(np.zeros_like(lined), apart), False)
+
+    def test_no_dots_of_ink_on_hair(self) -> None:
+        """Where another lock of the hair comes through for a moment there is no dot; a bead that is worn there has its outline."""
+        dark = {}
+        for kind in ("HAIR", "GEM"):
+            empty()
+            view = self.canvas()
+            _ = self.do({"do": "draw", "section": "LOCK", "path": [[200, 60], [200, 340]], "width": 160, "name": "Hair", "colour": "#c0b0e0"},
+                        {"do": "draw", "section": "LOCK", "path": [[200, 198], [200, 203]], "width": 5, "nearer": 40, "name": "Bit", "colour": "#c0b0e0"}, view=view)
+            if kind == "GEM":
+                del bpy.data.objects["Bit"]["agent_hand_lock"]
+            rows = []
+            for width in ({"width": 0}, {"width": 0.02}):  # without a line, and with it
+                _ = self.do({"do": "finish", "on": "Hair", "kind": "HAIR", "corners": 0, "edges": 0, **width},
+                            {"do": "finish", "on": "Bit", "kind": kind, "corners": 0, "edges": 0, **width}, view=view)
+                rows.append(self.seen(view)[190:212, 188:212].mean(axis=2))
+            dark[kind] = float((rows[0] - rows[1]).max())
+        self.assertLess(dark["HAIR"], 0.02, dark)
+        self.assertGreater(dark["GEM"], 0.1, dark)
+
+    def test_the_shade_in_a_corner_fades(self) -> None:
+        """The farther a thing stands before a wall, the less it darkens it: at no distance does the shade end at once, which would be a blotch."""
+        from agent._eye import see
+        from agent.hand._picture import hollows
+        _ = plane("Wall", size=6.0, cuts=4)
+        bpy.context.object.rotation_euler.x = math.radians(90.0)
+        post = plane("Post", size=1.0, cuts=4)
+        post.rotation_euler.x = math.radians(90.0)
+        dark = []
+        for gap in np.linspace(0.02, 1.0, 50):
+            post.location.y = -gap
+            bpy.context.view_layer.update()
+            sight = see(hand._eyes.held(self.canvas()).view)
+            covered = sight.part >= 0
+            dark.append(float(hollows(sight, covered, sight.at(*np.nonzero(covered))[3])[180:220, 130:149].max()))
+        self.assertGreater(max(dark), 0.08)
+        self.assertLess(dark[-1], 0.01)
+        self.assertLess(float(-np.diff(dark).min()), 0.4 * max(dark))
+
+    def test_no_dark_line_runs_through_a_bent_face(self) -> None:
+        """A face with four corners that do not lie in a plane is drawn as two; the kink between them is not in the smooth surface that is
+        seen. The kink where two walls meet is one."""
+        from agent._eye import see
+        from agent.hand._picture import hollows
+
+        def dark() -> float:
+            bpy.context.view_layer.update()
+            sight = see(hand._eyes.held(self.canvas()).view)
+            covered = sight.part >= 0
+            return float(hollows(sight, covered, sight.at(*np.nonzero(covered))[3])[120:280, 120:280].max())
+
+        sheet = plane("Sheet", size=3.0, cuts=2)
+        sheet.rotation_euler.x = math.radians(90.0)
+        for vertex in sheet.data.vertices:
+            vertex.co.z = 0.35 * vertex.co.x * vertex.co.y
+        for face in sheet.data.polygons:
+            face.use_smooth = True
+        self.assertLess(dark(), 0.02)
+        for vertex in sheet.data.vertices:
+            vertex.co.z = 0.9 * abs(vertex.co.x)
+        for face in sheet.data.polygons:
+            face.use_smooth = False
+        self.assertGreater(dark(), 0.2)
+
+    def test_bands_on_metal_are_not_torn_by_uneven_faces(self) -> None:
+        """What turns a little more or less than its neighbours is evened out, and nothing is across a sharp edge."""
+        from agent.hand._finish import _corners_of
+        noise = np.random.default_rng(2)
+        round_ = ball("Round")
+        for vertex in round_.data.vertices:
+            vertex.co *= 1.0 + 0.006 * float(noise.normal())
+        round_.data.shade_smooth()
+        off = []
+        for calm in (0, 6):
+            spots, normals = _corners_of(round_, round_.data, calm=calm)
+            true = spots / np.linalg.norm(spots, axis=1)[:, None]
+            belt = np.abs(true[:, 2]) < 0.8
+            off.append(float(np.degrees(np.arccos(np.clip((normals * true).sum(axis=1) / np.linalg.norm(normals, axis=1), -1.0, 1.0)))[belt].mean()))
+        self.assertGreater(off[0], 1.5)
+        self.assertLess(off[1], 0.5 * off[0])
+        bpy.ops.mesh.primitive_cube_add()
+        cube: Any = bpy.context.object
+        np.testing.assert_allclose(_corners_of(cube, cube.data, calm=6)[1], _corners_of(cube, cube.data)[1], atol=1e-5)
+
+    def test_a_flat_metal_face_has_dark_and_light(self) -> None:
+        """Each piece has its own run from dark to light, however far off the others of the same mesh are."""
+        view = self.canvas()
+        plates: list[dict[str, Any]] = [{"do": "form", "profile": "FLAT", "outline": [[x, 140], [x + 90, 140], [x + 90, 260], [x, 260]], "thick": 14, "name": name,
+                                         "colour": "#d8a040"} for name, x in (("Left", 40), ("Right", 270))]
+        _ = self.do(*plates, {"do": "merge", "op": "JOIN", "on": "Left", "with": ["Right"]}, {"do": "finish", "on": "Left", "kind": "METAL"}, view=view)
+        seen = self.seen(view, mode="FLAT").mean(axis=-1)
+        for x in (40, 270):
+            face = seen[160:240, x + 20:x + 70]
+            self.assertGreater(float(np.median(face[:15]) - np.median(face[-15:])), 0.12)
+
+    def test_a_thin_metal_rim_keeps_its_colour(self) -> None:
+        """The light on its two edges does not meet in its middle."""
+        view = self.canvas(across=0.2)  # a rim of 4 millimetres
+        _ = self.do({"do": "draw", "section": "FLAT", "path": [[60, 200], [340, 200]], "width": 9, "thick": 6, "name": "Rim", "colour": "#e0a030"},
+                    {"do": "finish", "on": "Rim", "kind": "METAL"}, view=view)
+        rim = self.seen(view, mode="FLAT")[198:203, 80:320]
+        self.assertLess(float(np.median(rim[..., 2])), 0.65)
+
+    def test_the_shade_of_cloth_has_one_clean_border(self) -> None:
+        """Small folds do not break it up; `even` 0 leaves the light as it falls."""
+        view = self.canvas()
+        found: dict[str, float] = {}
+        for name, options in (("Folded", {"even": 0}), ("Even", {})):
+            obj = ball(name)
+            rng = np.random.default_rng(1)
+            for vertex in obj.data.vertices:
+                vertex.co *= 1.0 + 0.012 * float(rng.random())
+            _ = self.do({"do": "surface", "op": "SMOOTH", "on": name, "times": 1}, {"do": "finish", "on": name, "kind": "CLOTH", **options}, view=view)
+            normals = np.empty(3 * len(obj.data.loops), dtype=np.float32)
+            obj.data.corner_normals.foreach_get("vector", normals)
+            verts = np.empty(len(obj.data.loops), dtype=np.int32)
+            obj.data.loops.foreach_get("vertex_index", verts)
+            out = places(obj)[verts]
+            out /= np.linalg.norm(out, axis=1, keepdims=True)
+            found[name] = float(np.degrees(np.arccos(np.clip(np.einsum("nk,nk->n", normals.reshape(-1, 3), out), -1.0, 1.0))).mean())
+            _ = self.do({"do": "remove", "on": name}, view=view)
+        self.assertLess(found["Even"], 0.6 * found["Folded"], found)
+
+    def test_hair_has_strands_along_it(self) -> None:
+        view = self.canvas()
+        _ = self.do({"do": "draw", "section": "LOCK", "path": [[200, 60], [200, 200], [200, 340]], "width": [90, 110, 60], "name": "Lock", "colour": "#8890d0"},
+                    {"do": "finish", "on": "Lock", "kind": "HAIR", "shine": 0}, view=view)
+        lock = self.seen(view, mode="FLAT")[190:280, 170:230].mean(axis=-1)
+        lock = lock - lock.mean(axis=0, keepdims=True).mean() - (lock.mean(axis=1, keepdims=True) - lock.mean())
+        self.assertGreater(float(np.abs(np.diff(lock, axis=1)).mean()), 2.0 * float(np.abs(np.diff(lock, axis=0)).mean()))
+
+    def test_hair_is_drawn_with_few_long_lines(self) -> None:
+        """Lines as a brush leaves them, wide apart, and not a comb's: most of a lock is one calm tone, and its side a deeper one."""
+        view = self.canvas()
+        _ = self.do({"do": "draw", "section": "LOCK", "path": [[200, 40], [200, 200], [200, 360]], "width": [200, 240, 200], "name": "Lock", "colour": "#8890d0"},
+                    {"do": "finish", "on": "Lock", "kind": "HAIR", "shine": 0, "corners": 0.75, "ring": -1}, view=view)
+        lock = self.seen(view, mode="FLAT")[150:300, 100:300].mean(axis=-1)
+        middle = lock[:, 60:140]
+        self.assertLess(float((np.abs(middle - np.median(middle)) > 0.05).mean()), 0.2)
+        side = min(float(np.median(self.seen(view, mode="FLAT")[150:300, x:x + 10].mean(axis=-1))) for x in (90, 300))
+        self.assertGreater(float(np.median(middle)), 1.08 * side)
+
+    def test_the_shadows_of_a_face_are_of_the_form_it_has(self) -> None:
+        """A face that was given another form since its shadow map was made gets a new one with ``finish``; and has the old one again after ``undo``."""
+        from agent import face_sdf
+        from agent.hero.character import FACE_NORMALS_GROUP
+
+        obj = ball("Face", radius=1.0)
+        mesh = obj.data
+        layer = mesh.uv_layers.new(name="FaceSDF")
+        verts = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", verts)
+        layer.uv.foreach_set("vector", (0.5 + 0.45 * places(obj)[verts][:, [0, 2]]).astype(np.float32).ravel())
+        front = np.flatnonzero(places(obj)[:, 1] < 0.01).tolist()
+        for name in ("skin", FACE_NORMALS_GROUP):
+            obj.vertex_groups.new(name=name).add(front, 1.0, 'REPLACE')
+        first = face_sdf.bake(obj, uv_map="FaceSDF", size=64, face_group="skin", image_name="Shadows")
+        _ = toon.setup(obj, sdf=first.name, face_group="skin", uv_map="FaceSDF")
+
+        def drawn() -> Any:
+            return np.array(bpy.data.images[str(toon.settings_of(obj).sdf)].pixels[:]).reshape(64, 64, 4)[..., 0]
+
+        was = drawn()
+        view = self.canvas()
+        _ = self.do({"do": "finish", "on": "Face", "kind": "SKIN"}, view=view)
+        np.testing.assert_allclose(drawn(), was, atol=0.06)  # nothing was changed
+        _ = hand.undo()
+        for vert in obj.data.vertices:
+            vert.co.y *= 0.3
+        obj.data.update()
+        _ = self.do({"do": "finish", "on": "Face", "kind": "SKIN"}, view=view)
+        now = drawn()
+        self.assertEqual(toon.settings_of(obj).uv_map, "FaceSDF")
+        # The sides of a flat face turn dark and light later and sooner than those of a round one: both nearer to the middle.
+        self.assertGreater(float(now[32, 8]), float(was[32, 8]) + 0.05)
+        self.assertLess(float(now[32, 56]), float(was[32, 56]) - 0.05)
+        _ = hand.undo()
+        np.testing.assert_allclose(drawn(), was, atol=1e-4)
+
+    def test_only_the_part_of_a_colour(self) -> None:
+        view = self.canvas()
+        _ = self.do({"do": "add", "kind": "BALL", "at": [200, 200], "size": 300, "name": "Two", "colour": "#3040a0"},
+                    {"do": "paint", "area": [[0, 0], [200, 0], [200, 400], [0, 400]], "colour": "#c8a040", "on": "Two", "through": True, "softness": 0.5}, view=view)
+        before = self.seen(view, mode="FLAT")
+        _ = self.do({"do": "finish", "on": "Two", "kind": "METAL", "part": "#c8a040", "corners": 1, "edges": 1}, view=view)
+        after = self.seen(view, mode="FLAT")
+        self.assertLess(float(np.abs(after - before)[100:300, 240:320].mean()), 0.01)
+
+    def test_a_joined_mesh_is_not_changed_for_others(self) -> None:
+        obj = ball()
+        other = obj.copy()
+        bpy.context.scene.collection.objects.link(other)
+        bpy.context.view_layer.update()
+        with self.assertRaisesRegex(ValueError, "shares"):
+            _ = self.do({"do": "finish", "on": "Ball"}, view=self.canvas())
+
+    def test_a_cloth_with_a_thickness_takes_paint(self) -> None:
+        """What shows of it is off its own faces, on both sides."""
+        lines = [[[120, 120], [200, 115], [280, 120]], [[120, 280], [200, 285], [280, 280]]]
+        for side in ("front", "back"):
+            with self.subTest(side=side):
+                empty()
+                front = self.canvas()
+                _ = self.do({"do": "cloth", "lines": lines, "thick": 8, "name": "Cape", "colour": "#ffffff"}, view=front)
+                view = self.canvas(view=side)
+                _ = self.do({"do": "paint", "on": "Cape", "area": [[170, 170], [230, 170], [230, 230], [170, 230]], "colour": "#ff0000"}, view=view)
+                seen = self.seen(view, mode="FLAT")
+                self.assertGreater(float((seen[185:215, 185:215, 0] - seen[185:215, 185:215, 1]).min()), 0.5)
+                self.assertLess(float((seen[140:160, 140:160, 0] - seen[140:160, 140:160, 1]).max()), 0.1)
+
+    def test_a_cloth_falls_on_down_from_a_ledge(self) -> None:
+        """It does not go back in under what it lies on, and it spans small dents."""
+        _ = self.do({"do": "add", "kind": "BOX", "at": [200, 150], "metres": [2.0, 1.2, 1.0], "name": "Ledge"}, view=self.canvas())
+        view = self.canvas()
+        _ = self.do({"do": "cloth", "lines": [[[140, 105], [200, 105], [260, 105]], [[140, 340], [200, 340], [260, 340]]], "onto": "Ledge", "depth": "Ledge", "nearer": -40,
+                     "lift": 4, "thick": 0, "name": "Cape"}, view=view)
+        here = places(bpy.data.objects["Cape"])
+        middle = np.abs(here[:, 0]) < 0.3
+        on = here[middle & (here[:, 2] > 0.2) & (here[:, 2] < 0.7)][:, 1]
+        under = here[middle & (here[:, 2] < -0.3)][:, 1]
+        self.assertLess(float(on.max()), -0.6)
+        self.assertLess(float(under.max()), -0.5)
+
+    def test_brows_show_through_the_hair(self) -> None:
+        """What is drawn dark on a face is seen through a lock that falls over it, and nothing else is."""
+        head = ball("Head", radius=0.1)
+        head.vertex_groups.new(name="face").add(list(range(len(head.data.vertices))), 1.0, 'REPLACE')
+        view = self.canvas(across=0.4)
+        _ = self.do({"do": "paint", "all": True, "on": "Head", "colour": "#f0d0c0"},
+                    {"do": "paint", "path": [[150, 180], [250, 180]], "width": 16, "hardness": 1, "on": "Head", "colour": "#201010"},
+                    {"do": "draw", "section": "LOCK", "path": [[200, 110], [200, 200], [200, 290]], "width": 50, "onto": "Head", "lift": 4, "name": "Lock", "colour": "#d0a0f0"},
+                    view=view)
+
+        def dip() -> float:
+            seen = self.seen(view).mean(axis=-1)[:, 195:205].mean(axis=1)
+            return float(0.5 * (seen[160:166].mean() + seen[194:200].mean()) - seen[177:183].mean())
+
+        self.assertLess(abs(dip()), 0.03)
+        _ = self.do({"do": "finish", "on": "Head", "kind": "SKIN"}, view=view)
+        settings = toon.settings_of(head)
+        assert settings is not None
+        _ = toon.setup(head, settings, face_group="face")
+        self.assertGreater(dip(), 0.1)
+
+    def test_a_live_surface_lies_under_the_outline(self) -> None:
+        obj = ball("A")
+        view = self.canvas()
+        _ = self.do({"do": "finish", "on": "A", "kind": "CLOTH"}, {"do": "surface", "op": "SUBSURF", "on": "A", "levels": 1}, view=view)
+        kinds = [entry.type for entry in obj.modifiers]
+        self.assertLess(kinds.index('SUBSURF'), [entry.name for entry in obj.modifiers].index("AgentOutline"))
+
+    def test_no_line_is_drawn_round_what_lies_in_a_face(self) -> None:
+        """An eye has no outline of its own: else the lines of a small picture close round it, and it stares."""
+        head = ball("Head", radius=0.1)
+        head.vertex_groups.new(name="face").add(list(range(len(head.data.vertices))), 1.0, 'REPLACE')
+        _ = ball("Eye", at=(0.0, -0.09, 0.0), radius=0.014)
+        view = self.canvas(across=0.4)
+        _ = self.do({"do": "paint", "all": True, "on": "Head", "colour": "#f0d0c0"}, {"do": "paint", "all": True, "on": "Eye", "colour": "#f0d0c0"},
+                    {"do": "finish", "on": ["Head", "Eye"], "kind": "SKIN"}, view=view)
+
+        def darkest(rows: slice, columns: slice) -> float:
+            return float(self.seen(view).mean(axis=-1)[rows, columns].min())
+
+        inside, border = (slice(180, 220), slice(180, 220)), (slice(195, 205), slice(292, 308))
+        lined, outline = darkest(*inside), darkest(*border)
+        settings = toon.settings_of(head)
+        assert settings is not None
+        _ = toon.setup(head, settings, face_group="face")
+        self.assertGreater(darkest(*inside), lined + 0.1)
+        self.assertLess(darkest(*border), outline + 0.05)  # the head keeps its own
+
+    def test_a_trim_runs_along_the_edge_of_a_cloth(self) -> None:
+        view = self.canvas()
+        _ = self.do({"do": "revolve", "profile": [[200, 100], [260, 100], [320, 300]], "close": False, "name": "Skirt"}, view=view)
+        told = self.do({"do": "trim", "path": [[200, 300]], "width": 10, "on": "Skirt", "name": "Hem"}, view=view)["steps"][0]
+        self.assertEqual(told["along"], "Skirt")
+        hem, skirt = places(bpy.data.objects["Hem"]), places(bpy.data.objects["Skirt"])
+        self.assertAlmostEqual(hem[:, 2].min(), skirt[:, 2].min(), delta=0.06)
+        self.assertLess(np.ptp(hem[:, 2]), 0.2)
+        self.assertGreater(hem[:, 1].max(), 0.9 * skirt[:, 1].max())  # right round, behind too
+        self.assertLess(hem[:, 1].min(), 0.9 * skirt[:, 1].min())
+        _ = self.do({"do": "trim", "path": [[120, 300], [200, 300], [280, 300]], "width": 10, "on": "Skirt", "name": "Front"}, view=view)
+        front = places(bpy.data.objects["Front"])
+        self.assertLess(front[:, 1].max(), 0.0)  # only as far as the line runs
+        self.assertAlmostEqual(np.ptp(front[:, 0]), 1.6, delta=0.15)
+
+    def test_shade_is_as_wide_beside_a_cut_as_elsewhere(self) -> None:
+        """Where a cut left places close together, the mean round each still has its middle there: else the border of the shade is ragged beside it."""
+        line = np.linspace(-1.0, 1.0, 61)
+        line = np.sort(np.concatenate([line, line[20:41:2] + 0.004]))
+        count = len(line)
+        spots = np.array([(x, 0.0, z) for z in line for x in line])
+        mesh = bpy.data.meshes.new("Cut")
+        mesh.from_pydata(spots.tolist(), [], [(row * count + k, row * count + k + 1, (row + 1) * count + k + 1, (row + 1) * count + k) for row in range(count - 1) for k in range(count - 1)])
+        wide = _finish._Wide(mesh, spots).of(spots)
+        middle = np.abs(spots).max(axis=1) < 0.5
+        self.assertLess(float(np.linalg.norm(wide - spots, axis=1)[middle].max()), 0.02 / 30)  # each neighbour alike, 0.85 of a step
+
+    def test_a_trim_turns_a_corner_with_a_mitre(self) -> None:
+        """Along a pennant's point both sides of the strap come to a corner of their own, on one line with the cloth's, and it is as wide before it as behind."""
+        view = self.canvas()
+        corner = np.array([200.0, 300.0])
+        _ = self.do({"do": "poly", "points": [[120, 100], [280, 100], [280, 220], corner.tolist(), [120, 220]], "name": "Pennant"},
+                    {"do": "trim", "path": [[200, 298]], "width": 12, "on": "Pennant", "name": "Border"}, view=view)
+        pixels = _eyes.held(view).view.project(places(bpy.data.objects["Border"]))[0]
+        self.assertGreater(len(pixels), 400)
+        legs = [(np.array([120.0, 220.0]), corner), (corner, np.array([280.0, 220.0]))]
+        within: list[Any] = []
+        for a, b in legs:
+            way = (b - a) / np.linalg.norm(b - a)
+            within.append((pixels - a) @ np.array([way[1], -way[0]]))  # how far in from the edge
+        point = np.hypot(*(pixels - corner).T) < 30.0
+        tip = pixels[point]
+        self.assertLess(float(np.abs(tip[tip[:, 1].argmax()] - corner)[0]), 0.5)  # the outer corner is below the cloth's, not beside it
+        for side, (own, sign) in enumerate(zip(within, (-1.0, 1.0), strict=True)):
+            near = point & (sign * (pixels[:, 0] - corner[0]) > 0.0)
+            with self.subTest(leg=side):
+                self.assertAlmostEqual(float(own[near].min()), -0.96, delta=0.25)  # a twelfth of its width outside
+                self.assertAlmostEqual(float(own[near].max()), 11.04, delta=0.25)
+
+    def test_a_long_trim_follows_every_fold_of_its_hem(self) -> None:
+        """A step too long cuts across a sharp fold, and the cloth comes through the trim there."""
+        def pleat(x: Any) -> Any:
+            return 0.1 * np.abs((x / 0.4) % 2.0 - 1.0)
+
+        obj = plane("Cloth", 8.0, 320)
+        for vertex in obj.data.vertices:
+            vertex.co.z = float(pleat(vertex.co.x))
+        _ = self.do({"do": "trim", "path": [[200, 380]], "width": 4, "on": "Cloth", "name": "Hem"}, view=self.canvas(across=9.0, view="top"))
+        rings = places(bpy.data.objects["Hem"]).reshape(-1, 16, 3).mean(axis=1)
+        front = rings[(rings[:, 1] < -3.9) & (np.abs(rings[:, 0]) < 3.5)]
+        front = front[front[:, 0].argsort()]
+        at = np.linspace(-3.4, 3.4, 681)
+        off = np.interp(at, front[:, 0], front[:, 2]) - pleat(at)
+        self.assertLess(float(np.ptp(off)), 0.025)  # of folds a tenth deep
+
+    def test_a_line_laid_on_a_form_has_no_steps(self) -> None:
+        """A pixel is large here; the line lies where it was drawn, between them too."""
+        _ = ball(radius=1.5)
+        view = self.canvas(across=16.0)
+        _ = self.do({"do": "trim", "path": [[170, 208], [230, 191]], "rim": False, "section": "ROUND", "width": 1, "on": "Ball", "name": "Piping"}, view=view)
+        here = places(bpy.data.objects["Piping"])
+        rings = here[:len(here) // 10 * 10].reshape(-1, 10, 3).mean(axis=1)[6:-6]
+        wanted = (200.0 - np.interp(200.0 + rings[:, 0] / 0.04, [170, 230], [208, 191])) * 0.04
+        np.testing.assert_allclose(rings[:, 2], wanted, atol=0.006)  # an eighth of a pixel
+        self.assertLess(float(np.ptp(np.linalg.norm(rings, axis=1))), 0.03)
+
+    def test_piping_is_taut_over_small_folds(self) -> None:
+        obj = plane("Cloth", 4.0, 200)
+        for vertex in obj.data.vertices:
+            vertex.co.z = 0.03 * math.sin(40.0 * vertex.co.x) - 0.1 * vertex.co.x ** 2
+        _ = self.do({"do": "trim", "path": [[60, 200], [340, 200]], "rim": False, "section": "ROUND", "width": 4, "on": "Cloth", "name": "Piping"}, view=self.canvas(view="top"))
+        here = places(bpy.data.objects["Piping"])
+        middle = np.array([here[np.abs(here[:, 0] - at) < 0.02].mean(axis=0) for at in np.linspace(-1.2, 1.2, 120)])
+        folds = middle[:, 2] + 0.1 * middle[:, 0] ** 2
+        self.assertLess(float(np.ptp(folds)), 0.02)  # of folds six hundredths deep
+        self.assertGreater(float(folds.min()), 0.02)  # and it is on them, not in them
+        self.assertLess(float(folds.max()), 0.09)
+
+    def test_a_row_of_buttons(self) -> None:
+        _ = ball()
+        view = self.canvas()
+        _ = self.do({"do": "add", "kind": "BALL", "at": [30, 30], "size": 10, "name": "Button", "colour": "#ffd700"}, view=view)
+        told = self.do({"do": "trim", "rim": False, "path": [[200, 130], [200, 270]], "what": "Button", "count": 5, "on": "Ball", "name": "Row"}, view=view)["steps"][0]
+        self.assertEqual(told["copies"], 5)
+        away = np.linalg.norm(places(bpy.data.objects["Row"]), axis=1)
+        self.assertTrue(0.9 < away.min() and away.max() < 1.15, (away.min(), away.max()))
+        with self.assertRaisesRegex(ValueError, "what"):
+            _ = self.do({"do": "trim", "rim": False, "path": [[200, 130], [200, 270]], "count": 5, "on": "Ball"}, view=view)
+
+    def test_a_piece_cut_out_is_painted_sharp(self) -> None:
+        """A meadow cut out of a great ground gets a picture of its own size, not its scrap of the great one."""
+        top = self.canvas(across=200.0, view="top")
+        _ = self.do({"do": "add", "kind": "PLANE", "at": [200, 200], "metres": 200, "cells": 200, "name": "Ground"}, view=top)
+        square = [[190, 190], [210, 190], [210, 210], [190, 210]]
+        _ = self.do({"do": "paint", "all": True, "on": "Ground", "colour": "#306030"}, {"do": "faces", "op": "SEPARATE", "area": square, "name": "Meadow", "on": "Ground"},
+                    {"do": "detail", "how": "SUBDIVIDE", "times": 2, "on": "Meadow"}, view=top)
+        near = str(hand.look(view="top", objects=["Meadow"], size=800)["view"])
+        _ = self.do({"do": "paint", "path": [[400, 100], [400, 700]], "width": 12, "hardness": 1, "colour": "#ffffff", "on": "Meadow"}, view=near)
+        mesh = bpy.data.objects["Meadow"].data
+        self.assertNotEqual(mesh.get(LAID_OUT, 0), -1)
+        row = self.seen(near, mode="FLAT")[400, 360:440].min(axis=-1)
+        self.assertAlmostEqual(int((row > 0.7).sum()), 12, delta=4)
+
+
+class Pictured(Case):
+    def test_a_picture_with_room_for_a_face_alone_says_so(self) -> None:
+        """The toon look of a face looks all its pictures up by the face's own UV map, where the rest of the body has no room."""
+        from agent import toon
+
+        obj = ball("Head")
+        mesh = obj.data
+        layer = mesh.uv_layers.new(name="Face", do_init=False)
+        spots = np.array([mesh.vertices[loop.vertex_index].co[:] for loop in mesh.loops])
+        face = np.array([mesh.polygons[k].center.z > 0.2 and mesh.polygons[k].center.y < 0.0 for k in range(len(mesh.polygons))])
+        mine = np.repeat(face, [polygon.loop_total for polygon in mesh.polygons])
+        layer.uv.foreach_set("vector", np.where(mine[:, None], 0.5 + 0.45 * spots[:, [0, 2]], 0.0).astype(np.float32).ravel())
+        group = obj.vertex_groups.new(name="face")
+        group.add([vertex.index for vertex in mesh.vertices if vertex.co.z > 0.2], 1.0, 'REPLACE')
+        shadows = bpy.data.images.new("Shadows", 16, 16, float_buffer=True)
+        _ = toon.setup(obj, base_color=(0.9, 0.7, 0.6, 1.0), sdf=shadows.name, uv_map="Face", face_group="face")
+        view = self.canvas()
+        told = self.do({"do": "paint", "on": "Head", "path": [[190, 150], [210, 150]], "width": 20, "colour": "#ff0000"}, view=view)
+        self.assertGreater(told["steps"][0]["texels"], 0)
+        with self.assertRaisesRegex(ValueError, "'Face', which has room for a part of it alone.*COVER"):
+            _ = self.do({"do": "paint", "on": "Head", "path": [[190, 250], [210, 250]], "width": 20, "colour": "#ff0000"}, view=view)
+
+
+class Shaped(Case):
+    """Lines that are moved, cloth drawn taut, thin locks."""
+
+    def test_a_line_is_moved_to_a_line(self) -> None:
+        obj = ball()
+        view = self.canvas()
+        before = places(obj)
+        line = [[160, 200], [200, 200], [240, 200]]
+        _ = self.do({"do": "move", "from": line, "to": [[x, y - 14] for x, y in line], "width": 60, "on": "Ball"}, view=view)
+        step = places(obj) - before
+        front = before[:, 1] < -0.5
+        on_line = front & (np.abs(before[:, 2]) < 0.03) & (np.abs(before[:, 0]) < 0.35)
+        np.testing.assert_allclose(step[on_line, 2], 0.14, atol=0.025)
+        self.assertLess(float(np.abs(step[np.abs(before[:, 2]) > 0.6]).max()), 0.01)
+        with self.assertRaisesRegex(ValueError, "line"):
+            _ = self.do({"do": "move", "from": [200, 200], "to": line, "on": "Ball"}, view=view)
+
+    def test_a_cloth_drawn_taut_spans_what_is_under_it(self) -> None:
+        body = ball()
+        here = places(body)
+        dent = np.exp(-((here[:, 0] ** 2 + here[:, 2] ** 2) / 0.02))
+        flat = here - here * (0.15 * dent * (here[:, 1] < 0))[:, None]
+        body.data.vertices.foreach_set("co", flat.astype(np.float32).ravel())
+        body.data.update()
+        view = self.canvas()
+        area = [[140, 140], [260, 140], [260, 260], [140, 260]]
+        deep = []
+        for name, taut in (("Loose", 0.0), ("Taut", 1.0)):
+            _ = self.do({"do": "faces", "op": "COVER", "area": area, "by": 3, "taut": taut, "name": name, "on": "Ball"}, view=view)
+            cloth = places(bpy.data.objects[name])
+            middle = np.hypot(cloth[:, 0], cloth[:, 2]) < 0.06
+            deep.append(float(np.linalg.norm(cloth[middle], axis=1).mean()))
+        self.assertGreater(deep[1], deep[0] + 0.03, deep)
+
+    def test_a_width_runs_softly_through_its_numbers(self) -> None:
+        """Through all of them, with no corner there, and over none of them."""
+        from agent.hand._work import through
+        known, values = np.array([0.0, 1.0, 3.0, 4.0, 6.0]), np.array([[1.0, 5.0], [4.0, 5.0], [9.0, 5.0], [9.0, 2.0], [0.0, 1.0]])
+        np.testing.assert_allclose(through(known, known, values), values, atol=1e-12)
+        at = np.linspace(0.0, 6.0, 601)
+        found = through(at, known, values)
+        np.testing.assert_allclose(found[at <= 3.0, 1], 5.0, atol=1e-12)
+        self.assertGreaterEqual(float(np.diff(found[at <= 3.0, 0]).min()), 0.0)
+        self.assertLessEqual(float(np.diff(found[at >= 4.0], axis=0).max()), 0.0)
+        self.assertLessEqual(float(found[:, 0].max()), 9.0 + 1e-12)
+        bend = np.abs(np.diff(found[:, 0], 2)).max()
+        self.assertLess(float(bend), 0.1 * float(np.abs(np.diff(np.interp(at, known, values[:, 0]), 2)).max()))
+        np.testing.assert_allclose(through(np.array([0.5]), known[:2], values[:2]), [[2.5, 5.0]])
+
+    def test_a_blunt_lock_is_told_of(self) -> None:
+        """One that is wide to its last pixels ends like a knife; one that grows slender as a brush leaves it is as it should be."""
+        view = self.canvas()
+        path = [[200, 60], [204, 120], [196, 200], [200, 260], [206, 320]]
+        for width, blunt in (([20, 60, 64, 60, 1], True), ([20, 60, 38, 15, 1], False)):
+            with self.subTest(width=width):
+                told = self.do({"do": "draw", "section": "LOCK", "ends": ["ROUND", "POINT"], "path": path, "width": width}, view=view)
+                self.assertEqual("knife" in str(told), blunt, told)
+
+    def test_thin_locks_beside_one(self) -> None:
+        _ = ball("Cap")
+        view = self.canvas()
+        step = {"do": "draw", "section": "LOCK", "path": [[200, 90], [205, 150], [200, 260]], "width": [20, 40, 4], "ends": ["ROUND", "POINT"], "onto": "Cap"}
+        _ = self.do({**step, "name": "Plain"}, {**step, "strands": 2, "name": "Rich"}, view=view)
+        plain, rich = (len(bpy.data.objects[name].data.vertices) for name in ("Plain", "Rich"))
+        self.assertGreater(rich, 1.5 * plain)
+        with self.assertRaisesRegex(ValueError, "LOCK"):
+            _ = self.do({**step, "section": "ROUND", "strands": 2}, view=view)
+
+
+class Hair(Case):
+    """Locks that share their borders, so that the head does not show between them."""
+
+    TIPS: ClassVar[list[list[int]]] = [[130, 220], [165, 250], [200, 235], [235, 250], [270, 220]]
+
+    view: str = ""
+
+    def fringe(self, **options: Any) -> dict[str, Any]:
+        _ = ball("Head")
+        self.view = self.canvas()
+        return self.do({"do": "hair", "from": [[180, 104], [220, 104]], "tips": self.TIPS, "onto": "Head", "name": "Fringe", "colour": "#ff0000", **options},
+                       view=self.view)["steps"][0]
+
+    def test_a_lock_right_beside_the_head_hangs_from_its_edge(self) -> None:
+        """No reason to refuse all of the hair."""
+        head = bpy.data.objects["Head"] if "Head" in bpy.data.objects else ball("Head")
+        width = SIZE / 4.0
+        x = 200 + width * 1.06
+        _ = self.do({"do": "draw", "section": "LOCK", "path": [[x, 150], [x + 4, 220], [x, 300]], "width": [10, 20, 2], "onto": head.name, "name": "Beside"}, view=self.canvas())
+        here = places(bpy.data.objects["Beside"])
+        self.assertLess(float(np.abs(here[:, 1]).max()), 0.6)  # as far off as the head's edge
+        with self.assertRaisesRegex(ValueError, "onto"):
+            _ = self.do({"do": "draw", "section": "LOCK", "path": [[380, 20], [385, 60], [380, 90]], "width": 10, "onto": head.name}, view=self.canvas())
+
+    def test_broad_leaves_are_told_of(self) -> None:
+        """Tips far apart at the end of a layer make one wide, short petal there; closer together they do not."""
+        _ = ball("Head")
+        view = self.canvas()
+        for tips, leaves in (([[90, 200], [165, 330], [200, 320], [235, 330]], True), ([[125, 280], [150, 310], [175, 330], [200, 320], [225, 330]], False)):
+            with self.subTest(tips=tips):
+                told = self.do({"do": "hair", "from": [[180, 104], [220, 104]], "tips": tips, "part": 0.75 if leaves else 0.6, "onto": "Head"}, view=view)
+                self.assertEqual("leaves" in str(told["notes"]), leaves, told["notes"])
+                self.assertNotIn("knife", str(told["notes"]))
+
+    def test_a_lock_to_each_tip_in_one_piece(self) -> None:
+        told = self.fringe(under=False)
+        self.assertEqual((told["made"], told["locks"]), ("Fringe", 5))
+        self.assertEqual(sorted(obj.name for obj in bpy.context.view_layer.objects), ["Fringe", "Head"])
+        spots = hand._eyes.held(self.view).view.project(places(bpy.data.objects["Fringe"]))[0]
+        for tip in self.TIPS:
+            self.assertLess(float(np.linalg.norm(spots - tip, axis=1).min()), 6.0, tip)
+        self.assertEqual(self.do({"do": "hair", "from": [200, 104], "tips": self.TIPS[:3], "onto": "Head"}, view=self.view)["steps"][0]["locks"], 5)  # and two under them
+
+    def test_left_to_itself_it_falls_in_waves(self) -> None:
+        """Not straight, and yet each lock ends at its tip."""
+        from agent.hand._hair import _fallen
+        roots, tips = np.array([[200.0, 100.0]] * 3), np.array([[150.0, 300.0], [200.0, 320.0], [250.0, 300.0]])
+        plain = _fallen(roots, tips, np.zeros(3), np.zeros(3))
+        waved = _fallen(roots, tips, np.array([-0.5, 0.1, 0.5]), np.array([-0.8, 0.8, 0.8]))
+        np.testing.assert_allclose(waved[:, -1], tips, atol=1e-9)
+        np.testing.assert_allclose(waved[:, 0], roots, atol=1e-9)
+        off = (waved - plain)[:, :, 0]
+        for lock in off:
+            self.assertGreater(float(np.ptp(lock)), 6.0)
+        self.assertTrue(((off > 0.5).any(axis=1) & (off < -0.5).any(axis=1)).any())  # out one way and back the other
+
+    def test_nothing_shows_between_them_to_where_they_part(self) -> None:
+        _ = self.fringe(part=0.7)
+        seen = self.seen(self.view, mode="FLAT")
+        for y in (125, 145, 165):  # the tips are at 220 and below, so they part at some 185
+            half = 0.8 * (18 + 0.55 * (y - 104))
+            row = seen[y, round(200 - half):round(200 + half)]
+            self.assertGreater(float((row[:, 0] - row[:, 1] > 0.5).mean()), 0.97, y)
+        below = seen[215, 130:270]
+        self.assertLess(float((below[:, 0] - below[:, 1] > 0.5).mean()), 0.9)  # and further down there are gaps
+
+    def test_it_lies_on_the_head(self) -> None:
+        _ = self.fringe()
+        away = np.linalg.norm(places(bpy.data.objects["Fringe"]), axis=1)
+        self.assertLess(away.max(), 1.35)
+        self.assertGreater(away.min(), 0.85)
+
+    def test_light_falls_on_it_as_on_the_head(self) -> None:
+        """Its shading is nearer to the head's roundness than its own form is."""
+        _ = self.fringe()
+        mesh = bpy.data.objects["Fringe"].data
+        spots = places(bpy.data.objects["Fringe"])
+        out = spots / np.linalg.norm(spots, axis=1, keepdims=True)
+        corners = np.array([loop.vertex_index for loop in mesh.loops])
+        shaded = np.array([entry.vector[:] for entry in mesh.corner_normals])
+        mesh.attributes.remove(mesh.attributes["custom_normal"])
+        plain = np.array([entry.vector[:] for entry in mesh.corner_normals])
+        front = ((plain * out[corners]).sum(axis=1) > 0.2) & (out[corners, 2] > 0.1)  # below its middle they look aside, away from the neck
+        self.assertGreater(float((shaded * out[corners]).sum(axis=1)[front].mean()), float((plain * out[corners]).sum(axis=1)[front].mean()) + 0.02)
+
+    def test_wrong_words(self) -> None:
+        for options, words in (({"tips": [[200, 200]] * 61}, "tips"), ({"part": 2}, "part"), ({"bend": 9}, "bend"), ({"vary": 4}, "vary"), ({"name": 3}, "name")):
+            with self.subTest(words=words), self.assertRaisesRegex((ValueError, TypeError), words):
+                _ = self.fringe(**options)
+
+
+class Clear(Case):
+    """Taking one thing out of another that it passes through."""
+
+    def lock(self, y: float, name: str = "Lock") -> bpy.types.Object:
+        """A thin rod straight down at some distance before or behind the middle."""
+        turns = np.linspace(0.0, 2.0 * math.pi, 9)[:-1]
+        spots = [(0.05 + 0.06 * math.cos(a), y + 0.06 * math.sin(a), z) for z in np.linspace(1.7, -1.7, 60) for a in turns]
+        faces = [(8 * k + j, 8 * k + (j + 1) % 8, 8 * k + 8 + (j + 1) % 8, 8 * k + 8 + j) for k in range(59) for j in range(8)]
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata(spots, [], faces)
+        obj = bpy.data.objects.new(name, mesh)
+        bpy.context.collection.objects.link(obj)
+        bpy.context.view_layer.update()
+        return obj
+
+    def test_a_lock_comes_out_on_its_own_side(self) -> None:
+        _ = ball("Puff")
+        for y in (-0.85, 0.85):
+            with self.subTest(y=y):
+                lock = self.lock(y)
+                before = places(lock)
+                self.assertLess(float(np.linalg.norm(before, axis=1).min()), 0.9)
+                told = self.do({"do": "clear", "on": "Lock", "of": "Puff"}, view=self.canvas())["steps"][0]
+                after = places(lock)
+                self.assertEqual(told["pieces"], 1)
+                self.assertGreater(float(np.linalg.norm(after, axis=1).min()), 1.0)
+                moved = after - before
+                self.assertGreater(float((moved[:, 1] * np.sign(y)).max()), 0.1)
+                np.testing.assert_allclose(moved[[0, -1]], 0.0, atol=0.02)  # its ends hang where they did
+                rings = moved.reshape(60, 8, 3)
+                self.assertLess(float(np.linalg.norm(np.ptp(rings, axis=1), axis=1).max()), 0.03)  # and it is as thick as it was
+                _ = hand.undo()
+                np.testing.assert_allclose(places(lock), before, atol=1e-6)
+                bpy.data.objects.remove(lock)
+
+    def test_a_skirt_comes_off_a_thigh_and_stays_at_the_waist(self) -> None:
+        """It is out of what it is in, and no farther: not past a hand in front of it as well."""
+        _ = ball("Body", at=(0.0, 0.0, 1.2), radius=0.75)
+        thigh = ball("Thigh", at=(0.0, -0.7, -0.6), radius=0.5)
+        _ = ball("Hand", at=(0.0, -1.6, -0.5), radius=0.15)
+        _ = self.do({"do": "revolve", "profile": [[260 + 2 * k, 150 + 6 * k] for k in range(26)], "axis": [[200, 100], [200, 300]], "depth": "Body", "close": False, "sides": 96, "name": "Skirt"}, view=self.canvas())
+        skirt = bpy.data.objects["Skirt"]
+        before = places(skirt)
+        self.assertLess(float(np.linalg.norm(before - np.array(thigh.location), axis=1).min()), 0.45)
+        _ = self.do({"do": "clear", "on": "Skirt", "of": ["Body", "Thigh", "Hand"]}, view=self.canvas())
+        after = places(skirt)
+        self.assertGreater(float(np.linalg.norm(after - np.array(thigh.location), axis=1).min()), 0.49)
+        self.assertLess(float(np.linalg.norm(after - before, axis=1).max()), 0.35)
+        np.testing.assert_allclose(after[before[:, 1] > 0.5], before[before[:, 1] > 0.5], atol=1e-6)  # behind it hangs as it did
+
+    def test_a_waist_comes_out_on_every_side(self) -> None:
+        """All round the ways out face away from each other: each place goes its own, and none goes up the middle."""
+        _ = self.do({"do": "revolve", "profile": [[260, 40], [256, 100], [235, 160], [250, 220], [265, 280], [255, 360]], "axis": [[200, 40], [200, 360]], "sides": 64,
+                     "name": "Body"}, view=self.canvas())
+        _ = self.do({"do": "revolve", "profile": [[225 + 3 * k, 160 + 6 * k] for k in range(26)], "axis": [[200, 100], [200, 300]], "depth": "Body",
+                     "close": False, "sides": 96, "name": "Skirt"}, view=self.canvas())
+        skirt = bpy.data.objects["Skirt"]
+        before = places(skirt)
+        _ = self.do({"do": "clear", "on": "Skirt", "of": "Body"}, view=self.canvas())
+        moved = places(skirt) - before
+        self.assertGreater(float(np.linalg.norm(moved, axis=1).max()), 0.03)
+        self.assertLess(float(np.linalg.norm(moved, axis=1).max()), 0.3)
+        waist = before[:, 2] > before[:, 2].max() - 0.05
+        out = np.einsum("nk,nk->n", moved[waist, :2], before[waist, :2]) / np.linalg.norm(before[waist, :2], axis=1)
+        self.assertGreater(float(out.min()), 0.0)
+
+    def test_a_lining_goes_with_its_cloth(self) -> None:
+        """Each by itself, both would come to lie on the thigh, and into each other."""
+        _ = ball("Body", at=(0.0, 0.0, 1.2), radius=0.75)
+        _ = ball("Thigh", at=(0.0, -0.7, -0.6), radius=0.5)
+        view = self.canvas()
+        _ = self.do({"do": "revolve", "profile": [[260 + 2 * k, 150 + 6 * k] for k in range(26)], "axis": [[200, 100], [200, 300]], "depth": "Body", "close": False, "sides": 96, "name": "Skirt"},
+                    {"do": "faces", "op": "COVER", "on": "Skirt", "all": True, "by": -1, "name": "Lining"}, view=view)
+        names = ("Skirt", "Lining")
+        before = [places(bpy.data.objects[name]) for name in names]
+        apart = np.linalg.norm(before[0] - before[1], axis=1)
+        _ = self.do({"do": "clear", "on": list(names), "of": "Thigh"}, view=view)
+        after = [places(bpy.data.objects[name]) for name in names]
+        self.assertGreater(float(np.linalg.norm(after[0] - before[0], axis=1).max()), 0.05)
+        np.testing.assert_allclose(np.linalg.norm(after[0] - after[1], axis=1), apart, atol=0.012)
+        self.assertGreater(float(np.linalg.norm(after[1] - np.array((0.0, -0.7, -0.6)), axis=1).min()), 0.49)
+
+    def test_the_far_rim_of_a_cuff_does_not_go_through_the_sleeve(self) -> None:
+        """A cuff runs into its sleeve on one side alone. Its rim over the open end of the sleeve is clear, though its way out leads into it."""
+        _ = self.do({"do": "revolve", "profile": [[240, 300], [270, 200]], "axis": [[200, 300], [200, 200]], "sides": 64, "close": False, "name": "Sleeve"}, view=self.canvas())
+        _ = self.do({"do": "revolve", "profile": [[260, 260], [272, 235], [285, 200], [297, 170], [305, 150]], "axis": [[205, 260], [205, 150]], "sides": 64, "close": False,
+                     "depth": "Sleeve", "name": "Cuff"}, view=self.canvas())
+        cuff = bpy.data.objects["Cuff"]
+        before = places(cuff)
+        told = self.do({"do": "clear", "on": "Cuff", "of": "Sleeve", "lift": 1, "deep": 200}, view=self.canvas())["steps"][0]
+        moved = np.linalg.norm(places(cuff) - before, axis=1)
+        self.assertEqual(told["pieces"], 1)
+        self.assertGreater(float(moved.max()), 0.01)
+        self.assertLess(float(moved.max()), 0.15)
+
+    def test_what_does_not_meet_stays(self) -> None:
+        _ = ball("Puff")
+        lock = self.lock(-1.5)
+        before = places(lock)
+        told = self.do({"do": "clear", "on": "Lock", "of": "Puff"}, view=self.canvas())
+        self.assertEqual(told["steps"][0]["pieces"], 0)
+        self.assertIn("passes through", " ".join(told["notes"]))
+        np.testing.assert_allclose(places(lock), before, atol=1e-6)
+        with self.assertRaisesRegex(ValueError, "of"):
+            _ = self.do({"do": "clear", "on": ["Lock", "Puff"], "of": "Puff"}, view=self.canvas())
+
+
+class Posed(unittest.TestCase):
+    """A figure with a skeleton, made once and put back after each test."""
+
+    figure: ClassVar[bpy.types.Object]
+    body: ClassVar[bpy.types.Object]
+    tall: ClassVar[float]
+    view: str = ""
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        empty()
+        _ = hero.base_character()
+        cls.figure = next(obj for obj in bpy.data.objects if obj.type == 'ARMATURE')
+        cls.body = max((obj for obj in bpy.data.objects if obj.type == 'MESH' and obj.find_armature() == cls.figure), key=lambda obj: len(obj.data.vertices))
+        cls.tall = float(cls.body.dimensions.z)
+
+    @override
+    def setUp(self) -> None:
+        history.clear()
+        self.view = str(hand.look(view="front", at=(0, 0, 0.5 * self.tall), across=1.4 * self.tall, size=600)["view"])
+
+    @override
+    def tearDown(self) -> None:
+        while history:
+            _ = hand.undo(force=True)
+
+    def do(self, *steps: dict[str, Any]) -> dict[str, Any]:
+        return hand.do(list(steps), view=self.view, draw=False)
+
+    def bases(self) -> Any:
+        return np.array([bone.matrix_basis[:] for bone in self.figure.pose.bones]).reshape(-1, 4, 4)
+
+    def test_every_stance_stands_and_goes_again(self) -> None:
+        before = self.bases()
+        for stance in hand._pose.STANCES:
+            with self.subTest(stance=stance):
+                told = self.do({"do": "pose", "stance": stance, "on": self.figure.name})["steps"][0]
+                self.assertGreater(float(np.abs(self.bases() - before).max()), 0.05)
+                self.assertTrue({"head", "hand_l", "hand_r", "foot_l", "foot_r"} <= set(told["joints"]))
+                if stance not in {"LEAP", "SIT", "KNEEL"}:  # both feet near the ground, the head above everything
+                    ys = {part: at[1] for part, at in told["joints"].items()}
+                    self.assertEqual(min(ys, key=lambda part: ys[part]) in {"head", "hand_l", "hand_r"}, True, ys)
+                    self.assertGreater(min(ys["foot_l"], ys["foot_r"]), max(ys["knee_l"], ys["knee_r"]))
+                _ = hand.undo()
+                np.testing.assert_allclose(self.bases(), before, atol=1e-6)
+
+    def test_a_coat_tail_does_not_bend_with_the_knee(self) -> None:
+        across, down = np.meshgrid(np.linspace(0.06, 0.13, 3), np.linspace(0.52, 0.08, 23))
+        spots = self.tall * np.stack([across, np.full(across.shape, 0.16), down], axis=-1).reshape(-1, 3)
+        index = np.arange(across.size).reshape(across.shape)
+        faces = np.stack([index[:-1, :-1], index[1:, :-1], index[1:, 1:], index[:-1, 1:]], axis=-1).reshape(-1, 4)
+        mesh = bpy.data.meshes.new("Tail")
+        mesh.from_pydata(spots.tolist(), [], faces.tolist())
+        tail = bpy.data.objects.new("Tail", mesh)
+        bpy.context.collection.objects.link(tail)
+        bpy.context.view_layer.update()
+        try:
+            _ = self.do({"do": "pose", "stance": "KNEEL", "on": self.figure.name})
+            bones = self.figure.pose.bones
+            bent = min(bones[f"thigh_{side}"].vector.normalized().dot(bones[f"calf_{side}"].vector.normalized()) for side in "lr")
+            self.assertLess(bent, 0.5)  # a knee does
+            shown_ = tail.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+            rows = np.array([tuple(tail.matrix_world @ vertex.co) for vertex in shown_.vertices]).reshape(23, 3, 3).mean(axis=1)
+            steps = np.diff(rows[4:], axis=0)
+            steps /= np.linalg.norm(steps, axis=1, keepdims=True)
+            self.assertGreater(float((steps[1:] * steps[:-1]).sum(axis=1).min()), 0.9)
+            self.assertGreater(float(steps[0] @ steps[-1]), 0.75)
+        finally:
+            _ = hand.undo(force=True)
+            bpy.data.objects.remove(tail)
+
+    def test_a_hand_goes_to_the_pixel(self) -> None:
+        told = self.do({"do": "pose", "stance": "STAND", "on": self.figure.name})["steps"][0]
+        x, y = told["joints"]["hand_l"]
+        goal = [x + 20, y - 110]
+        told = self.do({"do": "pose", "at": [x, y], "to": goal, "on": self.figure.name})["steps"][0]
+        np.testing.assert_allclose(told["joints"]["hand_l"], goal, atol=14)  # the skin there is, its joint is a little behind
+
+    def test_a_hand_points_and_faces_where_it_is_told(self) -> None:
+        name = self.figure.name
+        joints = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": name})["steps"][0]["joints"]
+        bones = self.figure.pose.bones
+        for side, way in (("l", 1), ("r", -1)):
+            x, y = joints[f"hand_{side}"]
+            goal = [x + 30 * way, y - 90]
+            for fingers, palm in ([[goal[0] - 60 * way, goal[1] - 60], [goal[0], goal[1], 100]], [[goal[0], goal[1] - 100, 40], [goal[0] - 100 * way, goal[1]]]):
+                with self.subTest(side=side, fingers=fingers, palm=palm):
+                    told = self.do({"do": "pose", "at": [x, y], "to": goal, "toward": [goal[0] + 80 * way, goal[1] + 80], "fingers": fingers, "palm": palm, "on": name})["steps"][0]
+                    there = told["joints"][f"hand_{side}"]
+                    np.testing.assert_allclose(there, goal, atol=20)
+                    wrist, index, middle, pinky = (np.array((self.figure.matrix_world @ bones[f"{part}_{side}"].head)[:]) for part in ("hand", "index_01", "middle_01", "pinky_01"))
+                    _ = hand.undo()
+
+                    def toward(spot: list[int], there: Any = there) -> Any:  # right, up and out of a picture from the front
+                        way_ = np.array((spot[0] - there[0], -spot[2] if len(spot) > 2 else 0, there[1] - spot[1]), dtype=np.float64)
+                        return way_ / np.linalg.norm(way_)
+
+                    along = (middle - wrist) / np.linalg.norm(middle - wrist)
+                    self.assertGreater(float(along @ toward(fingers)), 0.99)
+                    faces = np.cross(index - pinky, along) * -way  # out of the palm
+                    self.assertGreater(float(faces @ toward(palm)), 0.0)
+                    level = toward(palm) - along * float(along @ toward(palm))
+                    self.assertGreater(float(faces @ level) / float(np.linalg.norm(faces) * np.linalg.norm(level)), 0.95)
+        with self.assertRaisesRegex(ValueError, "not on a hand"):
+            _ = self.do({"do": "pose", "at": joints["knee_l"], "fingers": [10, 10], "on": name})
+
+    def test_a_joint_is_held_through_what_covers_it(self) -> None:
+        """Where a step told that a hand or a foot is, the next one can take hold of it, though a wide sleeve lies over it."""
+        name = self.figure.name
+        joints = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": name})["steps"][0]["joints"]
+        for part, way in (("hand_l", (20, -60)), ("foot_r", (-12, -20))):
+            with self.subTest(part=part):
+                x, y = joints[part]
+                _ = self.do({"do": "add", "kind": "BOX", "at": [x, y], "size": 60, "nearer": 60, "name": "Cover"})
+                goal = [x + way[0], y + way[1]]
+                there = self.do({"do": "pose", "at": [x, y], "to": goal, "on": name})["steps"][0]["joints"][part]
+                np.testing.assert_allclose(there, goal, atol=4)
+                _ = hand.undo(2)
+
+    def test_a_posed_thing_is_moved_where_it_is_seen(self) -> None:
+        """What hangs on a raised arm lies far from where it was made; a touch to it belongs where the picture shows it."""
+        x, y = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": self.figure.name})["steps"][0]["joints"]["hand_l"]
+        _ = hand.undo()
+        _ = self.do({"do": "add", "kind": "BOX", "at": [x, y], "size": 36, "nearer": 30, "name": "Cube"})
+        cube = bpy.data.objects["Cube"]
+
+        def seen() -> Any:
+            shown_ = cube.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            corners = np.array([(shown_.matrix_world @ vertex.co)[:] for vertex in shown_.data.vertices])
+            return hand._eyes.held(self.view).view.project(corners)[0].mean(axis=0)
+
+        made = seen()
+        _ = self.do({"do": "pose", "turn": {"upperarm_l": ["flex", 60]}, "wear": "Cube", "on": self.figure.name})
+        there = seen()
+        self.assertGreater(float(np.linalg.norm(there - made)), 60.0)
+        _ = self.do({"do": "move", "on": "Cube", "from": there.tolist(), "to": (there + (30.0, 12.0)).tolist(), "width": 4000})
+        np.testing.assert_allclose(seen() - there, (30.0, 12.0), atol=2.0)
+
+    def test_the_other_side_of_a_posed_thing_goes_too(self) -> None:
+        """A rig never lies exactly as it was built, and a figure is touched up in its pose: 'mirror' is not lost for that."""
+        before = places(self.body)
+        joints = self.do({"do": "pose", "turn": {"upperarm_l": ["flex", 50]}, "on": self.figure.name})["steps"][0]["joints"]
+        x, y = joints["knee_l"]
+        for mirror, sides in (("", 1), ("X", 2)):
+            with self.subTest(mirror=mirror):
+                _ = self.do({"do": "move", "on": self.body.name, "from": [x, y], "to": [x + 12, y], "width": 60, "mirror": mirror})
+                moved = places(self.body) - before
+                far = np.linalg.norm(moved, axis=1)
+                self.assertGreater(float(far.max()), 0.01)
+                most = [float(far[side].max()) for side in (before[:, 0] > 0.02, before[:, 0] < -0.02)]
+                self.assertEqual(sum(value > 0.5 * max(most) for value in most), sides)
+                if sides == 2:
+                    left, right = moved[before[:, 0] > 0.02].sum(axis=0), moved[before[:, 0] < -0.02].sum(axis=0)
+                    np.testing.assert_allclose(left * (-1.0, 1.0, 1.0), right, atol=0.05 * float(np.linalg.norm(left)))
+                _ = hand.undo()
+                np.testing.assert_allclose(places(self.body), before, atol=1e-6)
+
+    def test_what_is_worn_comes_along(self) -> None:
+        told = self.do({"do": "pose", "stance": "STAND", "on": self.figure.name})["steps"][0]
+        _ = hand.undo()
+        start = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": self.figure.name})["steps"][0]["joints"]["head"]
+        _ = hand.undo()
+        _ = self.do({"do": "add", "kind": "BOX", "at": [start[0], start[1] - 60], "size": 30, "name": "Hat"})
+        hat = bpy.data.objects["Hat"]
+        before = np.array(hat.matrix_world)[:3, 3]
+        told = self.do({"do": "pose", "stance": "CAST", "wear": "Hat", "on": self.figure.name})["steps"][0]
+        self.assertEqual(told["tied"], ["Hat"])
+        self.assertEqual(hat.find_armature(), self.figure)
+        sight = hat.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        corners = np.array([(sight.matrix_world @ vertex.co)[:] for vertex in sight.data.vertices])
+        rest = np.array([(hat.matrix_world @ vertex.co)[:] for vertex in hat.data.vertices])
+        self.assertGreater(float(np.linalg.norm(corners.mean(axis=0) - rest.mean(axis=0))), 0.02)
+        # Hard: a box stays a box.
+        for places_ in (corners, rest):
+            places_ -= places_.mean(axis=0)
+        np.testing.assert_allclose(np.linalg.norm(corners, axis=1), np.linalg.norm(rest, axis=1), rtol=0.02)
+        _ = hand.undo()
+        self.assertIsNone(hat.find_armature())
+        np.testing.assert_allclose(np.array(hat.matrix_world)[:3, 3], before, atol=1e-6)
+
+    def test_a_glove_stays_on_the_skin_of_a_bent_arm(self) -> None:
+        """What lies on the skin bends just as it does, and swells with it: no skin comes through."""
+        joints = self.do({"do": "pose", "stance": "STAND", "rest": True, "on": self.figure.name})["steps"][0]["joints"]
+        _ = hand.undo()
+        joints = self.do({"do": "pose", "rest": True, "on": self.figure.name})["steps"][0]["joints"]
+        a, b = np.array(joints["shoulder_l"], dtype=float), np.array(joints["hand_l"], dtype=float)
+        along = (b - a) / np.linalg.norm(b - a)
+        aside = np.array([-along[1], along[0]]) * 45.0
+        from_, to = a + 0.3 * (b - a), a + 0.9 * (b - a)
+        area = [(from_ + aside).tolist(), (to + aside).tolist(), (to - aside).tolist(), (from_ - aside).tolist()]
+        _ = self.do({"do": "faces", "op": "COVER", "on": self.body.name, "area": area, "through": True, "by": 0.5, "name": "Glove"})
+        glove = bpy.data.objects["Glove"]
+        self.assertGreater(len(glove.data.vertices), 50)
+        _ = self.do({"do": "pose", "turn": {"forearm_l": ["flex", 75]}, "on": self.figure.name})
+        self.assertEqual(glove.find_armature(), self.figure)
+        graph = bpy.context.evaluated_depsgraph_get()
+        for modifier in self.body.modifiers:  # the skin alone, without the hull that its line is drawn with
+            modifier.show_viewport = modifier.type == 'ARMATURE'
+        graph.update()
+        skin = self.body.evaluated_get(graph)
+        tree = BVHTree.FromPolygons([skin.matrix_world @ vertex.co for vertex in skin.data.vertices], [face.vertices[:] for face in skin.data.polygons])
+        worn = glove.evaluated_get(graph)
+        over = []
+        for vertex in worn.data.vertices:
+            spot = worn.matrix_world @ vertex.co
+            near, normal, _index, _far = tree.find_nearest(spot)
+            assert near is not None
+            over.append((spot - near).dot(normal))
+        for modifier in self.body.modifiers:
+            modifier.show_viewport = True
+        self.assertGreater(float((np.array(over) > 0.0).mean()), 0.985)
+
+    def test_a_rim_stays_on_its_cuff(self) -> None:
+        """What lies on a thing goes as that does where a limb bends: by the skin alone, the two would sink into each other."""
+        scale = 600 / (1.4 * self.tall)
+
+        def at(x: float, z: float) -> list[float]:
+            return [300 + x * self.tall * scale, 300 - (z - 0.5) * self.tall * scale]
+
+        def off() -> Any:
+            graph = bpy.context.evaluated_depsgraph_get()
+            rim, cuff = (bpy.data.objects[name].evaluated_get(graph) for name in ("Rim", "Cuff"))
+            tree = BVHTree.FromPolygons([cuff.matrix_world @ vertex.co for vertex in cuff.data.vertices], [face.vertices[:] for face in cuff.data.polygons])
+            return np.array([tree.find_nearest(rim.matrix_world @ vertex.co)[3] for vertex in rim.data.vertices])
+
+        knee = float(self.figure.matrix_world.to_translation().z + self.figure.data.bones["calf_l"].head_local.z) / self.tall
+        _ = self.do({"do": "band", "path": [at(0.0, knee), at(0.2, knee)], "width": 40, "on": self.body.name, "lift": 3, "name": "Cuff"})
+        _ = self.do({"do": "band", "path": [at(0.0, knee + 0.02), at(0.2, knee + 0.02)], "width": 5, "on": "Cuff", "lift": 1, "name": "Rim"})
+        before = off()
+        _ = self.do({"do": "pose", "turn": {"calf_l": ["flex", 60]}, "on": self.figure.name})
+        parted = np.abs(off() - before)
+        self.assertLess(float(np.percentile(parted, 95)), 0.003 * self.tall)  # tied by the skin alone, 0.0064
+
+    def test_coat_tails_hang_smoothly_with_their_lining(self) -> None:
+        """What hangs behind both legs goes with each a little: no jump from one place to the next, and none between a cloth and what lines it."""
+        side = str(hand.look(view="right", at=(0, 0, 0.5 * self.tall), across=1.4 * self.tall, size=600)["view"])
+        scale = 600 / 1.4
+
+        def at(y: float, z: float) -> list[float]:
+            return [300 + y * scale, 300 - (z - 0.5) * scale]
+
+        tails = {"do": "revolve", "profile": [at(0.05, 0.62), at(0.12, 0.52), at(0.20, 0.40), at(0.30, 0.22)], "axis": [at(0.0, 0.62), at(0.05, 0.2)], "sides": 160, "pleats": 12, "fold": 8,
+                 "vary": 0.8, "close": False, "depth": self.body.name, "name": "Cone"}
+        _ = hand.do([tails, {"do": "faces", "op": "COVER", "on": "Cone", "area": [at(0.02, 0.63), at(0.02, 0.5), at(0.12, 0.3), at(0.2, 0.2), at(0.5, 0.2), at(0.5, 0.63)], "through": True,
+                             "by": 0, "name": "Tail"}, {"do": "remove", "on": "Cone"}, {"do": "faces", "op": "COVER", "on": "Tail", "all": True, "by": -1, "name": "Lining"}], view=side, draw=False)
+        cloth, lining = bpy.data.objects["Tail"], bpy.data.objects["Lining"]
+        rest = places(cloth)
+        ends = np.array([edge.vertices[:] for edge in cloth.data.edges])
+        long = np.linalg.norm(rest[ends[:, 0]] - rest[ends[:, 1]], axis=1)
+        apart = np.linalg.norm(rest - places(lining), axis=1)
+        _ = self.do({"do": "pose", "turn": {"thigh_l": [["flex", 35], ["abduct", 12]], "calf_l": ["flex", 60], "thigh_r": ["twist", 20]}, "on": self.figure.name})
+        graph = bpy.context.evaluated_depsgraph_get()
+        moved = [np.array([(sight.matrix_world @ vertex.co)[:] for vertex in sight.data.vertices]) for sight in (cloth.evaluated_get(graph), lining.evaluated_get(graph))]
+        steps = moved[0] - rest
+        self.assertGreater(float(np.linalg.norm(steps, axis=1).max()), 0.02 * self.tall)
+        jump = np.linalg.norm(steps[ends[:, 0]] - steps[ends[:, 1]], axis=1) / np.maximum(long, 0.002 * self.tall)
+        self.assertLess(float(jump.max()), 2.1)  # cut to four bones before a leg's were made one, 2.6
+        self.assertLess(float(np.quantile(np.abs(np.linalg.norm(moved[0] - moved[1], axis=1) - apart), 0.99)), 0.0008 * self.tall)  # tied each by itself, 0.0016
+        for obj in (cloth, lining):
+            self.assertLessEqual(max(sum(entry.weight > 1e-6 for entry in vertex.groups) for vertex in obj.data.vertices), 8)
+
+    def test_a_vest_bends_in_wide_curves(self) -> None:
+        """The skin's weights have creases on the trunk, where a bone is one too many for a place: what is worn over it does not take them on."""
+        def at(x: float, z: float) -> list[float]:
+            return [300 + x * 600 / 1.4, 300 - (z - 0.5) * 600 / 1.4]
+
+        _ = self.do({"do": "faces", "op": "COVER", "on": self.body.name, "area": [at(-0.075, 0.79), at(0.075, 0.79), at(0.075, 0.63), at(-0.075, 0.63)], "by": 3, "name": "Vest"})
+        vest = bpy.data.objects["Vest"]
+        rest, count = places(vest), len(vest.data.vertices)
+        a, b = np.array([edge.vertices[:] for edge in vest.data.edges]).T
+        once = np.bincount([loop.edge_index for loop in vest.data.loops], minlength=len(a)) < 2
+        inner = np.abs(rest[:, 0]) < 0.055 * self.tall
+        inner[np.concatenate([a[once], b[once]])] = False
+        _ = self.do({"do": "pose", "turn": {"spine_02": [["flex", 14], ["twist", 12]], "spine_04": ["flex", -10], "upperarm_l": ["abduct", -50], "upperarm_r": ["abduct", -30]}, "on": self.figure.name})
+        sight = vest.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        moved = np.array([(sight.matrix_world @ vertex.co)[:] for vertex in sight.data.vertices]) - rest
+        self.assertGreater(float(np.linalg.norm(moved, axis=1).max()), 0.03 * self.tall)
+        near = 1.0 / np.maximum(np.linalg.norm(rest[a] - rest[b], axis=1), 1e-4 * self.tall)
+        whole = np.bincount(a, near, count) + np.bincount(b, near, count)
+        around = np.column_stack([np.bincount(a, near * moved[b, k], count) + np.bincount(b, near * moved[a, k], count) for k in range(3)]) / whole[:, None]
+        long = 2.0 * (np.bincount(a, minlength=count) + np.bincount(b, minlength=count)) / whole
+        crease = np.linalg.norm(around - moved, axis=1) / long
+        self.assertLess(float(np.quantile(crease[inner], 0.98)), 0.06)  # with the skin's own weights 0.29
+
+    def test_a_hand_takes_hold_of_a_pole(self) -> None:
+        name = self.figure.name
+        joints = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": name})["steps"][0]["joints"]
+        x, y = joints["hand_l"]
+        goal = [x + 24, y - 60]
+        _ = self.do({"do": "revolve", "profile": [[goal[0] + 3.5, 60], [goal[0] + 3.5, 560]], "axis": [[goal[0], 60], [goal[0], 560]], "nearer": 70, "sides": 24, "name": "Pole"})
+        pole = bpy.data.objects["Pole"]
+        before, middle = places(pole), places(pole).mean(axis=0)
+        told = self.do({"do": "pose", "at": [x, y], "to": goal, "holds": "Pole", "toward": [x + 60, y + 80], "on": name})
+        step = told["steps"][0]
+        self.assertEqual(set(step["touching"]), {"thumb", "index", "middle", "ring", "pinky"}, told["notes"])
+        self.assertIsNone(pole.find_armature())  # what is held is not worn
+        np.testing.assert_allclose(places(pole), before, atol=1e-6)
+        bones = self.figure.pose.bones
+        spots = {part: np.array((self.figure.matrix_world @ bones[f"{part}_l"].tail)[:])[:2] - middle[:2] for part in ("index_03", "middle_03", "ring_03", "thumb_03")}
+        palm = np.array((self.figure.matrix_world @ bones["middle_01_l"].head)[:])[:2] - middle[:2]
+        for part, spot in spots.items():
+            self.assertLess(float(np.linalg.norm(spot)), 0.024 * self.tall, part)
+        for part in ("index_03", "middle_03", "ring_03"):  # round it, to the other side
+            self.assertLess(float(spots[part] @ palm) / float(np.linalg.norm(spots[part]) * np.linalg.norm(palm)), 0.6, part)
+        ends = {finger: np.array((self.figure.matrix_world @ bones[f"{finger}_02_l"].tail)[:]) for finger in ("index", "middle", "ring", "pinky")}
+        roots = {finger: np.array((self.figure.matrix_world @ bones[f"{finger}_01_l"].head)[:]) for finger in ends}
+        for one, other in (("index", "middle"), ("middle", "ring"), ("ring", "pinky")):  # side by side, as in a fist
+            apart = np.linalg.norm(ends[one] - ends[other]) / np.linalg.norm(roots[one] - roots[other])
+            self.assertLess(float(apart), 1.3, (one, other))
+        _ = hand.undo()
+        for wrong, why in (({"at": [x, y], "holds": "Pole", "fingers": [10, 10]}, "holds"), ({"holds": "Pole"}, "at"), ({"at": joints["knee_l"], "holds": "Pole"}, "hand")):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, why):
+                _ = self.do({"do": "pose", **wrong, "on": name})
+
+    def test_what_is_stiff_keeps_its_shape_at_a_joint(self) -> None:
+        """A cuff of metal or stiff leather does not bend with the elbow in it, whether it is made stiff as it is tied or later."""
+        name = self.figure.name
+        joints = self.do({"do": "pose", "rest": True, "on": name})["steps"][0]["joints"]
+        _ = hand.undo()
+        a, b = (np.array(joints[part], dtype=np.float64) for part in ("elbow_l", "hand_l"))
+        along = (b - a) / np.linalg.norm(b - a)
+        aside = np.array([-along[1], along[0]]) * 30.0
+        bent = {"do": "pose", "turn": {"forearm_l": ["flex", 80]}, "on": name}
+
+        def spans() -> Any:
+            shown_ = bpy.data.objects["Cuff"].evaluated_get(bpy.context.evaluated_depsgraph_get())
+            spots = np.array([(shown_.matrix_world @ vertex.co)[:] for vertex in shown_.data.vertices])[::7]
+            return np.linalg.norm(spots[:, None] - spots[None], axis=2)
+
+        for how in ("soft", "at once", "later"):
+            with self.subTest(how=how):
+                _ = self.do({"do": "band", "path": [(a - aside).tolist(), (a + aside).tolist()], "width": 60, "on": self.body.name, "lift": 4, "name": "Cuff"})
+                before = spans()
+                if how == "later":
+                    _ = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "wear": "Cuff", "on": name})
+                _ = self.do(bent if how == "soft" else {**bent, "stiff": "Cuff"})
+                self.assertEqual(bpy.data.objects["Cuff"].find_armature(), self.figure)
+                change = float(np.abs(spans() - before).max()) / self.tall
+                (self.assertGreater if how == "soft" else self.assertLess)(change, 0.01 if how == "soft" else 1e-4)
+                _ = hand.undo(3 if how == "later" else 2)
+
+    def test_a_stiff_cuff_and_its_rim_are_one_piece(self) -> None:
+        """Each for itself, the two would go with two bones and part; on the other arm the same things go with that one."""
+        name = self.figure.name
+        joints = self.do({"do": "pose", "rest": True, "on": name})["steps"][0]["joints"]
+        _ = hand.undo()
+        a, b = (np.array(joints[part], dtype=np.float64) for part in ("elbow_l", "hand_l"))
+        along = (b - a) / np.linalg.norm(b - a)
+        aside = np.array([-along[1], along[0]]) * 30.0
+
+        def band(at: Any, what: str) -> dict[str, Any]:
+            return {"do": "band", "path": [(at - aside).tolist(), (at + aside).tolist()], "width": 16, "on": self.body.name, "lift": 4, "name": what, "mirror": "X"}
+
+        def spots(what: str) -> Any:
+            shown_ = bpy.data.objects[what].evaluated_get(bpy.context.evaluated_depsgraph_get())
+            return np.array([(shown_.matrix_world @ vertex.co)[:] for vertex in shown_.data.vertices])[::5]
+
+        _ = self.do(band(a - 22.0 * along, "Upper"), band(a + 22.0 * along, "Lower"))
+        left = [spots(what)[:, 0] > 0.0 for what in ("Upper", "Lower")]
+        self.assertTrue(all(0 < side.sum() < len(side) for side in left))
+
+        def apart(side: int) -> Any:
+            here, there = (spots(what)[own if side else ~own] for what, own in zip(("Upper", "Lower"), left, strict=True))
+            return np.linalg.norm(here[:, None] - there[None], axis=2)
+
+        before = apart(0), apart(1)
+        for stiff, parts in ((["Upper", "Lower"], True), ([["Upper", "Lower"]], False)):
+            with self.subTest(stiff=stiff):
+                _ = self.do({"do": "pose", "turn": {"forearm_l": ["flex", 80], "forearm_r": ["flex", 50]}, "stiff": stiff, "on": name})
+                for side in (1, 0):
+                    change = float(np.abs(apart(side) - before[side]).max()) / self.tall
+                    (self.assertGreater if parts else self.assertLess)(change, 0.005 if parts else 1e-4)
+                _ = hand.undo()
+
+    def test_what_is_tied_forgets_the_bones_it_had(self) -> None:
+        """A sheet laid over a tied glove comes with that one's weights: added to its own, it would follow both."""
+        joints = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": self.figure.name})["steps"][0]["joints"]
+        _ = self.do({"do": "add", "kind": "BOX", "at": joints["hand_l"], "size": 30, "nearer": 20, "name": "Cube"})
+        cube = bpy.data.objects["Cube"]
+        cube.vertex_groups.new(name="thigh_r").add(range(len(cube.data.vertices)), 0.75, 'REPLACE')
+
+        def shares() -> Any:
+            return [{cube.vertex_groups[entry.group].name: round(entry.weight, 3) for entry in vertex.groups if entry.weight > 0.0} for vertex in cube.data.vertices]
+
+        before = shares()
+        _ = self.do({"do": "pose", "turn": {"thigh_r": ["flex", 40]}, "wear": "Cube", "on": self.figure.name})
+        for entry in shares():
+            self.assertNotIn("thigh_r", entry)
+            self.assertAlmostEqual(sum(entry.values()), 1.0, places=2)
+        _ = hand.undo()
+        self.assertEqual(shares(), before)
+
+    def test_under_a_jaw_it_is_dark(self) -> None:
+        """The map of a face's shadow is made for light from the side; with the light above, what lies under the jaw is in the shade."""
+        from agent._eye import see
+        _ = self.do({"do": "light", "side": 0, "height": 55})
+        head = 0.9 * self.tall
+        near: dict[str, Any] = {"stand": (0.0, -2.0, head - 1.3), "toward": (0.0, 0.0, head - 0.02), "lens": 160, "size": 600, "grid": False}
+        lit, plain = (shown(hand.look(mode=mode, **near))[..., :3].mean(axis=-1) for mode in ("LIT", "FLAT"))
+        sight = see(hand._eyes.held(str(hand.look(**near)["view"])).view)
+        rows, columns = np.nonzero(sight.part >= 0)
+        under = sight.at(rows, columns)[3][:, 2] < -0.68
+        self.assertGreater(int(under.sum()), 500)
+        shade = (lit / np.maximum(plain, 1e-3))[rows[under], columns[under]]
+        self.assertLess(float((shade > 0.93).mean()), 0.02)
+
+    def test_skin_under_clothes_is_left_out(self) -> None:
+        """What a stocking covers cannot come through it; round its top, and under a skirt, the skin is there."""
+        graph = bpy.context.evaluated_depsgraph_get()
+
+        def skin(low: float, high: float) -> int:
+            own = self.body.evaluated_get(graph)
+            return sum(low < (own.matrix_world @ vertex.co).z < high for vertex in own.data.vertices)
+
+        scale = 600 / (1.4 * self.tall)
+        y = [300 - (z - 0.5) * self.tall * scale for z in (0.40, 0.10)]
+        knee, thigh = (0.15 * self.tall, 0.35 * self.tall), (0.415 * self.tall, 0.455 * self.tall)
+        before = skin(*knee), skin(*thigh)
+        _ = self.do({"do": "faces", "op": "COVER", "on": self.body.name, "area": [[180, y[0]], [420, y[0]], [420, y[1]], [180, y[1]]], "through": True, "by": 1.5, "name": "Stockings"},
+                    {"do": "revolve", "profile": [[300 + r * self.tall * scale, 300 - (z - 0.5) * self.tall * scale] for r, z in ((0.08, 0.6), (0.17, 0.38))],
+                     "axis": [[300, 200], [300, 400]], "close": False, "name": "Skirt"})
+        _ = self.do({"do": "pose", "stance": "STAND", "on": self.figure.name})
+        self.assertEqual(self.body.modifiers["under clothes"].type, 'MASK')
+        graph.update()
+        self.assertLess(skin(*knee), 0.1 * before[0])
+        self.assertGreater(skin(*thigh), 0.8 * before[1])
+        _ = hand.undo()
+        self.assertNotIn("under clothes", self.body.modifiers)
+        self.assertNotIn("under clothes", self.body.vertex_groups)
+
+    def test_a_short_step_does_not_lift_a_skirt(self) -> None:
+        """Its hem hangs from the hips, with the trim on it, and a boot goes with its leg all the same."""
+        scale = 600 / (1.4 * self.tall)
+
+        def at(x: float, z: float) -> list[float]:
+            return [300 + x * self.tall * scale, 300 - (z - 0.5) * self.tall * scale]
+
+        def moved(name: str) -> Any:
+            obj = bpy.data.objects[name]
+            own = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            now = np.array([(own.matrix_world @ vertex.co)[:] for vertex in own.data.vertices])[:len(obj.data.vertices)]
+            return now, now - places(obj)
+
+        _ = self.do({"do": "revolve", "profile": [at(0.08, 0.6), at(0.17, 0.42)], "axis": [at(0, 0.6), at(0, 0.4)], "close": False, "name": "Skirt"},
+                    {"do": "trim", "path": [at(0.17, 0.42)], "on": "Skirt", "width": 4, "name": "Hem"},
+                    {"do": "faces", "op": "COVER", "on": self.body.name, "area": [at(-0.2, 0.2), at(0.2, 0.2), at(0.2, 0.1), at(-0.2, 0.1)], "through": True, "by": 1.5, "name": "Boots"},
+                    {"do": "pose", "turn": {"thigh_l": ["flex", 25]}, "on": self.figure.name})
+        rest = places(bpy.data.objects["Hem"])
+        _now, went = moved("Hem")
+        front = rest[:, 1] < rest[:, 1].min() + 0.05 * self.tall
+        self.assertLess(float(np.abs(went[front][:, 2]).max()), 0.035 * self.tall)  # with the leg it would go up more than twice as far
+        skirt, _went = moved("Skirt")
+        hem, _went = moved("Hem")
+        tree = BVHTree.FromPolygons([tuple(spot) for spot in skirt], [face.vertices[:] for face in bpy.data.objects["Skirt"].data.polygons])
+        self.assertLess(max(tree.find_nearest(tuple(spot))[3] for spot in hem), 0.012 * self.tall)
+        _now, went = moved("Boots")
+        self.assertGreater(float(np.linalg.norm(went, axis=1).max()), 0.1 * self.tall)
+
+    def test_nothing_is_left_of_a_pose_that_fails(self) -> None:
+        before = self.bases()
+        with self.assertRaisesRegex(ValueError, "step 2 of 2"):
+            _ = self.do({"do": "pose", "stance": "CAST", "on": self.figure.name}, {"do": "remove", "on": "Nobody"})
+        np.testing.assert_allclose(self.bases(), before, atol=1e-6)
+
+    def test_hands_and_turns(self) -> None:
+        before = self.bases()
+        _ = self.do({"do": "pose", "hands": {"L": "FIST"}, "on": self.figure.name})
+        moved = np.abs(self.bases() - before).max(axis=(1, 2)) > 0.01
+        names = [bone.name for bone, yes in zip(self.figure.pose.bones, moved, strict=True) if yes]
+        self.assertGreaterEqual(len(names), 12)
+        told = self.do({"do": "pose", "turn": {"forearm_l": ["flex", 60]}, "on": self.figure.name})["steps"][0]
+        self.assertEqual(told["figure"], self.figure.name)
+        for step, words in (({"turn": {"forearm_l": ["wave", 9]}}, "motion"), ({"turn": {"wing": ["flex", 9]}}, "wing"), ({"stance": "STANT"}, "STAND"),
+                            ({"hands": "CLAW"}, "hands"), ({"to": [9, 9]}, "at"), ({}, "stance")):
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, words):
+                _ = self.do({"do": "pose", "on": self.figure.name, **step})
+
+
+if __name__ == "__main__":
+    import sys
+    sys.argv = [__file__] + (sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
+    unittest.main()

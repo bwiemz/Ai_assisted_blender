@@ -1427,14 +1427,28 @@ agent.hand.undo()                                                     # the whol
 - A view is kept under its name, so a pixel read off its picture means the same place in the next
   call, whatever has been made since. `box` looks closer at a part, as a view of its own, and
   `also=["right", "back"]` draws other sides small beside the picture.
-- `do` takes 27 kinds of step and answers with the new picture from the same view: draw, block in,
-  sculpt, `bend` a joint, cut and join faces, fit a `band` round a waist or a cuff, hang `cloth` in
-  folds, paint, paint the sky, place, scatter, and `coat` a form with leaves, feathers, scales or
-  shingles that take its shading and colours.
+- `do` takes 38 kinds of step and answers with the new picture from the same view: draw, block in,
+  sculpt, `bend` a joint, cut and join faces, fit a `band` round a waist or a cuff, run a `trim` or a
+  row of buttons along an edge, hang `cloth` in folds, paint, place, scatter, and `coat` a form with
+  leaves, feathers, scales or grass that take its shading and colours.
+- For landscapes: `land` raises, lowers and levels a ground, `rock` hews a drawn form into a cliff of
+  sharp blocks, `water` fills a hollow and mirrors what stands round it, `fall` lets water down a
+  cliff, `sky`, `cloud` and `light` make the air and the sun.
+- `hair` makes a fringe, a side or the back of a head of hair in one step from its parting and the tips of its
+  locks. Neighbours share their border down to where they part, so no scalp shows.
+- `finish` gives a thing the look of what it is made of, as studios for anime-style games do it by
+  hand: skin, cloth, silk, leather, metal, gems, hair with its ring of light, rock, things that
+  glow. Each gets its own tint in the shade, darker corners, light edges, shine and line.
+- `pose` stands a figure that has a skeleton (from `agent_create` or `agent.hero`) in one of eight
+  stances, and pulls a hand, a foot or the head to a pixel. What it wears comes along, and can still be
+  touched up where the picture shows it; `clear` then takes hair out of a sleeve, or a skirt off a thigh.
+- The mode `LIT` draws the scene as a game would show it, with sun, cast shadows, haze, mirroring
+  water and glow. It needs no graphics card, and `light` puts the same light into the file.
   `agent.hand.verbs()` lists them, and `agent.hand.guide()` says how to go about it, with topics
   such as `character`, `hair`, `face`, `creature`, `landscape`, `painting`, `finishing` and `judging`.
 - `"Hair*"` names a group: paint, move, or remove it as one, or look `without` it.
-- The mode `TOON` only shows how a thing would look; the step `toon` gives it that look in the file.
+- The mode `TOON` only shows how a thing would look; the steps `toon` and `finish` give it that look
+  in the file.
 - Sculpted and fused forms have far more faces than a game wants: the step `surface` takes them down
   with `REDUCE` (triangles) or `QUADS` (even rows, for what bends), and the paint stays.
 - If a step fails, none of the call's steps stay.
