@@ -25,6 +25,7 @@ import addon_utils
 import bpy
 import numpy as np
 from agent import _mcp
+from agent._stage import OWN
 from agent.export import _drawn, _layout, _looks, sync
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -82,6 +83,46 @@ def stacked(name: str, *materials: str, size: float = 1.0) -> bpy.types.Mesh:
     for index, face in enumerate(mesh.polygons):
         face.material_index = index % len(materials)
     return mesh
+
+
+def grouped(name: str, *, weather: bool = False) -> bpy.types.NodeTree:
+    """A group for shaders: one that lets a shader through, as the weather's do, or else one that is its Lower colour
+    below the middle of what it is on, and its Upper one above it."""
+    tree = bpy.data.node_groups.new(name, 'ShaderNodeTree')
+    add, wire = tree.nodes.new, tree.links.new
+    _ = tree.interface.new_socket("Surface", in_out='OUTPUT', socket_type='NodeSocketShader')
+    for each in ("Surface",) if weather else ("Lower", "Upper"):
+        _ = tree.interface.new_socket(each, in_out='INPUT', socket_type=f"NodeSocket{'Shader' if weather else 'Color'}")
+    given, out = add("NodeGroupInput"), add("NodeGroupOutput")
+    if weather:
+        tree[OWN] = "WEATHER"
+        wet = add("ShaderNodeMixShader")
+        for index, shader in enumerate((given, add("ShaderNodeBsdfAnisotropic"))):
+            _ = wire(shader.outputs[0], wet.inputs[index + 1])
+        _ = wire(wet.outputs[0], out.inputs[0])
+        return tree
+    at, apart, more, mix, shader = (add(f"ShaderNode{kind}") for kind in (
+        "TexCoord", "SeparateXYZ", "Math", "Mix", "BsdfPrincipled"))
+    more.operation, mix.data_type = 'GREATER_THAN', 'RGBA'
+    shader.inputs["Roughness"].default_value = 0.35
+    for source, into in ((at.outputs["Generated"], apart.inputs[0]), (apart.outputs["Z"], more.inputs[0]),
+                         (more.outputs[0], mix.inputs[0]), (given.outputs[0], mix.inputs[6]),
+                         (given.outputs[1], mix.inputs[7]), (mix.outputs[2], shader.inputs["Base Color"]),
+                         (shader.outputs[0], out.inputs[0])):
+        _ = wire(source, into)
+    return tree
+
+
+def wearing(material: bpy.types.Material, tree: bpy.types.NodeTree) -> bpy.types.Node:
+    """Put the group ``tree`` between a material's shader and its output."""
+    nodes, links = material.node_tree.nodes, material.node_tree.links
+    node = nodes.new("ShaderNodeGroup")
+    node.node_tree = tree
+    end = next(each for each in nodes if each.bl_idname == "ShaderNodeOutputMaterial").inputs["Surface"]
+    if node.inputs[0].type == 'SHADER':
+        _ = links.new(end.links[0].from_socket, node.inputs[0])
+    _ = links.new(node.outputs[0], end)
+    return node
 
 
 def linear(values: np.ndarray) -> np.ndarray:
@@ -316,6 +357,47 @@ class DrawnTest(DrawnCase):
         self.assertEqual(entry["blend"], "MASKED")
         held = self.pixels(entry["pictures"]["base"])
         self.assertEqual((float(held[8, 2, 3]), float(held[8, 13, 3])), (1.0, 0.0))
+
+    def test_what_groups_are_made_of(self) -> None:
+        tree = grouped("Halves")
+        for name, x, lower, upper in (("Red", 0.0, RED, BLUE), ("Blue", 3.0, BLUE, RED)):
+            node = wearing(surface(name), tree)
+            node.inputs[0].default_value, node.inputs[1].default_value = (*lower, 1.0), (*upper, 1.0)
+            _ = put(name, stacked(name, name), x, 0.0, 0.0)
+        result = self.send()
+        self.assertEqual((result["drawn"], result["approximate"]), (["Blue", "Red"], {}))
+        for name, lower, upper in (("Red", RED, BLUE), ("Blue", BLUE, RED)):
+            for middle, colour in self.shown(name, "base"):
+                np.testing.assert_allclose(colour[:3], upper if middle[2] > 0.0 else lower, atol=0.02, err_msg=str(middle))
+            self.assertAlmostEqual(self.entry(name)["roughness"], 0.35, places=4)
+        self.assertEqual([each.name for each in bpy.data.node_groups], ["Halves"])
+        self.assertEqual([socket.name for socket in tree.interface.items_tree], ["Surface", "Lower", "Upper"])
+        tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.6
+        self.assertEqual(self.send()["sent"]["materials"], ["Blue", "Red"])
+
+    def test_weather_is_no_part_of_a_material(self) -> None:
+        material = halved("Slab")
+        _ = put("Path", stacked("Path", "Slab"), 0.0, 0.0, 0.0)
+        self.assertEqual(self.send()["drawn"], ["Path"])
+        before = self.pixels(self.entry("Path")["pictures"]["base"])
+        rain = grouped("Rain", weather=True)
+        _ = wearing(material, rain)
+        self.assertEqual(self.send()["approximate"], {})
+        np.testing.assert_allclose(self.pixels(self.entry("Path")["pictures"]["base"]), before, atol=1e-6)
+        rain.nodes["Mix Shader"].inputs[0].default_value = 0.9  # it rains harder
+        result = self.send()
+        self.assertEqual((result["changed"], result["drawn"]), (False, []))
+
+    def test_a_material_that_no_face_wears(self) -> None:
+        _ = halved("Paint")
+        _ = halved("Spare", values=((*BLUE, 1.0), (*RED, 1.0)))
+        mesh = stacked("Post", "Paint", "Spare")
+        for face in mesh.polygons:
+            face.material_index = 0
+        _ = put("Post", mesh, 0.0, 0.0, 0.0)
+        self.assertEqual(self.send()["drawn"], ["Post"])
+        for middle, colour in self.shown("Post", "base"):
+            np.testing.assert_allclose(colour[:3], BLUE if middle[2] > 0.0 else RED, atol=0.02, err_msg=str(middle))
 
     def test_not_asked_for(self) -> None:
         material = noisy("Marble")
@@ -616,6 +698,18 @@ class SurfaceTest(unittest.TestCase):
         _ = self.tree.links.new(self.tree.nodes["Principled BSDF"].outputs[0], mix.inputs[2])
         found = self.look(mix)
         self.assertEqual((found.blend, set(found.pictures)), ("MASKED", {"color", "opacity"}))
+
+    def test_cut_out_in_the_rain(self) -> None:
+        """The weather lies between a leaf's shader and what cuts it out."""
+        lay(self.material, picture("Leaf", (0.2, 0.6, 0.1, 1.0)), "Base Color")
+        mix, rain = self.add("MixShader"), self.add("Group")
+        rain.node_tree = grouped("Rain", weather=True)
+        _ = self.tree.links.new(self.tree.nodes["Image Texture"].outputs["Alpha"], mix.inputs[0])
+        _ = self.tree.links.new(self.add("BsdfTransparent").outputs[0], mix.inputs[1])
+        _ = self.tree.links.new(self.tree.nodes["Principled BSDF"].outputs[0], rain.inputs[0])
+        _ = self.tree.links.new(rain.outputs[0], mix.inputs[2])
+        found = self.look(mix)
+        self.assertEqual((found.blend, set(found.pictures), found.approximate), ("MASKED", {"color", "opacity"}, []))
 
     def test_light(self) -> None:
         found = self.look(self.add("Emission", Color=(1.0, 0.5, 0.0, 1.0), Strength=3.0))

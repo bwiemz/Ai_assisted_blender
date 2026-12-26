@@ -66,10 +66,15 @@ START = "START"
 _DOORS = frozenset({"door", "doors", "gate", "hatch"})
 #: What looks like leaves, by the words in a material's name.
 _LEAVES = frozenset({"leaf", "leaves", "foliage", "grass", "needles", "fern", "flower", "flowers", "petals", "reed",
-                     "ivy", "moss", "hay"})
+                     "ivy"})
 _WATER = frozenset({"water", "sea", "river", "lake", "waterfall", "ocean", "pond"})
+#: What is only near water, or for it.
+_NO_WATER = frozenset({"rock", "rocks", "stone", "stones", "pebble", "pebbles", "sand", "mud", "bed", "bank", "shore",
+                       "wall", "bottle", "tank", "pipe", "tower", "wheel", "lily", "grass", "wood"})
 #: Things that break although they are of wood.
 _FRAIL = frozenset({"crate", "barrel", "pallet"})
+#: How wide (m) something has to be to be ground that is called grass, or leaves.
+_GROUND = 3.0
 #: What is built in, although it may be small and rest on something, such as a window in its hole in the wall.
 _BUILT_IN = _DOORS | {"window", "windows", "pane", "shutter", "shutters", "sink", "basin", "tap", "faucet", "switch",
                       "socket", "radiator", "vent", "toilet", "stove", "hearth", "fireplace", "chimney", "gravestone"}
@@ -143,11 +148,18 @@ def _words(name: str) -> list[str]:
     return re.findall(r"[a-z]+", re.sub(r"([a-z])([A-Z])", r"\1 \2", name).lower())
 
 
-def _shares(materials: Iterable[bpy.types.Material | None], areas: Floats, words: frozenset[str]) -> float:
-    """How much of a surface wears a material that is called one of ``words``."""
+def _named(material: bpy.types.Material | None, words: frozenset[str], but: frozenset[str] = frozenset()) -> bool:
+    """Whether a material is called one of ``words``, and none of ``but``."""
+    called = set[str]() if material is None else set(_words(material.name))
+    return bool(called & words) and not called & but
+
+
+def _shares(materials: Iterable[bpy.types.Material | None], areas: Floats, words: frozenset[str],
+            but: frozenset[str] = frozenset()) -> float:
+    """How much of a surface wears a material that is called one of ``words``, and none of ``but``."""
     whole = float(areas.sum())
     return sum(float(area) for material, area in zip(materials, areas, strict=False)
-               if material is not None and words.intersection(_words(material.name))) / whole if whole > 0.0 else 0.0
+               if _named(material, words, but)) / whole if whole > 0.0 else 0.0
 
 
 def _areas(mesh: bpy.types.Mesh, slots: int) -> Floats:
@@ -241,9 +253,10 @@ def _by_model(sent: Sent, out: Roles, depsgraph: bpy.types.Depsgraph) -> None:
         if mesh is None or not len(mesh.polygons):
             continue
         areas = _areas(mesh, len(model.materials))
-        if _shares(model.materials, areas, _WATER) > 0.5:
+        if _shares(model.materials, areas, _WATER, _NO_WATER) > 0.5:
             out.water.append(name)
-        elif "agent_foliage" in obj or _shares(model.materials, areas, _LEAVES) > 0.3:
+        elif "agent_foliage" in obj or (_shares(model.materials, areas, _LEAVES) > 0.3
+                                        and not _lies(mesh, model.materials, obj.matrix_world.to_scale())):
             out.airy.append(name)
             stem = _trunk(mesh, model.materials)
             if stem is not None:
@@ -254,6 +267,24 @@ def _by_model(sent: Sent, out: Roles, depsgraph: bpy.types.Depsgraph) -> None:
             corners = points.reshape(-1, 3).astype(np.float64)
             if float(np.ptp(corners, axis=0).max()) > 0.35:  # smaller ones are stepped over
                 out.rocks[name] = [corners_of(corners)]
+
+
+def _lies(mesh: bpy.types.Mesh, materials: list[bpy.types.Material | None], scale: Vector) -> bool:
+    """Whether what is called leaves or grass is the ground: wide, and level, where leaves lie every way."""
+    points = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", points)
+    sides = np.ptp(points.reshape(-1, 3), axis=0) * np.abs(np.array(scale))
+    if float(sides[:2].max()) < _GROUND:
+        return False
+    count = len(mesh.polygons)
+    index, area = np.empty(count, dtype=np.int32), np.empty(count, dtype=np.float32)
+    normals = np.empty(count * 3, dtype=np.float32)
+    mesh.polygons.foreach_get("material_index", index)
+    mesh.polygons.foreach_get("area", area)
+    mesh.polygons.foreach_get("normal", normals)
+    grown = np.array([_named(material, _LEAVES) for material in materials])[np.clip(index, 0, len(materials) - 1)]
+    level = np.abs(normals.reshape(-1, 3)[:, 2])
+    return float(np.sum((area * level)[grown])) > 0.7 * float(np.sum(area[grown]))
 
 
 def _trunk(mesh: bpy.types.Mesh, materials: list[bpy.types.Material | None]) -> list[float] | None:
@@ -269,8 +300,7 @@ def _trunk(mesh: bpy.types.Mesh, materials: list[bpy.types.Material | None]) -> 
     mesh.polygons.foreach_get("loop_start", starts)
     mesh.polygons.foreach_get("loop_total", counts)
     mesh.loops.foreach_get("vertex_index", vertices)
-    wood = np.array([material is None or not _LEAVES.intersection(_words(material.name)) for material in materials]
-                    or [True])
+    wood = np.array([not _named(material, _LEAVES) for material in materials] or [True])
     faces = np.flatnonzero(wood[np.clip(slots, 0, len(wood) - 1)])
     if not len(faces):
         return None

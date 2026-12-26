@@ -98,19 +98,23 @@ class Look:
 PLAIN = Look()
 
 
+def _is_uv(node: Any, output: Any) -> bool:
+    return node.bl_idname == "ShaderNodeUVMap" or (node.bl_idname == "ShaderNodeTexCoord" and output.name == "UV")
+
+
 def repeats(node: Any) -> tuple[float, float] | None:
     """How often an Image Texture node repeats its image over the mesh's UV map; None when it is laid some other
     way (by position, projected, or by nodes)."""
     if node.projection != 'FLAT':
         return None
     found = feeds(node.inputs["Vector"])
-    if found is None or found[0].bl_idname == "ShaderNodeUVMap" or found[1].name == "UV":
+    if found is None or _is_uv(*found):
         return 1.0, 1.0
     if found[0].bl_idname != "ShaderNodeMapping" or found[0].vector_type != 'POINT':
         return None
     mapping = found[0]
     before = feeds(mapping.inputs["Vector"])
-    if before is None or not (before[0].bl_idname == "ShaderNodeUVMap" or before[1].name == "UV"):
+    if before is None or not _is_uv(*before):
         return None
     if any(mapping.inputs[name].is_linked for name in ("Location", "Rotation", "Scale")):
         return None

@@ -121,6 +121,21 @@ class RolesTest(PlayCase):
         np.testing.assert_allclose(door.middle, (0.44, 0.0, 1.0), atol=1e-6)
         self.assertGreater(roles.bodies["Crate"].mass, roles.bodies["Mug"].mass)
 
+    def test_what_one_walks_through(self) -> None:
+        """Told by what it is called and how it lies: leaves lie every way, a lawn is the ground."""
+        ways = np.random.default_rng(3).normal(size=(60, 2, 3))
+        ways /= np.linalg.norm(ways, axis=2)[:, :, None]
+        spots = np.random.default_rng(4).uniform(-1.8, 1.8, size=(60, 1, 3)) + (0.0, 0.0, 2.0)
+        corners = spots + 0.1 * np.stack([ways[:, 0], ways[:, 1], -ways[:, 0], -ways[:, 1]], axis=1)
+        bush = bpy.data.meshes.new("Bush")
+        bush.from_pydata(corners.reshape(-1, 3).tolist(), [], np.arange(240).reshape(-1, 4).tolist())
+        bush.materials.append(surface("Leaves"))
+        _ = put("Bush", bush, 0.0, 0.0, 0.0)
+        for name, material in (("Lawn", "Grass"), ("Lake", "Water"), ("Ford", "River Rock"), ("Bale", "Hay")):
+            _ = block(name, material, (6.0, 6.0, 0.2), (8.0, 0.0, 0.0))
+        roles = self.built().roles
+        self.assertEqual((roles.airy, roles.water), (["Bush"], ["Lake"]))
+
     def test_what_somebody_said(self) -> None:
         things = self.yard()
         self.assertEqual(play.mark("Mug", "stays"), {"does": "STAYS", "objects": ["Mug"]})
@@ -661,6 +676,31 @@ class GameTest(PlayCase):
             _ = play.act("WALK", to=3)
         # The scene is as it was.
         self.assertEqual(things["Window"].location[:], (-2.0, -2.0, 0.0))
+
+    def pond(self) -> None:
+        """Water 2.3 m deep in the ground, with a bank at one end and an edge straight up at the other."""
+        side = [(-9.0, 0.0), (-4.0, 0.0), (0.0, -2.5), (3.0, -2.5), (3.0, 0.0), (9.0, 0.0)]
+        mesh = bpy.data.meshes.new("Ground")
+        mesh.from_pydata([(x, y, z) for x, z in side for y in (-4.0, 4.0)], [],
+                         [(2 * at, 2 * at + 2, 2 * at + 3, 2 * at + 1) for at in range(len(side) - 1)])
+        mesh.materials.append(surface("Grass"))
+        _ = put("Ground", mesh, 0.0, 0.0, 0.0)
+        water = bpy.data.meshes.new("Pond")
+        water.from_pydata([(-5.0, -4.0, 0.0), (3.0, -4.0, 0.0), (3.0, 4.0, 0.0), (-5.0, 4.0, 0.0)], [], [(0, 1, 2, 3)])
+        water.materials.append(surface("Pond Water"))
+        _ = put("Pond", water, 0.0, 0.0, -0.2)
+
+    def test_swimming(self) -> None:
+        self.pond()
+        _ = self.start()
+        for way, to in (("bank", (-7.0, 0.0, 0.0)), ("edge", (7.0, 0.0, 0.0))):
+            with self.subTest(way):
+                _ = play.act("STAND", to=(2.0, 0.0, -2.4))
+                floats = play.act("WAIT", seconds=5.0)["now"]["at"]
+                self.assertAlmostEqual(floats[2], -1.5, delta=0.15)  # the eyes are over the water
+                found = play.act("WALK", to=to)
+                self.assertTrue(found["ok"], found)
+                self.assertAlmostEqual(found["now"]["at"][2], 0.0, delta=0.05)
 
     def test_brought_up_to_date(self) -> None:
         things = self.yard()

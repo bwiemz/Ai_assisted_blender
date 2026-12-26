@@ -14,6 +14,8 @@ const EYES := 1.62
 const LOW := 1.0
 ## The highest step one goes up without jumping.
 const STEP := 0.42
+## And the highest edge one pulls oneself up on out of the water, over where the feet are.
+const EDGE := 1.8
 const WALKS := 2.8
 const RUNS := 5.6
 const FLIES := 9.0
@@ -168,7 +170,10 @@ func _physics_process(delta: float) -> void:
 	_swims = _in_water()
 	_crouch(delta)
 	if _swims:
+		if sent != null or wish.length() < 0.05:
+			wish.y = 0.3  # one who does nothing about it comes up
 		velocity = velocity.lerp(wish * WALKS * (1.4 if running else 0.8), 1.0 - exp(-4.0 * delta))
+		_climb(delta, EDGE)
 	else:
 		var ground := is_on_floor()
 		var flat := Vector3(velocity.x, 0.0, velocity.z).lerp(
@@ -177,7 +182,7 @@ func _physics_process(delta: float) -> void:
 		if ground and _pressed("jump"):
 			velocity.y = JUMPS
 		elif ground:
-			_climb(delta)
+			_climb(delta, STEP)
 	var moved := velocity
 	move_and_slide()
 	_push(moved)
@@ -230,8 +235,9 @@ func _crouch(delta: float) -> void:
 	($Body as CollisionShape3D).position.y = now / 2.0
 
 
-## Go up a step that is in the way: raised, on a little, and down again, if that ends on something to stand on.
-func _climb(delta: float) -> void:
+## Go up a step that is in the way, up to ``highest``: raised, on a little, and down again, if that ends on something to
+## stand on.
+func _climb(delta: float, highest: float) -> void:
 	var along := Vector3(velocity.x, 0.0, velocity.z) * delta
 	var touched := KinematicCollision3D.new()
 	if along.length() < 0.001 or not test_move(global_transform, along, touched, 0.001, false, 6):
@@ -253,8 +259,8 @@ func _climb(delta: float) -> void:
 	var there := global_transform
 	there.origin -= way * 0.01
 	ahead += way * 0.01
-	var rise := STEP
-	if test_move(there, Vector3.UP * STEP, touched):
+	var rise := highest
+	if test_move(there, Vector3.UP * highest, touched):
 		rise = touched.get_travel().y
 	there.origin.y += rise
 	if rise < 0.02 or test_move(there, ahead):

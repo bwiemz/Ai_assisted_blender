@@ -9,23 +9,31 @@
 What a material's shaders come to: one surface with a colour, a roughness and so on, each of them a number, something
 fed by nodes, or two of those mixed. ``_looks`` reads it to give an engine the material, and ``_drawn`` to have
 Blender draw what no engine can.
+
+Node groups are looked into. What is fed by a node inside one is known by its socket and by the group nodes it lies in,
+the outermost first (``inside``), as the same group may be used twice.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, override
 
 import bpy
 
-__all__ = ("GLASS", "Fed", "Mixed", "Numbers", "Surface", "Value", "fed_by", "feeds", "principled", "product", "read", "wire")
+from .._stage import OWN
+
+__all__ = ("GLASS", "Fed", "Mixed", "Numbers", "Surface", "Value", "fed_by", "feeds", "is_weather", "own_groups",
+           "principled", "product", "read", "upstream", "wire")
 
 #: How see-through glass is, seen as a plain surface; and a thin pane, which bends nothing.
 GLASS = 0.75
 _PANE = 0.88
 
 Numbers = tuple[float, ...]
+#: The group nodes that something lies in, the outermost first.
+Inside = tuple[Any, ...]
 
 
 @dataclass(frozen=True)
@@ -33,10 +41,11 @@ class Fed:
     """What nodes feed into the input ``socket``."""
 
     socket: Any
+    inside: Inside = ()
 
     @override
     def __eq__(self, other: object) -> bool:
-        return isinstance(other, Fed) and feeds(self.socket) == feeds(other.socket)
+        return isinstance(other, Fed) and feeds(self.socket) == feeds(other.socket) and self.inside == other.inside
 
     @override
     def __hash__(self) -> int:
@@ -76,37 +85,94 @@ class Surface:
     guessed: bool = False
 
 
+def is_weather(node: Any) -> bool:
+    """Whether a group node is the weather's: how wet something is, or white, from one moment to the next."""
+    return node.bl_idname == "ShaderNodeGroup" and node.node_tree is not None and node.node_tree.get(OWN) == "WEATHER"
+
+
 def feeds(socket: Any) -> tuple[Any, Any] | None:
-    """The node and output feeding the input ``socket``, through reroutes."""
+    """The node and output feeding the input ``socket``, through reroutes, and through the weather, which is no part of
+    what something is."""
     while socket.is_linked and socket.links:
         link = socket.links[0]
         if link.is_muted:
             return None
-        if link.from_node.bl_idname != "NodeReroute":
+        if link.from_node.bl_idname != "NodeReroute" and not is_weather(link.from_node):
             return link.from_node, link.from_socket
         socket = link.from_node.inputs[0]
     return None
 
 
-def fed_by(value: Value) -> Iterator[Any]:
-    """The input sockets that nodes feed ``value`` through."""
+def _group_end(node: Any, output: Any) -> Any:
+    """The socket in a group node's own tree that its ``output`` comes from; None where there is none."""
+    end = None if node.node_tree is None else next(
+        (each for each in node.node_tree.nodes if each.bl_idname == "NodeGroupOutput" and each.is_active_output), None)
+    return None if end is None else next((each for each in end.inputs if each.identifier == output.identifier), None)
+
+
+def _given_to(inside: Inside, output: Any) -> Any:
+    """The socket of the innermost group node that an ``output`` of a Group Input stands for."""
+    return next((each for each in inside[-1].inputs if each.identifier == output.identifier), None) if inside else None
+
+
+def _from_outside(socket: Any, inside: Inside) -> tuple[Any, Inside]:
+    """``socket``, or, where it takes what its group is given, the group node's: that one may have a plain number."""
+    while (found := feeds(socket)) is not None and found[0].bl_idname == "NodeGroupInput":
+        outer = _given_to(inside, found[1])
+        if outer is None:
+            break
+        socket, inside = outer, inside[:-1]
+    return socket, inside
+
+
+def upstream(sockets: Iterable[tuple[Any, Inside]]) -> Generator[tuple[Any, Any, Any]]:
+    """Each node output that is used to make what comes into ``sockets``, in groups too, and the node it goes into."""
+    waiting = list(sockets)
+    seen: set[tuple[Any, ...]] = set()
+    while waiting:
+        socket, inside = waiting.pop()
+        found = feeds(socket)
+        if found is None:
+            continue
+        node, output = found
+        key = (*(group.as_pointer() for group in inside), node.as_pointer(), output.identifier)
+        yield node, output, socket.node
+        if key in seen:
+            continue
+        seen.add(key)
+        if node.bl_idname == "ShaderNodeGroup":
+            if (end := _group_end(node, output)) is not None:
+                waiting.append((end, (*inside, node)))
+        elif node.bl_idname == "NodeGroupInput":
+            if (outer := _given_to(inside, output)) is not None:
+                waiting.append((outer, inside[:-1]))
+        else:
+            waiting += [(each, inside) for each in node.inputs]
+
+
+def fed_by(value: Value) -> Iterator[tuple[Any, Inside]]:
+    """The input sockets that nodes feed ``value`` through, and where they lie."""
     if isinstance(value, Fed):
-        yield value.socket
+        yield value.socket, value.inside
     elif isinstance(value, Mixed):
         for part in (value.first, value.second, value.share):
             yield from fed_by(part)
 
 
-def _value(socket: Any) -> Value:
+def _value(socket: Any, inside: Inside) -> Value:
+    socket, inside = _from_outside(socket, inside)
     if feeds(socket) is not None:
-        return Fed(socket)
+        return Fed(socket, inside)
     held = socket.default_value
     return tuple(float(each) for each in held[:3]) if hasattr(held, "__len__") else (float(held),)
 
 
-def _normal(node: Any) -> Fed | None:
+def _normal(node: Any, inside: Inside) -> Fed | None:
     socket = node.inputs.get("Normal")
-    return Fed(socket) if socket is not None and feeds(socket) is not None else None
+    if socket is None:
+        return None
+    socket, inside = _from_outside(socket, inside)
+    return Fed(socket, inside) if feeds(socket) is not None else None
 
 
 def _wide(numbers: Numbers, like: Numbers) -> Numbers:
@@ -149,8 +215,9 @@ _SIDES: dict[str, tuple[str, ...] | None] = {
 _SLANTS: dict[str, tuple[str, ...] | None] = {"ShaderNodeFresnel": None, "ShaderNodeLayerWeight": None}
 
 
-def _fed_by_one_of(socket: Any, kinds: Mapping[str, tuple[str, ...] | None], depth: int = 6) -> bool:
+def _fed_by_one_of(socket: Any, inside: Inside, kinds: Mapping[str, tuple[str, ...] | None], depth: int = 6) -> bool:
     """Whether what feeds ``socket`` comes from one of some outputs of nodes; None: of any."""
+    socket, inside = _from_outside(socket, inside)
     found = feeds(socket)
     if found is None:
         return False
@@ -158,7 +225,10 @@ def _fed_by_one_of(socket: Any, kinds: Mapping[str, tuple[str, ...] | None], dep
     names = kinds.get(node.bl_idname, ())
     if names is None or output.name in names:
         return True
-    return depth > 0 and any(_fed_by_one_of(each, kinds, depth - 1) for each in node.inputs)
+    if node.bl_idname == "ShaderNodeGroup":
+        end = _group_end(node, output)
+        return end is not None and _fed_by_one_of(end, (*inside, node), kinds, depth)
+    return depth > 0 and any(_fed_by_one_of(each, inside, kinds, depth - 1) for each in node.inputs)
 
 
 def _pane(clear: Surface, shine: Surface) -> Surface:
@@ -169,14 +239,14 @@ def _pane(clear: Surface, shine: Surface) -> Surface:
     return replace(shine, color=product(clear.color, (1.0 - 0.8 * lets,)), metallic=(0.0,), opacity=(1.0 - _PANE * lets,))
 
 
-def _mix(node: Any) -> Surface | None:
-    first, second = _shader(node.inputs[1]), _shader(node.inputs[2])
+def _mix(node: Any, inside: Inside) -> Surface | None:
+    first, second = _shader(node.inputs[1], inside), _shader(node.inputs[2], inside)
     if first is None or second is None:
         return None
-    share = _value(node.inputs[0])
-    if isinstance(share, Fed) and first.clear and second.metallic == (1.0,) and _fed_by_one_of(share.socket, _SLANTS):
+    share = _value(node.inputs[0], inside)
+    if isinstance(share, Fed) and first.clear and second.metallic == (1.0,) and _fed_by_one_of(*_place(share), _SLANTS):
         return _pane(first, second)
-    if isinstance(share, Fed) and _fed_by_one_of(share.socket, _SIDES):
+    if isinstance(share, Fed) and _fed_by_one_of(*_place(share), _SIDES):
         # Seen from the front by somebody: what is there and not what lets them look past it.
         return first if not first.clear else second
     if first.clear and second.clear:
@@ -205,8 +275,12 @@ def _both(first: Surface, second: Surface, share: Value) -> Surface:
                    guessed=first.guessed or second.guessed)
 
 
-def _add(node: Any) -> Surface | None:
-    first, second = _shader(node.inputs[0]), _shader(node.inputs[1])
+def _place(fed: Fed) -> tuple[Any, Inside]:
+    return fed.socket, fed.inside
+
+
+def _add(node: Any, inside: Inside) -> Surface | None:
+    first, second = _shader(node.inputs[0], inside), _shader(node.inputs[1], inside)
     if first is None or second is None:
         return None
     if first.clear or second.clear:
@@ -218,8 +292,17 @@ def _add(node: Any) -> Surface | None:
     return replace(first, glow=second.glow, strength=second.strength)
 
 
-def _group(node: Any) -> Surface | None:
-    """A shader somebody made of others: by what its inputs are called, where that says."""
+#: Nodes that take what light has fallen on a surface: no picture of the surface alone shows what is made of that.
+_LIT = frozenset({"ShaderNodeShaderToRGB", "ShaderNodeRaycast"})
+
+
+def _group(node: Any, output: Any, inside: Inside) -> Surface | None:
+    """A shader somebody made of others: what is in it, or else what its inputs are called, where that says."""
+    end = _group_end(node, output)
+    if end is not None and not any(each.bl_idname in _LIT for each in node.node_tree.nodes):
+        found = _shader(end, (*inside, node))
+        if found is not None:
+            return found
     named = {socket.name.lower(): socket for socket in node.inputs}
 
     def given(*names: str) -> Any:
@@ -230,50 +313,56 @@ def _group(node: Any) -> Surface | None:
         return None
     rough, metal, alpha = given("roughness"), given("metallic", "metalness"), given("alpha", "opacity")
     normal = given("normal")
-    return Surface(_value(color), (1.0,) if rough is None else _value(rough),
-                   (0.0,) if metal is None else _value(metal), (1.0,) if alpha is None else _value(alpha),
-                   normal=Fed(normal) if normal is not None and feeds(normal) is not None else None, guessed=True)
+    return Surface(_value(color, inside), (1.0,) if rough is None else _value(rough, inside),
+                   (0.0,) if metal is None else _value(metal, inside), (1.0,) if alpha is None else _value(alpha, inside),
+                   normal=None if normal is None else _normal(node, inside), guessed=True)
 
 
-def principled(node: Any) -> Surface:
+def principled(node: Any, inside: Inside = ()) -> Surface:
     """What a Principled BSDF shows."""
-    of = node.inputs
-    glass = of["Transmission Weight"].default_value
-    return Surface(_value(of["Base Color"]), _value(of["Roughness"]), _value(of["Metallic"]),
-                   product(_value(of["Alpha"]), (1.0 - GLASS * float(glass),)), _value(of["Emission Color"]),
-                   _value(of["Emission Strength"]), _normal(node))
+    def of(name: str) -> Value:
+        return _value(node.inputs[name], inside)
+
+    through = of("Transmission Weight")
+    glass = through[0] if isinstance(through, tuple) else float(node.inputs["Transmission Weight"].default_value)
+    return Surface(of("Base Color"), of("Roughness"), of("Metallic"), product(of("Alpha"), (1.0 - GLASS * glass,)),
+                   of("Emission Color"), of("Emission Strength"), _normal(node, inside))
 
 
-def _shader(socket: Any) -> Surface | None:
+def _shader(socket: Any, inside: Inside) -> Surface | None:
     """What the shader input ``socket`` shows; None where that cannot be told."""
+    socket, inside = _from_outside(socket, inside)
     found = feeds(socket)
     if found is None:
         return Surface(clear=True, opacity=(0.0,))
     node: Any = found[0]
-    of = node.inputs
+
+    def of(name: str) -> Value:
+        return _value(node.inputs[name], inside)
+
     match node.bl_idname:
         case "ShaderNodeBsdfPrincipled":
-            return principled(node)
+            return principled(node, inside)
         case "ShaderNodeMixShader":
-            return _mix(node)
+            return _mix(node, inside)
         case "ShaderNodeAddShader":
-            return _add(node)
+            return _add(node, inside)
         case "ShaderNodeBsdfTransparent":
-            return Surface(_value(of["Color"]), clear=True, opacity=(0.0,))
+            return Surface(of("Color"), clear=True, opacity=(0.0,))
         case "ShaderNodeHoldout":
             return Surface(clear=True, opacity=(0.0,))
         case "ShaderNodeBsdfDiffuse" | "ShaderNodeBsdfTranslucent" | "ShaderNodeSubsurfaceScattering" | (
                 "ShaderNodeBsdfSheen") | "ShaderNodeBsdfToon":
-            return Surface(_value(of["Color"]), normal=_normal(node))
+            return Surface(of("Color"), normal=_normal(node, inside))
         case "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfGlossy" | "ShaderNodeBsdfMetallic":
-            color = of.get("Color") or of["Base Color"]
-            return Surface(_value(color), _value(of["Roughness"]), (1.0,), normal=_normal(node))
+            color = of("Color" if "Color" in node.inputs else "Base Color")
+            return Surface(color, of("Roughness"), (1.0,), normal=_normal(node, inside))
         case "ShaderNodeBsdfGlass" | "ShaderNodeBsdfRefraction":
-            return Surface(_value(of["Color"]), _value(of["Roughness"]), opacity=(1.0 - GLASS,), normal=_normal(node))
+            return Surface(of("Color"), of("Roughness"), opacity=(1.0 - GLASS,), normal=_normal(node, inside))
         case "ShaderNodeEmission":
-            return Surface(glow=_value(of["Color"]), strength=_value(of["Strength"]), light=True)
+            return Surface(glow=of("Color"), strength=of("Strength"), light=True)
         case "ShaderNodeGroup":
-            return _group(node)
+            return _group(node, found[1], inside)
         case _:
             return None
 
@@ -285,16 +374,49 @@ def read(material: bpy.types.Material) -> Surface | None:
         return None
     output = next((node for node in tree.nodes if node.bl_idname == "ShaderNodeOutputMaterial"
                    and node.is_active_output), None)
-    found = None if output is None else _shader(output.inputs["Surface"])
+    found = None if output is None else _shader(output.inputs["Surface"], ())
     return None if found is None or found.clear else found
 
 
+def own_groups(tree: Any) -> list[bpy.types.NodeTree]:
+    """Give the shaders of ``tree`` that are groups a copy of their nodes each, which ``wire`` may change.
+
+    :return: The copies.
+    """
+    made: list[bpy.types.NodeTree] = []
+    waiting = [tree]
+    while waiting:
+        for node in waiting.pop().nodes:
+            if node.bl_idname == "ShaderNodeGroup" and node.node_tree is not None and not is_weather(node) and any(
+                    each.type == 'SHADER' for each in node.outputs):
+                node.node_tree = node.node_tree.copy()
+                made.append(node.node_tree)
+                waiting.append(node.node_tree)
+    return made
+
+
+#: What a socket that takes an output of some type is.
+_SOCKETS = {"VALUE": "NodeSocketFloat", "VECTOR": "NodeSocketVector"}
+
+
+def _led_out(output: Any, inside: Inside) -> Any:
+    """``output``, of a node that lies in groups, led out of them: the last group node's."""
+    for group in reversed(inside):
+        tree = group.node_tree
+        new = tree.interface.new_socket("Agent", in_out='OUTPUT', socket_type=_SOCKETS.get(output.type, "NodeSocketColor"))
+        end = next(each for each in tree.nodes if each.bl_idname == "NodeGroupOutput" and each.is_active_output)
+        _ = tree.links.new(output, next(each for each in end.inputs if each.identifier == new.identifier))
+        output = next(each for each in group.outputs if each.identifier == new.identifier)
+    return output
+
+
 def wire(tree: Any, value: Value, into: Any) -> None:
-    """``value`` fed into the input ``into`` of a node of ``tree``, the one it was read from."""
+    """``value`` fed into the input ``into`` of a node of ``tree``, the one it was read from. The groups it lies in have
+    to be ``own_groups``."""
     if isinstance(value, Fed):
         found = feeds(value.socket)
         assert found is not None
-        _ = tree.links.new(found[1], into)
+        _ = tree.links.new(_led_out(found[1], value.inside), into)
         return
     if isinstance(value, tuple):
         if hasattr(into.default_value, "__len__"):

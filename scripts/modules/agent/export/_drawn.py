@@ -33,7 +33,17 @@ from ._fingerprint import digest
 from ._layout import Laid, face_slots, lay, put_uvs, width
 from ._looks import Look, repeats
 from ._shared import aside
-from ._surface import Surface, Value, fed_by, feeds, product, wire
+from ._surface import (
+    Surface,
+    Value,
+    fed_by,
+    feeds,
+    is_weather,
+    own_groups,
+    product,
+    upstream,
+    wire,
+)
 
 __all__ = ("DETAIL", "Detail", "Group", "Pixels", "Prints", "Reads", "Sheet", "Wrap", "able", "dressed", "kept_apart",
            "lay_on", "put_away", "reads", "sheet_of", "sheet_pictures", "worn_by", "wrap_pictures", "wraps_of")
@@ -101,33 +111,6 @@ class Reads:
     repeats: set[tuple[float, float] | None] = field(default_factory=set[tuple[float, float] | None])
 
 
-def _upstream(sockets: Iterable[Any]) -> Generator[tuple[Any, Any, Any]]:
-    """Each node output that is used to make what comes into ``sockets``, in groups too, and the node it goes into."""
-    waiting: list[tuple[Any, tuple[Any, ...]]] = [(socket, ()) for socket in sockets]
-    seen: set[tuple[Any, ...]] = set()
-    while waiting:
-        socket, inside = waiting.pop()
-        found = feeds(socket)
-        if found is None:
-            continue
-        node, output = found
-        key = (*(group.as_pointer() for group in inside), node.as_pointer(), output.identifier)
-        yield node, output, socket.node
-        if key in seen:
-            continue
-        seen.add(key)
-        if node.bl_idname == "ShaderNodeGroup" and node.node_tree is not None:
-            end = next((each for each in node.node_tree.nodes if each.bl_idname == "NodeGroupOutput"
-                        and each.is_active_output), None)
-            ends = [] if end is None else [each for each in end.inputs if each.identifier == output.identifier]
-            waiting += [(each, (*inside, node)) for each in ends]
-        elif node.bl_idname == "NodeGroupInput":
-            if inside:
-                waiting += [(each, inside[:-1]) for each in inside[-1].inputs if each.identifier == output.identifier]
-        else:
-            waiting += [(each, inside) for each in node.inputs]
-
-
 def _to_object(node: Any) -> bool:
     return node.bl_idname == "ShaderNodeVectorTransform" and (node.convert_from, node.convert_to) == ('WORLD', 'OBJECT')
 
@@ -179,7 +162,7 @@ def reads(surface: Surface) -> Reads:
     """What the nodes that make ``surface`` look at."""
     out = Reads()
     sockets = [socket for value in _channels(surface).values() for socket in fed_by(value)]
-    for node, output, into in _upstream(sockets):
+    for node, output, into in upstream(sockets):
         kind = node.bl_idname
         if kind == "ShaderNodeNewGeometry":
             _geometry(out, output, into)
@@ -290,7 +273,7 @@ class Prints:
                 if each.name_full not in self.trees:
                     self.trees[each.name_full] = summary.node_tree_fingerprint(each)
                 out.append(self.trees[each.name_full])
-            waiting += [node.node_tree for node in each.nodes if node.bl_idname == "ShaderNodeGroup"]
+            waiting += [node.node_tree for node in each.nodes if node.bl_idname == "ShaderNodeGroup" and not is_weather(node)]
         return out
 
     def __call__(self, material: bpy.types.Material, of: Reads) -> str:
@@ -497,6 +480,8 @@ class _Draft:
     """A copy of a material that shows one of its channels at a time as light."""
 
     material: bpy.types.Material
+    #: The groups that are its own.
+    groups: list[bpy.types.NodeTree]
     image: Any
     ends: dict[str, Any]
     output: Any
@@ -507,14 +492,22 @@ class _Draft:
         _ = tree.links.new(self.ends[what].outputs[0], self.output.inputs["Surface"])
 
 
+def _remove(drafts: Iterable[_Draft]) -> None:
+    drafts = list(drafts)
+    bpy.data.batch_remove([each.material for each in drafts])
+    bpy.data.batch_remove([group for each in drafts for group in each.groups])
+
+
 def _draft(material: bpy.types.Material) -> _Draft:
     from ._looks import look
 
     copy = cast(bpy.types.Material, material.copy())
+    groups: list[bpy.types.NodeTree] = []
     try:
+        tree: Any = copy.node_tree
+        groups += own_groups(tree)
         surface = look(copy).surface
         assert surface is not None
-        tree: Any = copy.node_tree
         for node in tree.nodes:
             node.select = False
         image = tree.nodes.new("ShaderNodeTexImage")
@@ -542,8 +535,9 @@ def _draft(material: bpy.types.Material) -> _Draft:
             settings.use_bump_map_correction = False
     except BaseException:
         bpy.data.materials.remove(copy)
+        bpy.data.batch_remove(groups)
         raise
-    return _Draft(copy, image, ends, output)
+    return _Draft(copy, groups, image, ends, output)
 
 
 def _plain_draft() -> _Draft:
@@ -554,7 +548,7 @@ def _plain_draft() -> _Draft:
     tree.nodes.active = image
     light = tree.nodes.new("ShaderNodeEmission")
     output = next(node for node in tree.nodes if node.bl_idname == "ShaderNodeOutputMaterial")
-    return _Draft(material, image, dict.fromkeys(("color", "emission", "surface", "normal"), light), output)
+    return _Draft(material, [], image, dict.fromkeys(("color", "emission", "surface", "normal"), light), output)
 
 
 def _bake(obj: bpy.types.Object, kind: str) -> None:
@@ -700,7 +694,7 @@ def sheet_pictures(sheet: Sheet) -> Shown:
     finally:
         bpy.data.objects.remove(obj)
         bpy.data.meshes.remove(mesh)
-        bpy.data.batch_remove([draft.material, other.material])
+        _remove((draft, other))
 
 
 def kept_apart(wrap: Wrap, mesh: bpy.types.Mesh) -> Laid:
@@ -767,7 +761,7 @@ def wrap_pictures(wrap: Wrap, mesh: bpy.types.Mesh, laid: Laid, drafts: dict[str
 
 def put_away(drafts: dict[str, _Draft]) -> None:
     """The copies of materials removed."""
-    bpy.data.batch_remove([each.material for each in drafts.values()])
+    _remove(drafts.values())
     drafts.clear()
 
 
