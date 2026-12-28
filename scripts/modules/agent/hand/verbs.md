@@ -46,7 +46,7 @@ the side from which it is out soonest, all of it one way. What a suit has under 
 ## settle
 Let cloth fall as it would: a skirt, a petticoat, coat tails, a cape or a hanging panel, drawn with its folds, comes down by its own weight, in the pose the figure is in. `on` the cloths, the innermost first; `onto` what they
 come to lie on: the body, the leg, the skirt below. Its lining, its trims and what is sewn on it go along by themselves (`with` names them instead, `[]` none). Held where it is sewn on: its top, or all of it within `held`, an outline of pixels (what a belt lies on).
-`keep` 0 to 1, how much shape of its own it has: 0 a thin cape, 0.1 to 0.2 a coat or a skirt, 0.4 a stiff panel, 0.85 a petticoat, which must hold the skirt out; `stiff` 0.8 against bending: 1 makes few wide folds, 0.3 many small ones; `wind` [across, down] or
+`keep` 0 to 1, how much shape of its own it has: 0 a thin cape, 0.35 a skirt, 0.4 a stiff panel, 0.6 the tails of a coat that swings out, 0.85 a petticoat, which must hold the skirt out; `stiff` 0.8 against bending: 1 makes few wide folds, 0.3 many small ones; `wind` [across, down] or
 [across, down, toward you] as shares of its weight: 0.1 to 0.3 brings the tails to life; `lift` 3 pixels off what is under it; `time` 2 seconds. How far it moved is told as `moved_px`; `stretched` above 0.1 means it was drawn too small for what it lies on.
 
 ## draw
