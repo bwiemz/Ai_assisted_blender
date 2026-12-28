@@ -30,6 +30,7 @@ from .._eye import Sight, see
 from .._numbers import number, shown
 from ..schema import suggest
 from ._eyes import Held, beside, place_at
+from ._keys import read_instead
 from ._pixels import write_part
 
 Floats = npt.NDArray[np.float64]
@@ -261,7 +262,8 @@ history: list[Journal] = []
 
 
 def replaced(old: bpy.types.Mesh, new: bpy.types.Mesh) -> None:
-    """Another mesh takes the place of one that is about to be removed: let every journal know."""
+    """Another mesh takes the place of one that is about to be removed: let every journal know, and what reads its shape keys."""
+    read_instead(old, new)
     for journal in history:
         journal.meshes = [(new if mesh == old else mesh, kept, label) for mesh, kept, label in journal.meshes]
         journal.made = [new if block == old else block for block in journal.made]

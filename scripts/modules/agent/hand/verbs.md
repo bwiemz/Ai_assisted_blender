@@ -35,7 +35,7 @@ too, in `stay` (a pixel, a line or several lines). `width` 200, how far out from
 A profile from the "right", then the cheeks and the sockets from the front with `nearer`.
 
 ## detail
-A finer mesh. `how` SUBDIVIDE (`times`), REMESH (even faces of `size` pixels, joins what overlaps, keeps its paint), LOCAL (only within
+A finer mesh. `how` SUBDIVIDE (`times`; keeps shape keys and what drives them, so clothes can be given form once the figure is rigged), REMESH (even faces of `size` pixels, joins what overlaps, keeps its paint), LOCAL (only within
 `width` of the pixel `at`, faces of `size` pixels); `on` or `at`.
 
 ## clear
@@ -203,7 +203,23 @@ hips and `to` the pixel it goes to, `nearer` pixels as well; `toward` a pixel th
 in the picture like `to`, not steps from the wrist, `[x, y]` or `[x, y, nearer]` than the wrist (a hand on the hip: `fingers` past the belly, `palm` on the body, `hands` RELAXED), or `holds` a thing it takes hold of, a staff, a hilt, a rope: put that where it is to be first, then `at` the hand and `to` a pixel on the thing (default its nearest place);
 the hand turns to it, each finger closes until it touches and the thumb goes over the front, and it tells which are `touching`. It is not tied, but a later `pose` takes it for clothing unless `wear` says what to tie (`[]` nothing). `turn` parts by their motions, such as `{"forearm_l": ["flex", 40], "head": [["twist", 15], ["tilt", 5]]}`;
 `hands` OPEN, RELAXED, GRACEFUL, SPREAD, FIST, GRIP, POINT or PEACE, or `{"L": ..., "R": ...}`; `wear` names to tie, where it does not find them; `stiff` names that keep their shape at a joint, such as metal or a boot's cuff, those of a list in the list as one piece: `[["Cuff", "CuffRim", "Sleeve"], "Badge"]`; `rest` true first puts it back as it was built; `on`.
-It tells where the joints are in the picture: a hand's or a foot's can be given as `at` even where a sleeve hides it. What is posed can still be touched up as it is seen: `move`, `bend`, `outline`, `clear` and `sculpt` work where the picture shows it, on both sides with `mirror`.
+It tells where the joints are in the picture: a hand's or a foot's can be given as `at` even where a sleeve hides it. `stands` tells what a viewer reads of the stance: the slope of `hips`, `waist` (the belt) and `shoulders` in degrees in the picture (0 level; left out where that line is seen from its end), how thigh and shin of each of the `legs` lean there (0 hangs straight down, above 0 the lower end is further right: `[35, -9]` is a knee that sticks out sideways by 44), how straight each of the `knees` is (180), the foot it stands `on` when one leg is clearly the straighter, and `head_past`, how many pixels the head is aside of that foot. What is posed can still be touched up as it is seen: `move`, `bend`, `outline`, `clear` and `sculpt` work where the picture shows it, on both sides with `mirror`.
+
+## limb
+Give an arm, a leg or the trunk its form along its bones, all it wears going along, down to buttons and trims: an arm or a leg of even width looks like a hose, and a trunk like a board. `at` `arm_l`, `arm_r`, `leg_l`, `leg_r` or a pixel on it, or `trunk`; places along it are 0 at the shoulder or hip, 1 at the elbow or knee, 2 at the wrist or ankle;
+of the trunk 0 at the hips, 1 at the waist, 2 at the neck. A trunk: `width` `[[0.55, 1.0], [0.93, 0.94], [1.36, 1.05], [1.62, 1.0]]`, `swells` FRONT `aside` 34 at 1.52 for the chest, a hollow FRONT under it at 1.2, OUT at 1.3 for the ribs.
+`width` pairs `[place, share]` of how wide it is now, `[[0.9, 0.84], [1.0, 0.86], [1.2, 1.1], [1.9, 0.8]]` for an arm; past the first and the last it stays as it is. `swells` a list of `{"at": place, "side": OUT | IN | FRONT | BACK, "by": pixels, "long": 0.3, "wide": 0.5}`, for the trunk OUT (both its sides), LEFT, RIGHT, FRONT or BACK; `aside` 0 to 90 is how many degrees off FRONT or BACK it lies towards the outer side, on the trunk on both; `by` below 0 is a hollow,
+`long` how much of the limb's half it takes, `wide` how far round it goes (0.2 a kneecap, 0.5 half of it). `mirror` "X" does the other arm or leg too; `on` names, default all that lies close round it, clothes not yet tied to the skeleton too. It works on the form as it was built, so before or after a `pose`, but before a `joint`. It tells
+how wide the limb is now at some places, in shares of its width at 0.5; without `width` and `swells` it only tells that. A note says when a mesh is too coarse for its new outline: `detail` it first.
+
+## joint
+Give a bent elbow or knee its bone: a skin that only follows two bones bends like a hose, round outside and pinched inside. `at` a pixel near it, or `elbow_l`, `elbow_r`, `knee_l`, `knee_r`; `point` 0.7, how far the outer edge comes to a
+corner (0 to 1; a knee 0.45); `crease` 0.8, how sharp the fold inside; `slim` 0.12, how much narrower the limb is just above the joint than below it; `on` names, default all that lies close round the limb there: the skin, a sleeve and a long glove keep their distance.
+Once, after the last `pose`: the shape is written into the mesh as it is bent now. It tells how far it is `bent`; one that is all but straight has no corner to give.
+
+## hang
+Let what a pose has swung out hang down again: long hair, a ribbon, a tassel, which go with the bone that carries them like a board, stand in the air and fill the gap beside an arm. `on` names, all that hang together in one step, so that a ribbon stays on the
+hair; `at` the pixel from which on they fall (default the joint of that bone, for hair the nape); `keep` 0.15, how much of the swing stays, 0 plumb to 1. No part of it gets longer or shorter. After the last `pose`; then `clear` it of the shoulders. It tells how many degrees it had `swung`.
 
 ## place
 Move, turn and size things. `on` one name or several; `to` a pixel its middle goes to (or what is at `from` does), staying as far off as it was; `rest` true
