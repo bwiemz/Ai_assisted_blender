@@ -20,7 +20,7 @@ __all__ = ("joint",)
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, cast, final
 
 import bpy
 import numpy as np
@@ -30,11 +30,11 @@ from .._numbers import number, shown
 from ..schema import suggest
 from ._eyes import things, visible
 from ._form import _subdivided, offset  # pyright: ignore[reportPrivateUsage]
-from ._pose import (  # pyright: ignore[reportPrivateUsage]
-    _below,
-    _Figure,
-    _figure,
-    _weights_of,
+from ._pose import (
+    _below,  # pyright: ignore[reportPrivateUsage]
+    _Figure,  # pyright: ignore[reportPrivateUsage]
+    _figure,  # pyright: ignore[reportPrivateUsage]
+    _weights_of,  # pyright: ignore[reportPrivateUsage]
     posed,
     unposed,
 )
@@ -184,6 +184,7 @@ def _limb_of(work: Work, figure: _Figure, obj: bpy.types.Object, bones: Sequence
     return _Limb(obj, places, carries, links, np.clip((share - 0.5) / 0.4, 0.0, 1.0), samples, wide, edge, len(halves) == 2)
 
 
+@final
 class _Corner:
     """The corner that the two halves of a limb make, seen along the joint's axis: the edges it has, as heights over the line across the
     bend, and the ones it would have if both halves ran on straight. Bent as a hose it cuts that corner, outside and inside: all of

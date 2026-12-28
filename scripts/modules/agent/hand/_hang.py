@@ -26,9 +26,9 @@ import numpy.typing as npt
 from .._numbers import number
 from ._eyes import things
 from ._form import offset
-from ._pose import (  # pyright: ignore[reportPrivateUsage]
-    _figure,
-    _weights_of,
+from ._pose import (
+    _figure,  # pyright: ignore[reportPrivateUsage]
+    _weights_of,  # pyright: ignore[reportPrivateUsage]
     posed,
     unposed,
 )
