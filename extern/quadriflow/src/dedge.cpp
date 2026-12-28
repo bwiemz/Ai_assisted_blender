@@ -286,6 +286,11 @@ void compute_direct_graph_quad(std::vector<Vector3d>& V, std::vector<Vector4i>& 
             }
         }
     }
+    // Where two faces run the same way along an edge, both took its other side, which has but one: without this, a walk
+    // around such a vertex may never come back to where it began.
+    for (int i = 0; i < E2E.size(); ++i) {
+        if (E2E[i] != -1 && E2E[E2E[i]] != i) E2E[i] = -1;
+    }
     std::atomic<uint32_t> nonManifoldCounter(0), boundaryCounter(0), isolatedCounter(0);
 
     boundary.resize(V.size());

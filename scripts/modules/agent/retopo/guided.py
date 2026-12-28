@@ -23,7 +23,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Vector, kdtree
 
-from .._apart import pull_apart
+from .._apart import face_outward, pull_apart
 from .._nearest import Surface
 from ..sculpt import curve_points
 from ._common import edge_pairs, mesh_object, positions, result_object, xyz
@@ -71,7 +71,7 @@ def _decimated(mesh: bpy.types.Mesh, faces: int) -> bpy.types.Mesh:
 def _clean(bm: bmesh.types.BMesh, symmetry_x: bool) -> None:
     """
     Make ``bm`` acceptable to QuadriFlow: the +X half when mirroring, no tiny or loose edges, and none with more than
-    two faces or with two wound against each other.
+    two faces or with two wound against each other. Nor may surfaces touch at a vertex: it goes around one of them.
     """
     if not bm.verts:
         return
@@ -104,10 +104,10 @@ def _clean(bm: bmesh.types.BMesh, symmetry_x: bool) -> None:
         v for v in bm.verts if not v.link_faces]
     if loose_verts:
         bmesh.ops.delete(bm, geom=loose_verts, context='VERTS')
-    bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+    _ = face_outward(bm)
     if pull_apart(bm):
-        bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
-    _ = pull_apart(bm, wound=True)
+        _ = face_outward(bm)
+    _ = pull_apart(bm, wound=True, touching=True)
 
 
 def _density(bm: bmesh.types.BMesh, group_index: int, ratio: float) -> npt.NDArray[np.float32]:

@@ -1800,9 +1800,9 @@ with them here yet.
   - `delight` fits one smooth lighting (second-order spherical harmonics and an ambient-occlusion
     term) and a constant per segment. Hard painted shadows and coloured light stay in the albedo.
     On the validated assets the fit explained 0.31–0.47 of the brightness variation.
-  - `retopo` gives surfaces that share an edge an edge each, as generated meshes have many of. Where
-    QuadriFlow still makes nothing of a mesh, in three tries, `retopo.simplify` makes it light in
-    triangles instead, and a warning says so.
+  - `retopo` gives surfaces that share an edge, or only a vertex, one of their own each: generated
+    meshes have many of those. Where QuadriFlow still makes nothing of a mesh, in three tries,
+    `retopo.simplify` makes it light in triangles instead, and a warning says so.
   - `rig` finds the joints by `markers_from_mesh`, which refuses a figure whose hair, cape or coat
     hides where its arms and legs join. Then `rig.guess_markers` follows the arms and legs from
     where they are free and takes the rest from a body's proportions; a warning names what it

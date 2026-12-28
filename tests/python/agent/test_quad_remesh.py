@@ -19,6 +19,7 @@ import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
+from agent._apart import face_outward, pull_apart
 from mathutils import Matrix, Vector, kdtree
 
 Positions = npt.NDArray[np.float64]
@@ -80,6 +81,37 @@ def length_along_plane(mesh: bpy.types.Mesh, normal: Vector) -> float:
 
 def length_along_equator(mesh: bpy.types.Mesh) -> float:
     return length_along_plane(mesh, Vector((0.0, 0.0, 1.0)))
+
+
+def lump(cells: int, seed: int) -> bmesh.types.BMesh:
+    """A ragged lump of blocks, rounded a little: a surface that touches itself along edges and at corners, as those of
+    generated models do."""
+    grid = np.stack(np.meshgrid(*[np.arange(cells)] * 3, indexing="ij"), -1)
+    out = np.linalg.norm(grid - (cells - 1) / 2.0, axis=-1) / (cells / 2.0)
+    solid = np.zeros((cells + 2,) * 3, dtype=bool)
+    solid[1:-1, 1:-1, 1:-1] = out + np.random.default_rng(seed).normal(0.0, 0.2, out.shape) < 0.8
+    sides: list[npt.NDArray[np.int64]] = []
+    for axis in range(3):
+        right, up = (np.eye(3, dtype=np.int64)[each] for each in range(3) if each != axis)
+        for far in (0, 1):
+            corner = np.argwhere(solid & ~np.roll(solid, -1 if far else 1, axis=axis))
+            corner[:, axis] += far
+            side = np.stack([corner, corner + right, corner + right + up, corner + up], 1)
+            sides.append(side if (far == 1) == (axis != 1) else side[:, ::-1])
+    points, index = np.unique(np.concatenate(sides).reshape(-1, 3), axis=0, return_inverse=True)
+    quads = index.reshape(-1, 4)
+    beside, many = np.zeros(points.shape), np.zeros(len(points))
+    for a, b in ((0, 1), (1, 2), (2, 3), (3, 0)):
+        for one, other in ((a, b), (b, a)):
+            np.add.at(beside, quads[:, one], points[quads[:, other]])
+            np.add.at(many, quads[:, one], 1.0)
+    mesh = bpy.data.meshes.new("Lump")
+    mesh.from_pydata((0.5 * points + 0.5 * beside / many[:, None]).tolist(), [],
+                     np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]]).tolist())
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bpy.data.meshes.remove(mesh)
+    return bm
 
 
 class QuadRemeshTest(unittest.TestCase):
@@ -207,6 +239,86 @@ class QuadRemeshTest(unittest.TestCase):
             self.assertAlmostEqual(bm.calc_volume(signed=True), 2.0, delta=0.15)
             bm.free()
         self.assertEqual((len(mesh.polygons), len(mesh.edges)), (faces, edges), "the source stays as it is")
+
+    def test_surface_that_touches_itself(self) -> None:
+        for cells, seed in ((10, 0), (12, 1), (14, 22)):
+            bm = lump(cells, seed)
+            self.assertFalse(all(vert.is_manifold for vert in bm.verts))
+            volume = bm.calc_volume(signed=True)
+            obj = bpy.data.objects.new("Lump", bpy.data.meshes.new("Lump"))
+            bm.to_mesh(mesh_of(obj))
+            bm.free()
+            bpy.context.scene.collection.objects.link(obj)
+            made = mesh_of(agent.retopo.quad_remesh(obj, 2000))
+            self.assertEqual(set(face_sizes(made).tolist()), {4}, (cells, seed))
+            self.assertAlmostEqual(len(made.polygons) / 2000.0, 1.0, delta=0.4)
+            bm = bmesh.new()
+            bm.from_mesh(made)
+            self.assertAlmostEqual(bm.calc_volume(signed=True) / volume, 1.0, delta=0.1)  # and not inside out
+            bm.free()
+
+    def test_pulled_apart(self) -> None:
+        """Nothing is shared any more, neither by the faces nor by the triangles they are cut into."""
+        bm = lump(12, 1)
+        area = sum(face.calc_area() for face in bm.faces)
+        self.assertGreater(pull_apart(bm), 0)
+        self.assertFalse(all(vert.is_manifold for vert in bm.verts))
+        _ = pull_apart(bm, wound=True, touching=True)
+        self.assertTrue(all(vert.is_manifold for vert in bm.verts))
+        self.assertAlmostEqual(sum(face.calc_area() for face in bm.faces), area, places=3)
+        mesh = bpy.data.meshes.new("Apart")
+        bm.to_mesh(mesh)
+        bm.free()
+        mesh.calc_loop_triangles()
+        corners = np.empty(3 * len(mesh.loop_triangles), dtype=np.int32)
+        mesh.loop_triangles.foreach_get("vertices", corners)
+        cut = corners.reshape(-1, 3)
+        sides = np.sort(np.concatenate([cut[:, [0, 1]], cut[:, [1, 2]], cut[:, [2, 0]]]), axis=1)
+        self.assertEqual(int(np.unique(sides, axis=0, return_counts=True)[1].max()), 2)
+        areas = np.empty(len(mesh.loop_triangles), dtype=np.float32)
+        mesh.loop_triangles.foreach_get("area", areas)
+        self.assertGreater(float(areas.min()), 1e-4)
+
+    def test_faces_outward(self) -> None:
+        """What was wound alike stays so where surfaces touch; the rest is turned, and what is inside out as a whole."""
+        bm = lump(14, 22)
+        volume = bm.calc_volume(signed=True)
+        self.assertEqual(face_outward(bm), 24)  # the walls of a hollow in it
+        self.assertAlmostEqual(bm.calc_volume(signed=True) / volume, 1.0, delta=0.01)
+        volume = bm.calc_volume(signed=True)
+        self.assertEqual(face_outward(bm), 0)
+        some = bm.faces[:40]
+        bmesh.ops.reverse_faces(bm, faces=some)
+        self.assertEqual(face_outward(bm), len(some))
+        self.assertAlmostEqual(bm.calc_volume(signed=True), volume, places=3)
+        bmesh.ops.reverse_faces(bm, faces=bm.faces[:])
+        self.assertEqual(face_outward(bm), len(bm.faces))
+        self.assertAlmostEqual(bm.calc_volume(signed=True), volume, places=3)
+        bm.free()
+        bowl = bmesh.new()  # open, and nothing touches it
+        _ = bmesh.ops.create_icosphere(bowl, subdivisions=3, radius=1.0)
+        bmesh.ops.delete(bowl, geom=[vert for vert in bowl.verts if vert.co.z > 0.1], context='VERTS')
+        bmesh.ops.reverse_faces(bowl, faces=bowl.faces[:])
+        self.assertEqual(face_outward(bowl), len(bowl.faces))
+        self.assertTrue(all(face.normal.dot(face.calc_center_median()) > 0.0 for face in bowl.faces))
+        bowl.free()
+
+    def test_native_gives_up(self) -> None:
+        """Surfaces that touch at a vertex, as they are: it splits their edges no more than there is use in, rather than
+        until the memory is full, and comes back from every walk around a vertex."""
+        for cells, seed in ((14, 19), (16, 6)):
+            bm = lump(cells, seed)
+            for wound in (False, True):
+                _ = pull_apart(bm, wound=wound)
+            mesh = bpy.data.meshes.new("Touching")
+            bm.to_mesh(mesh)
+            bm.free()
+            try:
+                made = _agent.quad_remesh(mesh, 200)["mesh"]
+            except RuntimeError as error:
+                self.assertIn("another seed", str(error))
+            else:
+                self.assertGreater(len(made.polygons), 100)
 
     def test_simplify(self) -> None:
         source = add_icosphere()

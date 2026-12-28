@@ -35,7 +35,7 @@ import numpy.typing as npt
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
-from .._apart import pull_apart
+from .._apart import face_outward, pull_apart
 from .._links import by_label, components
 from .._nearest import Surface
 from .._result import returns
@@ -328,7 +328,7 @@ def clean(obj: bpy.types.Object, *, merge_distance: float = 1e-5, fill_holes: in
         new = set(filled)
         bm.normal_update()
         normals = {face: face.normal.copy() for face in bm.faces if face not in new}
-        _ = bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        _ = face_outward(bm)
         bm.normal_update()
         flipped = sum(1 for face, normal in normals.items() if face.normal.dot(normal) < 0.0)
         apart = pull_apart(bm)
