@@ -928,13 +928,19 @@ def _pleated(round_: int, many: int, vary: float, seed: int) -> tuple[Floats, Fl
 
 def revolve(work: Work, *, profile: object, axis: object = None, sides: int = 32, deep: float = 1.0, name: str = "Form",
             depth: object = None, nearer: float = 0.0, smooth: bool = True, close: bool | None = None, pleats: int = 0,
-            fold: float | None = None, vary: float = 0.0, seed: int = 0, hang: float = 0.0, colour: object = None, mirror: object = None) -> dict[str, Any]:
+            fold: float | None = None, vary: float = 0.0, seed: int = 0, hang: float = 0.0, petals: int = 0, cut: float | None = None,
+            tip: float = 0.4, shift: float = 0.0, colour: object = None, mirror: object = None) -> dict[str, Any]:
     """A form turned on an axis from the line of its side: vases, columns, domes, skirts, hats, wheels."""
     points = path_arg(profile, "profile", least=2)
     round_ = whole(sides, "sides", low=3, high=1024)
     many = whole(pleats, "pleats", low=0, high=128)
     if many:  # a row of faces' corners on each crest and in each valley
         round_ = 2 * many * max(2, math.ceil(round_ / (2 * many)))
+    leaves = whole(petals, "petals", low=0, high=128)
+    if leaves == 1:
+        raise ValueError("petals: 2 or more, or 0 for a level end")
+    if leaves and not many:  # the same on each tip and in each notch
+        round_ = 2 * leaves * max(4, math.ceil(round_ / (2 * leaves)))
     if axis is None:
         start = np.array((points[0, 0] if abs(points[0, 0] - points[-1, 0]) < 1.0 else points[:, 0].min(), points[0, 1]))
         ends = np.array([start, start + (0.0, 100.0)])
@@ -969,6 +975,14 @@ def revolve(work: Work, *, profile: object, axis: object = None, sides: int = 32
         ahead = ahead - slope * toward
         toward = np.cross(side, ahead) / np.linalg.norm(ahead)
     turn, waves, begins = _pleated(round_, many, number(vary, "vary", low=0.0, high=1.0), whole(seed, "seed", low=0, high=1_000_000))
+    off = np.zeros(round_)  # from the middle of its petal, 0 to 1
+    if leaves:
+        first = 0.5 * math.pi + (number(shift, "shift", low=-1.0, high=1.0) - 0.5) * 2.0 * math.pi / leaves  # a tip before the viewer
+        if not many:
+            turn = first + turn
+        off = np.abs(2.0 * np.mod((turn - first) * leaves / (2.0 * math.pi) + 1e-9, 1.0) - 1.0)
+        if not many:  # each is a leaf that is round across: it lies further in towards its notches
+            waves = off * off
     squash = number(deep, "deep", low=0.0, high=100.0)
     build = Build()
     rows: list[Any] = []
@@ -981,7 +995,23 @@ def revolve(work: Work, *, profile: object, axis: object = None, sides: int = 32
     down = np.array((0.0, 0.0, -1.0)) - ahead * -float(ahead[2])
     under = 0.5 + 0.5 * (np.cos(turn) * float(side @ down) + np.sin(turn) * float(toward @ down)) / max(float(np.linalg.norm(down)), 1e-9)
     falls = np.array((0.0, 0.0, -1.0)) * (size * number(hang, "hang", low=0.0, high=1e4) * float(np.linalg.norm(down)) * np.power(under, 1.6))[:, None]
-    for step, reach, inward, late in zip(along, away, folds, share, strict=True):
+    if leaves:
+        # The rows of the cloth end sooner beside the notches: its edge is a row of its faces, however deep the cut.
+        most = float(gone[-1])
+        deep_cut = number(0.25 * most if cut is None else cut, "cut", low=0.0, high=1e5)
+        if deep_cut > 0.9 * most:
+            raise ValueError(f"cut: {deep_cut:g} pixels, but the cloth is only {most:.0f} long")
+        sharp = number(tip, "tip", low=0.0, high=1.0)
+        shares = share[:, None] * (1.0 - deep_cut / most * (sharp * off + (1.0 - sharp) * (1.0 - np.sqrt(np.maximum(1.0 - off * off, 0.0)))))
+        along, away = np.interp(shares, share, along), np.interp(shares, share, away)
+        folds = deepest * np.power(np.clip((shares - begins) / (1.0 - begins), 0.0, 1.0), 0.8 if many else 1.5)
+        if away.min() < 0.75:
+            raise ValueError("petals: the profile must not touch the axis")
+        for step, reach, inward, late in zip(along, away, folds, shares, strict=True):
+            circle = np.cos(turn)[:, None] * side + squash * np.sin(turn)[:, None] * toward
+            out = reach - np.minimum(inward, 0.9 * reach) * waves
+            rows.append(build.add(base + size * step[:, None] * ahead + size * out[:, None] * circle + falls * late[:, None]**1.5) + np.arange(round_))
+    for step, reach, inward, late in zip(along, away, folds, share, strict=True) if not leaves else ():
         middle = base + ahead * step * size
         if reach < 0.75:
             rows.append(np.full(round_, build.add(middle)))
@@ -995,13 +1025,13 @@ def revolve(work: Work, *, profile: object, axis: object = None, sides: int = 32
     table = np.column_stack([table, table[:, 0]])
     box = (0.02, 0.22, 0.98, 0.98)
     build.grid(table[:, ::-1], box, along=gone / gone[-1])
-    if not many if close is None else close:
+    if not (many or leaves) if close is None else close:
         for row, left, back in ((table[0], 0.02, False), (table[-1], 0.24, True)):
             corners = [int(v) for v in row[:-1]]
             if len(set(corners)) > 1:
                 build.fan(corners if not back else corners[::-1], None, (left, 0.02, left + 0.18, 0.2))
     axes = work.mirror if mirror is None else symmetry(mirror)
-    axes = "".join(entry for entry in axes if abs(float(base["XYZ".index(entry)])) > size * float(away.max()))
+    axes = "".join(entry for entry in axes if abs(float(base["XYZ".index(entry)])) > size * float(np.max(away)))
     obj = new_object(work, build, name, colour=colour, axes=axes)
     faced_out(obj)
     soften(obj, 50.0)

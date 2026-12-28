@@ -777,6 +777,25 @@ class Finished(Case):
                     self.assertFalse(bool(deep.any()))
                 bpy.data.objects.remove(bpy.data.objects[name])
 
+    def test_the_shade_of_a_fold_is_a_wedge_with_a_clean_border(self) -> None:
+        """It comes to a point where the fold begins and is wide at the hem, and goes from light to dark within a few pixels."""
+        view = self.canvas()
+        _ = self.do({"do": "revolve", "profile": [[180, 60], [90, 340]], "axis": [[200, 40], [200, 360]], "close": False, "sides": 200, "name": "Cloth", "colour": "#f4f0e8",
+                     "pleats": 9, "fold": 30}, {"do": "finish", "on": "Cloth", "kind": "CLOTH", "corners": 1, "width": 0}, view=view)
+        seen = self.seen(view, mode="FLAT").mean(axis=-1)
+        wide, soft = {}, {}
+        for row in range(100, 331, 10):
+            half = round(0.8 * (20 + 90 * (row - 60) / 280))
+            line = seen[row, 200 - half:200 + half]
+            light = float(np.percentile(line, 90))
+            deep = (light - line) / (0.24 * light)
+            shades = max(int((np.diff((deep > 0.5).astype(int)) == 1).sum()), 1)
+            wide[row] = float((deep > 0.5).sum()) / shades / half
+            soft[row] = float(((deep > 0.2) & (deep < 0.8)).sum()) / shades
+        self.assertGreater(wide[330], 0.05, wide)
+        self.assertGreater(wide[330], 2.5 * wide[210], wide)
+        self.assertLess(max(soft.values()), 2.5, soft)
+
     def test_a_line_between_what_is_flush_is_whole(self) -> None:
         """Where a trim sinks into its cloth neither is in front: the line lies all along on one of them, and does not go over pixel by pixel."""
         from agent._eye import see
