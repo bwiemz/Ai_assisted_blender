@@ -1812,6 +1812,23 @@ class Posed(unittest.TestCase):
         self.assertFalse({"hips", "waist", "shoulders"} & set(ends))  # seen from the end of those lines
         self.assertIn("knees", ends)
 
+    def test_a_pose_tells_a_knee_that_sticks_out(self) -> None:
+        name, scale = self.figure.name, 600 / 1.4  # pixels to the figure's height
+        joints = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": name})["steps"][0]["joints"]
+        foot, knee, other = (np.array(joints[part], dtype=float) for part in ("foot_l", "knee_l", "foot_r"))
+        out = float(np.sign(foot[0] - other[0]))  # which way in the picture is away from the other leg
+        told = {}
+        for way in ("aside", "ahead"):
+            to = {"aside": [knee[0] + out * 0.3 * scale, knee[1], 0.02 * scale], "ahead": [foot[0], knee[1], 0.3 * scale]}[way]
+            steps = [{"do": "pose", "at": foot.tolist(), "to": [foot[0], foot[1] - 0.08 * scale], "toward": to, "on": name}]
+            told[way] = self.do(*steps)["steps"][0]["stands"]
+            _ = hand.undo()
+        kinks = {way: out * (entry["legs"]["l"][0] - entry["legs"]["l"][1]) for way, entry in told.items()}
+        self.assertGreater(kinks["aside"], 40)  # the thigh leans out and the shin comes back
+        self.assertLess(abs(kinks["ahead"]), 12)  # bent as far, but to the viewer
+        self.assertAlmostEqual(told["aside"]["knees"]["l"], told["ahead"]["knees"]["l"], delta=4)
+        self.assertLess(max(abs(lean) for lean in told["aside"]["legs"]["r"]), 12)  # the other leg stands
+
     def test_a_coat_tail_does_not_bend_with_the_knee(self) -> None:
         across, down = np.meshgrid(np.linspace(0.06, 0.13, 3), np.linspace(0.52, 0.08, 23))
         spots = self.tall * np.stack([across, np.full(across.shape, 0.16), down], axis=-1).reshape(-1, 3)

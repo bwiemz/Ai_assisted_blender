@@ -17,6 +17,7 @@ from __future__ import annotations
 
 __all__ = ("HANDS", "STANCES", "pose", "posed", "unposed")
 
+import itertools
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -1387,7 +1388,7 @@ def _waist(figure: _Figure) -> tuple[Vector, Vector]:
 
 
 def _stood(seen: Mapping[str, _Seen]) -> dict[str, Any]:
-    """How a figure stands as the picture shows it: the slopes of its hips, its waist and its shoulders, its knees, and what carries it."""
+    """How a figure stands as the picture shows it: the slopes of its hips, its waist and its shoulders, how its legs lean, its knees, and what carries it."""
     told: dict[str, Any] = {}
     for name, part in (("hips", "hip"), ("waist", "waist"), ("shoulders", "shoulder")):
         ends = [seen[f"{part}_{side}"] for side in ("l", "r") if f"{part}_{side}" in seen]
@@ -1395,10 +1396,16 @@ def _stood(seen: Mapping[str, _Seen]) -> dict[str, Any]:
             here, there = sorted((end.pixel for end in ends), key=lambda at: float(at[0]))
             told[name] = round(math.degrees(math.atan2(float(here[1] - there[1]), float(there[0] - here[0]))))
     bends: dict[str, float] = {}
+    leans: dict[str, list[int]] = {}
     for side in ("l", "r"):
         if f"knee_{side}" in seen:
-            hip, knee, foot = (Vector(seen[f"{part}_{side}"].place.tolist()) for part in ("hip", "knee", "foot"))
+            leg = [seen[f"{part}_{side}"] for part in ("hip", "knee", "foot")]
+            hip, knee, foot = (Vector(joint.place.tolist()) for joint in leg)
             bends[side] = math.degrees((hip - knee).angle(foot - knee, math.pi))
+            falls = [below.pixel - above.pixel for above, below in itertools.pairwise(leg)]
+            leans[side] = [round(math.degrees(math.atan2(float(fall[0]), float(fall[1])))) for fall in falls]
+    if leans:
+        told["legs"] = leans
     if len(bends) == 2:
         told["knees"] = {side: round(bend) for side, bend in bends.items()}
         if abs(bends["l"] - bends["r"]) >= _CARRIES:
