@@ -29,11 +29,12 @@ Floats = npt.NDArray[np.float64]
 
 FINGERS = ("index", "middle", "ring", "pinky")
 _SLANT = math.tan(math.radians(14.0))  # a rod lies across a hand from the first joint of its index finger down to its heel
-_ROOT = 0.16  # how far past the knuckles the middle of a rod lies, of the first part of a finger
+_ROOT = 0.26  # how far past the knuckles the middle of a rod lies, of the first part of a finger
 _DEEP = 0.8  # and how much farther into the palm a thick one lies, of its radius
 _PRESS = 0.10  # how deep flesh gives where it touches, of its thickness
 _TOGETHER = 22.0  # degrees: how far a finger comes over to the next
 _BENDS = (92.0, 112.0, 72.0)  # how far each joint of a finger goes, in degrees
+_SNUG = (0.35, 1.0, 0.6)  # how much it matters that each part of a finger lies on what the hand holds
 _ALONG = np.linspace(0.12, 1.0, 5)  # where along each part of a finger it is measured
 
 
@@ -147,7 +148,7 @@ class Hand:
         for finger in FINGERS:
             if finger not in self.fingers:
                 continue
-            bends, touches = self._bent(finger, thing)
+            bends, touches = self._bent(finger, thing, self.onto(radius)[0])
             for k, bend in enumerate(bends):
                 moves[f"{finger}_{k + 1}"] = [(self.axes[finger][k], bend)]
             if touches:
@@ -201,8 +202,8 @@ class Hand:
             out.append(at)
         return np.stack(out, axis=1)
 
-    def _clear(self, finger: str, chains: Floats, thing: Surface) -> Floats:
-        """How far each part of a finger is off a thing, or off the palm, at each of some bends: (n, 3)."""
+    def _clear(self, finger: str, chains: Floats, thing: Surface) -> tuple[Floats, Floats]:
+        """How far each part of a finger is off a thing, and off the palm, at each of some bends: (n, 3) each."""
         parts = self.fingers[finger]
         thick = np.array([part.thick for part in parts])
         spots = chains[:, :-1, None] + (chains[:, 1:, None] - chains[:, :-1, None]) * _ALONG[None, None, :, None]
@@ -215,32 +216,33 @@ class Hand:
         back = (spots - self.root) @ self.along < 0.0
         high = np.where(back, (spots - self.root) @ self.palm - self.thick, np.inf).min(axis=2) - 0.8 * thick
         high[:, 0] = np.inf
-        return np.minimum(clear, high)
+        return clear, high
 
-    def _bent(self, finger: str, thing: Surface) -> tuple[list[float], bool]:
-        """Close a finger: all of it together until some part touches, then what lies beyond that part."""
-        steps = np.arange(-6.0, 1.0 + max(_BENDS), 1.0)
-        bends = np.zeros(3)
-        fixed = 0
-        touches = False
-        while fixed < 3:
-            tried = np.tile(bends, (len(steps), 1))
-            for k in range(fixed, 3):
-                tried[:, k] = np.clip(steps * (0.72 if k == 2 else 1.0), bends[k] if fixed else -6.0, _BENDS[k])
-            clear = self._clear(finger, self._chain(finger, tried, None), thing)
-            if fixed:  # what is closed already may rest on it
-                clear[:, :fixed] = np.inf
-            # Not where a part already lay in it, by the joint before, and comes out as it bends.
-            into = (clear < 0.0) & (np.diff(clear, axis=0, append=clear[-1:] - 1.0) < 0.0)
-            met = np.flatnonzero(into.any(axis=1))
-            if not len(met):
-                bends[fixed:] = tried[-1, fixed:]
-                break
-            first = int(met[0])
-            touches = True
-            bends[fixed:] = tried[max(first - 1, 0), fixed:]
-            fixed = max(fixed, int(np.flatnonzero(into[first])[0])) + 1
-        return bends.tolist(), touches
+    def _bent(self, finger: str, thing: Surface, middle: Floats) -> tuple[list[float], bool]:
+        """Close a finger round a thing whose middle lies there: each joint as far as brings its part against it, or its end down on
+        the palm."""
+        thick = np.array([part.thick for part in self.fingers[finger]])
+        low, high = np.full(3, -6.0), np.array(_BENDS)
+        best, step = 0.5 * (low + high), 0.5 * (high - low)
+        clear = np.empty((0, 3))
+        found = 0
+        for count in ((10, 12, 8), (5, 5, 5), (5, 5, 5), (5, 5, 5)):
+            grid = np.stack(np.meshgrid(*[np.linspace(-1.0, 1.0, n) for n in count], indexing="ij"), axis=-1).reshape(-1, 3)
+            tried = np.clip(best + grid * step, low, high)
+            chains = self._chain(finger, tried, None)
+            clear, palm = self._clear(finger, chains, thing)
+            cost = 8.0 * np.square(np.minimum(np.minimum(clear, palm), 0.0) / thick).sum(axis=1)  # not through it, nor through the palm
+            # Snug: a part that is off it leaves a hole; the last one may lie on the palm instead.
+            gaps = np.maximum(np.column_stack([clear[:, 0], clear[:, 1], np.minimum(clear[:, 2], palm[:, 2])]), 0.0) / thick
+            cost += np.square(np.minimum(gaps, 3.0)) @ np.array(_SNUG)
+            # And round it: it lies on the inner side of every part, not on the back of a finger that has closed beside it.
+            ways, off = chains[:, 1:] - chains[:, :-1], middle - chains[:, :-1]
+            within = (off @ self.palm) * (ways @ self.along) - (off @ self.along) * (ways @ self.palm)
+            cost += 8.0 * np.square(np.minimum(within / np.linalg.norm(ways, axis=2) / thick, 0.0)).sum(axis=1)
+            cost += 0.05 * np.square((tried[:, 2] - 0.6 * tried[:, 1]) / 30.0)  # the last two joints go together
+            found = int(cost.argmin())
+            best, step = tried[found], step * (0.25 if count[0] > 5 else 0.5)
+        return best.tolist(), bool(clear[found].min() < 0.35 * float(thick.min()))
 
     def _opposed(self, thing: Surface, middle: Floats, rods: Sequence[tuple[Floats, Floats, float]]) -> tuple[dict[str, list[tuple[Floats, float]]], bool]:
         """Lay the thumb over a thing from the other side: its last part on it, past nothing of the fingers."""
@@ -255,14 +257,16 @@ class Hand:
             grid = np.stack(np.meshgrid(*[np.linspace(-1.0, 1.0, n) for n in count], indexing="ij"), axis=-1).reshape(-1, 4)
             tried = np.clip(best + grid * step, low, high)
             chain = self._chain("thumb", tried[:, [0, 2, 3]], sign * tried[:, 1])
-            clear = self._clear("thumb", chain, thing)
+            clear, palm = self._clear("thumb", chain, thing)
             thick = np.array([part.thick for part in parts])
-            cost = 6.0 * np.square(np.minimum(clear, 0.0) / thick).sum(axis=1)  # not through it
-            cost += np.square(np.maximum(clear[:, 2], 0.0) / thick[2]) + 0.25 * np.square(np.maximum(clear[:, 1], 0.0) / thick[1])
+            cost = 6.0 * np.square(np.minimum(np.minimum(clear, palm), 0.0) / thick).sum(axis=1)  # not through it
+            off = clear.copy()
             for head, tail, thick_ in rods:
                 for k in (1, 2):
                     gap = _between(chain[:, k], chain[:, k + 1], head, tail) - (thick[k] + thick_) * 0.94
                     cost += 5.0 * np.square(np.minimum(gap, 0.0) / thick[k])
+                    off[:, k] = np.minimum(off[:, k], gap)
+            cost += np.square(np.maximum(off[:, 2], 0.0) / thick[2]) + 0.25 * np.square(np.maximum(off[:, 1], 0.0) / thick[1])  # on it, or on the fingers round it
             # Round it, over the ends of the fingers, and as little bent as that takes.
             way = chain[:, 3] - chain[:, 2]
             way /= np.maximum(np.linalg.norm(way, axis=1, keepdims=True), 1e-9)
@@ -277,7 +281,7 @@ class Hand:
             cost += 0.1 * np.square(tried / np.array([30.0, 45.0, 45.0, 55.0])).sum(axis=1)
             found = int(cost.argmin())
             best, step = tried[found], step * (0.34 if round_ == 0 else 0.5)
-        clear = self._clear("thumb", chain[found:found + 1], thing)[0]
+        clear = self._clear("thumb", chain[found:found + 1], thing)[0][0]
         axes = self.axes["thumb"]
         return ({"thumb_1": [(axes[0], float(best[0])), (self.along, sign * float(best[1]))], "thumb_2": [(axes[1], float(best[2]))],
                  "thumb_3": [(axes[2], float(best[3]))]}, bool(clear[1:].min() < 0.35 * parts[2].thick))

@@ -35,6 +35,7 @@ from ._layout import lay_out
 from ._paint import new_material, own_material, pixel_sizes, shell_of, shows_at
 from ._picture import base_socket
 from ._place import taken_out
+from ._pose import posed, tied_as
 from ._work import (
     LAID_OUT,
     Work,
@@ -80,10 +81,14 @@ def _chosen_faces(work: Work, obj: bpy.types.Object, at: object, area: object, p
         rows, columns = np.floor(snapped[:, 1]).astype(np.int64), np.floor(snapped[:, 0]).astype(np.int64)
         work.marks.append(spots)
         return _own(work, rows, columns, out)
-    mesh_centres = np.empty(3 * len(mesh.polygons), dtype=np.float32)
-    mesh.polygons.foreach_get("center", cast(Any, mesh_centres))
-    matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
-    centres = mesh_centres.reshape(-1, 3).astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3]
+    now, carries = posed(work, obj, mesh)
+    if carries is None:
+        mesh_centres = np.empty(3 * len(mesh.polygons), dtype=np.float32)
+        mesh.polygons.foreach_get("center", cast(Any, mesh_centres))
+        matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
+        centres = mesh_centres.reshape(-1, 3).astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3]
+    else:
+        centres = np.array([now[list(face.vertices)].mean(axis=0) for face in mesh.polygons])
     if area is not None:
         line = path_arg(area, "area", least=3)
         work.marks.append(np.concatenate([line, line[:1]]))
@@ -443,13 +448,17 @@ def _coloured(work: Work, obj: bpy.types.Object, picked: Sequence[int], colour: 
     return name
 
 
-def _of_faces(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: str, lifts: Floats | None = None) -> bpy.types.Object:
-    """An object of its own with a copy of some faces, each vertex moved outwards by its lift."""
+def _of_faces(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: str, lifts: Floats | None = None, places: Floats | None = None) -> bpy.types.Object:
+    """An object of its own with a copy of some faces, each vertex moved outwards by its lift; ``places``: where they are first, in the world."""
     made = cast(bpy.types.Mesh, cast(bpy.types.Mesh, obj.data).copy())
     made.name = name
     new = bpy.data.objects.new(name, made)
     if made.shape_keys is not None:
         new.shape_key_clear()
+    if places is not None:
+        back = np.array(cast(Any, obj.matrix_world.inverted()), dtype=np.float64)
+        made.vertices.foreach_set("co", cast(Any, (places @ back[:3, :3].T + back[:3, 3]).astype(np.float32).ravel()))
+        made.update()
     keep = set(picked)
     graph = bmesh.new()
     try:
@@ -476,7 +485,7 @@ def _of_faces(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: st
 def _touched(work: Work, obj: bpy.types.Object, line: Floats, *, through: bool, sign: Floats | None = None) -> Bools:
     """The faces that have any part inside an outline, those that show there or all. ``sign``: as if the thing were mirrored so."""
     mesh = cast(bpy.types.Mesh, obj.data)
-    world = work.world(obj, mesh)
+    world = posed(work, obj, mesh)[0]
     if sign is not None:
         matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
         world = (world - matrix[:3, 3]) @ np.linalg.inv(matrix[:3, :3]).T * sign @ matrix[:3, :3].T + matrix[:3, 3]
@@ -639,10 +648,17 @@ def _cover(work: Work, obj: bpy.types.Object, picked: Sequence[int], lift: float
     """Lay a new sheet over faces, ``lift`` pixels off them, such as a sleeve over an arm; what is below stays."""
     view, mesh = work.view, cast(bpy.types.Mesh, obj.data)
     scale = float(np.cbrt(abs(obj.matrix_world.to_3x3().determinant())))
+    now, carries = posed(work, obj, mesh)
+    built = work.world(obj, mesh)
+    if carries is not None and float(np.linalg.norm(now - built, axis=1).max()) < 0.003 * float(np.ptp(built, axis=0).max()):
+        now, carries = built, None  # it stands as it was built, but for what its controls leave: clothes are tied when it is posed
+    if carries is not None and axes and neat is not None and _lopsided(work, obj, now, axes):
+        raise ValueError("mirror: the figure is posed, and its other side stands otherwise: cover one side after the other")
     # As many pixels near and far.
-    depths = view.project(work.world(obj, mesh))[1] if view.perspective else np.ones(len(mesh.vertices))
+    depths = view.project(now)[1] if view.perspective else np.ones(len(mesh.vertices))
     known = np.where(np.isfinite(depths) & (depths > 0.0), depths, 0.0)
-    new = _of_faces(work, obj, picked, name or f"{obj.name} cover", known * view.pixel_size(1.0) * lift / max(scale, 1e-12))
+    new = _of_faces(work, obj, picked, name or f"{obj.name} cover", known * view.pixel_size(1.0) * lift / max(scale, 1e-12),
+                    None if carries is None else now)
     if taut > 0.0:
         _drawn_taut(cast(bpy.types.Mesh, new.data), taut, 0.7 * max(lift, 0.0) * _pixel(work, new))
     if neat is not None:
@@ -654,7 +670,22 @@ def _cover(work: Work, obj: bpy.types.Object, picked: Sequence[int], lift: float
         mesh.materials.clear()
         mesh.materials.append(new_material(work, new.name, check_colour(colour)))
         mesh[LAID_OUT] = 0  # its share of the picture under it is too small: it is laid out anew when painted
+    if carries is not None:
+        tied_as(work, new, obj)
     return new.name
+
+
+def _lopsided(work: Work, obj: bpy.types.Object, now: Floats, axes: str) -> bool:
+    """Whether a posed thing stands otherwise on its two sides."""
+    matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
+    local = (now - matrix[:3, 3]) @ np.linalg.inv(matrix[:3, :3]).T
+    tree = KDTree(len(local))
+    for k, place in enumerate(local.tolist()):
+        tree.insert(place, k)
+    tree.balance()
+    some = local[:: max(len(local) // 400, 1)]
+    off = np.array([tree.find(place)[2] for sign in flips(axes)[1:] for place in (some * sign).tolist()], dtype=np.float64)
+    return float(np.quantile(off, 0.9)) > 6.0 * _pixel(work, obj)
 
 
 def _drawn_taut(mesh: bpy.types.Mesh, taut: float, slack: float) -> None:

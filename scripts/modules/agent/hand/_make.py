@@ -928,7 +928,7 @@ def _pleated(round_: int, many: int, vary: float, seed: int) -> tuple[Floats, Fl
 
 def revolve(work: Work, *, profile: object, axis: object = None, sides: int = 32, deep: float = 1.0, name: str = "Form",
             depth: object = None, nearer: float = 0.0, smooth: bool = True, close: bool | None = None, pleats: int = 0,
-            fold: float | None = None, vary: float = 0.0, seed: int = 0, colour: object = None, mirror: object = None) -> dict[str, Any]:
+            fold: float | None = None, vary: float = 0.0, seed: int = 0, hang: float = 0.0, colour: object = None, mirror: object = None) -> dict[str, Any]:
     """A form turned on an axis from the line of its side: vases, columns, domes, skirts, hats, wheels."""
     points = path_arg(profile, "profile", least=2)
     round_ = whole(sides, "sides", low=3, high=1024)
@@ -977,14 +977,18 @@ def revolve(work: Work, *, profile: object, axis: object = None, sides: int = 32
     deepest = 0.18 * float(away.max()) if fold is None else number(fold, "fold", low=0.0, high=1e4)
     share = gone / max(float(gone[-1]), 1e-9)
     folds = deepest * np.power(np.clip((share[:, None] - begins) / (1.0 - begins), 0.0, 1.0), 0.8)
-    for step, reach, inward in zip(along, away, folds, strict=True):
+    # Cloth on a limb that lies: what is under it falls straight down, the farther from where it is held the more.
+    down = np.array((0.0, 0.0, -1.0)) - ahead * -float(ahead[2])
+    under = 0.5 + 0.5 * (np.cos(turn) * float(side @ down) + np.sin(turn) * float(toward @ down)) / max(float(np.linalg.norm(down)), 1e-9)
+    falls = np.array((0.0, 0.0, -1.0)) * (size * number(hang, "hang", low=0.0, high=1e4) * float(np.linalg.norm(down)) * np.power(under, 1.6))[:, None]
+    for step, reach, inward, late in zip(along, away, folds, share, strict=True):
         middle = base + ahead * step * size
         if reach < 0.75:
             rows.append(np.full(round_, build.add(middle)))
         else:
             circle = np.cos(turn)[:, None] * side + squash * np.sin(turn)[:, None] * toward
             out = reach - np.minimum(inward, 0.9 * reach) * waves
-            rows.append(build.add(middle + size * out[:, None] * circle) + np.arange(round_))
+            rows.append(build.add(middle + size * out[:, None] * circle + falls * late**1.5) + np.arange(round_))
     table = np.array(rows)
     if signed.sum() * 1.0 == 0.0:
         raise ValueError("profile lies on the axis")

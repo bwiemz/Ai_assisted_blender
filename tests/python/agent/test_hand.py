@@ -511,6 +511,28 @@ class Making(Case):
         self.assertLess(float(np.linalg.norm(spots[:, :2], axis=1).max()), 0.034 * 1.15)
         self.closed("Pole")
 
+    def test_a_sleeve_hangs(self) -> None:
+        """What is under a limb falls straight down, the farther from where it is held the more; a skirt has no under side."""
+        view = self.canvas()
+        for name, hang, turned in (("Plain", 0, False), ("Sleeve", 50, False), ("Skirt", 50, True)):
+            profile = [[100, 180], [200, 160], [300, 150]]
+            axis = [[100, 200], [300, 200]]
+            if turned:
+                profile, axis = [[y, x] for x, y in profile], [[y, x] for x, y in axis]
+            _ = self.do({"do": "revolve", "profile": profile, "axis": axis, "close": False, "smooth": False, "sides": 32, "hang": hang, "name": name}, view=view)
+        found = {name: hand._eyes.held(view).view.project(places(bpy.data.objects[name]))[0] for name in ("Plain", "Sleeve", "Skirt")}
+        plain, sleeve = found["Plain"], found["Sleeve"]
+        end, start = plain[:, 0] > 299, plain[:, 0] < 101
+        top, low = end & (plain[:, 1] < 151), end & (plain[:, 1] > 249)
+        fell = sleeve - plain
+        np.testing.assert_allclose(fell[start], 0.0, atol=0.1)
+        np.testing.assert_allclose(fell[top], 0.0, atol=0.5)
+        np.testing.assert_allclose(fell[low], [[0.0, 50.0]] * int(low.sum()), atol=1.5)
+        half = np.abs(plain[:, 0] - 200.0) < 1.0
+        self.assertLess(float(fell[half, 1].max()), 25.0)
+        self.assertGreater(float(fell[half, 1].max()), 10.0)
+        self.assertAlmostEqual(float(np.ptp(found["Skirt"][:, 1])), 200.0, delta=1.0)  # it goes straight down as it is
+
     def test_a_pleated_skirt(self) -> None:
         """As many folds as asked for, none at the waist and as deep as asked at the hem."""
         _ = self.do({"do": "revolve", "profile": [[240, 120], [270, 200], [300, 280]], "axis": [[200, 100], [200, 300]],

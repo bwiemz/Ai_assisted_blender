@@ -1748,6 +1748,41 @@ class Posed(unittest.TestCase):
             modifier.show_viewport = True
         self.assertGreater(float((np.array(over) > 0.0).mean()), 0.985)
 
+    def test_a_sheet_over_a_bent_arm(self) -> None:
+        """It lies where the arm is now, and goes with it from then on; on a figure that stands as it was built it is tied with the rest."""
+        name = self.figure.name
+
+        def cover(joints: Any, sheet: str, **more: Any) -> bpy.types.Object:
+            a, b = np.array(joints["elbow_l"], dtype=float), np.array(joints["hand_l"], dtype=float)
+            aside = np.array([a[1] - b[1], b[0] - a[0]]) / np.linalg.norm(b - a) * 30.0
+            ends = [a + 0.3 * (b - a), a + 0.7 * (b - a)]
+            area = [(ends[0] + aside).tolist(), (ends[1] + aside).tolist(), (ends[1] - aside).tolist(), (ends[0] - aside).tolist()]
+            _ = self.do({"do": "faces", "op": "COVER", "on": self.body.name, "area": area, "through": True, "by": 1, "name": sheet, **more})
+            return bpy.data.objects[sheet]
+
+        def off(sheet: bpy.types.Object) -> float:
+            graph = bpy.context.evaluated_depsgraph_get()
+            skin, worn = self.body.evaluated_get(graph), sheet.evaluated_get(graph)
+            tree = BVHTree.FromPolygons([skin.matrix_world @ vertex.co for vertex in skin.data.vertices], [face.vertices[:] for face in skin.data.polygons])
+            return max(tree.find_nearest(worn.matrix_world @ vertex.co)[3] for vertex in worn.data.vertices)
+
+        for modifier in self.body.modifiers:
+            modifier.show_viewport = modifier.type == 'ARMATURE'
+        joints = self.do({"do": "pose", "rest": True, "on": name})["steps"][0]["joints"]
+        self.assertIsNone(cover(joints, "Early").find_armature())
+        _ = hand.undo()
+        joints = self.do({"do": "pose", "turn": {"forearm_l": ["flex", 80]}, "wear": [], "on": name})["steps"][0]["joints"]
+        with self.assertRaisesRegex(ValueError, "one side after the other"):
+            _ = cover(joints, "Both", mirror="X")
+        sheet = cover(joints, "Sleeve")
+        self.assertGreater(len(sheet.data.vertices), 20)
+        self.assertEqual(sheet.find_armature(), self.figure)
+        self.assertLess(off(sheet), 0.006 * self.tall)
+        _ = self.do({"do": "pose", "turn": {"forearm_l": ["flex", -50], "upperarm_l": ["abduct", 30]}, "wear": [], "on": name})
+        self.assertLess(off(sheet), 0.006 * self.tall)
+        for modifier in self.body.modifiers:
+            modifier.show_viewport = True
+
     def test_a_rim_stays_on_its_cuff(self) -> None:
         """What lies on a thing goes as that does where a limb bends: by the skin alone, the two would sink into each other."""
         scale = 600 / (1.4 * self.tall)
@@ -1849,6 +1884,24 @@ class Posed(unittest.TestCase):
         for wrong, why in (({"at": [x, y], "holds": "Pole", "fingers": [10, 10]}, "holds"), ({"holds": "Pole"}, "at"), ({"at": joints["knee_l"], "holds": "Pole"}, "hand")):
             with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, why):
                 _ = self.do({"do": "pose", **wrong, "on": name})
+
+    def test_a_hand_closes_round_a_thin_staff(self) -> None:
+        """Each joint of a finger bends as far as brings its own part against it: none stands off it, as when all bend alike."""
+        name = self.figure.name
+        joints = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": name})["steps"][0]["joints"]
+        x, y = joints["hand_l"]
+        goal = [x + 24, y - 60]
+        _ = self.do({"do": "revolve", "profile": [[goal[0] + 2.2, 60], [goal[0] + 2.2, 560]], "axis": [[goal[0], 60], [goal[0], 560]], "nearer": 70, "sides": 24, "name": "Staff"})
+        middle = places(bpy.data.objects["Staff"]).mean(axis=0)
+        told = self.do({"do": "pose", "at": [x, y], "to": goal, "holds": "Staff", "toward": [x + 60, y + 80], "on": name})
+        self.assertLessEqual({"index", "middle", "ring", "pinky"}, set(told["steps"][0]["touching"]))
+        gaps = []
+        for finger in ("index", "middle", "ring", "pinky"):
+            for k in (2, 3):
+                bone = self.figure.pose.bones[f"{finger}_0{k}_l"]
+                spot = self.figure.matrix_world @ ((bone.head + bone.tail) / 2.0)
+                gaps.append(float(np.linalg.norm(np.array(spot[:])[:2] - middle[:2])) / self.tall)
+        self.assertLess(float(np.mean(gaps)), 0.0100)  # 0.0103 for fingers that bend alike in all their joints, 0.0096 so
 
     def test_what_is_stiff_keeps_its_shape_at_a_joint(self) -> None:
         """A cuff of metal or stiff leather does not bend with the elbow in it, whether it is made stiff as it is tied or later."""
