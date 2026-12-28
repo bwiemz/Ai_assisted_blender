@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-__all__ = ("band", "cloth", "evenly", "softened", "swept", "walked")
+__all__ = ("band", "cloth", "evenly", "outer", "softened", "swept", "walked")
 
 import math
 from collections.abc import Sequence
@@ -54,7 +54,7 @@ class _Ring:
     flat: Floats
 
 
-def _outer(obj: bpy.types.Object) -> tuple[Floats, Ints, Floats]:
+def outer(obj: bpy.types.Object) -> tuple[Floats, Ints, Floats]:
     """An object as it is drawn: its vertices in the world, its triangles and their corners' normals."""
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
     mesh = evaluated.to_mesh()
@@ -101,7 +101,7 @@ def walked(links: dict[int, list[int]]) -> list[tuple[list[int], bool]]:
 def _rings(work: Work, obj: bpy.types.Object, line: Floats) -> tuple[list[_Ring], tuple[Floats, Floats, Floats]]:
     """Where a line drawn across a thing cuts it, straight through to its back; and the line as (along it, off it) with the
     ways those run in the picture."""
-    world, triangles, normals = _outer(obj)
+    world, triangles, normals = outer(obj)
     along = line[-1] - line[0]
     length = float(np.linalg.norm(along))
     if length < 2.0:

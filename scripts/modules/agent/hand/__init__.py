@@ -77,6 +77,7 @@ from ._picture import (
 from ._pose import pose
 from ._reshape import reshape
 from ._rock import rock
+from ._settle import settle
 from ._sky import behind, sky
 from ._trim import trim
 from ._water import water
@@ -102,7 +103,7 @@ _GROUPED = 4  # copies of a thing named together in ``shows``
 VERBS: dict[str, Callable[..., dict[str, Any]]] = {
     "sculpt": _form.sculpt, "move": _form.move, "bend": _form.bend, "outline": _form.outline, "reshape": reshape, "detail": _form.detail, "clear": clear,
     "draw": _make.draw, "hair": hair, "form": _make.form, "block": _make.block, "revolve": _make.revolve, "add": _make.add,
-    "poly": _make.poly, "band": band, "cloth": cloth, "trim": trim, "ridge": _make.ridge, "land": land, "rock": rock, "water": water, "fall": fall,
+    "poly": _make.poly, "band": band, "cloth": cloth, "settle": settle, "trim": trim, "ridge": _make.ridge, "land": land, "rock": rock, "water": water, "fall": fall,
     "faces": _faces.faces, "edges": _faces.edges, "slice": _faces.slice_, "surface": _faces.surface, "merge": _faces.merge,
     "paint": _paint.paint, "gradient": _paint.gradient, "sky": sky, "cloud": cloud, "light": light, "toon": toon, "finish": finish,
     "place": _place.place, "pose": pose, "scatter": _place.scatter, "coat": coat, "remove": _place.remove,

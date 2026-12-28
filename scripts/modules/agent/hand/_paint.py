@@ -25,7 +25,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from itertools import pairwise
-from typing import Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import _agent
 import bpy
@@ -57,6 +57,9 @@ from ._work import (
     smoothed,
     symmetry,
 )
+
+if TYPE_CHECKING:
+    from ._hem import Hem
 
 Floats = npt.NDArray[np.float64]
 Bools = npt.NDArray[np.bool_]
@@ -436,6 +439,10 @@ class Cover:
     facing: tuple[float, float] | None = None
     #: The pixels of the view that may be painted; None: all.
     keep: Bools | None = None
+    #: Whether a sheet shows its back here, as a lining and the inside of a hood do: that is painted too.
+    backs: bool = False
+    #: Paint along an open edge instead, by how far places are from that on the cloth.
+    hem: Hem | None = None
 
     def at(self, spots: Floats) -> Floats:
         """Between the values, 0 beyond them."""
@@ -810,6 +817,8 @@ def _lay_on(work: Work, obj: bpy.types.Object, cover: Cover | None, ink: Ink, sl
             radius: float, axes: str) -> int:
     """Paint what a cover (None: all of it) lies on; how many texels or vertices changed."""
     sides = _sides(obj, axes if cover is not None else "")
+    if cover is not None and not through:
+        cover = replace(cover, backs=_shows_its_back(work, obj, cover))
     if slots[0].attribute is not None:
         return _on_vertices(work, obj, sides, cover, ink, slots[0].attribute, through=through)
     surface = _surface(obj, {slot.uv_map for slot in slots if slot.uv_map is not None}, hollow=ink.where in {"CAVITY", "EDGE"})
@@ -817,6 +826,9 @@ def _lay_on(work: Work, obj: bpy.types.Object, cover: Cover | None, ink: Ink, sl
     for side in sides if cover is not None else ():
         assert cover is not None
         seen = side.seen(surface.world)
+        if cover.hem is not None:
+            chosen |= cover.hem.reaches(seen[surface.tris])
+            continue
         corners = work.view.project(seen)[0][surface.tris]
         left, top, right, bottom = cover.box
         low, high = corners.min(axis=1), corners.max(axis=1)
@@ -827,7 +839,9 @@ def _lay_on(work: Work, obj: bpy.types.Object, cover: Cover | None, ink: Ink, sl
             square = side.handed * np.cross(b - a, c - a)
             to_eye = work.view.eye - a if work.view.perspective else np.broadcast_to(-work.view.direction, a.shape)
             towards = np.einsum("nk,nk->n", square, to_eye)
-            if not thick:  # else its other side shows as well, with the same paint
+            if cover.backs:
+                towards = np.abs(towards)
+            elif not thick:  # else its other side shows as well, with the same paint
                 here &= towards > 0.0
             if side.plain and cover.facing is None:
                 _warn_of_slant(work, obj, cover, seen[surface.tris[here]].mean(axis=1), np.linalg.norm(square[here], axis=1),
@@ -896,6 +910,11 @@ def _covered(work: Work, obj: bpy.types.Object, sides: list[_Side], cover: Cover
         at, depths = work.view.project(seen)
         if cover is None:
             return np.ones(len(world)), at
+        if cover.hem is not None:
+            here = cover.hem.at(seen)
+            more = here > amount
+            amount[more], spots[more] = here[more], at[more]
+            continue
         here = cover.at(np.where(np.isfinite(at), at, -1e6))
         if not through:
             if facing is not None:
@@ -908,6 +927,7 @@ def _covered(work: Work, obj: bpy.types.Object, sides: list[_Side], cover: Cover
                 near = np.flatnonzero(here > 1.0 / 512.0)
                 to_eye = work.view.eye - seen[near] if work.view.perspective else np.broadcast_to(-work.view.direction, (len(near), 3))
                 square = np.einsum("nk,nk->n", normals[near] @ side.turn, to_eye) / np.maximum(np.linalg.norm(to_eye, axis=1), 1e-12)
+                square = np.abs(square) if cover.backs else square
                 here[near] *= _eased((square - cover.facing[0]) / (cover.facing[1] - cover.facing[0]))
         more = here > amount
         amount[more], spots[more] = here[more], at[more]
@@ -1142,7 +1162,7 @@ def _on_vertices(work: Work, obj: bpy.types.Object, sides: list[_Side], cover: C
     turned = local @ np.linalg.pinv(matrix[:3, :3])
     turned /= np.maximum(np.linalg.norm(turned, axis=1, keepdims=True), 1e-12)
 
-    thick = shell_of(obj) > 0.0
+    thick = shell_of(obj) > 0.0 or (cover is not None and cover.backs)
 
     def facing(side: _Side, seen: Floats) -> Bools:
         if thick:
@@ -1208,9 +1228,23 @@ def _is_away(work: Work, obj: bpy.types.Object, cover: Cover) -> bool:
     here = cover.at(np.column_stack([columns, rows]).astype(np.float64) + 0.5) > 1.0 / 512.0
     if cover.facing is None or not here.any():
         return False
-    _part, _face, places, normals = work.sight.at(rows[here], columns[here])
+    return bool((np.abs(_squarely(work, rows[here], columns[here])) <= cover.facing[0]).all())
+
+
+def _squarely(work: Work, rows: Ints, columns: Ints) -> Floats:
+    """How squarely what shows at some pixels faces the viewer, as a cosine: below 0 its back shows."""
+    _part, _face, places, normals = work.sight.at(rows, columns)
     to_eye = work.view.eye - places if work.view.perspective else np.broadcast_to(-work.view.direction, places.shape)
-    return bool((np.einsum("nk,nk->n", normals, to_eye) <= cover.facing[0] * np.linalg.norm(to_eye, axis=1)).all())
+    return np.einsum("nk,nk->n", normals, to_eye) / np.maximum(np.linalg.norm(to_eye, axis=1), 1e-12)
+
+
+def _shows_its_back(work: Work, obj: bpy.types.Object, cover: Cover) -> bool:
+    """Whether much of what a cover lies on is the back of a sheet, not a few pixels at a rim."""
+    rows, columns = np.nonzero(work.parts_of(obj) if cover.keep is None else work.parts_of(obj) & cover.keep)
+    here = cover.at(np.column_stack([columns, rows]).astype(np.float64) + 0.5) > 1.0 / 512.0
+    if not here.any():
+        return False
+    return float((_squarely(work, rows[here], columns[here]) < -0.1).mean()) > 0.1
 
 
 def _paint(work: Work, obj: bpy.types.Object | None, cover: Cover | None, ink: Ink, *, axes: str, through: bool, into: str, texture: int | None,
@@ -1269,11 +1303,30 @@ def _facing(cover: Cover | None, value: float | None, *, through: bool, sky: boo
     return replace(cover, facing=(math.cos(math.radians(degrees)), math.cos(math.radians(max(degrees - 15.0, 0.0)))))
 
 
+def _along_a_rim(work: Work, path: object, on: str | None, wide: float, inset: float, hard: float, others: dict[str, object]) -> tuple[Floats, bpy.types.Object, Cover]:
+    """The open edge that is meant, and what lies along it, ``wide`` pixels into the cloth."""
+    from ._hem import hem_of  # which needs steps that need this module
+
+    if path is None:
+        raise ValueError("rim: paint along the open edge nearest to 'path', one pixel for all of it or a line beside a stretch of it")
+    given = next((name for name, value in others.items() if value is not None), None)
+    if given is not None:
+        raise ValueError(f"rim: a border is as wide all along and on every side; leave out {given}")
+    points = path_arg(path, "path")
+    obj = work.target(points, on, edit=False, reach=40.0)
+    if not isinstance(obj.data, bpy.types.Mesh):
+        raise TypeError(f"on: {obj.name!r} is a {obj.type.lower()}, not a mesh")
+    hem, pixels = hem_of(work, obj, points, wide, inset, hard)
+    if np.isfinite(pixels).all():
+        work.marks.append(pixels)
+    return points, obj, Cover(np.zeros((1, 1), dtype=np.float32), 0.0, 0.0, 1.0, hem=hem)
+
+
 def paint(work: Work, *, colour: object = None, path: object = None, area: object = None, everything: bool = False,
           width: object = 30, hardness: float = 0.7, opacity: float = 1.0, pressure: object = None, taper: bool = False,
           blend: str = "MIX", grain: float = 0.0, grain_size: float | None = None, where: str | None = None,
           dabs: float | None = None, dab: float | None = None, facing: float | None = None, through: bool = False, spill: bool = False, smooth: bool = True,
-          softness: float = 2.0, into: str = "AUTO", texture: int | None = None, own: bool = False,
+          rim: bool = False, inset: float = 0.0, softness: float = 2.0, into: str = "AUTO", texture: int | None = None, own: bool = False,
           on: str | None = None, seed: int = 0, mirror: object = None) -> dict[str, Any]:
     """Paint a stroke, an area or all of a thing in one colour."""
     if sum(entry is not None for entry in (path, area)) + bool(everything) != 1:
@@ -1291,7 +1344,13 @@ def paint(work: Work, *, colour: object = None, path: object = None, area: objec
     if dab is not None and dabs is None:
         raise ValueError("dab is how wide the largest of a stroke's 'dabs' is: give 'dabs' too, how many (1 is a loose cover)")
     cover: Cover | None = None
-    if path is not None:
+    if inset and not rim:
+        raise ValueError("inset is how far in from an open edge the paint begins: give 'rim' true too")
+    if rim:
+        points, obj, cover = _along_a_rim(work, path, on, across, number(inset, "inset", low=0.0, high=4000.0), number(hardness, "hardness", low=0.0, high=1.0),
+                                          {"dabs": dabs, "pressure": pressure, "taper": taper or None, "a list of widths": listed or None, "facing": facing})
+        through = True
+    elif path is not None:
         points = path_arg(path, "path")
         obj = _target(work, points, on)
         soft = smoothed(points) if smooth else points

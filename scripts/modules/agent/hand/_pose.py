@@ -443,6 +443,27 @@ def unposed(steps: Floats, carries: Floats | None) -> Floats:
     return steps if carries is None else np.linalg.solve(carries[:, :, :3], steps[..., None])[..., 0]
 
 
+def tied_as(work: Work, obj: bpy.types.Object, other: bpy.types.Object) -> None:
+    """Tie a copy of a part of a posed thing, made where that shows, to the same bones: it stays there, and goes with the pose from now on."""
+    for group in other.vertex_groups:
+        if group.name not in obj.vertex_groups:
+            _ = obj.vertex_groups.new(name=group.name)
+    for entry in other.modifiers:
+        if isinstance(entry, bpy.types.ArmatureModifier) and entry.object is not None:
+            own = cast(bpy.types.ArmatureModifier, obj.modifiers.new(entry.name, 'ARMATURE'))
+            own.object, own.use_deform_preserve_volume, own.show_viewport = entry.object, entry.use_deform_preserve_volume, entry.show_viewport
+            obj.modifiers.move(len(obj.modifiers) - 1, 0)
+            break
+    mesh = cast(bpy.types.Mesh, obj.data)
+    _now, carries = posed(work, obj, mesh)
+    if carries is not None:
+        matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
+        built = unposed(work.world(obj, mesh) - carries[:, :, 3], carries)
+        mesh.vertices.foreach_set("co", cast(Any, ((built - matrix[:3, 3]) @ np.linalg.inv(matrix[:3, :3]).T).astype(np.float32).ravel()))
+        mesh.update()
+    work.touch(obj)
+
+
 def _skinned(points: Floats, weights: Floats, shifts: Floats) -> Floats:
     mixed = np.einsum("nb,bij->nij", weights, shifts)
     return np.einsum("nij,nj->ni", mixed[:, :, :3], points) + mixed[:, :, 3]
