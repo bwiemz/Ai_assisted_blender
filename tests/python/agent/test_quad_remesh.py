@@ -257,6 +257,18 @@ class QuadRemeshTest(unittest.TestCase):
             self.assertAlmostEqual(bm.calc_volume(signed=True) / volume, 1.0, delta=0.1)  # and not inside out
             bm.free()
 
+    def test_same_seed_same_layout(self) -> None:
+        """Where a solve inside QuadriFlow fails, memory nobody had written became positions, some of them no numbers."""
+        bm = lump(14, 22)
+        _ = pull_apart(bm, wound=True, touching=True)
+        mesh = bpy.data.meshes.new("Lump")
+        bm.to_mesh(mesh)
+        bm.free()
+        for seed in (1, 6, 7):
+            made = [positions(_agent.quad_remesh(mesh, 2000, seed=seed)["mesh"]) for _ in range(2)]
+            self.assertTrue(np.isfinite(made[0]).all(), seed)
+            self.assertTrue(np.array_equal(made[0], made[1]), seed)
+
     def test_pulled_apart(self) -> None:
         """Nothing is shared any more, neither by the faces nor by the triangles they are cut into."""
         bm = lump(12, 1)

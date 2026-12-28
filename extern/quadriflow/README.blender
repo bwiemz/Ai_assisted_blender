@@ -5,5 +5,7 @@ Upstream version: 27a6867
 Local modifications: Apply patches/blender.patch, then patches/agent_guides.patch (BlenderAgent:
   per-vertex density through `rho` and `flag_custom_density`; guide constraints live in
   intern/quadriflow/quadriflow_capi.cpp), then patches/agent_endless.patch (BlenderAgent: two
-  loops that never ended, one of them until the memory was full, on surfaces that touch)
+  loops that never ended, one of them until the memory was full, on surfaces that touch), then
+  patches/agent_solve.patch (BlenderAgent: a linear solve that fails no longer hands over memory
+  nobody has written)
 Copyright: Copyright (c) 2018 Jingwei Huang, Yichao Zhou, Matthias Niessner, Jonathan Shewchuk and Leonidas Guibas. All rights reserved.

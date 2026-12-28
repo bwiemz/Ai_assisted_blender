@@ -27,6 +27,25 @@ template<class T>
 using LinearSolver = Eigen::SparseLU<T>;
 #endif
 
+// The solution of A x = rhs. Where rounding leaves A without a factorization, the direct solver does not touch its
+// result, and what lay in that memory became positions, some of them no numbers. Then the iterative one goes on from
+// `start`, and `start` stays if that fails too.
+static VectorXd solve_or_keep(const Eigen::SparseMatrix<double>& A, const VectorXd& rhs, const VectorXd& start) {
+    LinearSolver<Eigen::SparseMatrix<double>> solver;
+    solver.analyzePattern(A);
+    solver.factorize(A);
+    if (solver.info() == Eigen::Success) {
+        VectorXd x = solver.solve(rhs);
+        if (x.allFinite()) return x;
+    }
+    Eigen::ConjugateGradient<Eigen::SparseMatrix<double>, Eigen::Lower | Eigen::Upper> iterative;
+    iterative.setMaxIterations(40);
+    iterative.compute(A);
+    VectorXd x = iterative.solveWithGuess(rhs, start);
+    const bool nearer = x.allFinite() && (A * x - rhs).norm() < (A * start - rhs).norm();
+    return nearer ? x : start;
+}
+
 Optimizer::Optimizer() {}
 
 void Optimizer::optimize_orientations(Hierarchy& mRes) {
@@ -228,12 +247,8 @@ void Optimizer::optimize_scale(Hierarchy& mRes, VectorXd& rho, int adaptive, int
             }
         }
         A.setFromTriplets(lhsTriplets.begin(), lhsTriplets.end());
-        LinearSolver<Eigen::SparseMatrix<double>> solver;
-        solver.analyzePattern(A);
-
-        solver.factorize(A);
-
-        VectorXd result = solver.solve(rhs);
+        const VectorXd start = Eigen::Map<const VectorXd>(S.data(), S.size());
+        const VectorXd result = solve_or_keep(A, rhs, start);
 
         double total_area = 0;
         for (int i = 0; i < V.cols(); ++i) {
@@ -682,16 +697,7 @@ void Optimizer::optimize_positions_dynamic(
         // I suspected either there is a implementation bug in IncompleteCholesky Preconditioner
         // or there is a memory corruption somewhere.  However, g++'s address sanitizer does not
         // report anything useful.
-        LinearSolver<Eigen::SparseMatrix<double>> solver;
-        solver.analyzePattern(A);
-        solver.factorize(A);
-        //        Eigen::setNbThreads(1);
-        //        ConjugateGradient<SparseMatrix<double>, Lower | Upper> solver;
-        //        VectorXd x0 = VectorXd::Map(x.data(), x.size());
-        //        solver.setMaxIterations(40);
-
-        //        solver.compute(A);
-        VectorXd x_new = solver.solve(rhs);  // solver.solveWithGuess(rhs, x0);
+        const VectorXd x_new = solve_or_keep(A, rhs, Eigen::Map<const VectorXd>(x.data(), x.size()));
 
 #ifdef LOG_OUTPUT
         // std::cout << "[LSQ] n_iteration:" << solver.iterations() << std::endl;
@@ -1171,19 +1177,7 @@ void Optimizer::optimize_positions_fixed(
 #ifdef LOG_OUTPUT
     int t1 = GetCurrentTime64();
 #endif
-    /*
-        Eigen::setNbThreads(1);
-        ConjugateGradient<SparseMatrix<double>, Lower | Upper> solver;
-        VectorXd x0 = VectorXd::Map(x.data(), x.size());
-        solver.setMaxIterations(40);
-
-        solver.compute(A);
-     */
-    LinearSolver<Eigen::SparseMatrix<double>> solver;
-    solver.analyzePattern(A);
-    solver.factorize(A);
-
-    VectorXd x_new = solver.solve(rhs);
+    const VectorXd x_new = solve_or_keep(A, rhs, Eigen::Map<const VectorXd>(x.data(), x.size()));
 #ifdef LOG_OUTPUT
     // std::cout << "[LSQ] n_iteration:" << solver.iterations() << std::endl;
     // std::cout << "[LSQ] estimated error:" << solver.error() << std::endl;

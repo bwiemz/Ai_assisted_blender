@@ -1349,7 +1349,7 @@ def pose(work: Work, *, at: object = None, to: object = None, nearer: float = 0.
     pixels, away = work.view.project(places)
     pixels = np.nan_to_num(pixels, nan=-1.0)
     told["joints"] = {part: [round(float(x)), round(float(y))] for part, (x, y) in zip(marks, pixels, strict=False)}
-    told["stands"] = _stood({part: _Seen(*seen) for part, *seen in zip((*marks, "waist_l", "waist_r"), places, pixels, away, strict=True)})
+    told["stands"] = _stood({part: _Seen(*seen) for part, *seen in zip((*marks, "waist_l", "waist_r"), places, pixels, away, strict=True)}, work.view.pixel_size)
     return told
 
 
@@ -1387,14 +1387,24 @@ def _waist(figure: _Figure) -> tuple[Vector, Vector]:
     return middle + half, middle - half
 
 
-def _stood(seen: Mapping[str, _Seen]) -> dict[str, Any]:
-    """How a figure stands as the picture shows it: the slopes of its hips, its waist and its shoulders, how its legs lean, its knees, and what carries it."""
+def _stood(seen: Mapping[str, _Seen], pixel_size: Callable[[float], float]) -> dict[str, Any]:
+    """How a figure stands as the picture shows it: the slopes of its hips, its waist and its shoulders, how long its arms look, how its legs lean,
+    its knees, and what carries it."""
     told: dict[str, Any] = {}
     for name, part in (("hips", "hip"), ("waist", "waist"), ("shoulders", "shoulder")):
         ends = [seen[f"{part}_{side}"] for side in ("l", "r") if f"{part}_{side}" in seen]
         if len(ends) == 2 and abs(ends[0].away - ends[1].away) < _ENDWAYS * float(np.linalg.norm(ends[0].place - ends[1].place)):
             here, there = sorted((end.pixel for end in ends), key=lambda at: float(at[0]))
             told[name] = round(math.degrees(math.atan2(float(here[1] - there[1]), float(there[0] - here[0]))))
+    looks: dict[str, list[float]] = {}
+    for side in ("l", "r"):
+        if f"elbow_{side}" in seen:
+            arm = [seen[f"{part}_{side}"] for part in ("shoulder", "elbow", "hand")]
+            long = max(float(np.linalg.norm(arm[1].place - arm[0].place)), 1e-9)
+            lengths = [float(np.linalg.norm(end.pixel - start.pixel)) * pixel_size(max((start.away + end.away) / 2, 1e-3)) for start, end in itertools.pairwise(arm)]
+            looks[side] = [round(length / long, 2) for length in lengths]
+    if looks:
+        told["arms"] = looks
     bends: dict[str, float] = {}
     leans: dict[str, list[int]] = {}
     for side in ("l", "r"):
