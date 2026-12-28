@@ -208,8 +208,8 @@ It tells where the joints are in the picture: a hand's or a foot's can be given 
 ## limb
 Give an arm or a leg its form along its bones, all it wears going along: an arm or a leg of even width looks like a hose. `at` `arm_l`, `arm_r`, `leg_l`, `leg_r` or a pixel on it; places along it are 0 at the shoulder or hip, 1 at the elbow or knee, 2 at the wrist or ankle.
 `width` pairs `[place, share]` of how wide it is now, `[[0.9, 0.84], [1.0, 0.86], [1.2, 1.1], [1.9, 0.8]]` for an arm; past the first and the last it stays as it is. `swells` a list of `{"at": place, "side": OUT | IN | FRONT | BACK, "by": pixels, "long": 0.3, "wide": 0.5}`: `by` below 0 is a hollow,
-`long` how much of the limb's half it takes, `wide` how far round it goes (0.2 a kneecap, 0.5 half of it). `mirror` "X" does the other arm or leg too; `on` names, default all that lies close round it. It works on the form as it was built, so before or after a `pose`, but before a `joint`. It tells
-how wide the limb is now at some places, in shares of its width at 0.5; without `width` and `swells` it only tells that.
+`long` how much of the limb's half it takes, `wide` how far round it goes (0.2 a kneecap, 0.5 half of it). `mirror` "X" does the other arm or leg too; `on` names, default all that lies close round it, clothes not yet tied to the skeleton too. It works on the form as it was built, so before or after a `pose`, but before a `joint`. It tells
+how wide the limb is now at some places, in shares of its width at 0.5; without `width` and `swells` it only tells that. A note says when a mesh is too coarse for its new outline: `detail` it first.
 
 ## joint
 Give a bent elbow or knee its bone: a skin that only follows two bones bends like a hose, round outside and pinched inside. `at` a pixel near it, or `elbow_l`, `elbow_r`, `knee_l`, `knee_r`; `point` 0.7, how far the outer edge comes to a
