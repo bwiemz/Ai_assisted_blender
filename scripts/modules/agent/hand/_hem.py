@@ -173,5 +173,6 @@ def _spanned(places: Floats, links: Ints, pull: Floats, free: Bools) -> Floats:
     whole = np.maximum(np.bincount(row, near, len(inside)), 1e-12)
     out = places.copy()
     for _turn in range(_TURNS):
-        out[inside] = np.column_stack([np.bincount(row, near * out[ends[:, 1], k], len(inside)) for k in range(3)]) / whole[:, None]
+        sums: list[npt.NDArray[np.float64]] = [np.bincount(row, near * out[ends[:, 1], k], len(inside)) for k in range(3)]
+        out[inside] = np.column_stack(sums) / whole[:, None]
     return out
