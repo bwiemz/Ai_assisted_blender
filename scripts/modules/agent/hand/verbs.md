@@ -140,8 +140,8 @@ the same pixel is on the new end, and after one to the side maybe on another fac
 Work on edges. Choose them with `path`, a line drawn along them (`near` 8 pixels; `loops` true takes their whole loops), `sharp` all that turn more than so
 many degrees, or `all` true; `through` the hidden ones too; `on`. `op` BEVEL (`by` pixels, `pieces`), LOOP (a new loop across the edge under the path, `times`), CREASE (`amount`), SHARP,
 SEAM, CLEAR, DISSOLVE, COLLAPSE, FILL (the hole they go round), EVEN (draw the open edge of a cloth smooth, as a tailor lays the edge of a coat flat: waves shorter
-than `by` pixels, 60, go out of it, and the folds run out over as much beside it. `path` as for `trim` `rim`: one pixel is all of the edge, a line the stretch it runs
-beside, whose ends stay). Do it before the `trim` and the `settle`: a trim follows every ripple of the edge it is on.
+than `by` pixels, 60, go out of it, and the folds run out over half as much beside it. `path` as for `trim` `rim`: one pixel is all of the edge, a line the stretch it runs
+beside, whose ends stay: end it at a corner, or it rounds that). Do it before the `trim` and the `settle`: a trim follows every ripple of the edge it is on.
 
 ## slice
 Cut a thing with one straight line, straight through. `path` two pixels; `keep` BOTH, LEFT or RIGHT of the line as it is drawn; `close` fills the cut; `on`.

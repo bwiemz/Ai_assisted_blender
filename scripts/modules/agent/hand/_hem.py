@@ -102,7 +102,7 @@ def _links(triangles: Ints, count: int) -> Ints:
 
 def evened(work: Work, obj: bpy.types.Object, points: Floats, wide: float) -> tuple[int, float]:
     """Take the waves shorter than ``wide`` pixels out of an open edge, all of it or a stretch, and let the folds of the cloth run
-    out over as much beside it; how many vertices moved, and how far at most, in pixels. The ends of a stretch stay."""
+    out over half as much beside it; how many vertices moved, and how far at most, in pixels. The ends of a stretch stay."""
     mesh = work.editable(obj)
     places, carries = posed(work, obj, mesh)
     line = nearest_rim(work, obj, points, places)
@@ -110,9 +110,9 @@ def evened(work: Work, obj: bpy.types.Object, points: Floats, wide: float) -> tu
     if np.isfinite(pixels).all():
         work.marks.append(pixels)
     pixel = work.view.pixel_size(float(np.nanmedian(depths)))
-    reach = wide * pixel
+    reach = 0.5 * wide * pixel  # more would take the folds out of a narrow cloth
     after = places.copy()
-    after[line.verts] = _drawn_even(line.places, reach / 3.0, closed=line.closed)
+    after[line.verts] = _drawn_even(line.places, wide * pixel / 3.0, closed=line.closed)
     triangles = Surface.of(mesh, places).triangles
     links = _links(triangles, len(places))
     long = np.maximum(np.linalg.norm(places[links[:, 0]] - places[links[:, 1]], axis=1), 1e-9)
