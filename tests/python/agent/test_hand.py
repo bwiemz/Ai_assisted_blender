@@ -656,6 +656,45 @@ class Making(Case):
             with self.assertRaises(ValueError):
                 _ = self.do({**skirt, **wrong}, view=self.canvas())
 
+    def test_finished_cloth_laid_in_folds(self) -> None:
+        """A smooth skirt comes to what ``revolve`` makes with pleats at once, but what was cut and painted on it is as it was, and its trim lies on its edge."""
+        view = self.canvas()
+        cone = {"do": "revolve", "profile": [[240, 120], [300, 280]], "axis": [[200, 100], [200, 300]], "smooth": False, "sides": 360, "close": False}
+        folds = {"pleats": 9, "fold": 24, "vary": 0.6, "seed": 3}
+
+        def hem(name: str) -> tuple[Any, Any]:
+            spots = places(bpy.data.objects[name])
+            ring = spots[spots[:, 2] < spots[:, 2].min() + 1e-4]
+            turn = np.arctan2(ring[:, 1], ring[:, 0])
+            order = np.argsort(turn)
+            return turn[order], np.linalg.norm(ring[order, :2], axis=1)
+
+        _ = self.do({**cone, **folds, "name": "Sewn"}, view=view)
+        sewn = hem("Sewn")
+        _ = self.do({"do": "remove", "on": "Sewn"}, view=view)
+        _ = self.do({**cone, "name": "Laid"}, {"do": "trim", "path": [[300, 280]], "on": "Laid", "width": 4, "name": "Hem"},
+                    {"do": "paint", "path": [[140, 200], [260, 200]], "on": "Laid", "width": 8, "colour": "#ff0000"}, view=view)
+        laid = bpy.data.objects["Laid"]
+        image = next(node.image for slot in laid.material_slots for node in slot.material.node_tree.nodes if node.type == 'TEX_IMAGE' and node.image)
+        paint = np.array(image.pixels[:])
+        told = self.do({"do": "pleat", "on": "Laid", "axis": cone["axis"], **folds}, view=view)["steps"][0]
+        self.assertEqual((told["with"], told["folds"]), (["Hem"], 9.0))
+        self.assertTrue(np.array_equal(paint, np.array(image.pixels[:])))
+        turn, reach = hem("Laid")
+        self.assertGreater(float(np.ptp(reach)), 0.2)
+        self.assertLess(float(np.abs(reach - np.interp(turn, *sewn, period=2.0 * np.pi)).max()), 0.02)
+        cloth = places(laid)
+        self.assertLess(max(float(np.linalg.norm(cloth - spot, axis=1).min()) for spot in places(bpy.data.objects["Hem"])[::7]), 0.05)
+
+    def test_what_cannot_be_laid_in_folds(self) -> None:
+        view = self.canvas()
+        _ = self.do({"do": "revolve", "profile": [[240, 120], [300, 280]], "axis": [[200, 100], [200, 300]], "smooth": False, "sides": 12, "close": False, "name": "Coarse"}, view=view)
+        told = self.do({"do": "pleat", "on": "Coarse"}, view=view)
+        self.assertTrue(any("detail" in note for note in told["notes"]), told["notes"])
+        for wrong in ({"axis": [[200, 100], [200, 100]]}, {"pleats": 1}, {"with": "Coarse"}):
+            with self.assertRaises(ValueError):
+                _ = self.do({"do": "pleat", "on": "Coarse", **wrong}, view=view)
+
     def test_uneven_pleats(self) -> None:
         """As many as asked for, but no two alike; and without ``vary`` just as they were."""
         made = {}
@@ -760,6 +799,25 @@ class Making(Case):
                 sides = [sum(face.area for face in faces if (face.center[0] < 0.0) == left) for left in (True, False)]
                 self.assertGreater(min(sides), 0.05)
                 self.assertAlmostEqual(sides[0] / sides[1], 1.0, delta=0.02)
+
+    def test_a_cut_turns_no_face_over(self) -> None:
+        """A point beside a cut goes onto it only where that leaves the faces round it as they lie: one turned over makes a trim turn over there."""
+        view = self.canvas()
+        _ = self.do({"do": "revolve", "profile": [[240, 120], [262, 180], [300, 280]], "axis": [[200, 100], [200, 300]], "sides": 144, "close": False, "name": "Cone"}, view=view)
+        for seed in (71, 136, 156, 160, 165):
+            chance = np.random.default_rng(seed)
+            across = np.linspace(140, 260, int(chance.integers(12, 70)))
+            down = 230 + chance.uniform(5, 25) * np.sin(across / (6 + 14 * chance.random()) + chance.random() * 6) + chance.uniform(-0.5, 0.5) * (across - 200)
+            _ = self.do({"do": "faces", "op": "COVER", "on": "Cone", "area": [*np.column_stack([across, down]).tolist(), [250, 140], [150, 140]], "by": 0,
+                         "through": bool(seed % 2), "name": "Cut"}, view=view)
+            graph = bmesh.new()
+            graph.from_mesh(bpy.data.objects["Cut"].data)
+            graph.normal_update()
+            turned = [edge.index for edge in graph.edges if len(edge.link_faces) == 2 and edge.link_faces[0].normal.dot(edge.link_faces[1].normal) < 0.0]
+            graph.free()
+            with self.subTest(seed=seed):
+                self.assertEqual(turned, [])
+            _ = self.do({"do": "remove", "on": "Cut"}, view=view)
 
     def test_a_cover_reaches_its_outline_everywhere(self) -> None:
         """What the outline only clips belongs to it too, and what shows of a thick sheet lies off its own faces: else its edge has notches."""
@@ -1684,6 +1742,7 @@ EVERY: dict[str, dict[str, Any]] = {
     "toon": {"on": "Ball"},
     "hair": {"from": [[190, 110], [210, 110]], "tips": [[150, 220], [200, 240], [250, 220]], "onto": "Ball"},
     "finish": {"on": "Ball", "kind": "METAL"},
+    "pleat": {"on": "Ball", "pleats": 5, "fold": 12},
     "trim": {"path": [[200, 100], [220, 130]], "rim": False, "on": "Ball", "width": 8},
     "light": {"side": 40, "height": 30},
     "land": {"area": [[80, 220], [180, 220], [180, 300], [80, 300]], "by": 1.5, "on": "Ground"},

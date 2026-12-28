@@ -1718,10 +1718,11 @@ class Settle(Case):
                      "name": "Skirt", **options}, view=self.canvas())
         return bpy.data.objects["Skirt"]
 
-    def sheet(self, name: str = "Sheet") -> bpy.types.Object:
+    def sheet(self, name: str = "Sheet", fine: int = 1) -> bpy.types.Object:
         """A curtain that leans back by half a right angle, 1 wide and 1.4 long."""
-        spots = [(x, 0.7 * (1.0 - z), 1.0 - (1.0 - z)) for z in np.linspace(1.0, 0.0, 29) for x in np.linspace(-0.5, 0.5, 21)]
-        faces = [(21 * r + c, 21 * r + 21 + c, 21 * r + 22 + c, 21 * r + 1 + c) for r in range(28) for c in range(20)]
+        down, wide = 28 * fine + 1, 20 * fine + 1
+        spots = [(x, 0.7 * (1.0 - z), 1.0 - (1.0 - z)) for z in np.linspace(1.0, 0.0, down) for x in np.linspace(-0.5, 0.5, wide)]
+        faces = [(wide * r + c, wide * r + wide + c, wide * r + wide + 1 + c, wide * r + 1 + c) for r in range(down - 1) for c in range(wide - 1)]
         mesh = bpy.data.meshes.new(name)
         mesh.from_pydata(spots, [], faces)
         obj = bpy.data.objects.new(name, mesh)
@@ -1753,6 +1754,20 @@ class Settle(Case):
         moved = [self.do({"do": "settle", "on": self.sheet(f"Sheet{k}").name, "keep": keep}, view=self.canvas())["steps"][0]["moved_px"] for k, keep in enumerate((0.0, 0.5, 0.9))]
         self.assertGreater(moved[0], 1.2 * moved[1])
         self.assertGreater(moved[1], 2.0 * moved[2])
+
+    def test_the_stiffer_it_is_the_fewer_small_folds_it_gets(self) -> None:
+        """A curtain swings against a row of knobs."""
+        for k in range(5):
+            _ = ball(f"Knob{k}", at=(0.2 * k - 0.4, 0.0, 0.2), radius=0.05)
+        waves = {}
+        for stiff in (0.8, 1.0):
+            cloth = self.sheet(f"Sheet{stiff}", fine=3)
+            before = places(cloth)
+            _ = self.do({"do": "settle", "on": cloth.name, "onto": "Knob*", "stiff": stiff, "time": 1.0}, view=self.canvas())
+            went = (places(cloth) - before).reshape(85, 61, 3)
+            waves[stiff] = float(np.linalg.norm(went[2:] - 2.0 * went[1:-1] + went[:-2], axis=2)[20:].max())  # below where it is held
+            bpy.data.objects.remove(cloth)
+        self.assertLess(waves[1.0], 0.95 * waves[0.8])
 
     def test_wind_blows_across_the_picture_and_toward_the_viewer(self) -> None:
         view = self.canvas()
@@ -1803,6 +1818,21 @@ class Settle(Case):
         np.testing.assert_allclose(np.array([gap.find_nearest(Vector(place))[3] for place in after[2].tolist()], dtype=np.float64), np.array(off, dtype=np.float64), atol=0.03)
         told = self.do({"do": "settle", "on": "Skirt", "with": []}, view=view)["steps"][0]
         self.assertEqual(told["with"], [])
+
+    def test_what_lies_over_folds_is_not_torn_by_them(self) -> None:
+        """A sash round a pleated skirt touches the crests alone: the cloth nearest to it is now one side of a fold, now the other, and these go apart."""
+        _ = self.skirt(fold=24)
+        view = self.canvas()
+        _ = self.do({"do": "revolve", "profile": [[256 + 3 * k, 118 + 5 * k] for k in range(22)], "axis": [[200, 100], [200, 300]], "sides": 144, "close": False, "name": "Sash"}, view=view)
+        sash = bpy.data.objects["Sash"]
+        ends = np.array([edge.vertices[:] for edge in sash.data.edges])
+        before, long = places(sash), self.lengths(sash)
+        told = self.do({"do": "settle", "on": "Skirt", "with": "Sash", "keep": 0.35, "time": 0.7}, view=view)["steps"][0]
+        self.assertEqual(told["with"], ["Sash"])
+        went = places(sash) - before
+        self.assertGreater(float(np.linalg.norm(went, axis=1).max()), 0.05)
+        apart = np.linalg.norm(went[ends[:, 0]] - went[ends[:, 1]], axis=1) / long
+        self.assertLess(float(np.quantile(apart, 0.99)), 0.25)
 
     def test_wrong_words(self) -> None:
         _ = self.sheet()

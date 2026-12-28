@@ -45,7 +45,7 @@ the side from which it is out soonest, all of it one way. What a suit has under 
 
 ## settle
 Let cloth fall as it would: a skirt, a petticoat, coat tails, a cape or a hanging panel, drawn with its folds, comes down by its own weight, in the pose the figure is in. `on` the cloths, the innermost first; `onto` what they
-come to lie on: the body, the leg, the skirt below. Its lining, its trims and what is sewn on it go along by themselves (`with` names them instead, `[]` none). Held where it is sewn on: its top, or all of it within `held`, an outline of pixels (what a belt lies on).
+come to lie on: the body, the leg, the skirt below. Its lining, its trims and what is sewn on it go along by themselves (`with` names them instead, `[]` none; a sash that lies on the crests of its folds alone goes along when named there). Held where it is sewn on: its top, or all of it within `held`, an outline of pixels (what a belt lies on).
 `keep` 0 to 1, how much shape of its own it has: 0 a thin cape, 0.35 a skirt, 0.4 a stiff panel, 0.6 the tails of a coat that swings out, 0.85 a petticoat, which must hold the skirt out; `stiff` 0.8 against bending: 1 makes few wide folds, 0.3 many small ones; `wind` [across, down] or
 [across, down, toward you] as shares of its weight: 0.1 to 0.3 brings the tails to life; `lift` 3 pixels off what is under it; `time` 2 seconds. How far it moved is told as `moved_px`; `stretched` above 0.1 means it was drawn too small for what it lies on.
 
@@ -101,6 +101,11 @@ it; `flare` how far the upper rim stands off, below 0 the lower one; `taut` true
 A cloth that hangs: cape, coat tails, scarf's end, banner, curtain, apron. `lines` two or more paths, each running the same way across it: the edge it is held by first, then
 where it passes, its hem last (`[x, y, nearer]` to billow); `folds` how many, opening toward the hem, `fold` pixels deep; `onto` the name of what it is held by (or true): it then
 lies over all that shows there, `lift` 6 off it. Draw it from the side you see it best from, a cape from the back. `depth`; `nearer`; `thick` 3; `seed`; `name`; `colour`; `mirror`.
+
+## pleat
+Lay finished cloth in folds. A tailor cuts, borders and embroiders a cloth while it is flat and gathers it then: so make a skirt, a cape or coat tails as a smooth `revolve` or `cloth`, cut, `trim`, dye and paint it, and `pleat` it last,
+before the pose. Its edge stays one clean line and a pattern runs on over every fold; its lining, its trims and what is sewn on it go along (`with` names them instead, `[]` none). `on` the cloths; `axis` two pixels, from where it is held to its end, in the middle it goes round
+(default: down through its own middle); `depth` the name of what it goes round; `pleats` 12 for a full round, `fold` pixels deep at the end, `vary` 0.5, `seed` as for `revolve`. Its faces must be small enough to show a fold: `sides` 20 to a pleat.
 
 ## trim
 A strap or a cord along the open edge of a cloth, mitred at its corners: all of the edge nearest to one pixel, `path` `[[x, y]]`, or the stretch of it that a longer `path` runs beside; or, with `rim` false, along `path` as drawn on a form: hems, piping, seams, a harness. `width` 10; `thick`; `section` FLAT, ROUND

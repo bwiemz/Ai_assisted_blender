@@ -45,7 +45,9 @@ _EDGE = 0.03  # of a cloth's height: how much of its top is held, if nothing is 
 _WEIGHT = 0.2  # kilograms a square metre
 _RATE, _SUBSTEPS = 60, 10
 _SAG = 0.3  # metres that a cloth with next to no shape of its own hangs below where it was drawn, were nothing else holding it
-_CRUMPLE = 0.02  # of a cloth's size: folds smaller than that are none
+_REACH = 4.0  # times as far as something lies off a cloth: what of the cloth is farther tells next to nothing of where it goes
+_CELL = 0.5  # of how far something lies off a cloth: finer than that the cloth need not be known
+_CRUMPLE, _STIFF = 0.02, 0.8  # of a cloth's size: folds smaller than that are none; twice as large, if it is as stiff as can be
 
 
 def settle(work: Work, *, on: object, onto: object = None, held: object = None, wind: object = (0.0, 0.0), stiff: float = 0.8,
@@ -218,8 +220,8 @@ def _fallen(places: Floats, triangles: Ints, still: Bools, walls: Sequence[tuple
             bends=wings, bend_rest=bent.astype(np.float32), bend_compliance=(np.maximum(bent, 1e-5) ** 2 / 10.0 ** (4.0 * firm - 5.5)).astype(np.float32),
             colliders=list(walls), thickness=gap, friction=0.15, self_radius=0.3 * float(np.median(rest)),
             gravity=tuple((pull * (k + 1) / len(parts)).tolist()), dt=1.0 / _RATE, substeps=_SUBSTEPS, steps=count, damping=1.5, velocities=speed)
-    after = places + _evened(now[:3 * len(places)].reshape(-1, 3).astype(np.float64) - places, edges.astype(np.int64), rest,
-                             _CRUMPLE * float(np.ptp(places, axis=0).max()), still)
+    small = _CRUMPLE * (1.0 + max(firm - _STIFF, 0.0) / (1.0 - _STIFF)) * float(np.ptp(places, axis=0).max())
+    after = places + _evened(now[:3 * len(places)].reshape(-1, 3).astype(np.float64) - places, edges.astype(np.int64), rest, small, still)
     long = np.linalg.norm(after[edges[:, 0]] - after[edges[:, 1]], axis=1)
     return after, float(np.maximum(long - rest, 0.0).sum() / rest.sum())
 
@@ -232,7 +234,7 @@ def _evened(values: Floats, edges: Ints, lengths: Floats, wide: float, still: Bo
     ends, near = np.concatenate([edges, edges[:, ::-1]]), np.concatenate([near, near])
     whole = np.maximum(np.bincount(ends[:, 0], near, len(values)), 1e-12)
     out: Floats = values
-    for _round in range(min(max(round(2.0 * (wide / middle) ** 2), 4), 80)):
+    for _round in range(min(max(round(2.0 * (wide / middle) ** 2), 4), 320)):
         mean: Floats = np.column_stack([np.bincount(ends[:, 0], near * out[ends[:, 1], k], len(values)) for k in range(values.shape[1])]) / whole[:, None]
         out = np.asarray(0.5 * (out + mean), dtype=np.float64)
         if still is not None:
@@ -252,8 +254,33 @@ def _frames(places: Floats, triangles: Ints, toward: Ints) -> Floats:
     return cast(Floats, np.stack([along, np.cross(out, along), out], axis=2))
 
 
+def _as_all_round(points: Floats, off: Floats, places: Floats, moves: Floats) -> Floats:
+    """Where points go that lie ``off`` some places, each of which goes its own way (a turn, 9 numbers, and a shift, 3): as the places round them
+    do, the less the farther away. Seen from so far single places count for nothing, so they are taken together in cells a part of that wide."""
+    out = np.empty_like(points)
+    level = np.floor(np.log2(off))
+    for step in np.unique(level):
+        cells = np.floor((places - places.min(axis=0)) / (_CELL * 2.0**step)).astype(np.int64)
+        across = cells.max(axis=0) + 1
+        _keys, cell, many = np.unique((cells[:, 0] * across[1] + cells[:, 1]) * across[2] + cells[:, 2], return_inverse=True, return_counts=True)
+        mean = np.stack([np.bincount(cell, column) for column in np.hstack((places, moves)).T], axis=1) / many[:, None]
+        order = np.flatnonzero(level == step)
+        order = order[np.argsort(points[order, int(np.ptp(points, axis=0).argmax())])]
+        for some in np.array_split(order, len(order) // 128 + 1):
+            spots, reach = points[some], _REACH * float(off[some].max())
+            near = ((mean[:, :3] > spots.min(axis=0) - reach) & (mean[:, :3] < spots.max(axis=0) + reach)).all(axis=1)
+            middle = spots.mean(axis=0)
+            here, there = spots - middle, mean[near, :3] - middle
+            square = np.square(here).sum(axis=1)[:, None] + np.square(there).sum(axis=1) - 2.0 * here @ there.T
+            weight = many[near] * np.exp(0.5 * (1.0 - square / np.square(off[some])[:, None]))
+            move = (weight / weight.sum(axis=1, keepdims=True)) @ mean[near, 3:]
+            out[some] = np.einsum("nij,nj->ni", move[:, :9].reshape(-1, 3, 3), spots) + move[:, 9:]
+    return out
+
+
 def _taken_along(points: Floats, cloth: Surface, after: Floats) -> Floats:
-    """What lies on a cloth, where the cloth has gone, turned as that has turned there."""
+    """What lies on a cloth, where the cloth has gone, turned as that has turned there. What lies off it, a sash over deep folds, goes as
+    all of the cloth within so far does: the nearest of it is now this side of a fold, now that one, and would tear it."""
     triangles = cloth.triangles.astype(np.int64)
     toward = np.zeros(len(after), dtype=np.int64)
     toward[triangles.ravel()] = triangles[:, (1, 2, 0)].ravel()
@@ -264,8 +291,17 @@ def _taken_along(points: Floats, cloth: Surface, after: Floats) -> Floats:
     left, _sizes, right = np.linalg.svd(_evened(turned.reshape(-1, 9), edges, lengths, _CRUMPLE * size).reshape(-1, 3, 3))
     turned = left @ right  # the nearest turn to the mean of those round it
     small = float(np.ptp(points, axis=0).max()) < _SMALL * size
-    corners, shares = cloth.weights(cloth.nearest(points.mean(axis=0, keepdims=True) if small else points))
+    near = cloth.nearest(points.mean(axis=0, keepdims=True) if small else points)
+    corners, shares = cloth.weights(near)
     if small:
         corners, shares = np.repeat(corners, len(points), axis=0), np.repeat(shares, len(points), axis=0)
-    here = after[corners] + np.einsum("nkij,nkj->nki", turned[corners], points[:, None] - cloth.positions[corners])
-    return np.einsum("nk,nki->ni", shares, here)
+    here = np.einsum("nk,nki->ni", shares, after[corners] + np.einsum("nkij,nkj->nki", turned[corners], points[:, None] - cloth.positions[corners]))
+    if small:
+        return here
+    share = np.clip(near.distance / float(np.median(lengths)) - 0.5, 0.0, 1.0)
+    lies_off = np.flatnonzero(share)
+    if len(lies_off):
+        shift = after - np.einsum("nij,nj->ni", turned, cloth.positions)
+        goes = _as_all_round(points[lies_off], near.distance[lies_off], cloth.positions, np.hstack((turned.reshape(-1, 9), shift)))
+        here[lies_off] += share[lies_off, None] * (goes - here[lies_off])
+    return here

@@ -13,12 +13,14 @@ __all__ = ("edges", "faces", "fewer", "merge", "slice_", "surface")
 
 import math
 from collections.abc import Callable, Sequence
+from itertools import pairwise
 from typing import Any, cast
 
 import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
+from mathutils import Vector
 from mathutils.kdtree import KDTree
 
 from .. import sculpt as _sculpt
@@ -627,20 +629,53 @@ def _cut_to(work: Work, obj: bpy.types.Object, line: Floats, axes: str, *, hole:
 
 def _swept(graph: bmesh.types.BMesh, old: set[Any], near: float) -> None:
     """Take the splinters out that a cut leaves beside it: they have no way of their own, and would be shaded and painted as they please.
-    What lies nearly on the new edge goes onto it, and what was made inside (not ``old``) and is nearly one becomes one; the edge stays."""
+    What lies nearly on the new edge goes onto it, and what was made inside (not ``old``) and is nearly one becomes one; the edge stays.
+    No face turns over by that; and an ear of the edge that is next to nothing goes, for it may be turned over as it is."""
+    graph.normal_update()
     onto: dict[Any, Any] = {}
+
+    def join(vert: Any, others: Sequence[Any]) -> None:
+        """Lay a vertex on the first of others by which no face round it turns over."""
+        out = sum((face.calc_area() * face.normal for face in vert.link_faces), Vector()) if others else None
+        for other in others:
+            onto[vert] = other
+            if all(_faces_so(face, out, onto) for face in vert.link_faces):
+                return
+            del onto[vert]
+
+    def beside(vert: Any) -> list[tuple[float, Any]]:
+        found = [(edge.calc_length(), edge.other_vert(vert)) for edge in vert.link_edges]
+        return sorted((pair for pair in found if pair[0] < near), key=lambda pair: pair[0])
+
     for vert in graph.verts:
-        if vert.is_boundary:
-            continue
-        beside = [(edge.calc_length(), edge.other_vert(vert)) for edge in vert.link_edges]
-        beside = [(long, other) for long, other in beside if other.is_boundary and long < near]
-        if beside:
-            onto[vert] = min(beside, key=lambda pair: pair[0])[1]
+        if not vert.is_boundary:
+            join(vert, [other for _long, other in beside(vert) if other.is_boundary])
     if onto:
         bmesh.ops.weld_verts(graph, targetmap=onto)
-    made = [vert for vert in graph.verts if vert not in old and not vert.is_boundary]
-    if made:
-        _ = bmesh.ops.remove_doubles(graph, verts=made, dist=near)
+        onto.clear()
+    taken: set[Any] = set()
+    for vert in [vert for vert in graph.verts if vert not in old and not vert.is_boundary]:
+        if vert in taken:
+            continue
+        join(vert, [other for _long, other in beside(vert) if other not in old and other not in onto and not other.is_boundary])
+        if vert in onto:
+            taken.add(onto[vert])
+    if onto:
+        bmesh.ops.weld_verts(graph, targetmap=onto)
+    ears = [face for face in graph.faces if sum(edge.is_boundary for edge in face.edges) >= len(face.edges) - 1
+            and 2.0 * face.calc_area() < 0.1 * near * max(edge.calc_length() for edge in face.edges)]
+    if 0 < len(ears) < len(graph.faces):
+        _ = bmesh.ops.delete(graph, geom=cast(Any, ears), context='FACES')
+
+
+def _faces_so(face: Any, out: Any, onto: dict[Any, Any]) -> bool:
+    """Whether a face looks a way with some of its corners laid on others, or is gone then."""
+    corners = list(dict.fromkeys(onto.get(vert, vert) for vert in face.verts))
+    if len(corners) < 3:
+        return True
+    first = corners[0].co
+    turned = sum(((one.co - first).cross(other.co - first) for one, other in pairwise(corners[1:])), Vector())
+    return float(turned.dot(out)) > 0.0
 
 
 def _cover(work: Work, obj: bpy.types.Object, picked: Sequence[int], lift: float, name: str | None, colour: object,
