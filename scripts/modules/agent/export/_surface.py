@@ -83,6 +83,8 @@ class Surface:
     light: bool = False
     #: A shader group that does more than its inputs say.
     guessed: bool = False
+    #: Its back is not there.
+    culled: bool = False
 
 
 def is_weather(node: Any) -> bool:
@@ -246,6 +248,8 @@ def _mix(node: Any, inside: Inside) -> Surface | None:
     share = _value(node.inputs[0], inside)
     if isinstance(share, Fed) and first.clear and second.metallic == (1.0,) and _fed_by_one_of(*_place(share), _SLANTS):
         return _pane(first, second)
+    if isinstance(share, Fed) and second.clear and not first.clear and _is_back(share):
+        return replace(first, culled=True)
     if isinstance(share, Fed) and _fed_by_one_of(*_place(share), _SIDES):
         # Seen from the front by somebody: what is there and not what lets them look past it.
         return first if not first.clear else second
@@ -272,7 +276,13 @@ def _both(first: Surface, second: Surface, share: Value) -> Surface:
     return Surface(_between(first.color, second.color, share), _between(first.roughness, second.roughness, share),
                    _between(first.metallic, second.metallic, share), _between(first.opacity, second.opacity, share),
                    glow, strength, first.normal or second.normal, light=first.light and second.light,
-                   guessed=first.guessed or second.guessed)
+                   guessed=first.guessed or second.guessed, culled=first.culled and second.culled)
+
+
+def _is_back(fed: Fed) -> bool:
+    """Whether it is nothing but which side is seen."""
+    found = feeds(fed.socket)
+    return found is not None and found[0].bl_idname == "ShaderNodeNewGeometry" and found[1].name == "Backfacing"
 
 
 def _place(fed: Fed) -> tuple[Any, Inside]:
@@ -294,16 +304,19 @@ def _add(node: Any, inside: Inside) -> Surface | None:
 
 #: Nodes that take what light has fallen on a surface: no picture of the surface alone shows what is made of that.
 _LIT = frozenset({"ShaderNodeShaderToRGB", "ShaderNodeRaycast"})
+#: What a colour is called that light falls on.
+_OF_A_SURFACE = frozenset({"base color", "albedo", "diffuse", "diffuse color"})
 
 
 def _group(node: Any, output: Any, inside: Inside) -> Surface | None:
-    """A shader somebody made of others: what is in it, or else what its inputs are called, where that says."""
+    """A shader somebody made of others: what is in it, or else what its inputs are called, where that says. One that
+    makes nothing but light of what a surface has does its own lighting, as a toon shader does: that is no part of it."""
+    named = {socket.name.lower(): socket for socket in node.inputs}
     end = _group_end(node, output)
     if end is not None and not any(each.bl_idname in _LIT for each in node.node_tree.nodes):
         found = _shader(end, (*inside, node))
-        if found is not None:
+        if found is not None and not (found.light and named.keys() & _OF_A_SURFACE):
             return found
-    named = {socket.name.lower(): socket for socket in node.inputs}
 
     def given(*names: str) -> Any:
         return next((named[name] for name in names if name in named), None)

@@ -9,7 +9,7 @@ automation tests or a commandlet in it and read its log. Blender-free: the check
 
 Nothing here writes in the engine's folder: every Unreal process (the editor, UBT) runs in a
 sandbox (``bwrap``, ``sandboxed``) where that folder is the read-only lower layer of an overlay
-whose writes go to a throwaway tmpfs. Left alone, the editor writes there: Python bytecode of the
+whose writes go to a throwaway tmpfs, or without overlays is read-only itself. Left alone, the editor writes there: Python bytecode of the
 engine's plugins, saved editor settings, and for a project with code UBT's target queries, whose
 log rotation deletes older backups. Plugins are built by UBT for the project's own editor target,
 after a dry run that refuses a build that would make or remake any file in the engine.
@@ -36,6 +36,7 @@ import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import cache
 from pathlib import Path
 from typing import cast
 
@@ -55,6 +56,9 @@ DEFAULT_ROOT = Path("~/UE5.9-src")
 CONTENT_FOLDER = "BlenderAgent"
 #: The port of the engine's own Zen server (``BLENDER_AGENT_UE_ZEN_PORT``).
 ZEN_PORT = int(os.environ.get("BLENDER_AGENT_UE_ZEN_PORT", "8559"))
+#: The engine's folders that Unreal must be able to write in, where no overlay can be mounted: the editor's settings and
+#: logs, the shader code it writes, and UBT's own log, without which UBT crashes at its start.
+WRITTEN = ("Engine/Saved", "Engine/Intermediate/ShaderAutogen", "Engine/Programs/UnrealBuildTool")
 #: The most memory an Unreal run may take.
 MEMORY_MAX = "20G"
 #: UBT's exit codes when its dotnet segfaults: the shell's 128 + SIGSEGV, or the signal itself.
@@ -422,16 +426,41 @@ def sandboxed(line: Sequence[str]) -> list[str]:
     """
     ``line`` run where the engine's folder (``engine_root``) is the read-only lower layer of an
     overlay whose writes go to a throwaway tmpfs (``bwrap``): what it writes there is gone when
-    it ends, and the engine is never written. The rest of the machine is as it is (devices, the
-    GPU and the network included). The sandbox ends with the process that started it.
+    it ends, and the engine is never written. Where no overlay can be mounted (the kernel's module
+    is missing, as after a kernel update until the computer restarts, or ``bwrap`` is older than
+    0.11), the engine's folder is read-only, but for throwaway copies in memory of the folders
+    Unreal cannot do without writing in (``WRITTEN``). The rest of the machine is as it is
+    (devices, the GPU and the network included). The sandbox ends with the process that started it.
 
     :raises RuntimeError: Without ``bwrap``: nothing Unreal runs unsandboxed.
     """
     if shutil.which("bwrap") is None:
         raise RuntimeError("bwrap is not installed: Unreal only runs with its engine folder kept unwritten")
-    root = str(engine_root().resolve())
-    return ["bwrap", "--die-with-parent", "--dev-bind", "/", "/", "--overlay-src", root, "--tmp-overlay", root,
-            "--", *line]
+    root = engine_root().resolve()
+    machine = ["bwrap", "--die-with-parent", "--dev-bind", "/", "/"]
+    if _overlays(root):
+        return [*machine, "--overlay-src", str(root), "--tmp-overlay", str(root), "--", *line]
+    machine += ["--ro-bind", str(root), str(root)]
+    folders = [str(root / name) for name in WRITTEN if (root / name).is_dir()]
+    for folder in folders:  # what is bound comes from outside the sandbox: the engine's own folder, not the empty one
+        machine += ["--tmpfs", folder, "--ro-bind", folder, f"{folder}/{_ORIGINAL}"]
+    copy = f'while [ "$1" != -- ]; do cp -a "$1/{_ORIGINAL}/." "$1/" || exit 1; shift; done; shift; exec "$@"'
+    return [*machine, "--", "sh", "-c", copy, "sh", *folders, "--", *line]
+
+
+#: Where a folder of ``WRITTEN`` has the engine's own files, read-only, beside their copies.
+_ORIGINAL = ".agent_original"
+
+
+@cache
+def _overlays(root: Path) -> bool:
+    """Whether ``bwrap`` can lay an overlay over ``root``."""
+    tried = subprocess.run(["bwrap", "--dev-bind", "/", "/", "--overlay-src", str(root), "--tmp-overlay", str(root),
+                            "--", "true"], capture_output=True, text=True, check=False)
+    if tried.returncode != 0:
+        print(f"no overlay over the engine's folder, which is read-only instead: {tried.stderr.strip()}",
+              file=sys.stderr)
+    return tried.returncode == 0
 
 
 def engine_outputs(outdated: Mapping[str, object], root: Path) -> list[str]:

@@ -72,6 +72,15 @@ class FramingTest(unittest.TestCase):
         noise = np.random.default_rng(0).random((1024, 1024, 3), dtype=np.float32)
         busy = self.framing(picture(1024, (300, 200, 724, 824), alpha=False, background=noise))
         self.assertIn("no_alpha_and_busy_background", cast("list[str]", busy["problems"]))
+        # There the subject is not told from what is behind it: nothing is said of the edges.
+        self.assertNotIn("touches_edge", cast("list[str]", busy["problems"]))
+        # A backdrop that grows darker to one side and below, with a speck of noise at the edge.
+        down, across = np.mgrid[0.0:1.0:1024j, 0.0:1.0:1024j].astype(np.float32)
+        shaded = np.repeat((0.9 - 0.2 * down - 0.15 * across)[..., None], 3, axis=2)
+        shaded[500, 0] = 0.1
+        graded = self.framing(picture(1024, (300, 200, 724, 824), alpha=False, background=shaded))
+        self.assertTrue(graded["ok"], graded)
+        self.assertEqual(graded["bbox"], [300, 200, 724, 824])
         empty = self.framing(np.zeros((1024, 1024, 4), dtype=np.float32))
         self.assertEqual(empty["problems"], ["no_subject"])
         self.assertIsNone(empty["bbox"])

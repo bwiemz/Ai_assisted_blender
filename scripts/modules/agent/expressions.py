@@ -782,7 +782,10 @@ def _undo_overlay(head: bpy.types.Object, mesh: bpy.types.Mesh, count: int,
     for layer in [layer for layer in mesh.uv_layers if layer.name not in uv_maps]:
         mesh.uv_layers.remove(layer)
     if len(mesh.materials) != len(slots):
-        # clear and refill, not pop: pop leaves the object's slot count stale.
+        # clear and refill, not pop: pop leaves the object's slot count stale. (clear gives every face the first slot.)
+        slot_of = np.zeros(len(mesh.polygons), dtype=np.int32)
+        mesh.polygons.foreach_get("material_index", slot_of)
         mesh.materials.clear()
         for material in slots:
             mesh.materials.append(material)
+        mesh.polygons.foreach_set("material_index", slot_of)

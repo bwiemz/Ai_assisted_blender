@@ -173,6 +173,58 @@ class IngestPrepTest(unittest.TestCase):
                 self.assertEqual((health["non_manifold_edges"], health["boundary_edges"], health["loose_verts"]),
                                  (0, 0, 0))
 
+    def test_clean_pulls_surfaces_apart(self) -> None:
+        """Surfaces grown together along an edge, as a generator makes them, are parted; nothing moves or opens."""
+        bm = bmesh.new()
+        for x in (0.0, 1.0):
+            _ = bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation((x, x, 0.0)))
+        _ = bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=1e-5)
+        mesh = bpy.data.meshes.new("Blocks")
+        bm.to_mesh(mesh)
+        bm.free()
+        obj = bpy.data.objects.new("Blocks", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        self.assertEqual(agent.health.report(obj, check_uv=False)["non_manifold_edges"], 1)
+        report = agent.ingest.clean(obj)
+        self.assertEqual(report["pulled_apart"], 1)
+        health = agent.health.report(obj, check_uv=False)
+        self.assertEqual((health["non_manifold_edges"], health["boundary_edges"]), (0, 0))
+        self.assertAlmostEqual(fx.signed_volume(obj), 2.0, places=5)
+
+    def test_upright(self) -> None:
+        """A house pictured from above leans to its front; a ball has no way up to tell."""
+        def house(lean: float, yaw: float) -> bpy.types.Object:
+            bm = bmesh.new()
+            _ = bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Diagonal((3.0, 2.0, 2.0, 1.0)))
+            top = [face for face in bm.faces if face.normal.z > 0.9]
+            ridge = bmesh.ops.extrude_face_region(bm, geom=[*top])["geom"]
+            for vert in ridge:
+                if isinstance(vert, bmesh.types.BMVert):
+                    vert.co = (vert.co.x, 0.1 * vert.co.y, 2.2)
+            bm.transform(Matrix.Rotation(math.radians(lean), 4, 'X') @ Matrix.Rotation(math.radians(yaw), 4, 'Z'))
+            mesh = bpy.data.meshes.new("House")
+            bm.to_mesh(mesh)
+            bm.free()
+            obj = bpy.data.objects.new("House", mesh)
+            bpy.context.scene.collection.objects.link(obj)
+            return obj
+
+        for lean, yaw in ((0.0, 30.0), (20.0, 0.0), (35.0, 30.0), (50.0, 200.0)):
+            with self.subTest(lean=lean, yaw=yaw):
+                obj = house(lean, yaw)
+                obj.location, obj.scale = (1.0, 2.0, 3.0), (2.0, 2.0, 2.0)
+                bpy.context.view_layer.update()
+                told = agent.ingest.upright(obj)
+                self.assertAlmostEqual(told["turned"], lean, delta=0.3)
+                self.assertAlmostEqual(np.ptp(positions(obj, world=True)[:, 2]), 2.0 * 3.2, delta=0.06)
+        _ = bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=4)
+        ball = bpy.context.active_object
+        assert ball is not None
+        self.assertEqual(agent.ingest.upright(ball)["turned"], 0.0)
+        self.assertEqual(agent.ingest.upright(fx.humanoid(texture=False))["turned"], 0.0)
+        with self.assertRaisesRegex(ValueError, "most"):
+            _ = agent.ingest.upright(ball, most=90.0)
+
     def test_clean_leaves_a_clean_mesh_alone(self) -> None:
         # Marching cubes leaves slivers thinner than merge_distance beside their neighbours: thin,
         # but not lying on another face.

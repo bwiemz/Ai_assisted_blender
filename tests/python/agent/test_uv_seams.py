@@ -627,6 +627,35 @@ class UvSeamsTest(unittest.TestCase):
         report = agent.uv.auto_seams(obj)
         self.assertLessEqual(report["islands"], 3, report.get("warning"))
         self.assertNotIn("max_islands", report.get("warning", ""))
+        # Blender's solver gives such an island up, and once left all of it on one point.
+        self.assertNotIn("no room", report.get("warning", ""))
+        whole = np.zeros(len(mesh.edges), dtype=np.bool_)
+        with agent._seams.Unwrapper(obj, "UVMap", "MINIMUM_STRETCH") as unwrapper:
+            uvs, islands = unwrapper.unwrap(whole)
+        self.assertEqual(islands.max(), 0)
+        self.assertGreater(np.ptp(uvs, axis=0).min(), 0.1)
+        self.assertFalse(agent._seams.squeezed(agent._seams.graph(obj), uvs, islands).any())
+        self.assertTrue(agent._seams.squeezed(agent._seams.graph(obj), np.zeros_like(uvs), islands).any())
+
+    def test_lay_flat_gives_every_face_a_place(self) -> None:
+        """The search for seams stops with islands that still lie over themselves: they are parted."""
+        _ = bpy.ops.mesh.primitive_monkey_add()
+        obj = active()
+        folded = agent.uv.auto_seams(obj, max_islands=4)
+        before = agent.health.report(obj, self_intersections=False)["uv"]
+        self.assertGreater(before["overlapping_faces"], 0, folded)
+        report = agent.uv.auto_seams(obj, max_islands=4, lay_flat=True)
+        after = agent.health.report(obj, self_intersections=False)["uv"]
+        self.assertEqual((after["overlapping_faces"], after["zero_area_faces"], after["flipped_faces"]), (0, 0, 0))
+        self.assertEqual(after["out_of_bounds_faces"], 0)
+        self.assertGreater(report["islands"], folded["islands"])
+        self.assertEqual(report["islands"], after["islands"])
+        self.assertNotIn("overlap", report.get("warning", ""))
+        # Its seams are the islands' borders, so another unwrap by them has the same islands.
+        self.assertEqual(int(seam_flags(obj).sum()), report["seam_edges"])
+        for bad in (1, "yes", None):
+            with self.assertRaisesRegex(TypeError, "lay_flat"):
+                _ = agent.uv.auto_seams(obj, lay_flat=bad)  # pyright: ignore[reportArgumentType]
 
     def test_bad_arguments_name_themselves(self) -> None:
         _ = bpy.ops.mesh.primitive_monkey_add()

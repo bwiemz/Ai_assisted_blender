@@ -313,6 +313,22 @@ class OverlayTest(unittest.TestCase):
         for name, values in reloaded_pixels(made).items():
             np.testing.assert_allclose(values, before[name], atol=1e-6, err_msg=name)
 
+    def test_overlay_that_fails_leaves_the_faces_their_materials(self) -> None:
+        head = anime_head(subdivisions=1)
+        mesh = head.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        for name in ("Skin", "Lips"):
+            mesh.materials.append(bpy.data.materials.new(name))
+        own = np.arange(len(mesh.polygons), dtype=np.int32) % 2
+        mesh.polygons.foreach_set("material_index", own)
+        with mock.patch.object(expressions, "_add_pieces", side_effect=RuntimeError("it went wrong")), \
+                self.assertRaisesRegex(RuntimeError, "it went wrong"):
+            _ = expressions.overlay(head, "BLUSH")
+        self.assertEqual(self.slot_materials(head), ["Skin", "Lips"])
+        after = np.zeros_like(own)
+        mesh.polygons.foreach_get("material_index", after)
+        np.testing.assert_array_equal(after, own)
+
     def test_overlay_needs_landmarks(self) -> None:
         _ = bpy.ops.mesh.primitive_uv_sphere_add()
         sphere = bpy.context.active_object

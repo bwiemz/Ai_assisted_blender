@@ -212,11 +212,15 @@ bool subdivide_edgeDiff(MatrixXi &F, MatrixXd &V, MatrixXd &N, MatrixXd &Q, Matr
                             (orient_diff[2] - orient.orient + 4) % 4);
         face_spaces[i] = (orient);
     }
+    // By how much the edges are too long, both sides of each counted. A field that fits together needs up to 0.6 splits
+    // for each of these; around a triangle whose three do not add up to nothing they never get shorter.
+    long long excess = 0;
     for (int i = 0; i < E2E.size(); ++i) {
         int v0 = F(i % 3, i / 3), v1 = F((i + 1) % 3, i / 3);
         if (nonmanifold[v0] || nonmanifold[v1]) continue;
         double length = (V.col(v0) - V.col(v1)).squaredNorm();
         Vector2i diff = diffs[i];
+        excess += std::max(0, std::max(abs(diff[0]), abs(diff[1])) - max_len);
         if (abs(diff[0]) > max_len || abs(diff[1]) > max_len) {
             int other = E2E[i];
             if (other == -1 || other > i) {
@@ -301,6 +305,10 @@ bool subdivide_edgeDiff(MatrixXi &F, MatrixXd &V, MatrixXd &N, MatrixXd &Q, Matr
             continue;
         }
         if (abs(diffs[e0][0]) < 2 && abs(diffs[e0][1]) < 2) continue;
+        if (nSplit >= 8 * excess) {
+            fprintf(stderr, "endless split\n");
+            return false;
+        }
         if (f1 != -1) {
             face_edgeOrients.push_back(Vector3i());
             sharp_edges.push_back(0);
@@ -402,7 +410,8 @@ bool subdivide_edgeDiff(MatrixXi &F, MatrixXd &V, MatrixXd &N, MatrixXd &Q, Matr
             
             auto Dsp1 = diffs[e1 / 3 * 3 + (e1 + 2) % 3];
             int orient = 0;
-            while (rshift90(D01, orient) != Ds10) orient += 1;
+            while (orient < 4 && rshift90(D01, orient) != Ds10) orient += 1;
+            if (orient == 4) return false;
             Vector2i Dsn0 = rshift90(D0n, orient);
             
             F.col(f1) << vn, v0, v1p;

@@ -3,7 +3,8 @@
 #
 # Layout (override with the environment variables below; <version> is this source's, as in 5.4):
 #   ${BLENDER_AGENT_ROOT}/lib/linux_x64     precompiled libraries, at the commit this source pins as
-#                                           its lib/linux_x64 submodule (BLENDER_AGENT_LIB_DIR)
+#                                           its lib/linux_x64 submodule (BLENDER_AGENT_LIB_DIR); or in
+#                                           lib-<version>/linux_x64, beside another version's
 #   ${BLENDER_AGENT_ROOT}/deps/optix        OptiX 9.0 SDK headers (github.com/NVIDIA/optix-dev)
 #   ${BLENDER_AGENT_ROOT}/deps/dlss         DLSS SDK headers (github.com/NVIDIA/DLSS, include/ only)
 #   ${BLENDER_AGENT_ROOT}/build-<version>   CMake/Ninja build directory (BLENDER_AGENT_BUILD_DIR)
@@ -23,7 +24,6 @@ refuse_protected "${install_dir}" "the install directory"
 refuse_protected "${build_dir}" "the build directory"
 
 # The libraries of another version configure, and then fail to compile or link much later.
-lib_wanted="$(git -C "${src_dir}" ls-tree HEAD lib/linux_x64 2>/dev/null | awk '{print $3}')"
 lib_found="$(git -C "${lib_dir}" rev-parse HEAD 2>/dev/null || true)"
 if [[ ! -d "${lib_dir}" || ( -n "${lib_wanted}" && -e "${lib_dir}/.git" && "${lib_found}" != "${lib_wanted}" ) ]]; then
   if [[ "${BLENDER_AGENT_ANY_LIBS:-0}" != "1" ]]; then

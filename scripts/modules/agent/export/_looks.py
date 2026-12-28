@@ -7,29 +7,36 @@
 
 """
 Materials as an engine's plain surface takes them: a colour, how rough, how metallic, what it gives off, how much shows
-through it, and the images that feed those. What only Blender's nodes can draw (noise, ramps, mixes) comes out as the
-colour the material shows in the viewport, and is named in ``approximate``.
+through it, and the images that feed those. Cut-out leaves stay cut out, and a toon material gives its colour or picture,
+to be lit like the rest. What only Blender's nodes can draw (noise, ramps, mixes) comes out as the picture under it, else
+as the colour the material shows in the viewport, and is named in ``approximate``.
 """
 
 from __future__ import annotations
 
 import hashlib
 from collections.abc import Container
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
 import bpy
 
-from ._surface import Fed, Numbers, Surface, Value, feeds, principled, read
+from ._surface import Fed, Mixed, Numbers, Surface, Value, feeds, principled, read
 
-__all__ = ("PLAIN", "Look", "Picture", "is_volume", "look", "repeats", "stamp")
+__all__ = ("PLAIN", "Look", "Picture", "is_volume", "laid", "look", "stamp")
 
 #: The viewport colour of a material nobody gave one.
 _UNSET = (0.8, 0.8, 0.8)
 #: Image files Unreal imports as they are.
 _SUFFIXES = (".png", ".jpg", ".jpeg", ".tga", ".bmp", ".exr", ".hdr", ".psd")
 _CHANNELS = ("Red", "Green", "Blue")
+#: Nodes that only shift the colours of what goes in as Color.
+_TINTS = ("ShaderNodeHueSaturation", "ShaderNodeGamma", "ShaderNodeBrightContrast", "ShaderNodeRGBCurve")
+#: Marks of materials drawn in flat colours, that no light of theirs is meant by: ``agent.toon``'s, and what lies over them.
+_DRAWN = ("agent_toon_material", "agent_overlay")
+#: Whose UV map is the material's, where its pictures are laid by several: an engine's plain surface has one.
+_FIRST = ("color", "opacity", "emission", "normal", "roughness", "metallic")
 
 
 @dataclass
@@ -41,6 +48,8 @@ class Picture:
     channel: int | None = None
     #: How often it repeats over the UV map.
     repeats: tuple[float, float] = (1.0, 1.0)
+    #: The UV map it is laid by; "": the mesh's active one.
+    uv_map: str = ""
 
     @property
     def srgb(self) -> bool:
@@ -93,6 +102,12 @@ class Look:
     #: What all that was read from; None when only the viewport tells.
     surface: Surface | None = field(default=None, repr=False, compare=False)
 
+    @property
+    def uv_map(self) -> str | None:
+        """The UV map its pictures are laid by; "": the mesh's active one; None: it has no pictures."""
+        first = next((self.pictures[what] for what in _FIRST if what in self.pictures), None)
+        return None if first is None else first.uv_map
+
 
 #: What faces without a material look like.
 PLAIN = Look()
@@ -102,14 +117,18 @@ def _is_uv(node: Any, output: Any) -> bool:
     return node.bl_idname == "ShaderNodeUVMap" or (node.bl_idname == "ShaderNodeTexCoord" and output.name == "UV")
 
 
-def repeats(node: Any) -> tuple[float, float] | None:
-    """How often an Image Texture node repeats its image over the mesh's UV map; None when it is laid some other
-    way (by position, projected, or by nodes)."""
+def _map_of(node: Any) -> str:
+    return str(node.uv_map) if node.bl_idname == "ShaderNodeUVMap" else ""
+
+
+def laid(node: Any) -> tuple[tuple[float, float], str] | None:
+    """How often an Image Texture node repeats its image over the mesh's UV map, and which map that is ("": the active
+    one); None when it is laid some other way (by position, projected, or by nodes)."""
     if node.projection != 'FLAT':
         return None
     found = feeds(node.inputs["Vector"])
     if found is None or _is_uv(*found):
-        return 1.0, 1.0
+        return (1.0, 1.0), "" if found is None else _map_of(found[0])
     if found[0].bl_idname != "ShaderNodeMapping" or found[0].vector_type != 'POINT':
         return None
     mapping = found[0]
@@ -121,7 +140,7 @@ def repeats(node: Any) -> tuple[float, float] | None:
     if any(abs(each) > 1e-6 for name in ("Location", "Rotation") for each in mapping.inputs[name].default_value):
         return None
     scale = mapping.inputs["Scale"].default_value
-    return float(scale[0]), float(scale[1])
+    return (float(scale[0]), float(scale[1])), _map_of(before[0])
 
 
 def _picture(socket: Any) -> Picture | None:
@@ -131,8 +150,8 @@ def _picture(socket: Any) -> Picture | None:
         return None
     node, output = found
     if node.bl_idname == "ShaderNodeTexImage" and node.image is not None and node.image.source in ('FILE', 'GENERATED'):
-        laid = repeats(node)
-        return None if laid is None else Picture(node.image, 3 if output.name == "Alpha" else None, laid)
+        lies = laid(node)
+        return None if lies is None else Picture(node.image, 3 if output.name == "Alpha" else None, *lies)
     if node.bl_idname == "ShaderNodeSeparateColor" and node.mode == 'RGB' and output.name in _CHANNELS:
         inner = _picture(node.inputs[0])
         if inner is not None and inner.channel is None:
@@ -141,6 +160,69 @@ def _picture(socket: Any) -> Picture | None:
     if node.bl_idname == "ShaderNodeNormalMap" and node.space == 'TANGENT':
         return _picture(node.inputs["Color"])
     return None
+
+
+def _beneath(value: Value) -> Picture | None:
+    """The picture that a colour's nodes only change a little: through tints, and under what is mixed over it."""
+    if isinstance(value, Mixed):
+        if value.times:
+            return _beneath(value.first) or _beneath(value.second)
+        return _beneath(value.second if isinstance(value.share, tuple) and value.share[0] > 0.5 else value.first)
+    if not isinstance(value, Fed):
+        return None
+    socket = value.socket
+    for _ in range(32):
+        found = feeds(socket)
+        if found is None:
+            return None
+        picture = _picture(socket)
+        if picture is not None:
+            return picture if picture.channel is None else None
+        node = found[0]
+        if node.bl_idname in _TINTS:
+            socket = node.inputs["Color"]
+        elif node.bl_idname == "ShaderNodeMix" and node.data_type == 'RGBA':
+            share, under, over = (next(each for each in node.inputs if each.identifier == name)
+                                  for name in ("Factor_Float", "A_Color", "B_Color"))
+            if node.blend_type == 'MIX':
+                socket = under if share.is_linked or float(share.default_value) <= 0.5 else over
+            else:
+                socket = under if under.is_linked else over
+        else:
+            return None
+    return None
+
+
+def _mask(value: Value) -> tuple[Picture, bool] | None:
+    """The picture that says where something shows, and whether it does where that is dark; also through one comparison
+    with a number."""
+    if not isinstance(value, Fed):
+        return None
+    picture = _picture(value.socket)
+    if picture is not None:
+        return picture, False
+    found = feeds(value.socket)
+    if found is None or found[0].bl_idname != "ShaderNodeMath" or found[0].operation not in ('GREATER_THAN', 'LESS_THAN'):
+        return None
+    first, second = found[0].inputs[0], found[0].inputs[1]
+    if first.is_linked == second.is_linked:
+        return None
+    picture = _picture(first if first.is_linked else second)
+    return None if picture is None else (picture, (found[0].operation == 'LESS_THAN') == bool(first.is_linked))
+
+
+def _there(value: Value) -> tuple[float, Picture | None] | None:
+    """How much of a surface is there: a number, and the picture it is multiplied with; None for what is neither."""
+    if isinstance(value, tuple):
+        return value[0], None
+    if isinstance(value, Mixed) and value.times:
+        first, second = _there(value.first), _there(value.second)
+        if first is None or second is None or (first[1] is not None and second[1] is not None):
+            return None
+        return first[0] * second[0], first[1] or second[1]
+    turned = isinstance(value, Mixed) and (value.first, value.second) == ((1.0,), (0.0,))
+    found = _mask(value.share if isinstance(value, Mixed) and turned else value)
+    return (1.0, found[0]) if found is not None and found[1] == turned else None
 
 
 def _principled(material: bpy.types.Material) -> Any:
@@ -170,6 +252,8 @@ def look(material: bpy.types.Material | None) -> Look:
     made.surface = read(material)
     if made.surface is None and (shader := _principled(material)) is not None:
         made.surface = principled(shader)
+    if made.surface is not None and made.surface.light and any(material.get(mark) is not None for mark in _DRAWN):
+        made.surface = replace(made.surface, color=made.surface.glow, glow=(0.0, 0.0, 0.0), strength=(0.0,), light=False)
     if made.surface is None:  # a shader of its own: what the viewport shows is all there is to go by
         made.approximate.append("Surface")
     else:
@@ -178,6 +262,10 @@ def look(material: bpy.types.Material | None) -> Look:
         made.blend = "TRANSLUCENT"
     if "opacity" in made.pictures:
         made.blend = "TRANSLUCENT" if material.surface_render_method == 'BLENDED' else "MASKED"
+    for what, picture in list(made.pictures.items()):
+        if picture.uv_map and made.uv_map and picture.uv_map != made.uv_map:
+            del made.pictures[what]
+            made.approximate.append(what.capitalize())
     return made
 
 
@@ -193,6 +281,7 @@ def _take(made: Look, surface: Surface, seen: tuple[float, float, float], throug
     """``surface`` into ``made``; ``seen`` and ``through``: the material's colour and opacity in the viewport."""
     if surface.guessed:
         made.approximate.append("Surface")
+    made.culled = made.culled or surface.culled
 
     def numbers(value: Value, name: str, what: str) -> Numbers | None:
         """A channel's numbers, or None when something feeds it (an image: noted; nodes: ``name`` approximate)."""
@@ -206,6 +295,8 @@ def _take(made: Look, surface: Surface, seen: tuple[float, float, float], throug
         return None
 
     color = numbers(surface.color, "Base Color", "color")
+    if color is None and "color" not in made.pictures and (under := _beneath(surface.color)) is not None:
+        made.pictures["color"] = under
     if color is not None:
         made.color = (color[0], color[1], color[2])
     elif "color" in made.pictures:
@@ -217,8 +308,12 @@ def _take(made: Look, surface: Surface, seen: tuple[float, float, float], throug
         number = numbers(value, name, what)
         setattr(made, what, number[0] if number is not None else 1.0 if what in made.pictures
                 else (_usual(value) or (getattr(made, what),))[0])
-    opacity = numbers(surface.opacity, "Alpha", "opacity")
-    made.opacity = opacity[0] if opacity is not None else 1.0 if "opacity" in made.pictures else through
+    there = _there(surface.opacity)
+    if there is None:
+        made.approximate.append("Alpha")
+    made.opacity, cut = there or (through, None)
+    if cut is not None:
+        made.pictures["opacity"] = cut
     strength = surface.strength[0] if isinstance(surface.strength, tuple) else (_usual(surface.strength) or (1.0,))[0]
     if strength > 0.0 or not isinstance(surface.strength, tuple):
         given = numbers(surface.glow, "Emission Color", "emission")

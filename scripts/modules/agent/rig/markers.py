@@ -48,6 +48,8 @@ MARKERS: tuple[str, ...] = (
 
 _SLICES = 240                  # horizontal slices over the height
 _CELLS = 120                   # occupancy cells per height, for connected pieces in a slice
+_FILLED = 8.0                  # sample points per cell of the surface: with fewer, a wide coat's ring breaks by chance
+_MOST = 1_500_000              # sample points, however large the surface
 # Proportions (Drillis & Contini segment lengths: upper arm 0.186 H, forearm 0.146 H, hand
 # 0.108 H; ankle height 0.039 H).
 _ELBOW = 0.186 / 0.440         # along shoulder -> hand tip
@@ -77,7 +79,7 @@ class _Piece:
 
 def _surface_samples(obj: bpy.types.Object, count: int, seed: int) -> Array:
     """World-space points spread evenly over the evaluated surface (its toon outline set aside),
-    and its vertices."""
+    and its vertices: ``count`` points, or as many as leave no gaps in a slice (``_FILLED``)."""
     with ExitStack() as cleanup:
         _ = outline_off(obj, cleanup)
         depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -99,6 +101,10 @@ def _surface_samples(obj: bpy.types.Object, count: int, seed: int) -> Array:
     area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
     if float(area.sum()) <= 0.0:
         raise ValueError(f"{obj.name!r} has no surface area")
+    height = float(np.ptp(co[:, 2]))
+    if height > 0.0:
+        cells = float(area.sum()) / (height / _SLICES * height / _CELLS)
+        count = max(count, int(min(_FILLED * cells, _MOST)))
     rng = np.random.default_rng(seed)
     pick = rng.choice(len(area), size=count, p=area / area.sum())
     r1, r2 = np.sqrt(rng.random(count)), rng.random(count)
@@ -421,8 +427,13 @@ def _leg(body: _Body, side: float, crotch: int) -> dict[str, Vector]:
     hip, ankle = thigh_axis(hip_z), shin_axis(ankle_z)
     knee = (thigh_axis(knee_z) + shin_axis(knee_z)) / 2.0
 
-    # The foot: everything on this side below the ankle.
-    foot = p[(p[:, 2] < ankle_z) & (side * p[:, 0] > 0.0)]
+    s = "l" if side > 0 else "r"
+    return {f"hip_{s}": body.world(*hip), f"knee_{s}": body.world(*knee), f"ankle_{s}": body.world(*ankle),
+            **_foot(body, side, p[(p[:, 2] < ankle_z) & (side * p[:, 0] > 0.0)])}
+
+
+def _foot(body: _Body, side: float, foot: Array) -> dict[str, Vector]:
+    """The ball and the toe of a foot, given its points: everything on its side below the ankle."""
     if len(foot) < 20:
         raise ValueError(f"found no {'left' if side > 0 else 'right'} foot")
     heel, toe_y = float(foot[:, 1].min()), float(foot[:, 1].max())
@@ -430,10 +441,9 @@ def _leg(body: _Body, side: float, crotch: int) -> dict[str, Vector]:
     ball_y = heel + _BALL * (toe_y - heel)
     across = foot[np.abs(foot[:, 1] - ball_y) < 0.02 * body.height]
     ball_x = float(across[:, 0].mean()) if len(across) else float(front[:, 0].mean())
-    floor = body.z0 + 0.4 * (ankle_z - body.z0)
+    floor = body.z0 + 0.4 * _ANKLE_HEIGHT * body.height
     s = "l" if side > 0 else "r"
-    return {f"hip_{s}": body.world(*hip), f"knee_{s}": body.world(*knee), f"ankle_{s}": body.world(*ankle),
-            f"ball_{s}": body.world(ball_x, ball_y, floor),
+    return {f"ball_{s}": body.world(ball_x, ball_y, floor),
             f"toe_{s}": body.world(float(front[:, 0].mean()), toe_y, floor)}
 
 
@@ -456,14 +466,20 @@ def markers_from_mesh(
     give it the body mesh alone. Modifiers are applied; the object's transform is used.
 
     :param forward: The way the character faces (world; made horizontal).
-    :param samples: Surface points sampled (more for finer meshes; deterministic per seed).
+    :param samples: Surface points sampled at least (more for a large surface, as wide clothes have; deterministic per
+        seed).
     :param seed: Seed of the surface sampling.
     :return: World positions for ``MARKERS`` (``_l`` is the character's left).
     :raises TypeError: If ``obj`` is not a mesh object.
     :raises ValueError: If the mesh has no faces, ``forward`` is vertical, or the body's parts
         (legs, crotch, armpits, arms, neck) cannot be found or a shoulder comes out above the
-        neck; the message says which.
+        neck; the message says which. ``guess_markers`` then goes by what clothes leave free.
     """
+    return _found(_body(obj, forward, samples, seed))
+
+
+def _body(obj: bpy.types.Object, forward: Sequence[float], samples: int, seed: int) -> _Body:
+    """The arguments of ``markers_from_mesh``, checked, as a sampled body."""
     if not isinstance(obj.data, bpy.types.Mesh):
         raise TypeError(f"{obj.name!r} is not a mesh object (type {obj.type})")
     f = np.array([float(forward[0]), float(forward[1]), 0.0])
@@ -471,8 +487,11 @@ def markers_from_mesh(
         raise ValueError(f"forward must not be vertical, not {tuple(forward)}")
     if samples < 1000:
         raise ValueError(f"samples must be at least 1000, not {samples}")
-    body = _Body(_surface_samples(obj, samples, seed), f / np.linalg.norm(f))
+    return _Body(_surface_samples(obj, samples, seed), f / np.linalg.norm(f))
 
+
+def _found(body: _Body) -> dict[str, Vector]:
+    """``markers_from_mesh`` on a sampled body."""
     crotch = _crotch(body)
     if body.z(crotch) < body.z0 + 0.3 * body.height:
         raise ValueError("the legs join below 30% of the height: they must stand apart from the "
@@ -488,8 +507,6 @@ def markers_from_mesh(
         markers.update(_arm(body, side, crotch, armpit, chest, shoulder_top))
         markers.update(_leg(body, side, crotch))
 
-    top = body.p[body.p[:, 2] >= body.z1 - 0.01 * body.height]
-    markers["head_top"] = body.world(float(top[:, 0].mean()), float(top[:, 1].mean()), body.z1)
     neck_piece = body.torso(neck)
     assert neck_piece is not None
     markers["neck"] = body.world(float(neck_piece.centre[0]), float(neck_piece.centre[1]), body.z(neck))
@@ -497,15 +514,20 @@ def markers_from_mesh(
         if markers[f"shoulder_{s}"].z > markers["neck"].z:
             raise ValueError(f"the {name} shoulder came out above the neck: long hair (or a cape, or clothing) "
                              "beside the arm was taken for it; give markers_from_mesh the body mesh alone")
-    chin_z = body.z(neck) + _CHIN * (body.z1 - body.z(neck))
-    head = body.torso(body.index(chin_z))
-    chin_y = float(body.p[head.points, 1].max()) if head is not None else float(neck_piece.centre[1])
-    markers["chin"] = body.world(0.0, chin_y, chin_z)
     chest_piece = body.torso(body.index(body.z(armpit) - 0.03 * body.height))
     assert chest_piece is not None
     markers["chest"] = body.world(float(chest_piece.centre[0]), float(chest_piece.centre[1]),
                                   body.z(armpit) - 0.03 * body.height)
-    markers["pelvis"] = (markers["hip_l"] + markers["hip_r"]) / 2.0
-    pelvis = markers["pelvis"]
+    return _finished(body, markers, body.z(neck), float(neck_piece.centre[1]))
+
+
+def _finished(body: _Body, markers: dict[str, Vector], neck_z: float, neck_y: float) -> dict[str, Vector]:
+    """The markers that follow from the others, added: the head's, the pelvis and the ground."""
+    top = body.p[body.p[:, 2] >= body.z1 - 0.01 * body.height]
+    markers["head_top"] = body.world(float(top[:, 0].mean()), float(top[:, 1].mean()), body.z1)
+    chin_z = neck_z + _CHIN * (body.z1 - neck_z)
+    head = body.torso(body.index(chin_z))
+    markers["chin"] = body.world(0.0, float(body.p[head.points, 1].max()) if head is not None else neck_y, chin_z)
+    pelvis = markers["pelvis"] = (markers["hip_l"] + markers["hip_r"]) / 2.0
     markers["ground"] = Vector((pelvis.x, pelvis.y, body.z0))
     return {name: markers[name] for name in MARKERS}

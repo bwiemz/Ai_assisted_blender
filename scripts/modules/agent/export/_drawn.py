@@ -31,7 +31,7 @@ from mathutils import Matrix
 from .. import _file_summary as summary
 from ._fingerprint import digest
 from ._layout import Laid, face_slots, lay, put_uvs, width
-from ._looks import Look, repeats
+from ._looks import Look, laid
 from ._shared import aside
 from ._surface import (
     Surface,
@@ -109,6 +109,8 @@ class Reads:
     given: set[str] = field(default_factory=set[str])
     images: list[bpy.types.Image] = field(default_factory=list[bpy.types.Image])
     repeats: set[tuple[float, float] | None] = field(default_factory=set[tuple[float, float] | None])
+    #: The UV maps those are laid by; "": the mesh's active one.
+    maps: set[str] = field(default_factory=set[str])
 
 
 def _to_object(node: Any) -> bool:
@@ -149,7 +151,9 @@ def _image(out: Reads, node: Any) -> None:
     if node.image is not None:
         if node.image not in out.images:
             out.images.append(node.image)
-        out.repeats.add(repeats(node))
+        lies = laid(node)
+        out.repeats.add(None if lies is None else lies[0])
+        out.maps |= set() if lies is None else {lies[1]}
 
 
 #: What tells of the mesh beside what has a rule of its own.
@@ -340,16 +344,16 @@ def _wanted(seen: Look) -> frozenset[str]:
 def sheet_of(material: bpy.types.Material, seen: Look, of: Reads, prints: Prints, detail: Detail) -> Sheet | None:
     """How ``material`` is drawn once for all; None for one that has to be drawn onto each model. What it reads from
     what wears it comes by ``worn_by``."""
-    laid = {each for each in of.repeats if each is not None}
+    often = {each for each in of.repeats if each is not None}
     if "opacity" in seen.pictures:
-        laid = {seen.pictures["opacity"].repeats}
-    elif of.mesh or not of.images or None in of.repeats or len(laid) != 1:
+        often = {seen.pictures["opacity"].repeats}
+    elif of.mesh or not of.images or None in of.repeats or len(often) != 1 or of.maps - {seen.uv_map or ""}:
         return None
     wide, high = (min(max((int(cast(Any, image.size)[axis]) for image in of.images), default=0), detail.most)
                   for axis in range(2))
     if wide < 1 or high < 1:
         return None
-    each = next(iter(laid))
+    each = next(iter(often))
     made = digest(prints(material, of), wide, high, each, detail.takes)
     return Sheet(material, seen, _shared(_wanted(seen)), (wide, high), each, detail.takes, {}, made)
 
@@ -681,7 +685,8 @@ def sheet_pictures(sheet: Sheet) -> Shown:
     try:
         square = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float32)
         mesh.from_pydata([(float(x), float(y), 0.0) for x, y in square], [], [(0, 1, 2, 3)])
-        for name, uv in (("UVMap", square / np.array(sheet.repeats, dtype=np.float32)), (_LAID, square)):
+        shown = square / np.array(sheet.repeats, dtype=np.float32)
+        for name, uv in ((sheet.seen.uv_map or "UVMap", shown), (_LAID, square)):
             put_uvs(cast(Any, mesh.uv_layers).new(name=name), uv)
         mesh.uv_layers[0].active_render = True
         mesh.uv_layers.active_index = 1
@@ -769,12 +774,12 @@ def dressed(mesh: bpy.types.Mesh, wraps: Sequence[Wrap], laid: Sequence[Laid],
             materials: Sequence[bpy.types.Material]) -> None:
     """``mesh`` given its places on the pictures, and one of ``materials`` for each group of the ``wraps``."""
     for each in laid:
-        if not each.own:
-            if not mesh.uv_layers:
-                _ = mesh.uv_layers.new(name="UVMap")
-            shown = {0, next((index for index, layer in enumerate(mesh.uv_layers) if layer.active_render), 0)}
-            for index in shown:
-                put_uvs(mesh.uv_layers[index], each.uv, each.corners)
+        if not mesh.uv_layers:
+            _ = mesh.uv_layers.new(name="UVMap")
+        # The mesh's own are in the one that renders; an engine reads the first.
+        shown = {0, next((index for index, layer in enumerate(mesh.uv_layers) if layer.active_render), 0)}
+        for index in shown:
+            put_uvs(mesh.uv_layers[index], each.uv, each.corners)
     slots, many = face_slots(mesh), len(wraps[0].materials)
     had = [mesh.materials[index] if index < len(mesh.materials) else None for index in range(many)]
     into = np.zeros(max(many, 1), dtype=np.int32)

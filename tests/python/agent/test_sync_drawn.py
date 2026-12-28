@@ -157,7 +157,7 @@ class DrawnCase(project.ProjectCase):
                 mesh, uv = obj.data, obj.data.uv_layers[0].uv
                 out += [(np.mean([obj.matrix_world @ mesh.vertices[v].co for v in face.vertices], axis=0),
                          np.mean([uv[at].vector for at in face.loop_indices], axis=0),
-                         Path(mesh.materials[face.material_index].name).stem) for face in mesh.polygons]
+                         Path(mesh.materials[face.material_index].name).name.split(".")[0]) for face in mesh.polygons]
         bpy.data.batch_remove(made)
         return out
 
@@ -357,6 +357,50 @@ class DrawnTest(DrawnCase):
         self.assertEqual(entry["blend"], "MASKED")
         held = self.pixels(entry["pictures"]["base"])
         self.assertEqual((float(held[8, 2, 3]), float(held[8, 13, 3])), (1.0, 0.0))
+        cut = {each["file"]: each["cut"] for each in self.read(".link/state.json")["pictures"].values()}
+        self.assertEqual(cut, {entry["pictures"]["base"]: True})
+
+        # Laid by a UV map of their own: that is the one the engine gets, and the one they are drawn by.
+        ramp = tree.nodes.new("ShaderNodeValToRGB")
+        ramp.color_ramp.elements[0].color, ramp.color_ramp.elements[1].color = (*RED, 1.0), (*BLUE, 1.0)
+        _ = tree.links.new(node.outputs["Alpha"], ramp.inputs[0])
+        _ = tree.links.new(ramp.outputs[0], tree.nodes["Principled BSDF"].inputs["Base Color"])
+        over = tree.nodes.new("ShaderNodeUVMap")
+        over.uv_map = "Over"
+        _ = tree.links.new(over.outputs[0], node.inputs["Vector"])
+        twig = put("Twig", box("Twig", 1.0, "Leaf"), 3.0, 0.0, 0.0)
+        for each in twig.data.uv_layers.new(name="Over").uv:
+            each.vector = (0.25, 0.5)
+        self.assertEqual(self.send()["drawn"], ["Leaf"])
+        self.assertEqual({tuple(round(float(each), 3) for each in uv) for _at, uv, _name in self.faces("Twig")}, {(0.25, 0.5)})
+        for _middle, shown in self.shown("Twig", "base"):
+            np.testing.assert_allclose(shown, (*BLUE, 1.0), atol=0.02)
+
+    def test_beside_a_picture_laid_by_another_uv_map(self) -> None:
+        """An engine reads a model's first UV map: what is drawn and what has pictures of its own both lie on that."""
+        _ = halved("Paint")
+        image = bpy.data.images.new("Sign", 16, 16)
+        image.pixels = np.tile(np.repeat([[1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0]], 8, axis=0), (16, 1)).ravel()
+        image.pack()
+        lay(surface("Sign"), image, "Base Color")
+        tree = bpy.data.materials["Sign"].node_tree
+        over = tree.nodes.new("ShaderNodeUVMap")
+        over.uv_map = "Over"
+        _ = tree.links.new(over.outputs[0], tree.nodes["Image Texture"].inputs["Vector"])
+        post = put("Post", stacked("Post", "Paint", "Sign"), 0.0, 0.0, 0.5)
+        for name, at in (("UVMap", 0.75), ("Lightmap", 0.75), ("Over", 0.25)):
+            for each in post.data.uv_layers.new(name=name).uv:
+                each.vector = (at, 0.5)
+        post.data.uv_layers["Lightmap"].active_render = True
+        self.assertEqual(self.send()["drawn"], ["Post"])
+        shown = self.shown("Post", "base")
+        painted = [(middle, colour) for middle, colour in shown if abs(float(colour[0]) - float(colour[2])) > 0.1]
+        self.assertEqual((len(shown), len(painted)), (20, 10))
+        for middle, colour in painted:
+            np.testing.assert_allclose(colour[:3], BLUE if middle[2] > 0.0 else RED, atol=0.05)
+        for middle, colour in shown:
+            if not any(middle is each for each, _colour in painted):
+                np.testing.assert_allclose(colour[:3], (1.0, 1.0, 1.0), atol=0.02)
 
     def test_what_groups_are_made_of(self) -> None:
         tree = grouped("Halves")
@@ -714,6 +758,32 @@ class SurfaceTest(unittest.TestCase):
     def test_light(self) -> None:
         found = self.look(self.add("Emission", Color=(1.0, 0.5, 0.0, 1.0), Strength=3.0))
         np.testing.assert_allclose(found.emission, (3.0, 1.5, 0.0), atol=1e-4)
+
+    def test_shader_that_does_its_own_lighting(self) -> None:
+        """A toon shader's light is no part of the surface; what it lights is, and a group that only glows does."""
+        made: dict[str, _looks.Look] = {}
+        for called in ("Base Color", "Color"):
+            tree: Any = bpy.data.node_groups.new(called, 'ShaderNodeTree')
+            _ = tree.interface.new_socket("Surface", in_out='OUTPUT', socket_type='NodeSocketShader')
+            _ = tree.interface.new_socket(called, in_out='INPUT', socket_type='NodeSocketColor')
+            light, out = tree.nodes.new("ShaderNodeEmission"), tree.nodes.new("NodeGroupOutput")
+            _ = tree.links.new(tree.nodes.new("NodeGroupInput").outputs[0], light.inputs["Color"])
+            _ = tree.links.new(light.outputs[0], out.inputs[0])
+            node = self.add("Group")
+            node.node_tree = tree
+            node.inputs[0].default_value = (0.8, 0.4, 0.2, 1.0)
+            made[called] = self.look(node)
+        for found, color, emission in ((made["Base Color"], (0.8, 0.4, 0.2), (0.0, 0.0, 0.0)),
+                                       (made["Color"], (0.0, 0.0, 0.0), (0.8, 0.4, 0.2))):
+            np.testing.assert_allclose((found.color, found.emission), (color, emission), atol=1e-4)
+
+    def test_back_that_is_not_there(self) -> None:
+        mix, side = self.add("MixShader"), self.add("NewGeometry")
+        _ = self.tree.links.new(side.outputs["Backfacing"], mix.inputs[0])
+        _ = self.tree.links.new(self.tree.nodes["Principled BSDF"].outputs[0], mix.inputs[1])
+        _ = self.tree.links.new(self.add("BsdfTransparent").outputs[0], mix.inputs[2])
+        self.assertEqual((self.look(mix).culled, self.look(mix).blend, self.look(mix).approximate), (True, "OPAQUE", []))
+        self.assertFalse(self.look(self.tree.nodes["Principled BSDF"]).culled)
 
     def test_glass(self) -> None:
         found = self.look(self.add("BsdfGlass", Roughness=0.1))

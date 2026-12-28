@@ -50,12 +50,19 @@ class _Leg:
 
     heights: Floats
     middles: Floats  # ahead, side
+    halves: Floats  # half of its slices' size, ahead and side
     toe: float  # its foremost place on the ground
     low: Floats = field(default_factory=lambda: np.zeros(2))  # the foot's middle
 
     def at(self, height: float) -> tuple[float, float]:
         return (float(np.interp(height, self.heights, self.middles[:, 0])),
                 float(np.interp(height, self.heights, self.middles[:, 1])))
+
+    def holds(self, co: Floats, more: float) -> npt.NDArray[np.bool_]:
+        """Which points are of this leg, or nearer to it than ``more``, by its slices."""
+        off = [(co[:, k] - np.interp(co[:, 2], self.heights, self.middles[:, k]))
+               / (1.2 * np.interp(co[:, 2], self.heights, self.halves[:, k]) + more) for k in (0, 1)]
+        return np.hypot(off[0], off[1]) < 1.0
 
 
 def _split(values: Floats, least: float) -> float | None:
@@ -130,6 +137,7 @@ def _leg(co: Floats, foot: Ints, tall: float, up_to: float) -> _Leg:
     reach = max(0.5 * float(np.ptp(low[:, 0])), 0.05 * tall) + 0.03 * tall
     heights: list[float] = []
     middles: list[Floats] = []
+    halves: list[Floats] = []
     for h in np.arange(0.5 * step, up_to, step):
         near = (np.abs(co[:, 2] - h) < 0.75 * step) & (np.hypot(co[:, 0] - middle[0], co[:, 1] - middle[1]) < reach) & (
             co[:, 1] * side > 0.0)
@@ -138,17 +146,21 @@ def _leg(co: Floats, foot: Ints, tall: float, up_to: float) -> _Leg:
                 break
             continue
         own = co[near]
+        gap = _split(own[:, 0], 0.02 * tall)
+        if gap is not None:  # what is behind it is a tail that hangs beside it
+            own = own[(own[:, 0] > gap) == (middle[0] > gap)]
         new = np.array((0.5 * (own[:, 0].min() + own[:, 0].max()), 0.5 * (own[:, 1].min() + own[:, 1].max())))
         middle = 0.35 * middle + 0.65 * new
         reach = max(0.5 * float(np.ptp(own[:, 0])), 0.03 * tall) + 0.045 * tall
         heights.append(float(h))
         middles.append(new)
+        halves.append(0.5 * np.ptp(own[:, :2], axis=0))
     if len(heights) < 4:
         raise ValueError("cannot follow its legs up from the ground: they must be apart from each other")
     line = np.array(middles)
     line[1:-1] = 0.25 * line[:-2] + 0.5 * line[1:-1] + 0.25 * line[2:]
     ground = low[low[:, 2] < low[:, 2].min() + 0.02 * tall]
-    return _Leg(np.array(heights), line, float(np.percentile(ground[:, 0], 99.0)), low[:, :2].mean(axis=0))
+    return _Leg(np.array(heights), line, np.array(halves), float(np.percentile(ground[:, 0], 99.0)), low[:, :2].mean(axis=0))
 
 
 class _Trunk:
@@ -178,12 +190,16 @@ class _Way(NamedTuple):
     width: Floats  # half of each slice's width
 
 
-def _way(co: Floats, start: npt.NDArray[np.bool_], allowed: npt.NDArray[np.bool_], tall: float
-         ) -> _Way | None:
-    """
-    From a cut through the body over its skin out to the farthest place of the midline.
-    """
-    cell = 0.045 * tall
+class _Skin(NamedTuple):
+    """How far places on the skin are from a cut through the body, by way of the cells they are in."""
+
+    own: Floats
+    cell: Ints  # each place's
+    away: Floats  # each cell's
+    before: Ints  # each cell's neighbour on the way to the cut, itself at the cut
+
+
+def _over_skin(co: Floats, start: npt.NDArray[np.bool_], allowed: npt.NDArray[np.bool_], cell: float) -> _Skin | None:
     own = co[allowed]
     if len(own) < 50:
         return None
@@ -205,8 +221,24 @@ def _way(co: Floats, start: npt.NDArray[np.bool_], allowed: npt.NDArray[np.bool_
     sources = np.unique(inverse[start[allowed]])
     if not len(sources) or not sum(len(p) for p in pairs):
         return None
-    distance, _ = shortest(len(cells), np.concatenate(pairs), np.concatenate(lengths), sources)
-    away = distance[inverse]
+    linked = np.concatenate(pairs)
+    away, by = shortest(len(cells), linked, np.concatenate(lengths), sources)
+    before = np.arange(len(cells))
+    reached = by >= 0
+    before[reached] = linked[by[reached]].sum(axis=1) - before[reached]
+    return _Skin(own, inverse, away, before)
+
+
+def _way(co: Floats, start: npt.NDArray[np.bool_], allowed: npt.NDArray[np.bool_], tall: float
+         ) -> _Way | None:
+    """
+    From a cut through the body over its skin out to the farthest place of the midline.
+    """
+    cell = 0.045 * tall
+    skin = _over_skin(co, start, allowed, cell)
+    if skin is None:
+        return None
+    own, away = skin.own, skin.away[skin.cell]
     middle = (np.abs(own[:, 1]) < 0.045 * tall) & np.isfinite(away)
     if not middle.any():
         return None
@@ -356,7 +388,8 @@ def locate(mesh: bpy.types.Object, kind: str | None, forward: Sequence[float] | 
         low, high = trunk.span(x)
         local[name] = (x, 0.0, low + UNDER * (high - low))
     local.update(_head(co, model, size["fore"], blades, trunk))
-    local.update(_tail(co, model, size["hind"], hips, trunk, abs(local["hock_l"][1] - local["hock_r"][1])))
+    local.update(_tail(co, model, size["hind"], hips, trunk, (legs["hind_l"], legs["hind_r"]),
+                       abs(local["hock_l"][1] - local["hock_r"][1])))
     local["ground"] = (0.5 * hind_at, 0.0, 0.0)
 
     shift = 0.5 * float(np.percentile(upper[:, 1], 1.0) + np.percentile(upper[:, 1], 99.0))
@@ -402,28 +435,74 @@ def _head(co: Floats, kind: Kind, scale: float, blades: float, trunk: _Trunk) ->
     return out
 
 
-def _tail(co: Floats, kind: Kind, scale: float, hips: float, trunk: _Trunk, apart: float) -> dict[str, tuple[float, float, float]]:
+def _length(line: Floats) -> float:
+    return float(np.linalg.norm(np.diff(line, axis=0), axis=1).sum())
+
+
+def _tail(co: Floats, kind: Kind, scale: float, hips: float, trunk: _Trunk, legs: tuple[_Leg, _Leg], apart: float
+          ) -> dict[str, tuple[float, float, float]]:
     """The tail, from the rump to its tip; nothing where there is none to speak of."""
     root = hips + (kind.tail[0][0] - kind.hind[0][0]) * scale
     cut = hips + 0.7 * (root - hips)
     high = co[:, 2] > 0.62 * scale
-    allowed = (co[:, 0] < cut + 0.03 * scale) & (high | (np.abs(co[:, 1]) < 0.2 * apart))
-    way = _way(co, (np.abs(co[:, 0] - cut) < 0.031 * scale) & high, allowed, scale)
-    if way is None:
-        return {}
-    # It is what is thinner than the hips, from the tip back.
-    wide = np.flatnonzero(way.width > max(0.5 * trunk.half_width(hips), 0.05 * scale))
-    line = way.line[int(wide[-1]) + 1 if len(wide) else 0:]
-    if len(line) < 2:
-        return {}
-    long = float(np.linalg.norm(np.diff(line, axis=0), axis=1).sum())
-    if long < 0.07 * scale:
+    behind = co[:, 0] < cut + 0.03 * scale
+    start = (np.abs(co[:, 0] - cut) < 0.031 * scale) & high
+    thin = max(0.5 * trunk.half_width(hips), 0.05 * scale)
+    # Straight behind it, or to one side.
+    line = np.zeros((0, 3))
+    way = _way(co, start, behind & (high | (np.abs(co[:, 1]) < 0.2 * apart)), scale)
+    if way is not None:
+        # It is what is thinner than the hips, from the tip back.
+        wide = np.flatnonzero(way.width > thin)
+        straight = way.line[int(wide[-1]) + 1 if len(wide) else 0:]
+        line = np.column_stack((straight[:, 0], np.zeros(len(straight)), straight[:, 1]))
+    aside = _swung(co, start, behind & (high | ~(legs[0].holds(co, 0.02 * scale) | legs[1].holds(co, 0.02 * scale))),
+                   scale, 1.4 * thin)  # (the legs are not in it, so what is left may be thicker)
+    if _length(aside) > max(0.15 * scale, 1.1 * _length(line)):
+        line = aside
+    long = _length(line)
+    if len(line) < 2 or long < 0.07 * scale:
         return {}
     over = float(np.interp(kind.hind[0][0], *np.array(kind.trunk)[:, :2].T)) - kind.tail[0][1]
-    start = np.array((root, trunk.span(hips)[1] - over * scale))
-    line = np.concatenate((start[None], line[1:]))
+    line = np.concatenate((np.array(((root, 0.0, trunk.span(hips)[1] - over * scale),)), line[1:]))
     joints = 5 if long > 0.3 * scale else 3
-    return {f"tail_{i}": (float(p[0]), 0.0, float(p[1])) for i, p in enumerate(_along(line, k / (joints - 1)) for k in range(joints))}
+    places = (_along(line, k / (joints - 1)) for k in range(joints))
+    return {f"tail_{i}": (float(p[0]), float(p[1]), float(p[2])) for i, p in enumerate(places)}
+
+
+def _swung(co: Floats, start: npt.NDArray[np.bool_], allowed: npt.NDArray[np.bool_], scale: float, thin: float
+           ) -> Floats:
+    """A tail that hangs to one side: from the place farthest from the cut back, for as long as it is thin.
+    Its line (ahead, side, up), from the rump on; empty where there is none."""
+    none = np.zeros((0, 3))
+    cell = 0.045 * scale
+    skin = _over_skin(co, start, allowed, cell)
+    if skin is None or not np.isfinite(skin.away).any():
+        return none
+    count = len(skin.away)
+    own = np.column_stack([np.bincount(skin.cell, weights=skin.own[:, k], minlength=count) for k in range(3)])
+    middles = own / np.bincount(skin.cell, minlength=count)[:, None]
+    at = int(np.argmax(np.where(np.isfinite(skin.away), skin.away, -1.0)))
+    path = [at]
+    while skin.before[at] != at:
+        at = int(skin.before[at])
+        path.append(at)
+    line = [middles[path[0]]]
+    for i in range(1, len(path)):
+        here = middles[path[i]]
+        going = middles[path[max(0, i - 2)]] - middles[path[min(len(path) - 1, i + 2)]]
+        going = going / max(float(np.linalg.norm(going)), 1e-9)
+        off = skin.own - here
+        along = off @ going
+        across = off - along[:, None] * going
+        slab = (np.abs(along) < 0.5 * cell) & (np.linalg.norm(across, axis=1) < 4.0 * thin)
+        if int(slab.sum()) < 4:
+            continue
+        middle = across[slab].mean(axis=0)
+        if float(np.percentile(np.linalg.norm(across[slab] - middle, axis=1), 90.0)) > thin:
+            break
+        line.append(here + middle)
+    return np.array(line[::-1])
 
 
 def error(found: Mapping[str, Vector], true: Mapping[str, Sequence[float]]) -> dict[str, float]:

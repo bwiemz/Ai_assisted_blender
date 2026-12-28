@@ -37,7 +37,16 @@ import numpy.typing as npt
 from .._numbers import number, shown
 from ._drawn import Group, Sheet, able
 from ._fingerprint import Print, digest
-from ._gathered import EXPORTED, Figure, Model, Placed, gather, snapshot
+from ._gathered import (
+    EXPORTED,
+    Figure,
+    Model,
+    Placed,
+    gather,
+    laid_first,
+    lay_first,
+    snapshot,
+)
 from ._glb import Glb
 from ._lands import colours_of
 from ._looks import Look, Picture, stamp
@@ -263,6 +272,13 @@ class _Pictures:
         self.read: dict[str, tuple[bytes, str] | None] = {}
         #: What was asked for: each picture's entry in the state, and how to make its file.
         self.found: dict[str, tuple[dict[str, Any], Callable[[], bytes]]] = {}
+        #: Those that cut something out by their fourth channel.
+        self.cuts: set[str] = set()
+
+    def cut(self, source: str) -> None:
+        """The picture ``source`` cuts something out."""
+        self.cuts.add(source)
+        self.found[source][0]["cut"] = True
 
     def contents(self, picture: Picture) -> tuple[bytes, str] | None:
         """An image's file and its suffix; None, and told of, for one that cannot be read."""
@@ -281,7 +297,7 @@ class _Pictures:
         """A picture's key: ``source``, where it comes from."""
         made = as_print(made_from, srgb, normal)
         self.found[source] = ({"sources": [source], "print": made.as_dict(), "hash": made.exact, "file": suffix,
-                               "srgb": srgb, "normal": normal}, make)
+                               "srgb": srgb, "normal": normal, "cut": source in self.cuts}, make)
         return source
 
     def plain(self, picture: Picture, *, normal: bool = False) -> str | None:
@@ -358,6 +374,8 @@ def _material(name: str, seen: Look, pictures: _Pictures, two_sided: bool) -> di
         found["base"] = pictures.packed(f"base:{name}", [*parts, opacity], srgb=colour is None or colour.srgb)
     elif colour is not None:
         found["base"] = pictures.plain(colour)
+    if seen.blend == "MASKED" and found.get("base") is not None:
+        pictures.cut(cast(str, found["base"]))
     if "normal" in given:
         found["normal"] = pictures.plain(given["normal"], normal=True)
     if "emission" in given:
@@ -462,6 +480,8 @@ def _paint(plan: _Plan, key: str, what: Sheet | Group, name: str, pictures: _Pic
         source = pictures.add(f"drawn:{key} {file}", digest(asked.print, file), ".png",
                               lambda file=file: painter.drawn[key][file], srgb=of in ("base", "emission"),
                               normal=of == "normal")
+        if of == "base" and entry["blend"] == "MASKED":
+            pictures.cut(source)
         if of != "surface":
             entry["pictures"][of] = source
         elif plan.setting.engine.key == "UNITY":
@@ -488,7 +508,7 @@ def _as_before(plan: _Plan, name: str, pictures: _Pictures) -> tuple[str, dict[s
     entry["pictures"] = {}
     for what, file in was["pictures"].items():
         source = files[file]["sources"][0]
-        _ = pictures.found.setdefault(source, ({**files[file], "file": Path(file).suffix}, _gone))
+        _ = pictures.found.setdefault(source, ({"cut": False, **files[file], "file": Path(file).suffix}, _gone))
         entry["pictures"][what] = source
     return entry["sources"][0].removeprefix("material:"), entry
 
@@ -517,6 +537,7 @@ def _plan_materials(plan: _Plan, grounds: Mapping[str, tuple[bpy.types.Object, P
     engine = setting.engine
     behind = {material.name_full for name, model in plan.models.items() if name not in grounds
               for index, material in enumerate(model.materials) if material is not None and index in model.open}
+    behind.update(*(figure.open for figure in plan.figures.values()))
     pictures = _Pictures(engine, plan.failed)
     entries: dict[str, dict[str, Any]] = {}
     used: dict[str, bpy.types.Material] = {}
@@ -771,8 +792,10 @@ def _write_assets(plan: _Plan, grounds: Mapping[str, tuple[bpy.types.Object, Pix
                     mesh = meshes.pop(source)
                     if name in grounds:
                         made.append(_lay(mesh, grounds[name][0], f"Ground of {name}"))
-                    elif plan.painter.wraps(name):
-                        made += plan.painter.dress(name, mesh)
+                    else:
+                        if plan.painter.wraps(name):
+                            made += plan.painter.dress(name, mesh)
+                        lay_first(mesh)
                     with stand_in(scene, name, mesh, plan.models[name].owner) as stand:
                         _export(plan, "models", name, [stand])
         finally:
@@ -780,7 +803,7 @@ def _write_assets(plan: _Plan, grounds: Mapping[str, tuple[bpy.types.Object, Pix
             bpy.data.batch_remove(made)
     for name in plan.todo["figures"]:
         figure = plan.figures[name]
-        with at_origin(figure), plan.painter.dressed(name, figure):
+        with at_origin(figure), plan.painter.dressed(name, figure), laid_first(figure):
             _export(plan, "figures", name, [figure.armature, *figure.meshes])
 
 
@@ -1069,7 +1092,7 @@ def _tell(plan: _Plan) -> None:
     state = plan.state
     about = {"files": sorted({*plan.levels, *(file for kind in KINDS[:-1] for entry in state[kind].values()
                                               for file in entry.get("files", [entry["file"]]))}),
-             "pictures": [{key: entry[key] for key in ("file", "srgb", "normal")}
+             "pictures": [{key: entry[key] for key in ("file", "srgb", "normal", "cut")}
                           for entry in state["pictures"].values()],
              "models": [{"file": entry["file"], "slots": _slots(entry)}
                         for kind in ("models", "figures") for entry in state[kind].values()]}

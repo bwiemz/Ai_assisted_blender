@@ -13,6 +13,8 @@ import ast
 import fcntl
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -52,8 +54,11 @@ class UERunnerTest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         lock = mock.patch.dict(os.environ, {"BLENDER_AGENT_UE_LOCK": str(Path(folder.name) / "ue.lock")})
-        _ = lock.start()
-        self.addCleanup(lock.stop)
+        # Whatever this machine's bwrap and kernel can do.
+        overlays = mock.patch.object(ue, "_overlays", return_value=True)
+        for patch in (lock, overlays):
+            _ = patch.start()
+            self.addCleanup(patch.stop)
 
     def test_runs_never_take_the_machines_lock(self) -> None:
         machines = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()) / "blender_agent_ue.lock"
@@ -418,6 +423,32 @@ class UERunnerTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {"BLENDER_AGENT_UE_ROOT": str(engine)}), \
                     mock.patch("shutil.which", return_value=None), self.assertRaisesRegex(RuntimeError, "bwrap"):
                 _ = ue.build_command(Path("/p/AgentCheck.uproject"), log=Path("/p/ubt.log"))
+
+    def test_without_an_overlay_the_engine_is_read_only(self) -> None:
+        """Where the kernel has no overlays, Unreal gets throwaway copies of the folders it must write in, and
+        can write nowhere else in the engine."""
+        if shutil.which("bwrap") is None or subprocess.run(["bwrap", "--dev-bind", "/", "/", "true"],
+                                                           capture_output=True, check=False).returncode != 0:
+            self.skipTest("bwrap does not run here")
+        with tempfile.TemporaryDirectory() as root:
+            engine = Path(root) / "The engine"
+            saved, tool = engine / "Engine" / "Saved", engine / "Engine" / "Programs" / "UnrealBuildTool"
+            for folder in (saved, tool, engine / "Engine" / "Content"):
+                (folder / "in").mkdir(parents=True)
+                _ = (folder / "in" / "its.txt").write_text("the engine's")
+            script = """
+                cd "$0" && cat Engine/Saved/in/its.txt && echo mine > Engine/Saved/in/its.txt && cat Engine/Saved/in/its.txt
+                echo log > Engine/Programs/UnrealBuildTool/Log.txt && echo "$1"
+                echo no > Engine/Content/in/its.txt || echo refused; exit 7"""
+            with mock.patch.dict(os.environ, {"BLENDER_AGENT_UE_ROOT": str(engine)}), \
+                    mock.patch.object(ue, "_overlays", return_value=False):
+                line = ue.sandboxed(["sh", "-c", script, str(engine), "an argument, as it was"])
+            run = subprocess.run(line, capture_output=True, text=True, check=False)
+            self.assertEqual(run.stdout.splitlines(), ["the engine'smine", "an argument, as it was", "refused"], run.stderr)
+            self.assertEqual(run.returncode, 7)
+            self.assertEqual({path.name for path in engine.rglob("*.txt")}, {"its.txt"})
+            self.assertEqual({path.read_text() for path in engine.rglob("*.txt")}, {"the engine's"})
+            self.assertEqual([path.name for path in saved.iterdir()], ["in"])
 
     def test_engine_outputs(self) -> None:
         outdated: dict[str, object] = {"Environment": {}, "Actions": [

@@ -11,7 +11,7 @@ guessing and template fitting (a clean animation topology wrapped onto a sculpt)
 from __future__ import annotations
 
 from .fit import fit_template, guess_landmarks
-from .guided import project_to_surface, quad_remesh
+from .guided import project_to_surface, quad_remesh, simplify
 from .templates import anime_head
 
 __all__ = (
@@ -20,4 +20,5 @@ __all__ = (
     "guess_landmarks",
     "project_to_surface",
     "quad_remesh",
+    "simplify",
 )

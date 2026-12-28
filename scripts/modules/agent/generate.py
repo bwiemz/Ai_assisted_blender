@@ -49,6 +49,8 @@ QUALITIES = tuple(_workflow.QUALITIES)
 FINISHES = ("RAW", "GAME_READY")
 #: Picture files the generator reads as they are; others go through Blender to a PNG.
 _READ = frozenset((".png", ".jpg", ".jpeg", ".webp"))
+#: A subject this near to the picture's edge, as a share of its side, is cut off there.
+_AT_EDGE = 0.002
 _WARNINGS = {
     "too_small": "it is small: under 512 pixels on its shorter side, detail will be missing",
     "touches_edge": "the subject touches the picture's edge: what is cut off is guessed",
@@ -187,7 +189,7 @@ def start(
     folder = _jobs.create({})
     try:
         files = {view: _put(source, folder, view) for view, source in sources.items()}
-        seen = {view: _image.framing(folder / file) for view, file in files.items()}
+        seen = {view: _image.framing(folder / file, margin=_AT_EDGE) for view, file in files.items()}
         warnings: list[str] = []
         for view, found in seen.items():
             if "no_subject" in found["problems"]:
@@ -211,12 +213,12 @@ def _shown(state: Mapping[str, Any]) -> dict[str, Any]:
     return {"job": state["id"], "name": state["options"].get("name", ""), "state": state["state"],
             "progress": state["progress"], "message": state["message"], "seconds_left": state.get("seconds_left"),
             "error": state.get("error"), "warnings": [*state.get("warnings", []), *result.get("warnings", [])],
-            "glb": state.get("glb"), "faces": result.get("faces"), "size": result.get("size"),
-            "folder": state["folder"]}
+            "failed_step": result.get("failed_step"), "glb": state.get("glb"), "faces": result.get("faces"),
+            "size": result.get("size"), "folder": state["folder"]}
 
 
-@returns("job", "name", "state", "progress", "message", "seconds_left", "error", "warnings", "glb", "faces", "size",
-         "folder")
+@returns("job", "name", "state", "progress", "message", "seconds_left", "error", "warnings", "failed_step", "glb",
+         "faces", "size", "folder")
 def status(job: str) -> dict[str, Any]:
     """
     How far a generation is.
@@ -224,8 +226,11 @@ def status(job: str) -> dict[str, Any]:
     :param job: Its id, from ``start`` or ``jobs``.
     :return: ``state``: QUEUED, WAITING (something else uses the graphics card), RUNNING, DONE,
         FAILED or CANCELLED; ``progress`` (0 to 1) and ``message``; ``seconds_left``, an estimate
-        from the last run of the same quality, else None; ``error``; ``warnings``; ``glb``, the
-        model as generated, once there is one; and when DONE its ``faces`` and ``size`` in metres.
+        from the last run of the same quality, else None; ``error``; ``warnings``; ``failed_step``,
+        when DONE the step of making it ready for games (``agent.ingest.STEPS``) that did not work
+        out, else None: the model is as it was before that step, and lacks what comes after;
+        ``glb``, the model as generated, once there is one; and when DONE its ``faces`` and ``size``
+        in metres.
     :raises ValueError: For an unknown id.
     """
     return _shown(_jobs.read(_jobs.find(job)))
@@ -236,8 +241,8 @@ def jobs(limit: int = 20) -> list[dict[str, Any]]:
     return [_shown(state) for state in _jobs.recent(whole(limit, "limit", low=1))]
 
 
-@returns("job", "name", "state", "progress", "message", "seconds_left", "error", "warnings", "glb", "faces", "size",
-         "folder")
+@returns("job", "name", "state", "progress", "message", "seconds_left", "error", "warnings", "failed_step", "glb",
+         "faces", "size", "folder")
 def cancel(job: str) -> dict[str, Any]:
     """Stop a generation and return its ``status``; one that has ended is left as it is."""
     return _shown(_jobs.cancel(_jobs.find(job)))

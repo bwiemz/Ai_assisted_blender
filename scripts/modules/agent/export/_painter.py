@@ -161,7 +161,8 @@ class Painter:
             if any(material is not None and self._alone(material) is True for material in materials):
                 mesh = digest(summary.data_fingerprint(cast(bpy.types.Mesh, obj.data)),
                               [(each.type, each.name) for each in obj.modifiers])
-                self._ask(self.part_of(name, figure, obj), obj.name, materials, (),
+                behind = [index for index, each in enumerate(materials) if each is not None and each.name_full in figure.open]
+                self._ask(self.part_of(name, figure, obj), obj.name, materials, behind,
                           [np.array(obj.matrix_world, dtype=np.float64)], obj, (), mesh, figure=True)
 
     @staticmethod

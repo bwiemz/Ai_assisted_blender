@@ -68,6 +68,11 @@ class Vector:
         self.x, self.y, self.z = float(x), float(y), float(z)
 
 
+class Vector4:
+    def __init__(self, x=0.0, y=0.0, z=0.0, w=0.0):
+        self.x, self.y, self.z, self.w = float(x), float(y), float(z), float(w)
+
+
 class Quat:
     def __init__(self, x=0.0, y=0.0, z=0.0, w=1.0):
         size = math.sqrt(x * x + y * y + z * z + w * w)
@@ -118,7 +123,8 @@ class Asset(Held):
 
 
 class Texture2D(Asset):
-    PROPERTIES: ClassVar = {"compression_settings": None, "srgb": True, "flip_green_channel": False}
+    PROPERTIES: ClassVar = {"compression_settings": None, "srgb": True, "flip_green_channel": False,
+                            "do_scale_mips_for_alpha_coverage": False, "alpha_coverage_thresholds": Vector4}
 
 
 class StaticMaterial(Held):
@@ -156,7 +162,7 @@ class Material(Asset):
 
 class Overrides(Held):
     PROPERTIES: ClassVar = {"override_blend_mode": False, "blend_mode": "BLEND_OPAQUE", "override_two_sided": False,
-                  "two_sided": False}
+                  "two_sided": False, "override_opacity_mask_clip_value": False, "opacity_mask_clip_value": 0.333}
 
 
 class MaterialInstanceConstant(Asset):
@@ -712,9 +718,18 @@ class Editor:
 
 
 def slot_names(fbx):
-    """The names of the materials in an FBX file."""
+    """The names of the materials that some face in an FBX file has: Unreal makes slots of those only."""
     from io_scene_fbx import parse_fbx  # Blender's own add-on
 
     root: Any = parse_fbx.parse(str(fbx))[0]
-    objects = next(each for each in root.elems if each.id == b"Objects")
-    return [each.props[1].split(b"\x00")[0].decode() for each in objects.elems if each.id == b"Material"]
+    objects = next(each for each in root.elems if each.id == b"Objects").elems
+    links = [each.props for each in next(each for each in root.elems if each.id == b"Connections").elems]
+    names = {each.props[0]: each.props[1].split(b"\x00")[0].decode() for each in objects if each.id == b"Material"}
+    used = set()
+    for mesh in (each for each in objects if each.id == b"Geometry"):
+        holders = {link[2] for link in links if link[1] == mesh.props[0]}
+        held = [link[1] for link in links if link[2] in holders and link[1] in names]
+        for layer in (each for each in mesh.elems if each.id == b"LayerElementMaterial"):
+            faces = next(each for each in layer.elems if each.id == b"Materials").props[0]
+            used.update(held[index] for index in set(faces) if index < len(held))
+    return [name for key, name in names.items() if key in used]

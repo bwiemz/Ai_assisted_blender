@@ -20,6 +20,7 @@ import contextlib
 import hashlib
 import http.server
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -39,6 +40,7 @@ import numpy as np
 from agent import generate, image
 from agent_generator import comfy, jobs, places, setup, workflow
 from agent_labels import gpu
+from mathutils import Matrix
 
 HERE = Path(__file__).resolve().parent
 
@@ -46,6 +48,26 @@ HERE = Path(__file__).resolve().parent
 def nosy_glb(path: Path) -> None:
     """A small textured figure, as a file."""
     obj = ingest_fixtures.humanoid(resolution=0.06, name="Nosy")
+    ingest_fixtures.export_glb([obj], path)
+    bpy.data.objects.remove(obj)
+
+
+def leaning_house(path: Path, lean: float) -> None:
+    """A small house as a file, as it comes of a picture taken from above by ``lean`` degrees."""
+    bpy.ops.mesh.primitive_cube_add(size=1.0)
+    obj = bpy.context.active_object
+    assert obj is not None and isinstance(obj.data, bpy.types.Mesh)
+    for vert in obj.data.vertices:
+        x, y, z = vert.co
+        vert.co = (3.0 * x, 2.0 * y, 2.0 * z)
+    roof = bpy.data.meshes.new("Roof")
+    roof.from_pydata([(-1.7, -1.2, 1.0), (1.7, -1.2, 1.0), (1.7, 1.2, 1.0), (-1.7, 1.2, 1.0), (-1.7, 0.0, 2.2), (1.7, 0.0, 2.2)],
+                     [], [(0, 3, 2, 1), (0, 1, 5, 4), (2, 3, 4, 5), (0, 4, 3), (1, 2, 5)])
+    top = bpy.data.objects.new("Roof", roof)
+    bpy.context.collection.objects.link(top)
+    with bpy.context.temp_override(active_object=obj, object=obj, selected_editable_objects=[obj, top]):
+        bpy.ops.object.join()
+    obj.data.transform(Matrix.Rotation(math.radians(lean), 4, 'X') @ Matrix.Rotation(math.radians(30.0), 4, 'Z'))
     ingest_fixtures.export_glb([obj], path)
     bpy.data.objects.remove(obj)
 
@@ -352,6 +374,28 @@ class GenerateTest(Ready):
         self.assertLess(again["size"][2], 2.4)
         # Another seed is another model.
         self.assertIn("ImportError", self.ended(generate.start(self.picture(), seed=4)["job"])["error"])
+
+    def test_a_house_pictured_from_above_stands(self) -> None:
+        """And one nearly as large as its picture is not said to be cut off."""
+        leaning_house(places.comfyui() / "model.glb", 30.0)
+        state = self.ended(generate.start(self.picture(share=0.98), height=6.4)["job"])
+        self.assertEqual((state["state"], state["failed_step"]), ("DONE", None), state)
+        said = "set upright: it leaned 30 degrees to its front, as the picture was taken from above"
+        self.assertEqual(state["warnings"], [said])
+        self.assertAlmostEqual(state["size"][2], 6.4, places=2)
+        # Its walls are upright.
+        found = generate.load(state["job"])
+        mesh = bpy.data.objects[found["object"]].data
+        self.assertGreater(sum(face.area for face in mesh.polygons if abs(face.normal.z) < 0.01),
+                           0.3 * sum(face.area for face in mesh.polygons))
+
+    def test_not_all_that_was_asked(self) -> None:
+        """A house cannot be rigged as a figure: there is a model, and it is said what it lacks."""
+        leaning_house(places.comfyui() / "model.glb", 0.0)
+        state = self.ended(generate.start(self.picture(), kind="CHARACTER", finish="GAME_READY", target_faces=500)["job"])
+        self.assertEqual((state["state"], state["failed_step"]), ("DONE", "rig"), state)
+        self.assertEqual(state["message"], "Done, but not ready for games: it stopped at rig")
+        self.assertTrue(any("rig" in warning for warning in state["warnings"]), state["warnings"])
 
     def test_several_sides(self) -> None:
         held = bpy.data.images.new("Painted", 600, 600, alpha=False)
