@@ -1584,7 +1584,7 @@ EVERY: dict[str, dict[str, Any]] = {
     "cloud": {"path": [[100, 120], [300, 120]], "high": 60},
 }
 #: What has tests of its own in test_hand_scene.py: Posed, as it needs a figure with a skeleton, and Settle, as it needs a cloth.
-ELSEWHERE = {"pose", "settle", "joint", "hang"}
+ELSEWHERE = {"pose", "settle", "limb", "joint", "hang"}
 
 
 class Dressing(Case):

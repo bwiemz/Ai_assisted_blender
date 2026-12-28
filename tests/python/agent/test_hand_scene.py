@@ -1821,6 +1821,83 @@ class Posed(unittest.TestCase):
         height = (off @ out)[(np.linalg.norm(off, axis=1) < 0.07 * self.tall) & (np.abs(across) < 0.015 * self.tall) & (np.abs(axis) < 0.02 * self.tall)]
         return out, float(height.max()), float(height.min())
 
+    def around(self, obj: bpy.types.Object, bones: tuple[str, str], share: float) -> tuple[Any, float]:
+        """The vertices round a limb at a place between two joints, from its middle line, as it was built; and how wide it is there."""
+        ends = [np.array((self.figure.matrix_world @ self.figure.data.bones[name].head_local)[:]) for name in bones]
+        way = ends[1] - ends[0]
+        off = places(obj) - ends[0]
+        t = off @ way / float(way @ way)
+        out = off - t[:, None] * way
+        out = out[(np.abs(t - share) < 0.05) & (np.linalg.norm(out, axis=1) < 0.09 * self.tall)]
+        return out, float(np.median(np.linalg.norm(out, axis=1)))
+
+    def test_a_limb_gets_its_form(self) -> None:
+        """Narrow above the elbow, wide below it and slim at the wrist, on one side or both, and nothing else moves."""
+        arm, before = ("upperarm_l", "lowerarm_l", "hand_l"), places(self.body)
+        at = (((arm[0], arm[1]), 0.85, 0.85), ((arm[1], arm[2]), 0.25, 1.15), ((arm[1], arm[2]), 0.85, 0.8))
+        was = [self.around(self.body, bones, share)[1] for bones, share, _want in at]
+        width = [[0.5, 1.0], [0.8, 0.85], [0.9, 0.85], [1.15, 1.15], [1.35, 1.15], [1.8, 0.8], [1.95, 0.8]]
+        for turned in (False, True):  # a pose makes no difference to it
+            with self.subTest(posed=turned):
+                pose = [{"do": "pose", "turn": {"forearm_l": ["flex", 70]}, "on": self.figure.name}] if turned else []
+                told = self.do(*pose, {"do": "limb", "at": "arm_l", "width": width, "on": self.body.name})["steps"][-1]
+                self.assertEqual((list(told["limbs"]), told["on"]), (["arm_l"], [self.body.name]))
+                for (bones, share, want), old in zip(at, was, strict=True):
+                    self.assertAlmostEqual(self.around(self.body, bones, share)[1] / old, want, delta=0.04)
+                moved = np.linalg.norm(places(self.body) - before, axis=1)
+                self.assertLess(float(moved[before[:, 0] < 0.05 * self.tall].max()), 1e-5)
+                _ = hand.undo()
+                np.testing.assert_allclose(places(self.body), before, atol=1e-6)
+        both = self.do({"do": "limb", "at": "arm_l", "width": width, "mirror": "X", "on": self.body.name})["steps"][0]
+        self.assertEqual(sorted(both["limbs"]), ["arm_l", "arm_r"])
+        self.assertLess(both["limbs"]["arm_r"][-1][1], 0.85 * both["limbs"]["arm_r"][3][1])
+
+    def test_a_limb_swells_to_one_side(self) -> None:
+        """A calf is full on its outer side, and a stocking over it goes along; a kneecap lies in front."""
+        view = str(hand.look(view="front", at=(0, 0, 0.3 * self.tall), across=0.6 * self.tall, size=600)["view"])
+        eye = _eyes.held(view).view
+        knee, foot = (eye.project(np.array([(self.figure.matrix_world @ self.figure.pose.bones[name].head)[:]]))[0][0] for name in ("calf_l", "foot_l"))
+        area = [[knee[0] - 70, knee[1]], [knee[0] + 70, knee[1]], [foot[0] + 70, foot[1] - 20], [foot[0] - 70, foot[1] - 20]]
+        _ = hand.do([{"do": "faces", "op": "COVER", "on": self.body.name, "area": area, "through": True, "by": 2.0, "name": "Stocking"}], view=view, draw=False)
+        stocking, bones = bpy.data.objects["Stocking"], ("calf_l", "foot_l")
+
+        def sides(obj: bpy.types.Object, share: float) -> Any:
+            out, _wide = self.around(obj, bones, share)
+            return np.array([out[:, 0].max(), -out[:, 0].min(), -out[:, 1].min()])  # outer, inner, front
+
+        old = {obj.name: sides(obj, 0.3) for obj in (self.body, stocking)}
+        pixel, swells = 0.6 * self.tall / 600, [{"at": 1.3, "side": "OUT", "by": 8}]
+        pole = ball("Pole", at=(0.3 * self.tall, 0.0, 0.3 * self.tall), radius=0.02)  # what stands beside the leg is not on it
+        try:
+            for tied in (False, True):  # it lies on the leg, whether it is tied to the bones by now or not
+                pose = [{"do": "pose", "stance": "STAND", "on": self.figure.name, "wear": ["Stocking"]}] if tied else []
+                told = hand.do([*pose, {"do": "limb", "at": "leg_l", "swells": swells}], view=view, draw=False)["steps"][-1]
+                self.assertEqual(sorted(told["on"]), sorted([self.body.name, "Stocking"]))
+                for obj in (self.body, stocking):
+                    with self.subTest(on=obj.name, tied=tied):
+                        grown = (sides(obj, 0.3) - old[obj.name]) / pixel
+                        self.assertGreater(grown[0], 5.5)
+                        self.assertLess(abs(grown[1]), 1.0)
+                if not tied:
+                    _ = hand.undo()
+        finally:
+            bpy.data.objects.remove(pole)
+        knee_was = sides(self.body, 0.0)
+        _ = hand.do([{"do": "limb", "at": "leg_l", "swells": [{"at": 1.0, "side": "front", "by": 6, "long": 0.12, "wide": 0.25}]}], view=view, draw=False)
+        grown = (sides(self.body, 0.0) - knee_was) / pixel
+        self.assertGreater(grown[2], 3.0)
+        self.assertLess(float(np.abs(grown[:2]).max()), 1.0)
+
+    def test_a_limb_says_why_not(self) -> None:
+        for step, error in (({"at": "arm"}, "arm_l"), ({"at": [5, 5]}, "no arm or leg is near"), ({"width": [[1.2, 1], [0.9, 1]]}, "go up"), ({"width": [0.9, 0.8]}, "pairs"),
+                            ({"swells": [{"at": 1, "side": "LEFT", "by": 3}]}, "side must be"), ({"swells": [{"at": 1, "by": 3}]}, "needs"), ({"swells": [{"at": 1, "side": "IN", "by": 3, "size": 2}]}, "no 'size'")):
+            with self.subTest(step=step), self.assertRaisesRegex((ValueError, TypeError), error):
+                _ = self.do({"do": "limb", "at": "arm_l", "on": self.body.name, **step})
+        before = places(self.body)
+        told = self.do({"do": "limb", "at": "leg_r"})["steps"][0]
+        self.assertEqual((told["moved_px"], told["limbs"]["leg_r"][0]), (0.0, [0.5, 1.0]))
+        np.testing.assert_allclose(places(self.body), before)
+
     def test_a_bent_joint_gets_its_bone(self) -> None:
         name, before = self.figure.name, places(self.body)
         turns = {"forearm_l": ["flex", 80], "forearm_r": ["flex", 120], "thigh_l": ["flex", 60], "calf_l": ["flex", 85]}
