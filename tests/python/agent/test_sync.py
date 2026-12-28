@@ -1028,7 +1028,8 @@ class LookTest(Case):
 
     def test_leaves(self) -> None:
         seen = look(leaves())
-        self.assertEqual((seen.blend, seen.color, round(seen.roughness, 3)), ("MASKED", (1.0, 1.0, 1.0), 0.7))
+        # What light falls through, 0.35 of it, is as rough as can be, and the rest 0.7.
+        self.assertEqual((seen.blend, seen.color, round(seen.roughness, 3)), ("MASKED", (1.0, 1.0, 1.0), 0.805))
         self.assertEqual({what: (each.image.name, each.channel) for what, each in seen.pictures.items()},
                          {"color": ("Leaves Atlas", None), "opacity": ("Leaves Atlas", 3)})
         self.assertEqual(seen.approximate, ["Base Color"])  # its shade is another on each tree

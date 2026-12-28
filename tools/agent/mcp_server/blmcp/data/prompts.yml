@@ -79,6 +79,9 @@ initial_instructions: |
       `frame` it changes over time. Do not build particles for it.
     * `agent_break` - a wall, a window, a crate or a whole building hit, blown up, dropped or brought down,
       in pieces that fit; `agent_break_export` writes that for a game engine. Do not cut or simulate it yourself.
+    * `agent_play` - the scene as a small game in a window of its own: solid walls, doors that open,
+      things to push and break. For the person to walk about in, and for you to see a place at eye
+      level and check that one can get through it (`WALK`).
     * `agent_landscape` - mountains, canyons, islands and more, with rivers, waterfalls, lakes,
       caves and biomes full of plants; `agent_cave` digs a cave alone.
     * `agent_landscape_regenerate` - one mountain, wood or village of it anew, the rest untouched;

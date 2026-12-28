@@ -22,10 +22,10 @@ import numpy as np
 import numpy.typing as npt
 
 from ._fingerprint import Print, of_figure, of_mesh, open_materials
-from ._looks import is_volume, laid_by
+from ._looks import is_volume, look
 from ._records import KEYS, armature_of, record
 
-__all__ = ("EXPORTED", "Figure", "Land", "Model", "Placed", "Seen", "gather", "laid_first", "snapshot")
+__all__ = ("EXPORTED", "Figure", "Land", "Model", "Placed", "Seen", "gather", "laid_first", "lay_first", "snapshot")
 
 Floats = npt.NDArray[np.float64]
 Floats32 = npt.NDArray[np.float32]
@@ -370,13 +370,19 @@ def _laid(mesh: Any, slots: Sequence[bpy.types.Material | None]) -> list[tuple[i
     if len(mesh.uv_layers) < 2:
         return []
     active = next((layer.name for layer in mesh.uv_layers if layer.active_render), mesh.uv_layers[0].name)
-    laid = [(slot, laid_by(material)) for slot, material in enumerate(slots)]
+    laid = [(slot, look(material).uv_map) for slot, material in enumerate(slots)]
     return [(slot, name or active) for slot, name in laid
             if name is not None and (name or active) in mesh.uv_layers and (name or active) != mesh.uv_layers[0].name]
 
 
-def _lay_first(mesh: Any, laid: Sequence[tuple[int, str]]) -> Floats32:
-    """Write the UVs the faces of those slots (``_laid``) are laid by into the mesh's first UV map; what that held."""
+def lay_first(mesh: bpy.types.Mesh) -> None:
+    """Write the UVs the faces of a mesh (a copy) are laid by into its first UV map, the one an engine reads."""
+    if laid := _laid(mesh, list(mesh.materials)):
+        _ = _written_first(mesh, laid)
+
+
+def _written_first(mesh: Any, laid: Sequence[tuple[int, str]]) -> Floats32:
+    """The same for the slots of ``_laid``; what the first UV map held."""
     first = np.empty((len(mesh.loops), 2), dtype=np.float32)
     mesh.uv_layers[0].uv.foreach_get("vector", first.ravel())
     was = first.copy()
@@ -402,7 +408,7 @@ def laid_first(figure: Figure) -> Generator[None]:
         for mesh in figure.meshes:
             laid = _laid(mesh.data, [slot.material for slot in mesh.material_slots])
             if laid:
-                kept.append((mesh.data, _lay_first(mesh.data, laid)))
+                kept.append((mesh.data, _written_first(mesh.data, laid)))
                 cast(Any, mesh.data).update()
         yield
     finally:
@@ -412,8 +418,8 @@ def laid_first(figure: Figure) -> Generator[None]:
 
 
 def snapshot(sources: Sequence[str]) -> dict[str, bpy.types.Mesh]:
-    """A copy of each of the models with ``sources`` (the first of each), as the scene shows it, by its source. The
-    caller removes them."""
+    """A copy of each of the models with ``sources`` (the first of each), as the scene shows it, by its source; what an
+    engine is given needs ``lay_first`` too. The caller removes them."""
     wanted = set(sources)
     out: dict[str, bpy.types.Mesh] = {}
     graph: Any = bpy.context.evaluated_depsgraph_get()
@@ -433,7 +439,5 @@ def snapshot(sources: Sequence[str]) -> dict[str, bpy.types.Mesh]:
                 made.materials.append(None)
             for index, slot in enumerate(slots):
                 made.materials[index] = slot
-            if laid := _laid(made, slots):
-                _ = _lay_first(made, laid)
             out[source] = made
     return out

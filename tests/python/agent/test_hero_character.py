@@ -196,6 +196,19 @@ class HeroCharacterTest(unittest.TestCase):
                 self.assertGreater(len(around), 0)
                 self.assertTrue(face[around].all(), sorted({names[int(i)] for i in ids[around]}))
 
+    def test_the_neck_is_no_part_of_the_face(self) -> None:
+        """Else it is shaded by the face's shadow map, and the chin casts no shadow on it."""
+        obj, mesh = self.obj, mesh_of(self.obj)
+        marks = cast(dict[str, int], self.built["landmarks"])
+        middle = np.zeros(3 * len(mesh.polygons), dtype=np.float32)
+        mesh.polygons.foreach_get("center", cast(Any, middle))
+        middle = middle.reshape(-1, 3)
+        front, back, mouth = (np.array(mesh.vertices[marks[name]].co[:]) for name in ("neck_front", "neck_back", "lip_bottom"))
+        away: npt.NDArray[np.float64] = np.linalg.norm(middle[:, :2] - 0.5 * (front + back)[:2], axis=1) / np.linalg.norm((front - back)[:2])
+        on_the_neck = (away < 0.7) & (middle[:, 2] < mouth[2])
+        self.assertTrue(on_the_neck.any())
+        self.assertFalse((parts.mask(obj, "face") & on_the_neck).any())
+
     def test_head_turn_carries_the_face(self) -> None:
         """The head bone turned or nodded 30 degrees carries the lips, mouth corners and chin with
         it as one rigid piece: each lands within a tenth of its own travel of where the head's

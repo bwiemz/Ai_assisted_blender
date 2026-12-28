@@ -40,6 +40,7 @@ __all__ = (
     "chosen",
     "clean",
     "compared",
+    "detail_of",
     "name_of",
     "options_of",
     "put",
@@ -54,6 +55,8 @@ __all__ = (
 
 #: The ``format`` of the file a folder's state is in.
 SYNC_FORMAT = "AGENT_SYNC"
+#: How finely materials that only Blender can draw are drawn onto pictures: ``_drawn.DETAIL`` says what each means.
+DETAILS = ("LOW", "NORMAL", "HIGH", "NONE")
 #: The scene's custom property that remembers how it is sent.
 _REMEMBERED = "agent_sync"
 
@@ -99,6 +102,15 @@ def name_of(given: object, was: Mapping[str, Any]) -> str:
     if not isinstance(given, str) or not given.strip():
         raise ValueError(f"name must be what the level is called, not {shown(given)}")
     return clean(given)
+
+
+def detail_of(given: object, was: Mapping[str, Any]) -> str:
+    """How finely materials that only Blender can draw are drawn: as given, or as ``was`` the last time."""
+    if given is None:
+        given = was.get("detail") or "NORMAL"
+    if not isinstance(given, str) or given.upper() not in DETAILS:
+        raise ValueError(f"detail must be one of {', '.join(DETAILS)}, not {shown(given)}")
+    return given.upper()
 
 
 def options_of(given: object, known: Sequence[str]) -> dict[str, dict[str, Any]]:

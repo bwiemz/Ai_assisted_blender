@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 __all__ = (
     "KINDS",
+    "MADE_OF",
     "PIECE",
     "RECORD",
     "WAYS",
@@ -26,6 +27,8 @@ RECORD = "agent_broken"
 PIECE = "agent_broken_piece"
 #: On the copy of a thing that is seen until it breaks.
 WHOLE = "agent_broken_whole"
+#: On a material: the kind it is, where that is known; "" for one that says nothing.
+MADE_OF = "agent_made_of"
 
 
 @dataclass(frozen=True)

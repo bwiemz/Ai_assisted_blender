@@ -30,7 +30,7 @@ from .._result import returns
 from ..checkpoint import RolledBack, transaction
 from ..health import report as health_report
 from ..retopo import quad_remesh, simplify
-from ..rig import build_rig, guess_markers
+from ..rig import bind_fingers, build_rig, finger_markers, guess_markers
 from ..skin import bind, check_deformation, check_weights
 from ..snapshot import multiview
 from ..uv import unwrap
@@ -290,7 +290,8 @@ def _delight(run: _Run) -> Any:
 
 def _rig(run: _Run) -> Any:
     found = guess_markers(_high(run))
-    armature = build_rig(found["markers"], name=f"{run.name}_rig")
+    fingers = finger_markers(_high(run), found["markers"])
+    armature = build_rig({**found["markers"], **fingers}, name=f"{run.name}_rig")
     run.rig = armature.name
     data = armature.data
     assert isinstance(data, bpy.types.Armature)
@@ -308,6 +309,7 @@ def _skin(run: _Run) -> Any:
     for name in run.finals:
         obj = _object(name)
         bound = bind(obj, armature)
+        _ = bind_fingers(obj, armature)
         weights = check_weights(obj, armature)
         deformation = check_deformation(obj, armature)
         report[name] = {"bind": bound, "weights": weights,
@@ -466,8 +468,8 @@ def ingest(
       ``transfer``: the generated colour baked onto
       the retopology (``transfer``). ``delight``: its painted-in lighting taken out (``delight``,
       a constant per carried segment), and the material shown the result.
-    - ``rig`` and ``skin`` (CHARACTER only): ``rig.guess_markers`` on the generated mesh,
-      ``rig.build_rig`` (UE5 mannequin bones) as ``<name>_rig``, ``skin.bind``, then
+    - ``rig`` and ``skin`` (CHARACTER only): ``rig.guess_markers`` and ``rig.finger_markers`` on the generated mesh,
+      ``rig.build_rig`` (UE5 mannequin bones) as ``<name>_rig``, ``skin.bind`` and ``rig.bind_fingers``, then
       ``skin.check_weights`` and ``skin.check_deformation``.
     - ``check``: ``health.report`` and a ``snapshot.multiview`` sheet (clay and UV checker).
 

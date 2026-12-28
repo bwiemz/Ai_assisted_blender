@@ -76,6 +76,7 @@ _FUNCTIONS: frozenset[str] = frozenset((
     "node_schema",
     "pairwise_packet",
     "pairwise_resolve",
+    "play",
     "pointed_at",
     "qa_sheet",
     "recipe_make",

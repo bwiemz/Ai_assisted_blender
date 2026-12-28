@@ -27,7 +27,7 @@ Typical use::
 
 from __future__ import annotations
 
-__all__ = ("PIECES", "ROOMS", "ROOM_RECORD", "STYLES", "furnish", "furniture", "home", "room", "rooms_in")
+__all__ = ("PIECES", "ROOMS", "ROOM_RECORD", "STYLES", "SWING", "furnish", "furniture", "home", "room", "rooms_in")
 
 import json
 import math
@@ -52,6 +52,8 @@ from .shell import Cell, door, shell, window
 #: The custom property of a shell's mesh with what rooms it has, as JSON: ``rooms``, each with ``kind``,
 #: ``corners`` (x, y, in the object's own space), ``height`` and ``openings``.
 ROOM_RECORD = "agent_rooms"
+#: On a door: how far (degrees) it stands open, and to which side it does (1.0 or -1.0): not towards what is in its way.
+SWING = "agent_swing"
 
 #: No more lights than this from one room's lamps: past it the weakest only glow.
 _LIGHTS = 14
@@ -200,6 +202,7 @@ def _fill(maker: _Maker, root: bpy.types.Object, cell: Cell, one: Opening, kit: 
     half = side * one.width / 2.0
     obj.location = (cell.x + x + half * along[0] + back * out[0], cell.y + y + half * along[1] + back * out[1], 0.0)
     obj.rotation_euler = (0.0, 0.0, turn + (math.pi if ahead else 0.0) + side * math.radians(open_))
+    obj[SWING] = (float(open_), side)
     obj.parent = root
 
 

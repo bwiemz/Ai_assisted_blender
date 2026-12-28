@@ -4,7 +4,7 @@
 
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
-"""Tiling 2D texture kernels: ``_agent.tex_noise``, ``tex_tile_sample``, ``tex_flood_fill``,
+"""Tiling 2D texture kernels and noise in space: ``_agent.noise_at``, ``_agent.tex_noise``, ``tex_tile_sample``, ``tex_flood_fill``,
 ``tex_slope_blur`` and ``tex_distance``."""
 
 import itertools
@@ -58,6 +58,38 @@ def wrapped_distance(mask: F32) -> F32:
         dy = np.minimum(dy, height - dy)
         best = np.minimum(best, np.hypot(dx, dy))
     return best.astype(np.float32)
+
+
+class NoiseAt(unittest.TestCase):
+    """``_agent.noise_at``: noise at any places of space."""
+
+    def at(self, points: Any, seed: int = 0) -> Any:
+        return np.frombuffer(_agent.noise_at(np.ascontiguousarray(points, dtype=np.float64), seed))
+
+    def test_it_is_smooth_and_between_0_and_1(self) -> None:
+        points = np.random.default_rng(1).uniform(-50.0, 50.0, (200_000, 3))
+        values = self.at(points)
+        self.assertEqual(values.shape, (200_000,))
+        self.assertGreaterEqual(float(values.min()), 0.0)
+        self.assertLessEqual(float(values.max()), 1.0)
+        self.assertGreater(float(values.std()), 0.1)
+        near = self.at(points + 1e-4)
+        self.assertLess(float(np.abs(near - values).max()), 1e-3)
+
+    def test_the_same_again_and_another_with_another_seed(self) -> None:
+        points = np.random.default_rng(2).uniform(-1e6, 1e6, (5000, 3))
+        np.testing.assert_array_equal(self.at(points, 7), self.at(points, 7))
+        self.assertLess(abs(float(np.corrcoef(self.at(points, 7), self.at(points, 8))[0, 1])), 0.1)
+        # A place has its value whatever is asked with it.
+        np.testing.assert_array_equal(self.at(points[4000:], 7), self.at(points, 7)[4000:])
+
+    def test_what_is_no_place_is_refused(self) -> None:
+        self.assertEqual(len(self.at(np.empty((0, 3)))), 0)
+        for wrong in (np.full((2, 3), np.nan), np.full((2, 3), 1e13)):
+            with self.assertRaises(ValueError):
+                _ = self.at(wrong)
+        with self.assertRaises((ValueError, TypeError)):
+            _ = _agent.noise_at(np.zeros(4), 0)
 
 
 class NoiseTest(unittest.TestCase):

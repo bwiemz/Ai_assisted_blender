@@ -90,8 +90,11 @@ def maker(call: ast.Call) -> Iterator[str]:
 
 
 def sockets() -> set[str]:
-    """The name and identifier of every socket a new node of any kind has."""
+    """The name and identifier of every socket a new node of any kind has; the one of a picture's layers, with its mist, which
+    it has once a view layer is to render that."""
     names: set[str] = set()
+    layer = bpy.context.view_layer
+    before, layer.use_pass_mist = layer.use_pass_mist, True
     for kind in TREES:
         tree: Any = bpy.data.node_groups.new("Sockets", kind)
         for name in filter(NODE.fullmatch, dir(bpy.types)):
@@ -101,6 +104,7 @@ def sockets() -> set[str]:
                 continue
             names.update(text for each in (*node.inputs, *node.outputs) for text in (each.name, each.identifier))
         bpy.data.node_groups.remove(tree)
+    layer.use_pass_mist = before
     return names
 
 

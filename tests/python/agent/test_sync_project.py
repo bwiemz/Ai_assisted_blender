@@ -473,16 +473,19 @@ class SendTest(ProjectCase):
 
     def test_landscape_has_its_colours(self) -> None:
         _ = landscape.build("HILLS", size=64.0, detail="LOW", rivers=0, lakes=0, waterfalls=0, density=0.0, name="Isle")
-        result = self.send()
-        ground = next(name for name in result["sent"]["models"] if "Terrain" in name)
-        level = self.read("Harbour.blenderlevel")
-        self.assertIn(ground, [thing["of"] for thing in level["things"]])
-        pictures = [path for path in (self.out / "pictures").iterdir() if path.suffix == ".png"]
-        self.assertEqual(len(pictures), 1)
-        image = bpy.data.images.load(str(pictures[0]))
-        values = np.array(image.pixels).reshape(-1, 4)[:, :3]
-        self.assertGreater(float(values.std(axis=0).max()), 0.01)
-        self.assertFalse(self.send()["changed"])
+        means: list[np.ndarray] = []
+        for detail in ("NONE", "LOW"):
+            result = self.send(detail=detail)
+            ground = next(name for name in result["sent"]["models"] if "Terrain" in name)
+            level = self.read("Harbour.blenderlevel")
+            self.assertIn(ground, [thing["of"] for thing in level["things"]])
+            entry, = self.read(".link/state.json")["materials"].values()
+            image = bpy.data.images.load(str(self.out / entry["pictures"]["base"]))
+            values = np.array(image.pixels).reshape(-1, 4)[:, :3]
+            self.assertGreater(float(values.std(axis=0).max()), 0.01)
+            means.append(values.mean(axis=0))
+            self.assertFalse(self.send()["changed"])
+        np.testing.assert_allclose(means[0], means[1], atol=0.06)  # drawn in full, it is the same land
 
     def test_picture_of_how_rough(self) -> None:
         _ = put("Hut", box("Hut", 2.0, "Wood"), 0.0, 0.0, 1.0)
