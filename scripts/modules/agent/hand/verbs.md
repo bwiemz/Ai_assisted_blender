@@ -193,7 +193,7 @@ default as wide as those it had, or fit for its size.
 ## finish
 What a thing is made of: its toon look, set and painted as studios do it. Darker corners, light worn edges, the shadow's own tint, a line in a deep tone of the colour, and the shine of its kind. `on` one name or several; `kind` SKIN, CLOTH,
 SILK, LEATHER, METAL, GEM, HAIR (with a ring of light), ROCK, GLOW (shines of itself: runes, falling water), SHEER (thin over skin, `under` its colour); `corners`, `edges`, `shine` 0 to 1; `part` a colour: only what is
-painted so, for a dress with gold on it; `ring` -1 to 1, how high the light on hair lies; `line` a colour and `width` pixels of the outline; `shadow` a colour;
+painted so, for a dress with gold on it; `ring` -1 to 1, how high the light on hair lies, a band with teeth; `line` a colour and `width` pixels of the outline; `shadow` a colour;
 `even` 0 to 1, how much of the small folds the border of the shade leaves out (cloth 0.7); `cast_on` 0 to 1, how much the shadows of other things show on it in LIT (cloth 0.3, hair 0.25, skin and
 stone 1): a costume is shaded by its own form, or it is all blots. The folds of CLOTH, SILK and LEATHER, such as the `pleats` of a skirt, are painted dark in their depth, so give them real depth. SKIN on a face with a shadow map (from `agent_create`) draws that anew, for the form it has now: do it after every `reshape` of a face. After the flat colours, instead of `toon`. JOIN many small things of one kind first.
 

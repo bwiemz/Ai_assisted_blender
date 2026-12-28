@@ -19,9 +19,9 @@ from typing import Any, ClassVar, override
 import bmesh
 import bpy
 import numpy as np
-from agent import hand, hero, image, toon
+from agent import face_sdf, hand, hero, image, toon
 from agent.hand import _eyes, _finish
-from agent.hand._work import LAID_OUT, history
+from agent.hand._work import CAST_ON, LAID_OUT, history
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
@@ -1002,9 +1002,48 @@ class Finished(Case):
         side = min(float(np.median(self.seen(view, mode="FLAT")[150:300, x:x + 10].mean(axis=-1))) for x in (90, 300))
         self.assertGreater(float(np.median(middle)), 1.08 * side)
 
+    def test_the_light_on_hair_has_teeth(self) -> None:
+        """A band with crisp points along the strands, no two alike, as it is drawn: not a soft wave."""
+        _ = ball("Cap")
+        view = self.canvas()
+        _ = self.do({"do": "paint", "all": True, "on": "Cap", "colour": "#8890d0"},
+                    {"do": "finish", "on": "Cap", "kind": "HAIR", "corners": 0, "edges": 0, "ring": 0.3}, view=view)
+        seen = self.seen(view, mode="FLAT")[100:200, 150:250].mean(axis=-1)
+        light = seen > np.median(seen) + 0.12
+        self.assertTrue(light.any(axis=0).mean() > 0.95, light.any(axis=0).mean())
+        foot = light.shape[0] - np.argmax(light[::-1], axis=0)
+        self.assertGreater(float(np.abs(np.diff(foot)).mean()), 1.0)  # steep all along; a wave of the same height has 0.4
+
+    def test_corners_leave_the_edge_of_a_faces_picture_alone(self) -> None:
+        """A face's picture is laid out from the front: a shade on what turns away from there would be a streak over ear and neck."""
+        obj = ball("Face", radius=1.0)
+        mesh = obj.data
+        layer = mesh.uv_layers.new(name="FaceSDF")
+        verts = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", verts)
+        layer.uv.foreach_set("vector", (0.5 + 0.45 * places(obj)[verts][:, [0, 2]]).astype(np.float32).ravel())
+        obj.vertex_groups.new(name="skin").add(np.flatnonzero(places(obj)[:, 1] < 0.01).tolist(), 1.0, 'REPLACE')
+        first = face_sdf.bake(obj, uv_map="FaceSDF", size=64, face_group="skin", image_name="Shadows")
+        _ = toon.setup(obj, base_color=(0.9, 0.7, 0.6, 1.0), sdf=first.name, face_group="skin", uv_map="FaceSDF")
+        for name, at in (("Ear", (1.12, -0.25, 0.0)), ("Nose", (0.0, -1.12, 0.0))):
+            _ = ball(name, at=at, radius=0.16)
+        view = self.canvas()
+        _ = self.do({"do": "finish", "on": "Face", "kind": "SKIN", "corners": 1, "edges": 0}, view=view)
+        settings = toon.settings_of(obj)
+        assert settings is not None
+        image = bpy.data.images[str(settings.base_color)]
+        size = image.size[0]
+        drawn = np.array(image.pixels[:]).reshape(size, size, 4)[..., :3].mean(axis=-1)
+
+        def tone(x: float) -> float:
+            across, up = round((0.5 + 0.45 * x) * size), size // 2
+            return float(drawn[up - 3:up + 3, across - 3:across + 3].mean())
+
+        self.assertGreater(tone(-0.6) - tone(0.0), 0.05)  # beside the nose
+        self.assertAlmostEqual(tone(-0.985), tone(0.985), delta=0.005)  # beside the ear, and where there is none
+
     def test_the_shadows_of_a_face_are_of_the_form_it_has(self) -> None:
         """A face that was given another form since its shadow map was made gets a new one with ``finish``; and has the old one again after ``undo``."""
-        from agent import face_sdf
         from agent.hero.character import FACE_NORMALS_GROUP
 
         obj = ball("Face", radius=1.0)
@@ -1110,6 +1149,23 @@ class Finished(Case):
         _ = self.do({"do": "finish", "on": "A", "kind": "CLOTH"}, {"do": "surface", "op": "SUBSURF", "on": "A", "levels": 1}, view=view)
         kinds = [entry.type for entry in obj.modifiers]
         self.assertLess(kinds.index('SUBSURF'), [entry.name for entry in obj.modifiers].index("AgentOutline"))
+
+    def test_a_forehead_is_as_clean_as_the_face_below_it(self) -> None:
+        """Where hair lies close, a face is kept from the shade of corners: if that ends with the face, a gap in the fringe shows an edge."""
+        head = ball("Head")
+        head.vertex_groups.new(name="face").add(np.flatnonzero(places(head)[:, 2] < 0.05).tolist(), 1.0, 'REPLACE')
+        mesh = head.data
+        layer = mesh.uv_layers.new(name="FaceSDF")
+        layer.uv.foreach_set("vector", np.full(2 * len(mesh.loops), 0.5, dtype=np.float32))
+        shadows = bpy.data.images.new("Shadows", 16, 16, float_buffer=True)
+        shadows.pixels.foreach_set(np.ones(16 * 16 * 4, dtype=np.float32))
+        _ = toon.setup(head, base_color=(0.9, 0.8, 0.75, 1.0), sdf=shadows.name, uv_map="FaceSDF", face_group="face")
+        head[CAST_ON] = 0.0
+        view = self.canvas()
+        _ = self.do(*({"do": "draw", "section": "ROUND", "path": [[x, 150], [x, 250]], "width": 16, "depth": [200, 200], "nearer": 8, "name": f"Lock{x}",
+                       "colour": "#8890d0"} for x in (186, 214)), {"do": "light"}, view=view)
+        gap = self.seen(view).mean(axis=-1)[:, 197:203].mean(axis=1)
+        self.assertLess(abs(float(gap[180:192].mean() - gap[200:212].mean())), 0.02)
 
     def test_no_line_is_drawn_round_what_lies_in_a_face(self) -> None:
         """An eye has no outline of its own: else the lines of a small picture close round it, and it stares."""

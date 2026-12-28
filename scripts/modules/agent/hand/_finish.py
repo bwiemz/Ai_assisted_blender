@@ -95,6 +95,8 @@ KINDS: dict[str, _Kind] = {
 #: A polished metal's bands: how far along each is, and what it is of the metal's own colour (below 1), or of white (above).
 _BANDS = np.array(((0.0, 0.42), (0.2, 0.5), (0.24, 0.72), (0.44, 0.8), (0.48, 1.0), (0.64, 1.06), (0.66, 1.62), (0.73, 1.7), (0.75, 1.1),
                    (0.9, 0.96), (0.93, 1.3), (1.0, 1.35)))
+#: How wide a tooth of the light on hair is, of the head's radius.
+_TOOTH = 0.095
 
 
 # -- The thing, laid out in its picture -----------------------------------------------------------
@@ -469,8 +471,8 @@ def _sheer(colours: Floats, normals: Floats, under: Floats) -> Floats:
 
 
 def _ring(places: Floats, normals: Floats, middle: Floats, radius: float, at: float, strands: Floats, flow: Floats | None = None) -> Floats:
-    """The sheen of hair: a band round the head, on each lock a wedge that is pointed below. It lies at one height, or it would
-    break where a lock lies on another."""
+    """The sheen of hair: a band round the head with teeth above and below, narrow at the sides of each lock. It lies at one
+    height, or it would break where a lock lies on another."""
     out_from = places - middle
     away = np.linalg.norm(out_from, axis=1)
     up = out_from[:, 2] / max(radius, 1e-9)
@@ -481,9 +483,16 @@ def _ring(places: Floats, normals: Floats, middle: Floats, radius: float, at: fl
     ridge = np.clip(1.0 - aside / 0.62, 0.0, 1.0)
     if flow is not None:  # a lock that knows its own borders
         ridge = np.where(flow[:, 0] > 0.5, np.clip(1.05 - flow[:, 2] ** 0.8, 0.0, 1.0), ridge)
-    wave = 0.03 * np.sin(5.0 * round_ + 0.7) + 0.02 * np.sin(11.0 * round_) + 0.1 * (strands - 0.5)  # in teeth, along the strands
-    top, foot = at + 0.05 + wave - 0.05 * (1.0 - ridge), at + wave - 0.13 * ridge ** 1.5
-    inside = _eased(np.clip((top - up) / 0.02, 0.0, 1.0)) * _eased(np.clip((up - foot) / 0.03, 0.0, 1.0))
+    # In teeth, as it is drawn: along the strands, no two alike, clean at their edges.
+    teeth = (round_ if flow is None else np.where(flow[:, 0] > 0.5, flow[:, 0] / max(radius, 1e-9), round_)) / _TOOTH + 0.35 * (strands - 0.5)
+    tooth = np.floor(teeth)
+    long, short, tip = (np.modf(np.abs(np.sin(tooth * by + 1.7)) * 43758.5453)[0] for by in (12.9898, 78.233, 37.719))
+    within, tip = teeth - tooth, 0.3 + 0.4 * tip
+    point = np.where(within < tip, within / tip, (1.0 - within) / (1.0 - tip))
+    wave = 0.03 * np.sin(5.0 * round_ + 0.7) + 0.02 * np.sin(11.0 * round_)
+    top = at + 0.03 + wave + (0.02 + 0.06 * short) * (1.0 - point) - 0.05 * (1.0 - ridge)
+    foot = at + wave - ridge * (0.03 + (0.04 + 0.13 * long) * point)
+    inside = _eased(np.clip((top - up) / 0.012, 0.0, 1.0)) * _eased(np.clip((up - foot) / 0.012, 0.0, 1.0))
     return np.where((ridge > 0.12) & (away > 0.6 * radius), inside, 0.0)
 
 
@@ -646,11 +655,12 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
         if not len(laid.texels) or image.size[0] != image.size[1]:
             work.note(f"finish: {obj.name!r} has no square picture laid out: it only got its shadow and line")
             laid = None
-        much = (0.0 if again else 0.75) if corners is None else number(corners, "corners", low=0.0, high=1.0)
+        front = np.array(before.forward, dtype=np.float64) if name == "SKIN" and before is not None and before.sdf else None
+        much = (0.0 if again else 0.75 if front is None else 0.35) if corners is None else number(corners, "corners", low=0.0, high=1.0)
         bright = (0.0 if again else look.edge) if edges is None else number(edges, "edges", low=0.0, high=1.0)
         masks = None
         if laid is not None:
-            masks = _painted(work, laid, image, name, look, only, around, reach, much, bright, gloss, skin, (middle, radius, height))
+            masks = _painted(work, laid, image, name, look, only, around, reach, much, bright, gloss, skin, (middle, radius, height), front)
             texels += len(laid.texels)
         if name == "SKIN" and only is None:
             _face_anew(work, obj, settings)
@@ -845,7 +855,8 @@ def _ink_of(image: bpy.types.Image) -> Floats:
 
 
 def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _Kind, only: Floats | None, around: Surface | None, reach: float,
-             much: float, bright: float, gloss: float, skin: Floats, head: tuple[Floats, float, float | None]) -> tuple[Floats32, Floats32, Floats32, int]:
+             much: float, bright: float, gloss: float, skin: Floats, head: tuple[Floats, float, float | None],
+             front: Floats | None = None) -> tuple[Floats32, Floats32, Floats32, int]:
     """Paint a thing's own light into its picture; the masks of where it shines, how hidden it is and where it is of this kind, and their size."""
     size = laid.size
     small = min(size, 2 ** min(max(math.ceil(math.log2(max(max(laid.obj.dimensions[:]) / (0.035 * reach), 1.0))), 6), 9))
@@ -866,7 +877,11 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
             raise ValueError(f"part: nothing of {laid.obj.name!r} is painted that colour")
     hidden = np.zeros((small, small), dtype=np.float32)
     if around is not None and much > 0.0:
-        hidden = _hidden(laid if small == size else _laid(laid.obj, laid.uv_map, small), around, reach)
+        coarse = laid if small == size else _laid(laid.obj, laid.uv_map, small)
+        hidden = _hidden(coarse, around, reach)
+        if front is not None:  # a face's picture is laid out from the front: a shade on what turns away from there is a streak over ear and neck
+            ways = coarse.normals @ (np.array(cast(Any, laid.obj.matrix_world), dtype=np.float64)[:3, :3] @ front)
+            hidden.reshape(-1)[coarse.texels] *= _eased(np.clip((ways - 0.2) / 0.3, 0.0, 1.0)).astype(np.float32)
     low, high = box_of(laid.obj)
     middle, span = 0.5 * (low + high), high - low
     rock = name == "ROCK"
@@ -928,8 +943,8 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
             if runs is not None:
                 known = runs[:, 0] > 0.5
                 # Drawn, not combed: a few long lines, each with a light one beside it, and little of the fine grain.
-                dark = np.where(known, np.maximum(2.0 * _brushed(runs, head[1], texel, 1.0, 0.62), 0.35 * dark), dark)
-                pale = np.where(known, 2.2 * _brushed(runs + (0.006 * head[1], 0.0, 0.0), head[1], texel, 1.0, 0.62) + 0.5 * pale, pale)
+                dark = np.where(known, np.maximum(1.6 * _brushed(runs, head[1], texel, 1.0, 0.45), 0.12 * dark), dark)
+                pale = np.where(known, 1.8 * _brushed(runs + (0.006 * head[1], 0.0, 0.0), head[1], texel, 1.0, 0.45) + 0.2 * pale, pale)
                 # Each tip has a shade of one clean border along its sides, broad on the one that is away from the face; and it is
                 # deep where another lock lies over it.
                 border = np.clip(runs[:, 2] + 0.12 * (streak - 0.5), 0.0, 1.0)
