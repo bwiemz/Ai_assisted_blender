@@ -79,6 +79,8 @@ painting, finishing, judging. Name things so that one name with a star means a g
 ## face
 - An egg, narrow at the chin, with the eye line at or just under the middle of the head. Eyes are wide, about a fifth of the
   head's width each, one eye's width or a little more apart. Nose and mouth are small and low; the nose is a point, not a bridge.
+- Measured on heads of a current studio game, turned to three quarters, in shares of the head's height from the crown of the hair to the chin: the middle of the eyes 0.64 down, the mouth 0.87, one iris 0.11 wide and 0.12 high, the hair 0.94
+  wide with all its locks. Eyes made by feeling come out too wide (0.17), too low (0.69) and round; with them the hair was 1.22 wide, and the whole face looked like a doll's. Measure yours so before you change a single line of it.
 - From the side: brow, a dip at the eyes, the nose's point, lips behind it, a clear chin. The cheek runs flat from eye to chin at
   three quarters; that line makes or breaks an anime face, so check it from `az30` and `az45` more often than from the front.
 - Start from one `block` of the whole skull and jaw, sockets as wide shallow dents. Paint eyes, brows and blush on one side with
@@ -98,6 +100,7 @@ painting, finishing, judging. Name things so that one name with a star means a g
 - A smile that is painted beats one that is cut: close the slit with `reshape` (both lips on one line) and `paint` the mouth on the smooth skin: a deep red shape, a light strip for the teeth under its upper line, a pink tongue at its foot. A slit that is only pressed shut shows as a dark line once the head tilts:
   delete the faces inside the mouth and merge each point of the lower lip with the one above it.
 - After the last `reshape`, `finish` the face as SKIN: that draws its shadow map anew. The old one shows the old mouth and jaw as smears.
+- A face seen from a little below, or with the light from above, is all in the light: a hard shade over a cheek or forehead ages it. `finish` SKIN with `cast_on` 0 and `corners` 0 keeps it clean; the neck under the chin has the one shade, a warm rose.
 - The corners of the mouth decide the mood: a little up, the lips a finger's breadth apart with a warm dark between them, is a smile at any size; a short flat line is a doll.
 - Keep it smooth: large SMOOTH strokes, no lumps under the light from the side (`light`). Eyes, brows and mouth are painted or thin
   forms laid on, not carved.
@@ -121,6 +124,8 @@ painting, finishing, judging. Name things so that one name with a star means a g
   they are a curtain, and no line you paint on them brings the gaps back.
 - One small thing worked finely tells the scale of all the rest: a braid (`section` BRAID) from the temple round to a bow at the back, laid on the outside of the locks, its beginning under one of them.
 - Then JOIN the locks of each layer, one `gradient` over `"Hair*"` with a second hue toward the tips, and `finish` HAIR, which gives it its strands, its line and its ring of light.
+- The light on hair is one band with teeth, a third of the way down from the crown (`ring` about 0.4), and all the rest is calm: few lines, wide apart. A pale colour takes it best; a deep one makes the strands louder than the form.
+- What frames the face are two locks of one tip that curl in over the cheeks and end at the height of the mouth, broad at the eye. With them the face is a narrow oval, however round the head; straight strips beside it make it square.
 - Quicker, for short hair or someone far off: `hair` makes a whole layer from its tips. The back eight to twelve, each side two or three, the fringe five to nine, with a name of its own each; look at the back from `az180el35`, the fringe from
   `az0el35`, a side from `az75el20`, where whorl and tips both show. `part` 0.55 to 0.7 for a fringe, 0.7 to 0.8 for the middle of the back. At the sides its tips lie closer together, each a little higher than the last,
   `part` 0.5: two far apart there make one broad leaf that hangs beside the figure.
@@ -224,6 +229,7 @@ What makes it look poor: one green everywhere; even waves and rows; a straight p
 ## painting
 - Flat colours first, for the whole thing, and judge them together (`look` mode FLAT). Few hues: one leads, one supports, one small accent.
   Skin and light colours warm; shadows shift to violet or blue, never to grey.
+- Paler than one dares: skin of the same heads has a saturation of 0.05 to 0.10 at a value of 0.95 to 0.98 (`#fdeee7`, not a tan of 0.2), its shade on the neck is a rose, and white cloth is white (`#fbf9f7`): cream beside a pale face looks old and dirty.
 - Then a `gradient` over each part, a tenth to a fifth lighter where it should be seen (face, chest) and darker and cooler at its ends (feet, hair roots, hem).
 - Then form: `paint` MULTIPLY with `where` CAVITY in a cool mid tone, `where` EDGE with SCREEN in a light warm one, both under 0.4 `opacity`.
 - Then lines and patterns by hand: seams, folds, a hair sheen as a broken band. Hard edges (`hardness` 1) for shapes, soft ones for blush.
@@ -237,6 +243,7 @@ What makes it look poor: one green everywhere; even waves and rows; a straight p
   plain step `toon`, gives things their bands of light and their outline.
 - Large things and many small ones take their time: JOIN the stones of a wall or the locks of hair first, and `finish` them once.
 - Fewer things: JOIN all locks to one, a garment with its trims to one, left and right to one. A character is five to ten things, not sixty.
+- Lines are thin: about a thousandth of the figure's height (`width` under a pixel where she fills the picture), and never black: a brown rose on skin, a deep tone of its own on hair. Twice as thick, and the same figure is a sticker.
 - `light` stands where it was put: a picture of the back is lit from the front unless you give `light` again in that view.
 - A fused or sculpted form has far more faces than a game wants. When its shape is right, `surface` QUADS for what bends (a head 3,000 to 6,000 faces, a body 6,000 to
   12,000, a tail 1,500) and REDUCE for what does not (a rock 200 to 800, a lantern 1,500 to 3,000); the paint stays. Look again: thin tips and creases suffer first.

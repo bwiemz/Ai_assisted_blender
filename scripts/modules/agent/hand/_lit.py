@@ -422,7 +422,11 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
                 corner[here] = 0.0
                 continue
             colours[here] = found * (1.0 + (sun - 1.0) * is_lit[:, None])
-            corner[here[face]] *= 0.2  # a face stays clean: its form is in its own shadow and lines
+            if face.any():
+                # A face stays clean: its form is in its own shadow and lines. So does the forehead over it, or a gap in the fringe shows an edge.
+                height = places[here] @ (sight.parts[k].matrix[:3, :3] @ np.array(own.up))
+                chin, brow = float(height[face].min()), float(height[face].max())
+                corner[here] *= np.where(face, 0.2, 1.0 - 0.8 * _step(chin, max(0.5 * (chin + brow), chin + 1e-6), height))[:, None]
         corner[wet[part]] = 0.0  # a shore is no fold of the water
         colours *= 1.0 + (_CORNER - 1.0) * corner * (0.75 - 0.4 * bright)
         looks = [toon.settings_of(entry.owner) for entry in sight.parts]
