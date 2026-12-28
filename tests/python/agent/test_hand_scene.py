@@ -1812,6 +1812,23 @@ class Posed(unittest.TestCase):
         self.assertFalse({"hips", "waist", "shoulders"} & set(ends))  # seen from the end of those lines
         self.assertIn("knees", ends)
 
+    def test_a_pose_tells_a_forearm_that_looks_short(self) -> None:
+        name, scale = self.figure.name, 600 / 1.4  # pixels to the figure's height
+        first = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": name})["steps"][0]
+        hand_, elbow, shoulder = (np.array(first["joints"][part], dtype=float) for part in ("hand_l", "elbow_l", "shoulder_l"))
+        out = float(np.sign(hand_[0] - shoulder[0]))
+        told = {}
+        for way, step in {"beside": {"to": [elbow[0] + out * 0.15 * scale, elbow[1]]}, "ahead": {"to": elbow.tolist(), "nearer": 0.15 * scale}}.items():
+            down = [elbow[0], elbow[1] + 0.2 * scale, 0]
+            told[way] = self.do({"do": "pose", "at": hand_.tolist(), **step, "toward": down, "on": name})["steps"][0]["stands"]["arms"]["l"]
+            _ = hand.undo()
+        upper = first["stands"]["arms"]["l"][0]
+        self.assertAlmostEqual(upper, 1.0, delta=0.15)
+        self.assertGreater(told["beside"][1], told["ahead"][1] + 0.25)  # the same forearm, seen from its side and from its end
+        side = str(hand.look(view="right", at=(0, 0, 0.5 * self.tall), across=1.4 * self.tall, size=600)["view"])
+        ends = hand.do([{"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": name}], view=side, draw=False)["steps"][0]["stands"]["arms"]["l"]
+        self.assertLess(ends[0], upper)  # an arm held out aside is shorter from there
+
     def test_a_pose_tells_a_knee_that_sticks_out(self) -> None:
         name, scale = self.figure.name, 600 / 1.4  # pixels to the figure's height
         joints = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": name})["steps"][0]["joints"]
