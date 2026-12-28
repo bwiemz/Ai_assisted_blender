@@ -205,6 +205,15 @@ the hand turns to it, each finger closes until it touches and the thumb goes ove
 `hands` OPEN, RELAXED, GRACEFUL, SPREAD, FIST, GRIP, POINT or PEACE, or `{"L": ..., "R": ...}`; `wear` names to tie, where it does not find them; `stiff` names that keep their shape at a joint, such as metal or a boot's cuff, those of a list in the list as one piece: `[["Cuff", "CuffRim", "Sleeve"], "Badge"]`; `rest` true first puts it back as it was built; `on`.
 It tells where the joints are in the picture: a hand's or a foot's can be given as `at` even where a sleeve hides it. What is posed can still be touched up as it is seen: `move`, `bend`, `outline`, `clear` and `sculpt` work where the picture shows it, on both sides with `mirror`.
 
+## joint
+Give a bent elbow or knee its bone: a skin that only follows two bones bends like a hose, round outside and pinched inside. `at` a pixel near it, or `elbow_l`, `elbow_r`, `knee_l`, `knee_r`; `point` 0.7, how far the outer edge comes to a
+corner (0 to 1; a knee 0.45); `crease` 0.8, how sharp the fold inside; `slim` 0.12, how much narrower the limb is just above the joint than below it; `on` names, default all that lies close round the limb there: the skin, a sleeve and a long glove keep their distance.
+Once, after the last `pose`: the shape is written into the mesh as it is bent now. It tells how far it is `bent`; one that is all but straight has no corner to give.
+
+## hang
+Let what a pose has swung out hang down again: long hair, a ribbon, a tassel, which go with the bone that carries them like a board, stand in the air and fill the gap beside an arm. `on` names, all that hang together in one step, so that a ribbon stays on the
+hair; `at` the pixel from which on they fall (default the joint of that bone, for hair the nape); `keep` 0.15, how much of the swing stays, 0 plumb to 1. No part of it gets longer or shorter. After the last `pose`; then `clear` it of the shoulders. It tells how many degrees it had `swung`.
+
 ## place
 Move, turn and size things. `on` one name or several; `to` a pixel its middle goes to (or what is at `from` does), staying as far off as it was; `rest` true
 stands it on what shows there instead, `tilt` true square to it; `nearer`; `metres` `[x, y, z]` to move by; `turn` degrees `about` X, Y, Z or VIEW

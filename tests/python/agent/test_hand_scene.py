@@ -1809,6 +1809,131 @@ class Posed(unittest.TestCase):
             _ = hand.undo(force=True)
             bpy.data.objects.remove(tail)
 
+    def limb(self, obj: bpy.types.Object, bones: tuple[str, str, str]) -> tuple[Any, float, float]:
+        """How far out of the bend a posed limb reaches, how far its inner edge is, both from the joint, and the way out of the bend."""
+        bpy.context.view_layer.update()
+        ends = [np.array((self.figure.matrix_world @ self.figure.pose.bones[name].head)[:]) for name in bones]
+        ways = [(end - ends[1]) / np.linalg.norm(end - ends[1]) for end in (ends[0], ends[2])]
+        out = -(ways[0] + ways[1]) / np.linalg.norm(ways[0] + ways[1])
+        shown_ = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+        off = np.array([tuple(obj.matrix_world @ vertex.co) for vertex in shown_.vertices]) - ends[1]
+        across, axis = off @ (ways[0] - ways[1]), off @ np.cross(ways[0], ways[1])
+        height = (off @ out)[(np.linalg.norm(off, axis=1) < 0.07 * self.tall) & (np.abs(across) < 0.015 * self.tall) & (np.abs(axis) < 0.02 * self.tall)]
+        return out, float(height.max()), float(height.min())
+
+    def test_a_bent_joint_gets_its_bone(self) -> None:
+        name, before = self.figure.name, places(self.body)
+        turns = {"forearm_l": ["flex", 80], "forearm_r": ["flex", 120], "thigh_l": ["flex", 60], "calf_l": ["flex", 85]}
+        joints = self.do({"do": "pose", "turn": turns, "on": name})["steps"][0]["joints"]
+        for at, bones in (("elbow_l", ("upperarm_l", "lowerarm_l", "hand_l")), ("elbow_r", ("upperarm_r", "lowerarm_r", "hand_r")), ("knee_l", ("thigh_l", "calf_l", "foot_l"))):
+            for where in (at, joints[at]):
+                with self.subTest(joint=at, where=where):
+                    _out, was, inner = self.limb(self.body, bones)
+                    told = self.do({"do": "joint", "at": where, "on": self.body.name})["steps"][0]
+                    self.assertEqual((told["joint"], told["on"]), (at, [self.body.name]))
+                    self.assertGreater(told["moved_px"], 1.0)
+                    _out, now, crease = self.limb(self.body, bones)
+                    self.assertGreater(now, was + 0.002 * self.tall)  # a point
+                    if told["bent"] < 130:  # in a sharper bend the two halves lie side by side there
+                        self.assertGreaterEqual(crease, inner - 0.001 * self.tall)
+                    moved = np.linalg.norm(places(self.body) - before, axis=1)
+                    self.assertLess(int((moved > 1e-5).sum()), 0.2 * len(moved))  # only what is near it
+                    _ = hand.undo()
+                    np.testing.assert_allclose(places(self.body), before, atol=1e-6)
+
+    def test_a_joint_takes_along_what_lies_on_the_limb(self) -> None:
+        """A sleeve over the elbow and a glove that ends below it stay on the arm; a mesh too coarse for a corner gets finer."""
+        name = self.figure.name
+        view = str(hand.look(view="front", at=(0.25 * self.tall, 0, 0.75 * self.tall), across=0.6 * self.tall, size=600)["view"])
+        eye = _eyes.held(view).view
+        bones = self.figure.pose.bones
+        marks = eye.project(np.array([(self.figure.matrix_world @ bones[f"{part}_l"].head)[:] for part in ("upperarm", "lowerarm", "hand")]))[0]
+
+        def piece(start: Any, end: Any, wide: float = 60.0) -> list[list[float]]:
+            way = (end - start) / np.linalg.norm(end - start)
+            side = wide * np.array((-way[1], way[0]))
+            return [spot.tolist() for spot in (start + side, end + side, end - side, start - side)]
+
+        shoulder, elbow, wrist = marks
+        cover = {"do": "faces", "op": "COVER", "on": self.body.name, "through": True}
+        _ = hand.do([{**cover, "area": piece(shoulder + 0.5 * (elbow - shoulder), wrist), "by": 1.0, "name": "Sleeve"},
+                     {**cover, "area": piece(elbow + 0.4 * (wrist - elbow), wrist), "by": 2.5, "name": "Glove"},
+                     {"do": "pose", "turn": {"forearm_l": ["flex", 85]}, "on": name}], view=view, draw=False)
+        sleeve, glove = bpy.data.objects["Sleeve"], bpy.data.objects["Glove"]
+        count = len(sleeve.data.vertices)
+        _out, was, _inner = self.limb(sleeve, ("upperarm_l", "lowerarm_l", "hand_l"))
+        old = places(glove)
+        told = self.do({"do": "joint", "at": "elbow_l", "on": ["Sleeve", "Glove"], "point": 0.9})["steps"][0]
+        self.assertEqual(told["on"], ["Sleeve", "Glove"])
+        _out, now, _inner = self.limb(sleeve, ("upperarm_l", "lowerarm_l", "hand_l"))
+        self.assertGreater(now, was + 0.004 * self.tall)
+        self.assertGreaterEqual(len(sleeve.data.vertices), count)
+        self.assertGreater(float(np.abs(places(glove) - old).max()), 1e-4)
+
+    def test_a_joint_says_why_not(self) -> None:
+        name = self.figure.name
+        for step, error in (({"at": "elbow_l"}, "straight"), ({"at": "elbow"}, "elbow_l"), ({"at": [5, 5]}, "no elbow or knee is near"), ({"at": "knee_l", "point": 2}, "point")):
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, error):
+                _ = self.do({"do": "pose", "turn": {"forearm_l": ["flex", -25]}, "on": name}, {"do": "joint", "on": self.body.name, **step})
+        stone = ball("Stone", at=(0.6, 0.0, 1.0), radius=0.05)
+        try:
+            with self.assertRaisesRegex(ValueError, "not a mesh tied"):
+                _ = self.do({"do": "pose", "turn": {"forearm_l": ["flex", 80]}, "on": name, "wear": []}, {"do": "joint", "at": "elbow_l", "on": [self.body.name, "Stone"]})
+        finally:
+            bpy.data.objects.remove(stone)
+
+    def test_long_hair_hangs_down_again(self) -> None:
+        """What a tilted head swings aside falls straight below it, as long as it was, and stays where it is held."""
+        name, tall = self.figure.name, self.tall
+        across, down = np.meshgrid(np.linspace(-0.03, 0.03, 4), np.linspace(0.93, 0.5, 40))
+        spots = tall * np.stack([across, np.full(across.shape, 0.14), down], axis=-1).reshape(-1, 3)
+        index = np.arange(across.size).reshape(across.shape)
+        mesh = bpy.data.meshes.new("Lock")
+        mesh.from_pydata(spots.tolist(), [], np.stack([index[:-1, :-1], index[1:, :-1], index[1:, 1:], index[:-1, 1:]], axis=-1).reshape(-1, 4).tolist())
+        lock = bpy.data.objects.new("Lock", mesh)
+        bpy.context.collection.objects.link(lock)
+        bpy.context.view_layer.update()
+
+        def line() -> Any:
+            """The middle of each row, as it is seen."""
+            bpy.context.view_layer.update()
+            shown_ = lock.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+            return np.array([tuple(lock.matrix_world @ vertex.co) for vertex in shown_.vertices]).reshape(40, 4, 3).mean(axis=1)
+
+        def long(rows: Any) -> float:
+            return float(np.linalg.norm(np.diff(rows, axis=0), axis=1).sum())
+
+        def aside(rows: Any) -> float:
+            """How far from upright its lower third is, in degrees."""
+            way = rows[-1] - rows[-14]
+            return math.degrees(math.acos(-way[2] / np.linalg.norm(way)))
+
+        try:
+            with self.assertRaisesRegex(ValueError, "tied to no skeleton"):
+                _ = self.do({"do": "hang", "on": "Lock"})
+            _ = self.do({"do": "pose", "turn": {"head": ["tilt", 0.0]}, "on": name, "wear": ["Lock"]})
+            self.assertEqual({lock.vertex_groups[entry.group].name for vertex in lock.data.vertices for entry in vertex.groups if entry.weight > 0.5}, {"head"})
+            _ = self.do({"do": "pose", "turn": {"head": ["tilt", 25]}, "on": name})
+            swung, before = line(), places(lock)
+            self.assertGreater(aside(swung), 20.0)
+            with self.assertRaisesRegex(ValueError, "nothing of it is below"):
+                _ = self.do({"do": "hang", "on": "Lock", "at": [300, 595]})
+            for keep, most in ((0.0, 2.0), (0.5, 16.0)):
+                with self.subTest(keep=keep):
+                    told = self.do({"do": "hang", "on": "Lock", "keep": keep})["steps"][0]
+                    self.assertEqual(told["on"], ["Lock"])
+                    self.assertAlmostEqual(told["swung"], 25.0, delta=2.0)
+                    rows = line()
+                    self.assertLess(aside(rows), most)
+                    self.assertAlmostEqual(long(rows), long(swung), delta=0.01 * long(swung))
+                    np.testing.assert_allclose(rows[0], swung[0], atol=1e-5)
+                    _ = hand.undo()
+                    np.testing.assert_allclose(places(lock), before, atol=1e-6)
+        finally:
+            while history:
+                _ = hand.undo(force=True)
+            bpy.data.objects.remove(lock)
+
     def test_a_hand_goes_to_the_pixel(self) -> None:
         told = self.do({"do": "pose", "stance": "STAND", "on": self.figure.name})["steps"][0]
         x, y = told["joints"]["hand_l"]
