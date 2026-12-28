@@ -629,6 +629,33 @@ class Making(Case):
         self.assertEqual(int(((ring > np.roll(ring, 1)) & (ring > np.roll(ring, -1))).sum()), 12)
         self.assertEqual(max(len(face.vertices) for face in bpy.data.objects["Skirt"].data.polygons), 4)  # no lid under it
 
+    def test_a_skirt_cut_in_petals(self) -> None:
+        """Its end comes to as many points as asked for, one of them before the viewer, and its edge is one row of faces however deep the cut."""
+        skirt = {"do": "revolve", "profile": [[240, 120], [270, 200], [300, 280]], "axis": [[200, 100], [200, 300]], "sides": 120, "smooth": False,
+                 "petals": 6, "cut": 60, "name": "Skirt"}
+        for options, before in (({}, True), ({"shift": 0.5}, False), ({"pleats": 12, "fold": 10}, True)):
+            with self.subTest(**options):
+                _ = self.do({**skirt, **options}, view=self.canvas())
+                obj = bpy.data.objects["Skirt"]
+                spots = places(obj)
+                used = np.zeros(len(obj.data.edges), dtype=int)
+                for face in obj.data.polygons:
+                    np.add.at(used, [obj.data.loops[k].edge_index for k in face.loop_indices], 1)
+                open_ = np.array([edge.vertices[:] for edge in obj.data.edges])[used == 1]
+                edge = np.unique(open_[spots[open_].mean(axis=1)[:, 2] < 0.6])
+                ring = spots[edge][np.argsort(np.arctan2(spots[edge, 1], spots[edge, 0]))]
+                low = (ring[:, 2] < np.roll(ring[:, 2], 1)) & (ring[:, 2] < np.roll(ring[:, 2], -1))
+                self.assertEqual(int(low.sum()), 6)
+                self.assertAlmostEqual(float(ring[low, 2].mean()), -0.8, delta=0.01)
+                self.assertAlmostEqual(float(ring[:, 2].max()), -0.8 + 0.6 * 1.6 / np.hypot(0.6, 1.6), delta=0.04)  # as deep as asked, along the cloth
+                front = ring[np.argmin(np.abs(np.arctan2(ring[:, 0], -ring[:, 1])))]
+                self.assertEqual(bool(front[2] < -0.7), before)
+                self.assertEqual(len(edge), 120)
+                _ = hand.undo()
+        for wrong in ({"petals": 1}, {"cut": 400}):
+            with self.assertRaises(ValueError):
+                _ = self.do({**skirt, **wrong}, view=self.canvas())
+
     def test_uneven_pleats(self) -> None:
         """As many as asked for, but no two alike; and without ``vary`` just as they were."""
         made = {}

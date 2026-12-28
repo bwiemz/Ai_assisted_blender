@@ -779,7 +779,9 @@ def _folds(work: Work, laid: _Laid) -> Floats:
     given = np.column_stack([-rise / (1.4 * high), high / max(size, 1e-9)]).astype(np.float32)[verts]
     raw, _covers = _agent.uv_rasterize(mesh, laid.uv_map, given, 2, laid.size, laid.size, padding=1)
     deep, much = np.frombuffer(raw, dtype=np.float32).reshape(-1, 2)[laid.texels].T.astype(np.float64)
-    return _eased(np.clip((deep - 0.3) / 0.3, 0.0, 1.0)) * _eased(np.clip((much - 0.002) / 0.006, 0.0, 1.0))
+    # As it is drawn: a wedge with a clean border, a point where the fold begins and as wide as the fold is where it is deepest.
+    open_ = np.clip((much - 0.002) / 0.012, 0.0, 1.0)
+    return _eased(np.clip((deep - (0.95 - 0.6 * open_)) / 0.16, 0.0, 1.0)) * _eased(np.clip(open_ / 0.12, 0.0, 1.0))
 
 
 def _turned_out(work: Work, obj: bpy.types.Object, mesh: bpy.types.Mesh) -> None:

@@ -80,7 +80,9 @@ half, from the middle round to the middle again, or a thing apart from it, such 
 A form turned on an axis: vases, columns, domes, hats, wheels. `profile` pixels down one side; `axis` two pixels (default: straight down
 from the profile's innermost); `sides` 32; `deep` 0.6 squashes it front to back; `close` false leaves the ends open, for a collar, a
 sleeve or a bell (default: closed, but open with `pleats`); `pleats` how many folds round it, for a skirt
-or a cape, `fold` pixels deep at the far end, `vary` 0 to 1 makes them uneven in width, depth and where they begin, and round, as in falling cloth (0.5; pressed pleats: 0; `seed`); `hang` pixels that the under side falls at the far end, for a wide sleeve on a raised or level arm; `smooth`; `nearer`; `depth` (default: the middle of what shows on the axis, so that it goes round it); `name`; `colour`; `mirror`.
+or a cape, `fold` pixels deep at the far end, `vary` 0 to 1 makes them uneven in width, depth and where they begin, and round, as in falling cloth (0.5; pressed pleats: 0; `seed`); `petals` 2 or more cuts its end into so many points,
+`cut` pixels deep at the notches (default: a quarter of its length), `tip` 0 round scallops to 1 straight-sided points (0.4), `shift` 0.5 brings a notch before you instead of a point: its edge
+stays one clean line for a `trim` or a `rim`, and it goes with `pleats` too; without them each petal is round across, and `fold` is how far its sides lie in; `hang` pixels that the under side falls at the far end, for a wide sleeve on a raised or level arm; `smooth`; `nearer`; `depth` (default: the middle of what shows on the axis, so that it goes round it); `name`; `colour`; `mirror`.
 
 ## add
 A simple solid, square to the world. `kind` BALL (even squares: good to sculpt), BOX, CYLINDER, CONE, PLANE, RING; `at` a pixel; `size` pixels,
