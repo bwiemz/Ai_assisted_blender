@@ -1535,6 +1535,208 @@ class Clear(Case):
             _ = self.do({"do": "clear", "on": ["Lock", "Puff"], "of": "Puff"}, view=self.canvas())
 
 
+class Bordered(Case):
+    """Painting along the open edge of a cloth, and on the back of one."""
+
+    def cloth(self) -> bpy.types.Object:
+        """A curtain 2 wide and 2 long, in folds as deep as they are wide."""
+        across = np.linspace(-1.0, 1.0, 161)
+        spots = [(x, 0.1 * math.sin(8.0 * math.pi * x), z) for z in np.linspace(1.0, -1.0, 81) for x in across]
+        faces = [(161 * r + c, 161 * r + 161 + c, 161 * r + 162 + c, 161 * r + 1 + c) for r in range(80) for c in range(160)]
+        mesh = bpy.data.meshes.new("Curtain")
+        mesh.from_pydata(spots, [], faces)
+        obj = bpy.data.objects.new("Curtain", mesh)
+        bpy.context.collection.objects.link(obj)
+        bpy.context.view_layer.update()
+        _ = self.do({"do": "paint", "on": "Curtain", "all": True, "colour": "#ffffff"}, view=self.canvas())
+        return obj
+
+    def red(self, view: str) -> Any:
+        seen = self.seen(view, "FLAT")
+        return (seen[..., 0] > 0.8) & (seen[..., 1] < 0.4)
+
+    def test_a_border_is_as_wide_on_a_fold_as_beside_it(self) -> None:
+        _ = self.cloth()
+        view = self.canvas()  # a pixel is a hundredth
+        _ = self.do({"do": "paint", "on": "Curtain", "path": [[200, 300]], "rim": True, "width": 20, "colour": "#ff0000", "hardness": 1}, view=view)
+        red = self.red(view)
+        np.testing.assert_allclose(red[200:300, 130:270].sum(axis=0), 20.0, atol=2.5)  # up from the hem, all along
+        self.assertFalse(red[140:260, 130:270].any())
+        self.assertTrue(red[105:115, 110:290].all())  # it goes right round
+        side = red[200, 100:200].sum()  # along the folds it is measured on them: they are more than twice as long as the picture shows
+        self.assertGreater(int(side), 3)
+        self.assertLess(int(side), 16)
+
+    def test_a_fine_line_inside_a_stretch_of_it(self) -> None:
+        _ = self.cloth()
+        view = self.canvas()
+        _ = self.do({"do": "paint", "on": "Curtain", "path": [[101, 299], [200, 299], [299, 299]], "rim": True, "width": 6, "inset": 20, "colour": "#ff0000", "hardness": 1}, view=view)
+        red = self.red(view)
+        rows = np.flatnonzero(red[:, 200])
+        self.assertAlmostEqual(float(rows.min()), 274.0, delta=2.5)
+        self.assertAlmostEqual(float(rows.max()), 280.0, delta=2.5)
+        self.assertFalse(red[:200].any())
+
+    def lies(self, obj: bpy.types.Object) -> Any:
+        """Where the cloth is, by rows from the top."""
+        return np.array([vertex.co[:] for vertex in obj.data.vertices]).reshape(81, 161, 3)
+
+    def test_an_edge_drawn_even_lies_flat_and_the_folds_run_out_before_it(self) -> None:
+        cloth = self.cloth()
+        before = self.lies(cloth)
+        told = self.do({"do": "edges", "op": "EVEN", "on": "Curtain", "path": [[200, 300]], "by": 50}, view=self.canvas())["steps"][0]
+        after = self.lies(cloth)
+        self.assertGreater(told["moved"], 400)
+        self.assertAlmostEqual(told["moved_px"], 10.0, delta=2.0)  # the waves are a tenth deep, and a pixel is a hundredth
+        self.assertLess(float(np.abs(after[-1, 30:-30, 1]).max()), 0.01)
+        np.testing.assert_allclose(after[-1, 30:-30, 2], -1.0, atol=0.01)
+        deep = np.abs(after[:, 60:101, 1]).max(axis=1)
+        self.assertTrue((np.diff(deep[-20:]) < 0.004).all(), deep[-20:])  # shallower and shallower on the way down
+        self.assertGreater(float(deep[-20]), 0.05)
+        np.testing.assert_array_equal(after[40, 60:101], before[40, 60:101])
+
+    def test_a_stretch_drawn_even_leaves_its_ends_and_the_rest(self) -> None:
+        cloth = self.cloth()
+        before = self.lies(cloth)
+        _ = self.do({"do": "edges", "op": "EVEN", "on": "Curtain", "path": [[101, 299], [200, 299]], "by": 60}, view=self.canvas())
+        after = self.lies(cloth)
+        self.assertLess(float(np.abs(after[-1, 25:50, 1]).max()), 0.02)
+        np.testing.assert_allclose(after[-1, [0, 80]], before[-1, [0, 80]], atol=0.02)
+        np.testing.assert_allclose(after[-1, 81:], before[-1, 81:], atol=0.02)
+
+    def test_drawing_even_needs_an_open_edge(self) -> None:
+        _ = ball()
+        view = self.canvas()
+        for step, said in (({"path": [[200, 200]]}, "no open edge"), ({"all": True}, "path"), ({"path": [[200, 200]], "by": 0}, "by")):
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, said):
+                _ = self.do({"do": "edges", "op": "EVEN", "on": "Ball", **step}, view=view)
+
+    def test_a_border_needs_an_edge(self) -> None:
+        _ = ball()
+        view = self.canvas()
+        for step, said in (({"path": [[200, 200]], "rim": True}, "no open edge"), ({"all": True, "rim": True}, "rim|one of"), ({"path": [[200, 200]], "inset": 4}, "inset"),
+                           ({"path": [[200, 200]], "rim": True, "facing": 60}, "facing")):
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, said):
+                _ = self.do({"do": "paint", "on": "Ball", "colour": "#ff0000", **step}, view=view)
+
+    def test_the_inside_of_a_cloth_is_painted_where_it_shows(self) -> None:
+        """A lining looks at the wearer: from the front one sees its back."""
+        for around in (False, True):
+            with self.subTest(turned=around):
+                empty()
+                cloth = self.cloth()
+                if around:
+                    cloth.data.flip_normals()
+                view = self.canvas()
+                _ = self.do({"do": "paint", "on": "Curtain", "area": [[180, 180], [220, 180], [220, 220], [180, 220]], "smooth": False, "colour": "#ff0000", "facing": 85}, view=view)
+                red = self.red(view)
+                self.assertGreater(float(red[184:216, 184:216].mean()), 0.85)
+                self.assertFalse(red[:170].any())
+
+
+class Settle(Case):
+    """Letting cloth fall."""
+
+    def skirt(self, **options: Any) -> bpy.types.Object:
+        """A cone with pleats round the middle, open below."""
+        _ = self.do({"do": "revolve", "profile": [[228 + 3 * k, 110 + 5 * k] for k in range(26)], "axis": [[200, 100], [200, 300]], "sides": 144, "pleats": 9, "fold": 12, "close": False,
+                     "name": "Skirt", **options}, view=self.canvas())
+        return bpy.data.objects["Skirt"]
+
+    def sheet(self, name: str = "Sheet") -> bpy.types.Object:
+        """A curtain that leans back by half a right angle, 1 wide and 1.4 long."""
+        spots = [(x, 0.7 * (1.0 - z), 1.0 - (1.0 - z)) for z in np.linspace(1.0, 0.0, 29) for x in np.linspace(-0.5, 0.5, 21)]
+        faces = [(21 * r + c, 21 * r + 21 + c, 21 * r + 22 + c, 21 * r + 1 + c) for r in range(28) for c in range(20)]
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata(spots, [], faces)
+        obj = bpy.data.objects.new(name, mesh)
+        bpy.context.collection.objects.link(obj)
+        bpy.context.view_layer.update()
+        return obj
+
+    def lengths(self, obj: bpy.types.Object) -> Any:
+        ends = np.array([edge.vertices[:] for edge in obj.data.edges])
+        where = places(obj)
+        return np.linalg.norm(where[ends[:, 0]] - where[ends[:, 1]], axis=1)
+
+    def test_a_sheet_hangs_down_from_its_top_and_keeps_its_size(self) -> None:
+        cloth = self.sheet()
+        before, long = places(cloth), self.lengths(cloth)
+        told = self.do({"do": "settle", "on": "Sheet"}, view=self.canvas())["steps"][0]
+        after = places(cloth)
+        np.testing.assert_allclose(after[:21], before[:21], atol=1e-5)  # its top is held
+        low = after[-21:]
+        self.assertLess(float(np.abs(low[:, 1]).max()), 0.12)  # it leaned back by 0.7
+        self.assertAlmostEqual(float(low[:, 2].mean()), 1.0 - math.hypot(1.0, 0.7), delta=0.05)
+        self.assertLess(float(np.quantile(np.abs(self.lengths(cloth) / long - 1.0), 0.95)), 0.05)
+        self.assertLess(told["stretched"], 0.02)
+        self.assertGreater(told["moved_px"], 50)
+        _ = hand.undo()
+        np.testing.assert_allclose(places(cloth), before, atol=1e-6)
+
+    def test_the_more_it_keeps_the_less_it_falls(self) -> None:
+        moved = [self.do({"do": "settle", "on": self.sheet(f"Sheet{k}").name, "keep": keep}, view=self.canvas())["steps"][0]["moved_px"] for k, keep in enumerate((0.0, 0.5, 0.9))]
+        self.assertGreater(moved[0], 1.2 * moved[1])
+        self.assertGreater(moved[1], 2.0 * moved[2])
+
+    def test_wind_blows_across_the_picture_and_toward_the_viewer(self) -> None:
+        view = self.canvas()
+        for wind, axis, way, least in (([-0.4, 0], 0, -1, 0.05), ([0.4, 0], 0, 1, 0.05), ([0, 0, 0.4], 1, -1, 0.3), ([0, 0, -0.4], 1, 1, 0.3)):
+            with self.subTest(wind=wind):
+                cloth = self.sheet()
+                _ = self.do({"do": "settle", "on": cloth.name, "wind": wind}, view=view)
+                self.assertGreater(float(way * places(cloth)[-21:, axis].mean()), least)  # held all along its top it hardly gives sideways
+                bpy.data.objects.remove(cloth)
+
+    def test_it_comes_to_lie_on_what_is_under_it(self) -> None:
+        _ = ball("Body", at=(0.0, 0.0, 0.3), radius=0.55)
+        _ = ball("Thigh", at=(0.0, -0.35, -0.5), radius=0.5)
+        cloth = self.skirt()
+        solid = [np.array((0.0, 0.0, 0.3)), np.array((0.0, -0.35, -0.5))]
+        told = self.do({"do": "settle", "on": "Skirt", "onto": ["Body", "Thigh"], "lift": 2}, view=self.canvas())
+        after = places(cloth)
+        self.assertGreater(told["steps"][0]["moved_px"], 5)
+        self.assertGreater(float(np.linalg.norm(after - solid[1], axis=1).min()), 0.49)
+        self.assertEqual([note for note in told["notes"] if "inside" in note], [])
+
+    def test_what_is_held_stays(self) -> None:
+        cloth = self.sheet()
+        before = places(cloth)
+        half = [[x, y] for x, y in ((100, 90), (300, 90), (300, 150), (100, 150))]  # a pixel is a hundredth: down to 0.5
+        _ = self.do({"do": "settle", "on": "Sheet", "held": half}, view=self.canvas())
+        still = before[:, 2] > 0.52
+        np.testing.assert_allclose(places(cloth)[still], before[still], atol=1e-5)
+        self.assertGreater(float(np.linalg.norm(places(cloth) - before, axis=1)[-21:].min()), 0.1)
+        with self.assertRaisesRegex(ValueError, "held"):
+            _ = self.do({"do": "settle", "on": "Sheet", "held": [[1, 1], [9, 1], [9, 9]]}, view=self.canvas())
+
+    def test_its_lining_and_its_trim_go_along_and_a_belt_does_not(self) -> None:
+        _ = self.skirt()
+        view = self.canvas()
+        _ = self.do({"do": "faces", "op": "COVER", "on": "Skirt", "all": True, "by": -1, "name": "Lining"}, {"do": "trim", "path": [[200, 236]], "on": "Skirt", "width": 5, "section": "ROUND", "name": "Rim"}, view=view)
+        _ = ball("Head", at=(0.0, 0.0, 1.4), radius=0.3)
+        names = ("Skirt", "Lining", "Rim")
+        before = [places(bpy.data.objects[name]) for name in names]
+        gap = BVHTree.FromPolygons(before[0].tolist(), [face.vertices[:] for face in bpy.data.objects["Skirt"].data.polygons])
+        off = [gap.find_nearest(Vector(place))[3] for place in before[2].tolist()]
+        told = self.do({"do": "settle", "on": "Skirt"}, view=view)["steps"][0]
+        self.assertEqual(sorted(told["with"]), ["Lining", "Rim"])
+        after = [places(bpy.data.objects[name]) for name in names]
+        self.assertGreater(float(np.linalg.norm(after[0] - before[0], axis=1).max()), 0.05)
+        np.testing.assert_allclose(np.linalg.norm(after[0] - after[1], axis=1), np.linalg.norm(before[0] - before[1], axis=1), atol=0.02)
+        gap = BVHTree.FromPolygons(after[0].tolist(), [face.vertices[:] for face in bpy.data.objects["Skirt"].data.polygons])
+        np.testing.assert_allclose(np.array([gap.find_nearest(Vector(place))[3] for place in after[2].tolist()], dtype=np.float64), np.array(off, dtype=np.float64), atol=0.03)
+        told = self.do({"do": "settle", "on": "Skirt", "with": []}, view=view)["steps"][0]
+        self.assertEqual(told["with"], [])
+
+    def test_wrong_words(self) -> None:
+        _ = self.sheet()
+        view = self.canvas()
+        for step, said in (({"on": "Sheet", "onto": "Sheet"}, "in 'on' too"), ({"on": "Sheet", "wind": 3}, "wind"), ({"on": "Sheet", "keep": 2}, "keep"), ({"on": "Nothing"}, "Nothing")):
+            with self.subTest(step=step), self.assertRaisesRegex(Exception, said):
+                _ = self.do({"do": "settle", **step}, view=view)
+
+
 class Posed(unittest.TestCase):
     """A figure with a skeleton, made once and put back after each test."""
 

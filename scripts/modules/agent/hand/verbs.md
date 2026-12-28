@@ -43,6 +43,12 @@ Bring one thing out of another that it passes through, in the pose the figure is
 a name or several each: a lining, a hem or a trim goes with the cloth it lies on, so name them together; `lift` 3 pixels off it; `soft` 80, how far what is beside goes along; `deep` 60, how deep in it may lie: what is deeper is left alone. A long piece, such as a lock, goes to
 the side from which it is out soonest, all of it one way. What a suit has under a skirt comes through it at the hips: do not clear the skirt of it, which pushes its waist out over the belt; `faces` DELETE that strip of the suit, as nobody sees it. Look afterwards from the front and the back.
 
+## settle
+Let cloth fall as it would: a skirt, a petticoat, coat tails, a cape or a hanging panel, drawn with its folds, comes down by its own weight, in the pose the figure is in. `on` the cloths, the innermost first; `onto` what they
+come to lie on: the body, the leg, the skirt below. Its lining, its trims and what is sewn on it go along by themselves (`with` names them instead, `[]` none). Held where it is sewn on: its top, or all of it within `held`, an outline of pixels (what a belt lies on).
+`keep` 0 to 1, how much shape of its own it has: 0 a thin cape, 0.1 to 0.2 a coat or a skirt, 0.4 a stiff panel, 0.85 a petticoat, which must hold the skirt out; `stiff` 0.8 against bending: 1 makes few wide folds, 0.3 many small ones; `wind` [across, down] or
+[across, down, toward you] as shares of its weight: 0.1 to 0.3 brings the tails to life; `lift` 3 pixels off what is under it; `time` 2 seconds. How far it moved is told as `moved_px`; `stretched` above 0.1 means it was drawn too small for what it lies on.
+
 ## draw
 A form swept along a line: limbs, locks of hair, horns, ribbons, branches, cables. `path` pixels `[x, y]` or `[x, y, nearer]`;
 `width` one number or several spread along it; `thick` towards the viewer, likewise (default from `section`); `section` ROUND, FLAT (a strap), LOCK
@@ -133,7 +139,9 @@ the same pixel is on the new end, and after one to the side maybe on another fac
 ## edges
 Work on edges. Choose them with `path`, a line drawn along them (`near` 8 pixels; `loops` true takes their whole loops), `sharp` all that turn more than so
 many degrees, or `all` true; `through` the hidden ones too; `on`. `op` BEVEL (`by` pixels, `pieces`), LOOP (a new loop across the edge under the path, `times`), CREASE (`amount`), SHARP,
-SEAM, CLEAR, DISSOLVE, COLLAPSE, FILL (the hole they go round).
+SEAM, CLEAR, DISSOLVE, COLLAPSE, FILL (the hole they go round), EVEN (draw the open edge of a cloth smooth, as a tailor lays the edge of a coat flat: waves shorter
+than `by` pixels, 60, go out of it, and the folds run out over as much beside it. `path` as for `trim` `rim`: one pixel is all of the edge, a line the stretch it runs
+beside, whose ends stay). Do it before the `trim` and the `settle`: a trim follows every ripple of the edge it is on.
 
 ## slice
 Cut a thing with one straight line, straight through. `path` two pixels; `keep` BOTH, LEFT or RIGHT of the line as it is drawn; `close` fills the cut; `on`.
@@ -154,7 +162,9 @@ fill) or `all` true; `colour`; `width` 30, or several spread along the path; `ha
 `blend` MIX, MULTIPLY, SCREEN, OVERLAY, ADD, BLUR; `grain` 0 to 1 breaks it up like a dry brush (`grain_size`); `where` UP, DOWN, SIDE, CAVITY or EDGE only;
 `dabs` makes a stroke of separate round dabs of many sizes, thrown that share of the width to its sides (0.2 to 0.6: leaves, moss, pebbles, freckles; `dab` pixels, how large, where the stroke is wide; `seed`);
 `facing` degrees, such as 60: only what is turned no further away from you, so that nothing smears round the side; `spill` true lets a stroke's width
-run on over parts in front of or behind the one its line is on; `through` paints what is hidden too, straight through to the back; `into` AUTO, TEXTURE, VERTICES; `texture` pixels wide (by itself as fine as this view and the thing's size need); `own` true first gives it a copy of a picture that other things are painted in as well, such as two eyes; `smooth` false keeps corners; `on`; `mirror`; `seed`.
+run on over parts in front of or behind the one its line is on; `through` paints what is hidden too, straight through to the back;
+`rim` true paints a border along the open edge of a cloth, `width` pixels into it and as wide everywhere on its folds: all of the edge nearest to one pixel, `path` `[[x, y]]`, or the stretch that a longer `path` runs beside; `inset` pixels, how far in from the edge it begins (a fine line inside a band);
+`into` AUTO, TEXTURE, VERTICES; `texture` pixels wide (by itself as fine as this view and the thing's size need); `own` true first gives it a copy of a picture that other things are painted in as well, such as two eyes; `smooth` false keeps corners; `on`; `mirror`; `seed`.
 
 ## sky
 A sky behind everything, to paint on. `colours` from the horizon up to overhead: one or more, or `[share, colour]` pairs (0 the horizon, 1 overhead); `strength` 1, its light

@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-__all__ = ("trim",)
+__all__ = ("nearest_rim", "trim")
 
 import math
 from dataclasses import dataclass
@@ -46,10 +46,12 @@ class _Line:
     #: From an open edge into its cloth, or across a drawn line, towards the picture's top.
     inward: Floats
     closed: bool
+    #: The vertices of an open edge.
+    verts: Ints
 
 
-def _rims(work: Work, obj: bpy.types.Object) -> list[_Line]:
-    """The open edges of a mesh, each all along."""
+def _rims(work: Work, obj: bpy.types.Object, world: Floats | None = None) -> list[_Line]:
+    """The open edges of a mesh, each all along; ``world``: where its vertices are, if not where they were made."""
     mesh = cast(bpy.types.Mesh, obj.data)
     count = len(mesh.loops)
     if not count:
@@ -60,7 +62,7 @@ def _rims(work: Work, obj: bpy.types.Object) -> list[_Line]:
     mesh.loops.foreach_get("edge_index", cast(Any, edges))
     mesh.polygons.foreach_get("loop_start", cast(Any, starts))
     mesh.polygons.foreach_get("loop_total", cast(Any, totals))
-    world = work.world(obj, mesh)
+    world = work.world(obj, mesh) if world is None else world
     open_ = np.flatnonzero(np.bincount(edges, minlength=len(mesh.edges))[edges] == 1)  # the corner that begins each open edge
     if not len(open_):
         return []
@@ -80,13 +82,13 @@ def _rims(work: Work, obj: bpy.types.Object) -> list[_Line]:
     for one, other in zip(a.tolist(), b.tolist(), strict=True):
         links.setdefault(one, []).append(other)
         links.setdefault(other, []).append(one)
-    return [_Line(world[chain], turned[chain], inward[chain], closed) for chain, closed in walked(links) if len(chain) > 1]
+    return [_Line(world[chain], turned[chain], inward[chain], closed, np.asarray(chain, dtype=np.int64)) for chain, closed in walked(links) if len(chain) > 1]
 
 
-def _nearest_rim(work: Work, obj: bpy.types.Object, points: Floats) -> _Line:
+def nearest_rim(work: Work, obj: bpy.types.Object, points: Floats, world: Floats | None = None) -> _Line:
     """The open edge at a pixel, all of it, or the stretch of it that a line is drawn beside."""
     best: tuple[float, _Line, Floats] | None = None
-    for rim in _rims(work, obj):
+    for rim in _rims(work, obj, world):
         pixels = np.nan_to_num(work.view.project(rim.places)[0], nan=1e9)
         away = np.linalg.norm(pixels[None] - points[:, None], axis=2)
         far = float(away.min(axis=1).mean())
@@ -113,7 +115,7 @@ def _nearest_rim(work: Work, obj: bpy.types.Object, points: Floats) -> _Line:
 
         if beside(other) < beside(one):
             one = other
-    return _Line(rim.places[one], rim.normals[one], rim.inward[one], False)
+    return _Line(rim.places[one], rim.normals[one], rim.inward[one], False, rim.verts[one])
 
 
 def _drawn(work: Work, obj: bpy.types.Object, points: Floats, wide: float) -> _Line:
@@ -141,7 +143,7 @@ def _drawn(work: Work, obj: bpy.types.Object, points: Floats, wide: float) -> _L
     ahead = np.gradient(places, axis=0)
     across = np.cross(normals, ahead)
     up = work.view.view_to_world[:3, 1] if abs(points[-1][0] - points[0][0]) >= abs(points[-1][1] - points[0][1]) else work.view.view_to_world[:3, 0]
-    return _Line(places, normals, across * (1.0 if float((across @ up).sum()) >= 0.0 else -1.0), False)
+    return _Line(places, normals, across * (1.0 if float((across @ up).sum()) >= 0.0 else -1.0), False, np.empty(0, dtype=np.int64))
 
 
 def _framed(line: _Line, step: float, soft: float) -> tuple[Floats, Floats, Floats, Floats]:
@@ -257,7 +259,7 @@ def trim(work: Work, *, path: object, rim: bool = True, what: object = None, wid
     obj = work.target(points, on, edit=False, reach=_NEAR)
     if not isinstance(obj.data, bpy.types.Mesh):
         raise TypeError(f"on: {obj.name!r} is a {obj.type.lower()}, not a mesh")
-    line = _nearest_rim(work, obj, points) if rim else _drawn(work, obj, points, wide)
+    line = nearest_rim(work, obj, points) if rim else _drawn(work, obj, points, wide)
     pixels, depths = work.view.project(line.places)
     pixel = work.view.pixel_size(float(np.nanmedian(depths)))
     if np.isfinite(pixels).all():

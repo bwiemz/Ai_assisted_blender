@@ -51,7 +51,7 @@ Floats = npt.NDArray[np.float64]
 Bools = npt.NDArray[np.bool_]
 
 FACE_OPS = ("EXTRUDE", "INSET", "DELETE", "FLIP", "SMOOTH", "FLAT", "COLOUR", "COVER", "SEPARATE", "DISSOLVE", "SUBDIVIDE", "SCALE")
-EDGE_OPS = ("BEVEL", "SHARP", "CREASE", "SEAM", "DISSOLVE", "LOOP", "FILL", "COLLAPSE", "CLEAR")
+EDGE_OPS = ("BEVEL", "SHARP", "CREASE", "SEAM", "DISSOLVE", "LOOP", "FILL", "COLLAPSE", "CLEAR", "EVEN")
 SURFACE_OPS = ("SMOOTH", "FLAT", "SUBSURF", "SHELL", "MIRROR", "APPLY", "UNWRAP", "RELAX", "REDUCE", "QUADS")
 MERGE_OPS = ("JOIN", "FUSE", "CUT", "INTERSECT")
 
@@ -728,8 +728,17 @@ def _separated(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: s
 def edges(work: Work, *, op: str, path: object = None, sharp: float | None = None, everything: bool = False, near: float = 8,
           loops: bool = False, by: float | None = None, pieces: int = 2, times: int = 1, amount: float = 1.0,
           through: bool = False, on: str | None = None) -> dict[str, Any]:
-    """Work on edges: BEVEL, SHARP, CREASE, SEAM, DISSOLVE, FILL a hole, or a new LOOP across them."""
+    """Work on edges: BEVEL, SHARP, CREASE, SEAM, DISSOLVE, FILL a hole, a new LOOP across them, or draw an open one EVEN."""
     kind = _one_of(op, "op", EDGE_OPS)
+    if kind == "EVEN":
+        from ._hem import evened  # which needs steps that need this module
+
+        if path is None:
+            raise ValueError("path: EVEN is for the open edge nearest to one pixel, or the stretch of it that a line runs beside")
+        points = path_arg(path, "path")
+        cloth = work.target(points, on, edit=False, reach=40.0)
+        moved, most = evened(work, cloth, points, number(60.0 if by is None else by, "by", low=1.0, high=1e5))
+        return {"on": cloth.name, "moved": moved, "moved_px": round(most, 1)}
     obj = work.target(np.zeros((1, 2)) if path is None else path_arg(path, "path"), on)
     mesh = cast(bpy.types.Mesh, obj.data)
     if (path is not None) + (sharp is not None) + bool(everything) != 1:
