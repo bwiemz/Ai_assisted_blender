@@ -1664,6 +1664,12 @@ class Placing(Case):
         self.assertGreater(float(front[:, 0].min()), -0.02)
         self.assertLess(float(front[:, 1].max()), 0.1)  # only what shows
 
+    def test_coat_points_along_a_way_of_the_picture(self) -> None:
+        obj = self.coated(toward=[1, 0], turn=0, tilt=0, where="SIDE", colours="OWN", shade=0)[1]
+        places = np.array([obj.matrix_world @ vertex.co for vertex in obj.data.vertices]).reshape(-1, 4, 3)
+        ahead = np.linalg.norm(places[:, 0], axis=1) * np.sign(-places[:, 0, 1]) > 0.0  # on the side that is seen
+        self.assertGreater(float((places[:, 2] - places[:, 0])[ahead, 0].min()), -0.02)
+
     def test_coat_joined_to_its_form_stays_lit_as_it(self) -> None:
         obj = self.coated()[1]
         before = np.array([tuple(entry.vector) for entry in obj.data.corner_normals])
@@ -1745,6 +1751,7 @@ EVERY: dict[str, dict[str, Any]] = {
     "pleat": {"on": "Ball", "pleats": 5, "fold": 12},
     "trim": {"path": [[200, 100], [220, 130]], "rim": False, "on": "Ball", "width": 8},
     "light": {"side": 40, "height": 30},
+    "mist": {"level": 0.3},
     "land": {"area": [[80, 220], [180, 220], [180, 300], [80, 300]], "by": 1.5, "on": "Ground"},
     "rock": {"on": "Box", "size": 12},
     "water": {"at": [200, 330], "rise": 0.4, "on": "Ground", "texture": 256},
@@ -2186,7 +2193,7 @@ class Together(Case):
                 told = self.do({"do": verb, **arguments}, view=view)
                 self.assertTrue(told["steps"][0])
                 self.assertNotEqual(state(), before, "the step changed nothing")
-                self.assertEqual(bool(told["changed"]), verb not in {"remove", "sky", "light"})
+                self.assertEqual(bool(told["changed"]), verb not in {"remove", "sky", "light", "mist"})
                 self.assertEqual(hand.undo()["notes"], [])
                 self.assertEqual(state(), before)
 

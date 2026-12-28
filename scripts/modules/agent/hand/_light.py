@@ -5,14 +5,14 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
 """
-The step of ``agent.hand.do`` that lights the scene: from which side the sun comes, what is left in the shade, how thick the
-air is and how much bright things glow. ``look`` shows it in mode LIT. In the file it is a sun, a world and nodes of the
-compositor, so that a render shows the same.
+The steps of ``agent.hand.do`` that light the scene: ``light``, from which side the sun comes, what is left in the shade, how thick
+the air is and how much bright things glow; ``mist``, what lies in the low places. ``look`` shows them in mode LIT. In the file the
+light is a sun, a world and nodes of the compositor, so that a render shows the same; mist is in the pictures only.
 """
 
 from __future__ import annotations
 
-__all__ = ("light",)
+__all__ = ("light", "mist")
 
 import dataclasses
 import json
@@ -26,6 +26,7 @@ import numpy.typing as npt
 from .._numbers import number, shown, whole
 from ._eyes import place_at
 from ._lit import KEY, Light, light_from, light_of
+from ._mist import Layer, layers_of, row_of
 from ._sky import painted_sky, sky_towards
 from ._work import Work, check_colour, linear, point_arg
 
@@ -73,7 +74,8 @@ def _spots(work: Work, value: object, arg: str, size: float) -> tuple[tuple[floa
 def light(work: Work, *, side: float | None = None, height: float | None = None, at: object = None, colour: object = None,
           strength: float | None = None, shade: object = None, haze: float | None = None, haze_colour: object = None,
           glow: float | None = None, vivid: float | None = None, clouds: float | None = None, cloud_size: float | None = None,
-          cloud_seed: int | None = None, sunlit: object = None, shaded: object = None, off: bool = False) -> dict[str, Any]:
+          cloud_seed: int | None = None, sunlit: object = None, shaded: object = None, beams: float | None = None,
+          rim: float | None = None, off: bool = False) -> dict[str, Any]:
     """The light of the scene: what is left out stays as it was."""
     scene = bpy.context.scene
     assert scene is not None
@@ -109,6 +111,10 @@ def light(work: Work, *, side: float | None = None, height: float | None = None,
         given["glow"] = number(glow, "glow", low=0.0, high=2.0)
     if vivid is not None:
         given["vivid"] = number(vivid, "vivid", low=0.0, high=1.0)
+    if beams is not None:
+        given["beams"] = number(beams, "beams", low=0.0, high=1.0)
+    if rim is not None:
+        given["rim"] = number(rim, "rim", low=0.0, high=2.0)
     if clouds is not None:
         given["clouds"] = number(clouds, "clouds", low=0.0, high=1.0)
     if cloud_size is not None:
@@ -124,6 +130,50 @@ def light(work: Work, *, side: float | None = None, height: float | None = None,
         work.note("haze shows in views with perspective: look with stand and toward, or through the camera")
     work.note("look with mode LIT to see the light")
     return {"sun": [round(v, 3) for v in now.toward], "haze": now.haze, "glow": now.glow, "vivid": now.vivid, "clouds": now.clouds}
+
+
+def mist(work: Work, *, at: object = None, level: float | None = None, fade: float | None = None, half: float | None = None, patches: float | None = None,
+         size: float | None = None, colour: object = None, seed: int | None = None, name: str = "Mist", off: bool = False) -> dict[str, Any]:
+    """Lay a mist in the low places of the land, or change the one of that name."""
+    if not isinstance(cast(object, name), str) or not name:
+        raise ValueError(f"name must be a word, not {shown(name)}")
+    scene = bpy.context.scene
+    assert scene is not None
+    now = light_of(scene)
+    every = layers_of(now.mist)
+    before = next((entry for entry in every if entry.name == name), None)
+    rest = tuple(row_of(entry) for entry in every if entry.name != name)
+    if off:
+        if before is None:
+            raise ValueError(f"off: there is no mist called {name!r}" + (f"; there are {', '.join(entry.name for entry in every)}" if every else ""))
+        _put(work, scene, dataclasses.replace(now, mist=rest))
+        return {"mist": None}
+    if at is not None and level is not None:
+        raise ValueError("mist takes 'at', a pixel of the land as high as it reaches, or 'level' in metres")
+    if at is not None:
+        spot = point_arg(at, "at")
+        place = work.places(spot[None], None)[0][0]
+        if not np.isfinite(place).all():
+            raise ValueError(f"at: nothing but sky is at [{spot[0]:g}, {spot[1]:g}]; give a pixel on the land or on what stands there")
+        height = float(place[2])
+    elif level is not None:
+        height = number(level, "level", low=-1e5, high=1e5)
+    elif before is not None:
+        height = before.level
+    else:
+        raise ValueError("mist needs 'at', a pixel of the land as high as it reaches, or 'level' in metres")
+    old = before or Layer(name, height, 12.0, 260.0, 0.6, 90.0, 0)
+    made = Layer(name, round(height, 3), old.fade if fade is None else number(fade, "fade", low=0.001, high=1e5),
+                 old.half if half is None else number(half, "half", low=0.01, high=1e6),
+                 old.patches if patches is None else number(patches, "patches", low=0.0, high=1.0),
+                 old.size if size is None else number(size, "size", low=0.01, high=1e6),
+                 old.seed if seed is None else whole(seed, "seed", low=0, high=10**6),
+                 old.colour if colour is None else cast(Any, tuple(round(float(v), 4) for v in check_colour(colour, "colour"))))
+    _put(work, scene, dataclasses.replace(now, mist=(*rest, row_of(made))))
+    if not work.view.perspective:
+        work.note("mist shows in views with perspective: look with stand and toward, or through the camera")
+    work.note("look with mode LIT to see the mist")
+    return {"mist": name, "level": made.level}
 
 
 # -- In the file ----------------------------------------------------------------------------------
