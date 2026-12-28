@@ -380,6 +380,88 @@ class Forming(Case):
         _ = self.do({"do": "detail", "how": "LOCAL", "at": [200, 200], "width": 60, "size": 3}, view=view)
         self.assertGreater(len(obj.data.vertices), before)
 
+    def test_a_finer_mesh_keeps_its_shape_keys(self) -> None:
+        """Any mix of its shapes is what the coarse one in that mix becomes; what drives it, and what it drives, goes on."""
+        body = self.shaped()
+        mixed = ball("Mixed")
+        mixed.data.vertices.foreach_set("co", (places(ball("Round")) + 0.5 * self.push(body)).ravel())
+        view = self.canvas()
+        for name in ("Body", "Mixed"):
+            _ = self.do({"do": "detail", "how": "SUBDIVIDE", "on": name}, view=view)
+        keys = body.data.shape_keys
+        self.assertEqual([(block.name, block.relative_key.name, block.slider_max) for block in keys.key_blocks],
+                         [("Basis", "Basis", 1.0), ("Bulge", "Basis", 2.0)])
+        self.assertEqual(len(keys.key_blocks["Bulge"].points), len(body.data.vertices))
+        self.drives(0.5)
+        np.testing.assert_allclose(self.worn(body), places(mixed), atol=1e-5)
+        self.drives(0.0)
+        _ = hand.undo()
+        _ = hand.undo()
+        self.drives(0.5)
+        with self.assertRaisesRegex(ValueError, "SUBDIVIDE keeps them"):
+            _ = self.do({"do": "detail", "how": "REMESH", "on": "Body"}, view=view)
+
+    def test_clothes_follow_a_body_that_is_put_back(self) -> None:
+        """The shapes of clothes are driven by those of the body: they still are after ``undo``, after a step that failed, and in the saved file."""
+        _ = self.shaped()
+        view = self.canvas()
+        push = {"do": "move", "on": "Body", "from": [200, 200], "to": [206, 200], "width": 80}
+        _ = self.do(push, view=view)
+        self.drives(0.5)
+        _ = hand.undo()
+        self.drives(0.25)
+        with self.assertRaises(ValueError):
+            _ = self.do([push, {"do": "move", "on": "Body", "from": [1, 1], "to": [6, 1], "width": 2}], view=view)
+        self.drives(0.5)
+        with tempfile.TemporaryDirectory() as folder:
+            file = str(Path(folder) / "figure.blend")
+            _ = bpy.ops.wm.save_as_mainfile(filepath=file)
+            _ = bpy.ops.wm.open_mainfile(filepath=file)
+        self.drives(0.25)
+
+    @staticmethod
+    def push(obj: bpy.types.Object) -> Any:
+        """How far the shape of :meth:`shaped` moves each vertex."""
+        base = np.array([point.co[:] for point in obj.data.shape_keys.key_blocks["Basis"].points])
+        return np.where(base[:, 2:] > 0.0, 0.4, 0.0) * base
+
+    def shaped(self) -> bpy.types.Object:
+        """A body whose shape a property of its keys drives, and a coat that takes its own from the body."""
+        body, coat = ball("Body"), ball("Coat", radius=1.1)
+        for obj in (body, coat):
+            _ = obj.shape_key_add(name="Basis")
+            bulge = obj.shape_key_add(name="Bulge")
+            bulge.points.foreach_set("co", (places(obj) + self.push(obj)).ravel())
+            bulge.slider_max = 2.0
+        coat.hide_set(True)
+        keys = cast(Any, body.data.shape_keys)
+        keys["lifted"] = 0.0
+        for obj, path in ((body, '["lifted"]'), (coat, 'key_blocks["Bulge"].value')):
+            driver = obj.data.shape_keys.driver_add('key_blocks["Bulge"].value').driver
+            driver.type = 'SUM'
+            target = driver.variables.new().targets[0]
+            target.id_type = 'KEY'
+            target.id, target.data_path = keys, path
+        self.drives(0.5)
+        return body
+
+    def drives(self, value: float) -> None:
+        """The property still sets the shape of both."""
+        keys = cast(Any, bpy.data.objects["Body"].data.shape_keys)
+        keys["lifted"] = value
+        keys.update_tag()
+        bpy.context.view_layer.update()
+        for name in ("Body", "Coat"):
+            curve = bpy.data.objects[name].data.shape_keys.animation_data.drivers[0]
+            self.assertEqual(curve.driver.variables[0].targets[0].id, keys, name)
+            self.assertAlmostEqual(bpy.data.objects[name].data.shape_keys.key_blocks["Bulge"].value, value, delta=1e-6, msg=name)
+
+    @staticmethod
+    def worn(obj: bpy.types.Object) -> Any:
+        """Where the vertices are in the present mix of the shapes."""
+        mesh = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+        return np.array([vert.co[:] for vert in mesh.vertices])
+
 
 class Making(Case):
     def test_half_of_a_form_gets_its_other_half(self) -> None:

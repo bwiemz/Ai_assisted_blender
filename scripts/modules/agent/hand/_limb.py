@@ -5,11 +5,11 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
 """
-The step of ``agent.hand.do`` that gives an arm or a leg its form.
+The step of ``agent.hand.do`` that gives an arm, a leg or the trunk its form.
 
 A limb is told by how wide it is from place to place and by where it swells to one side: a calf, a kneecap, the forearm below the
-elbow. Both are said along its bones, 0 at the shoulder or the hip, 1 at the elbow or the knee, 2 at the wrist or the ankle, so
-that no silhouette has to be drawn from several sides. All that lies close round the limb goes as far as its skin does: a stocking,
+elbow. Both are said along its bones, 0 at the shoulder or the hip, 1 at the elbow or the knee, 2 at the wrist or the ankle (a
+trunk's go from the hips over the waist to the neck), so that no silhouette has to be drawn from several sides. All that lies close round the limb goes as far as its skin does: a stocking,
 a sleeve or a boot keeps its distance. It is done in the pose the figure was built in, whatever pose it is in now.
 """
 
@@ -52,8 +52,13 @@ _MOSTLY = 0.6  # of what is not tied so much has to lie on the skin, or it only 
 _COARSE = 0.5  # of the limb's half width: with longer edges than that its outline has corners
 _SOFT = 0.05  # how softly one width goes over into the next
 _TOLD = (0.5, 0.9, 1.0, 1.2, 1.5, 1.9)  # where it tells how wide the limb is now
-_KEYS = ("at", "side", "by", "long", "wide")
+_KEYS = ("at", "side", "aside", "by", "long", "wide")
 _SIDES = ("OUT", "IN", "FRONT", "BACK")
+_TRUNK = "trunk"
+_TRUNK_SIDES = ("OUT", "LEFT", "RIGHT", "FRONT", "BACK")  # OUT is both of its sides
+_WAIST = 0.4  # how far up the waist is from the hips to the neck
+_GOES = (0.5, 0.9)  # by how much of its weight on a limb's bones a place starts to go with it, and goes all the way
+_TRUNK_GOES = (0.2, 0.7)  # the trunk's side is shared with the arm up to far below the armpit, and is its side still
 
 
 @dataclass(frozen=True)
@@ -62,9 +67,19 @@ class _Swell:
 
     at: float
     side: str
+    aside: float
     by: float
     long: float
     wide: float
+
+    def ways(self, left: Floats, front: Floats, part: str) -> list[Floats]:
+        """To which side of a limb it lies; on a trunk what is OUT or ``aside`` is on both."""
+        both = (1.0, -1.0) if part == _TRUNK and (self.side == "OUT" or self.aside) else (-1.0 if part[-1] == "r" else 1.0,)
+        lean, found = np.radians(self.aside), list[Floats]()
+        for sign in both:
+            to = {"OUT": sign * left, "IN": -sign * left, "LEFT": left, "RIGHT": -left, "FRONT": front, "BACK": -front}[self.side]
+            found.append(np.cos(lean) * to + np.sin(lean) * sign * left)
+        return found
 
     def over(self, along: Floats, turned: Floats) -> Floats:
         """How much of it each place gets, by where it is along the limb and how far it faces to that side (1 all, -1 the other way)."""
@@ -121,7 +136,7 @@ class _Skin:
 
 
 def limb(work: Work, *, at: object, width: object = None, swells: object = None, on: object = None, mirror: object = None) -> dict[str, Any]:
-    """Make the arm or leg ``at`` a pixel, or of that name, so and so wide along its bones, and swell to a side here and there."""
+    """Make the arm or leg ``at`` a pixel, or the trunk or what is of that name, so and so wide along its bones, and swell to a side here and there."""
     named = None if on is None and work.on is None else things(on if on is not None else work.on, "on")
     widths, bumps = _widths_arg(width), _swells_arg(swells)
     spot = None if isinstance(at, str) else point_arg(at, "at")
@@ -129,7 +144,11 @@ def limb(work: Work, *, at: object, width: object = None, swells: object = None,
     figure = _Figure(_figure(work, tied, spot))
     known = _limbs(figure)
     first = _meant(work, figure, known, at, spot)
-    parts = [first, f"{first[:-1]}{'r' if first[-1] == 'l' else 'l'}"] if symmetry(mirror) else [first]
+    parts = [first, f"{first[:-1]}{'r' if first[-1] == 'l' else 'l'}"] if symmetry(mirror) and first != _TRUNK else [first]
+    for bump in bumps:
+        sides = _TRUNK_SIDES if first == _TRUNK else _SIDES
+        if bump.side not in sides:
+            raise ValueError(f"swells: side must be one of {', '.join(sides)} for {first}, not {bump.side!r}")
     skin = _Skin(work, figure.obj)
     for obj in named or ():
         if obj.type != 'MESH' or obj.find_armature() not in {figure.obj, None}:
@@ -141,7 +160,8 @@ def limb(work: Work, *, at: object, width: object = None, swells: object = None,
     names: list[str] = []
     for part in parts:
         ends = np.array([(figure.obj.matrix_world @ figure.rig.rest[bone].to_translation())[:] for bone in known[part]], dtype=np.float64)
-        around = [entry for obj in found if (entry := _around(work, figure, skin, obj, known[part][0], ends)) is not None]
+        own, goes = _carriers(figure, part, known[part][0], skin.names), _TRUNK_GOES if part == _TRUNK else _GOES
+        around = [entry for obj in found if (entry := _around(work, skin, obj, own, ends, goes)) is not None]
         if not around:
             raise Missed(f"nothing {'of ' + ', '.join(obj.name for obj in found) if named else 'that shows'} goes round the {part}")
         close = _closest(around)
@@ -154,10 +174,10 @@ def limb(work: Work, *, at: object, width: object = None, swells: object = None,
                 if entry.edge > _COARSE * float(np.median(close)):
                     work.note(f"{entry.obj.name!r} has long edges on the {part}: its new outline has corners there until it is finer ('detail')")
                 _ = work.editable(entry.obj)
-                steps = _steps(entry, close, ends, figure, widths, bumps, size, outer=1.0 if part[-1] == "l" else -1.0)
+                steps = _steps(entry, close, ends, figure, widths, bumps, size, part)
                 most = max(most, float(np.linalg.norm(steps, axis=1).max(initial=0.0)) / size)
                 _ = offset(work, entry.obj, steps)
-            around = [entry for before in around if (entry := _around(work, figure, skin, before.obj, known[part][0], ends)) is not None]
+            around = [entry for before in around if (entry := _around(work, skin, before.obj, own, ends, goes)) is not None]
             close = _closest(around)
         names += [entry.obj.name for entry in around if entry.obj.name not in names]
         whole = float(np.interp(_TOLD[0], _BINS, close))
@@ -193,9 +213,13 @@ def _swells_arg(value: object) -> list[_Swell]:
         if "at" not in entry or "side" not in entry or "by" not in entry:
             raise ValueError("swells: each needs 'at', where along the limb, 'side' and 'by', how many pixels")
         side = str(entry["side"]).upper()
-        if side not in _SIDES:
-            raise ValueError(f"swells: side must be one of {', '.join(_SIDES)}, not {shown(entry['side'])}{suggest(side, _SIDES)}")
-        out.append(_Swell(number(entry["at"], "swells at", low=0.0, high=2.0), side, number(entry["by"], "swells by"),
+        every = (*_SIDES, "LEFT", "RIGHT")
+        if side not in every:
+            raise ValueError(f"swells: side must be one of {', '.join(every)}, not {shown(entry['side'])}{suggest(side, every)}")
+        aside = number(entry.get("aside", 0.0), "swells aside", low=0.0, high=90.0)
+        if aside and side not in {"FRONT", "BACK"}:
+            raise ValueError("swells: aside is how many degrees off FRONT or BACK it lies, towards the outer side")
+        out.append(_Swell(number(entry["at"], "swells at", low=0.0, high=2.0), side, aside, number(entry["by"], "swells by"),
                           number(entry.get("long", 0.3), "swells long", low=0.02, high=2.0), number(entry.get("wide", 0.5), "swells wide", low=0.05, high=1.0)))
     return out
 
@@ -205,7 +229,23 @@ def _limbs(figure: _Figure) -> dict[str, tuple[str, str, str]]:
              **{f"leg_{side}": (leg.thigh, leg.calf, leg.foot) for side, leg in figure.rig.legs.items()}}
     if not known:
         raise ValueError(f"on: {figure.obj.name!r} has no arms and legs")
+    rig = figure.rig
+    top = (rig.neck or [rig.head])[0]
+    if rig.spine:
+        up = {bone: rig.rest[bone].to_translation().dot(rig.up) for bone in (rig.hips, *rig.spine, top)}
+        waist = min(rig.spine, key=lambda bone: abs(up[bone] - up[rig.hips] - _WAIST * (up[top] - up[rig.hips])))
+        known[_TRUNK] = (rig.hips, waist, top)
     return known
+
+
+def _carriers(figure: _Figure, part: str, top: str, names: Sequence[str]) -> npt.NDArray[np.int64]:
+    """Which of some bones carry a limb: its first bone and all that hangs from it, but of the trunk neither arms, legs nor the head."""
+    own = _below(figure.obj, top, names)
+    if part != _TRUNK:
+        return own
+    rig = figure.rig
+    ends = [rig.head, *(arm.upper for arm in rig.arms.values()), *(leg.thigh for leg in rig.legs.values())]
+    return np.setdiff1d(own, np.concatenate([_below(figure.obj, bone, names) for bone in ends]))
 
 
 def _meant(work: Work, figure: _Figure, known: Mapping[str, tuple[str, str, str]], at: object, spot: Floats | None) -> str:
@@ -218,6 +258,8 @@ def _meant(work: Work, figure: _Figure, known: Mapping[str, tuple[str, str, str]
     here = figure.obj.matrix_world
     best, least = "", np.inf
     for name, bones in known.items():
+        if name == _TRUNK:
+            continue
         line = work.view.project(np.array([(here @ figure.at(bone))[:] for bone in bones]))[0]
         for start, end in itertools.pairwise(line):
             way = end - start
@@ -226,11 +268,11 @@ def _meant(work: Work, figure: _Figure, known: Mapping[str, tuple[str, str, str]
             if off < least:
                 best, least = name, off
     if least > 0.6:
-        raise ValueError(f"at: no arm or leg is near [{spot[0]:g}, {spot[1]:g}]; name one of {', '.join(known)}")
+        raise ValueError(f"at: no arm or leg is near [{spot[0]:g}, {spot[1]:g}]; give a pixel on one or a name: {', '.join(known)}")
     return best
 
 
-def _around(work: Work, figure: _Figure, skin: _Skin, obj: bpy.types.Object, top: str, ends: Floats) -> _On | None:
+def _around(work: Work, skin: _Skin, obj: bpy.types.Object, own: npt.NDArray[np.int64], ends: Floats, goes: tuple[float, float]) -> _On | None:
     mesh = cast(bpy.types.Mesh, obj.data)
     if not len(mesh.polygons):
         return None
@@ -238,7 +280,7 @@ def _around(work: Work, figure: _Figure, skin: _Skin, obj: bpy.types.Object, top
     weights = _weights_of(obj, skin.names) if obj.find_armature() is not None else skin.weights(built)
     if weights is None:
         return None
-    share = np.clip((weights[:, _below(figure.obj, top, skin.names)].sum(axis=1) - 0.5) / 0.4, 0.0, 1.0)
+    share = np.clip((weights[:, own].sum(axis=1) - goes[0]) / (goes[1] - goes[0]), 0.0, 1.0)
     if int((share > 0.0).sum()) < 12:
         return None
     along, ways, far = np.zeros(len(built)), np.zeros_like(built), np.full(len(built), np.inf)
@@ -283,18 +325,20 @@ def _shares(widths: Floats, along: Floats) -> Floats:
     return np.asarray(np.interp(along, grid, values), dtype=np.float64)
 
 
-def _steps(entry: _On, close: Floats, ends: Floats, figure: _Figure, widths: Floats | None, bumps: Sequence[_Swell], size: float, *, outer: float) -> Floats:
+def _steps(entry: _On, close: Floats, ends: Floats, figure: _Figure, widths: Floats | None, bumps: Sequence[_Swell], size: float, part: str) -> Floats:
     """How far each vertex goes, in the world and as it was built. What lies over the skin goes as far as that does."""
     far = np.zeros(len(entry.far))
     if widths is not None:
         far += (_shares(widths, entry.along) - 1.0) * np.minimum(entry.far, 1.25 * np.interp(entry.along, _BINS, close))
     turn = np.array(figure.obj.matrix_world.to_3x3().normalized(), dtype=np.float64)
-    out, front = outer * (turn @ np.array(figure.rig.left[:])), turn @ np.array(figure.rig.forward[:])
+    left, front = turn @ np.array(figure.rig.left[:]), turn @ np.array(figure.rig.forward[:])
     halves = (ends[1:] - ends[:-1]) / np.linalg.norm(ends[1:] - ends[:-1], axis=1, keepdims=True)
     of = halves[(entry.along > 1.0).astype(np.int64)]
     for bump in bumps:
-        side = {"OUT": out, "IN": -out, "FRONT": front, "BACK": -front}[bump.side]
-        square = side - (of @ side)[:, None] * of
-        square /= np.maximum(np.linalg.norm(square, axis=1, keepdims=True), 1e-9)
-        far += bump.by * size * bump.over(entry.along, (entry.ways * square).sum(axis=1))
+        most = np.zeros(len(far))
+        for side in bump.ways(left, front, part):
+            square = side - (of @ side)[:, None] * of
+            square /= np.maximum(np.linalg.norm(square, axis=1, keepdims=True), 1e-9)
+            most = np.maximum(most, bump.over(entry.along, (entry.ways * square).sum(axis=1)))
+        far += bump.by * size * most
     return (far * entry.share)[:, None] * entry.ways

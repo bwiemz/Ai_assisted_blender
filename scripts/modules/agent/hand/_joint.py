@@ -83,7 +83,7 @@ def joint(work: Work, *, at: object, on: object = None, point: float = 0.7, crea
     for k, limb in enumerate(limbs):
         if limb.edge > _COARSE * wide:
             if cast(bpy.types.Mesh, limb.obj.data).shape_keys is not None:
-                work.note(f"{limb.obj.name!r} is too coarse at the {part} to show a corner, and has shape keys, which a finer mesh would lose")
+                work.note(f"{limb.obj.name!r} is too coarse at the {part} to show a corner: 'detail' it first, SUBDIVIDE, which keeps its shape keys")
                 continue
             _ = work.editable(limb.obj)
             _subdivided(work, limb.obj, 2 if limb.edge > 2.0 * _COARSE * wide else 1)

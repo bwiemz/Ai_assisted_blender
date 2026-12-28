@@ -20,7 +20,7 @@ __all__ = ("HANDS", "STANCES", "pose", "posed", "unposed")
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import bpy
 import numpy as np
@@ -1344,9 +1344,66 @@ def pose(work: Work, *, at: object = None, to: object = None, nearer: float = 0.
                                   (("shoulder", arm.upper), ("elbow", arm.fore), ("hand", arm.hand))},
              **{f"{part}_{side}": name for side, leg in rig.legs.items() for part, name in
                 (("hip", leg.thigh), ("knee", leg.calf), ("foot", leg.foot))}}
-    places = np.array([(armature.matrix_world @ figure.at(name))[:] for name in marks.values()])
-    pixels = np.nan_to_num(work.view.project(places)[0], nan=-1.0)
-    told["joints"] = {part: [round(float(x)), round(float(y))] for part, (x, y) in zip(marks, pixels, strict=True)}
+    places = np.array([(armature.matrix_world @ at)[:] for at in (*(figure.at(name) for name in marks.values()), *_waist(figure))])
+    pixels, away = work.view.project(places)
+    pixels = np.nan_to_num(pixels, nan=-1.0)
+    told["joints"] = {part: [round(float(x)), round(float(y))] for part, (x, y) in zip(marks, pixels, strict=False)}
+    told["stands"] = _stood({part: _Seen(*seen) for part, *seen in zip((*marks, "waist_l", "waist_r"), places, pixels, away, strict=True)})
+    return told
+
+
+class _Seen(NamedTuple):
+    """A joint: where it is, where the picture shows it and how far from the eye."""
+
+    place: Floats
+    pixel: Floats
+    away: float
+
+
+#: The waist, where a belt sits: how far up it is from the hips to the neck, and how far from there a bone still turns it.
+_WAIST = 0.4
+_WAIST_REACH = 0.12
+#: A line across the figure that runs more steeply than this towards the eye is seen from its end: its slope in the picture says nothing.
+_ENDWAYS = 0.85
+#: One knee straighter than the other by this many degrees: that leg carries the figure.
+_CARRIES = 15.0
+
+
+def _waist(figure: _Figure) -> tuple[Vector, Vector]:
+    """The left and the right end of a belt round the waist, which tips as the bones beside it do and not as the hips."""
+    rig = figure.rig
+    chain = [rig.hips, *rig.spine, (rig.neck or [rig.head])[0]]
+    levels = np.array([rig.rest[bone].to_translation().dot(rig.up) for bone in chain])
+    tall = max(float(levels[-1] - levels[0]), 1e-9)
+    level = float(levels[0]) + _WAIST * tall
+    shares = np.exp(-(((levels[1:] + levels[:-1]) / 2 - level) / (_WAIST_REACH * tall)) ** 2)
+    across = Vector((0.0, 0.0, 0.0))
+    for bone, share in zip(chain, shares, strict=False):
+        across += figure.way(bone) @ (rig.rest[bone].to_quaternion().inverted() @ rig.left) * float(share)
+    heads = np.array([figure.at(bone)[:] for bone in chain])
+    middle = Vector([float(np.interp(level, levels, heads[:, axis])) for axis in range(3)])
+    half = across.normalized() * (_WAIST_REACH * tall)
+    return middle + half, middle - half
+
+
+def _stood(seen: Mapping[str, _Seen]) -> dict[str, Any]:
+    """How a figure stands as the picture shows it: the slopes of its hips, its waist and its shoulders, its knees, and what carries it."""
+    told: dict[str, Any] = {}
+    for name, part in (("hips", "hip"), ("waist", "waist"), ("shoulders", "shoulder")):
+        ends = [seen[f"{part}_{side}"] for side in ("l", "r") if f"{part}_{side}" in seen]
+        if len(ends) == 2 and abs(ends[0].away - ends[1].away) < _ENDWAYS * float(np.linalg.norm(ends[0].place - ends[1].place)):
+            here, there = sorted((end.pixel for end in ends), key=lambda at: float(at[0]))
+            told[name] = round(math.degrees(math.atan2(float(here[1] - there[1]), float(there[0] - here[0]))))
+    bends: dict[str, float] = {}
+    for side in ("l", "r"):
+        if f"knee_{side}" in seen:
+            hip, knee, foot = (Vector(seen[f"{part}_{side}"].place.tolist()) for part in ("hip", "knee", "foot"))
+            bends[side] = math.degrees((hip - knee).angle(foot - knee, math.pi))
+    if len(bends) == 2:
+        told["knees"] = {side: round(bend) for side, bend in bends.items()}
+        if abs(bends["l"] - bends["r"]) >= _CARRIES:
+            told["on"] = f"foot_{max(bends, key=lambda side: bends[side])}"
+            told["head_past"] = round(float(seen["head"].pixel[0] - seen[told["on"]].pixel[0]))
     return told
 
 

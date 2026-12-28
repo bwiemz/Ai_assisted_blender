@@ -1784,6 +1784,34 @@ class Posed(unittest.TestCase):
                 _ = hand.undo()
                 np.testing.assert_allclose(self.bases(), before, atol=1e-6)
 
+    def test_a_pose_tells_how_the_figure_stands(self) -> None:
+        name = self.figure.name
+        stands = self.do({"do": "pose", "stance": "POISE", "on": name})["steps"][0]["stands"]
+        self.assertEqual(stands["on"], "foot_r")  # the left knee is the free one
+        self.assertGreater(stands["knees"]["r"], stands["knees"]["l"] + 15)
+        self.assertLess(stands["hips"] * stands["shoulders"], 0)  # they answer one another
+        self.assertLess(abs(stands["head_past"]), 0.05 * 600 / 1.4)
+        _ = hand.undo()
+        level = self.do({"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": name})["steps"][0]["stands"]
+        self.assertEqual([level[part] for part in ("hips", "waist", "shoulders")], [0, 0, 0])
+        self.assertNotIn("on", level)  # both legs alike
+        tipped = self.do({"do": "pose", "turn": {"pelvis": ["tilt", 15]}, "on": name})["steps"][0]["stands"]
+        self.assertAlmostEqual(abs(tipped["hips"]), 15, delta=3)
+        self.assertAlmostEqual(tipped["waist"], tipped["hips"], delta=2)  # a belt goes with the hips
+        # bent back low down the belt is level again, high up it is not, whatever the hips do
+        found = {}
+        for bone in ("spine_01", "spine_04"):
+            found[bone] = self.do({"do": "pose", "turn": {bone: ["tilt", -15]}, "on": name})["steps"][0]["stands"]
+            _ = hand.undo()
+            self.assertAlmostEqual(found[bone]["hips"], tipped["hips"], delta=1)
+        self.assertLess(abs(found["spine_01"]["waist"]), 4)
+        self.assertGreater(abs(found["spine_04"]["waist"]), 10)
+        self.assertLess(max(abs(entry["shoulders"]) for entry in found.values()), 4)
+        side = str(hand.look(view="right", at=(0, 0, 0.5 * self.tall), across=1.4 * self.tall, size=600)["view"])
+        ends = hand.do([{"do": "pose", "turn": {"head": ["twist", 0.01]}, "on": name}], view=side, draw=False)["steps"][0]["stands"]
+        self.assertFalse({"hips", "waist", "shoulders"} & set(ends))  # seen from the end of those lines
+        self.assertIn("knees", ends)
+
     def test_a_coat_tail_does_not_bend_with_the_knee(self) -> None:
         across, down = np.meshgrid(np.linspace(0.06, 0.13, 3), np.linspace(0.52, 0.08, 23))
         spots = self.tall * np.stack([across, np.full(across.shape, 0.16), down], axis=-1).reshape(-1, 3)
@@ -1887,6 +1915,39 @@ class Posed(unittest.TestCase):
         grown = (sides(self.body, 0.0) - knee_was) / pixel
         self.assertGreater(grown[2], 3.0)
         self.assertLess(float(np.abs(grown[:2]).max()), 1.0)
+
+    def test_a_trunk_gets_its_form(self) -> None:
+        """A waist, and ribs that swell to both sides or to one, in front beside the middle; arms, legs and head stay where they are."""
+        before, pixel = places(self.body), 1.4 * self.tall / 600
+        low, waist, high = (np.array((self.figure.matrix_world @ self.figure.data.bones[name].head_local)[:]) for name in ("pelvis", "spine_03", "neck_01"))
+        was = self.around(self.body, ("pelvis", "spine_03"), 0.95)[1]
+        told = self.do({"do": "limb", "at": "trunk", "width": [[0.5, 1.0], [0.85, 0.85], [1.05, 0.85], [1.4, 1.0]], "on": self.body.name})["steps"][0]
+        self.assertEqual((list(told["limbs"]), told["on"]), (["trunk"], [self.body.name]))
+        self.assertAlmostEqual(self.around(self.body, ("pelvis", "spine_03"), 0.95)[1] / was, 0.85, delta=0.04)
+        far = (np.abs(before[:, 0]) > 0.2 * self.tall) | (before[:, 2] > high[2] + 0.04 * self.tall) | (before[:, 2] < low[2] - 0.12 * self.tall)
+        self.assertLess(float(np.linalg.norm(places(self.body) - before, axis=1)[far].max()), 1e-5)
+        _ = hand.undo()
+        ribs = np.abs(before[:, 2] - (waist + 0.4 * (high - waist))[2]) < 0.02 * self.tall
+        ribs &= np.abs(before[:, 0]) < 0.1 * self.tall
+        for swell, both, front in (({"side": "OUT"}, True, False), ({"side": "LEFT"}, False, False), ({"side": "FRONT", "aside": 40, "wide": 0.25}, True, True)):
+            with self.subTest(swell=swell):
+                _ = self.do({"do": "limb", "at": "trunk", "swells": [{"at": 1.4, "by": 5, "wide": 0.35, **swell}], "on": self.body.name})
+                moved = np.linalg.norm(places(self.body) - before, axis=1) / pixel
+                _ = hand.undo()
+                left, right = moved[ribs & (before[:, 0] > 0.02 * self.tall)].max(), moved[ribs & (before[:, 0] < -0.02 * self.tall)].max()
+                middle = moved[ribs & (np.abs(before[:, 0]) < 0.006 * self.tall)].max()
+                self.assertGreater(left, 3.5)
+                self.assertLess(middle, 0.6 * left)
+                if both:
+                    self.assertAlmostEqual(right, left, delta=0.5)
+                else:
+                    self.assertLess(right, 0.1)
+                most = before[ribs][moved[ribs].argmax()]
+                self.assertEqual(bool(waist[1] - most[1] > abs(most[0])), front)
+        for wrong, why in (({"at": "trunk", "swells": [{"at": 1, "side": "IN", "by": 3}]}, "for trunk"), ({"at": "arm_l", "swells": [{"at": 1, "side": "LEFT", "by": 3}]}, "for arm_l"),
+                           ({"at": "trunk", "swells": [{"at": 1, "side": "OUT", "aside": 20, "by": 3}]}, "off FRONT or BACK")):
+            with self.subTest(why=why), self.assertRaisesRegex(ValueError, why):
+                _ = self.do({"do": "limb", "on": self.body.name, **wrong})
 
     def test_a_limb_says_why_not(self) -> None:
         for step, error in (({"at": "arm"}, "arm_l"), ({"at": [5, 5]}, "no arm or leg is near"), ({"width": [[1.2, 1], [0.9, 1]]}, "go up"), ({"width": [0.9, 0.8]}, "pairs"),

@@ -27,6 +27,7 @@ from .._numbers import number, shown, whole
 from ..schema import suggest
 from ._carry import carried, is_pictured
 from ._eyes import things
+from ._keys import add_keys, key_shapes
 from ._picture import outline_of
 from ._pose import posed, unposed
 from ._work import (
@@ -495,7 +496,7 @@ def detail(work: Work, *, how: str = "SUBDIVIDE", at: object = None, times: int 
         middle = work.depth_near(np.array([[0.5 * work.view.width, 0.5 * work.view.height]]) if point is None else point[None], obj)
         edge = number(size, "size", low=0.5, high=500.0) * work.view.pixel_size(middle)
         if mesh.shape_keys is not None:
-            raise ValueError(f"{obj.name!r} has shape keys, which a new mesh would lose; use SUBDIVIDE on a copy")
+            raise ValueError(f"{obj.name!r} has shape keys, which a new mesh would lose: SUBDIVIDE keeps them")
         if kind == "REMESH":
             box = np.ptp(work.world(obj, mesh), axis=0)
             if float(np.sum(box[[0, 1, 2]] * box[[1, 2, 0]])) * 2.0 / edge ** 2 > 8_000_000:
@@ -524,22 +525,39 @@ def detail(work: Work, *, how: str = "SUBDIVIDE", at: object = None, times: int 
 
 
 def _subdivided(work: Work, obj: bpy.types.Object, levels: int) -> None:
-    """Subdivide a mesh in place, rounding it as a subdivision surface does (sharp and creased edges stay)."""
+    """Subdivide a mesh in place, rounding it as a subdivision surface does (sharp and creased edges stay), and each of its shape keys with it."""
     mesh = cast(bpy.types.Mesh, obj.data)
-    if mesh.shape_keys is not None:
-        raise ValueError(f"{obj.name!r} has shape keys, which subdividing would lose")
+    keys, shapes = mesh.shape_keys, key_shapes(mesh)
+    if len(mesh.polygons) * 4 ** levels * len(shapes) > 40_000_000:
+        raise ValueError(f"{obj.name!r} has {len(shapes)} shape keys: {4 ** levels} times the faces in each of them are too many; do it fewer times")
     scene = bpy.context.scene
     assert scene is not None
-    copy = bpy.data.objects.new(".hand_finer", mesh)
+    plain = mesh if keys is None else cast(bpy.types.Mesh, mesh.copy())
+    copy = bpy.data.objects.new(".hand_finer", plain)
     scene.collection.objects.link(copy)
     try:
+        if keys is not None:
+            copy.shape_key_clear()
         modifier = cast(bpy.types.SubsurfModifier, copy.modifiers.new("Finer", 'SUBSURF'))
         modifier.levels = modifier.render_levels = levels
         modifier.use_limit_surface = False
         depsgraph = bpy.context.evaluated_depsgraph_get()
         made = bpy.data.meshes.new_from_object(copy.evaluated_get(depsgraph), depsgraph=depsgraph)
+        finer: list[npt.NDArray[np.float32]] = []
+        for shape in shapes:  # a finer mesh is the same sum of its old places in every shape, so any mix of them stays what it was
+            plain.vertices.foreach_set("co", shape)
+            plain.update()
+            depsgraph.update()
+            points = np.empty(3 * len(made.vertices), dtype=np.float32)
+            cast(bpy.types.Mesh, copy.evaluated_get(depsgraph).data).vertices.foreach_get("co", points)
+            finer.append(points)
     finally:
         bpy.data.objects.remove(copy)
+        if plain != mesh:
+            bpy.data.meshes.remove(plain)
+    if keys is not None:
+        made.vertices.foreach_set("co", finer[0])
+        add_keys(keys, made, finer)
     if LAID_OUT in mesh:  # what was laid out well still is, and what was not is not
         made[LAID_OUT] = len(made.polygons) if mesh[LAID_OUT] == len(mesh.polygons) else mesh[LAID_OUT]
     take_over(work, mesh, made)
