@@ -45,13 +45,15 @@ MIST = "agent_hand_mist"
 FALLING = "agent_hand_falling"
 #: The property of water with how wide its shore is, in metres.
 _EDGE = "agent_hand_shore"
+#: The property of water with how much of what it mirrors is seen, 0 to 1.
+_MIRROR = "agent_hand_mirror"
 _CELLS = 360  # along the longer side of what is searched for hollows
 _FACES = 72
 
 
 def water(work: Work, *, at: object, rise: float = 0.0, colour: object = "#7fe0d4", deep: object = "#1c78b4", foam: object = "#ffffff",
           clear: float | None = None, shore: float | None = None, on: str | None = None, name: str = "Water", texture: int | None = None,
-          seed: int = 0) -> dict[str, Any]:
+          mirror: float = 1.0, seed: int = 0) -> dict[str, Any]:
     """Fill the hollow of a ground with water, as high as the ground is at a pixel."""
     point = point_arg(at, "at")
     ground = work.target(point[None], on)
@@ -62,6 +64,7 @@ def water(work: Work, *, at: object, rise: float = 0.0, colour: object = "#7fe0d
         raise TypeError(f"name must be a name, not {shown(name)}")
     level = float(places[0, 2]) + number(rise, "rise", low=-1e4, high=1e4)
     chance = whole(seed, "seed", low=0, high=10**6)
+    thrown = number(mirror, "mirror", low=0.0, high=1.0)
     land = _in_world(ground)
     low, high = land.positions[:, :2].min(axis=0), land.positions[:, :2].max(axis=0)
     # Twice: over all of the ground, then closer over what is wet of it.
@@ -87,7 +90,7 @@ def water(work: Work, *, at: object, rise: float = 0.0, colour: object = "#7fe0d
     edge = min(14.0 * pixel, 0.05 * float(span.max())) if shore is None else number(shore, "shore", low=0.0, high=1e4)
     size = 2048 if texture is None else whole(texture, "texture", low=64, high=8192)
     obj = _sheet(work, name, low, high, level, wet)
-    obj[_EDGE] = max(edge, 1e-6)
+    obj[_EDGE], obj[_MIRROR] = max(edge, 1e-6), thrown
     texels = _painted(_others(obj, ground, low, high, level), low, high, level, wet, bed, size, chance, max(edge, 1e-6),
                       None if clear is None else number(clear, "clear", low=1e-3, high=1e4),
                       (linear(check_colour(colour, "colour")), linear(check_colour(deep, "deep")), linear(check_colour(foam, "foam"))))
@@ -372,7 +375,7 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     # Wind in patches: where it ruffles the water one sees the water, and what is mirrored lies between them.
     wind = _eased(0.46, 0.64, noise_at(np.column_stack([lying / (0.16 * float(np.median(far)) + 1.0) * (0.45, 1.0), np.full(len(lying), 2.0)]), 13))
     ripple, crest, dash = np.zeros(len(there)), np.zeros(len(there)), np.zeros(len(there))
-    octave = np.log2(size)
+    octave, finer = np.log2(size), np.log2(np.where(row > 0.0, np.clip(0.4 * size, 1.7 * row, 2.6 * row), 0.4 * size))
     for step in (0, 1):  # between two sizes, so that there is no seam where one takes over from the other
         level = np.exp2(np.floor(octave) + step)
         share = np.abs(1.0 - step - (octave - np.floor(octave)))
@@ -380,8 +383,10 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
         # Crests are short arcs, not rules: their way is bent before it is cut.
         arc = noise_at(np.column_stack([lying[:, 0] / (1.7 * level), lying[:, 1] / (3.0 * level), np.full(len(lying), 3.0)]), 14) - 0.5
         crest += share * noise_at(np.column_stack([lying[:, 0] / (1.9 * level), lying[:, 1] / (0.8 * level) + 2.6 * arc, np.ones(len(lying))]), 12)
-        # The sun's sparks: each a dash that lies across the view.
-        dash += share * noise_at(np.column_stack([lying[:, 0] / (0.5 * level), lying[:, 1] / (0.22 * level) + 1.3 * arc, np.full(len(lying), 5.0)]), 15)
+        # The sun's sparks: each a small dash that lies across the view, many of them close together. Few and large they are flakes of paint.
+        level = np.exp2(np.floor(finer) + step)
+        share = np.abs(1.0 - step - (finer - np.floor(finer)))
+        dash += share * noise_at(np.column_stack([lying[:, 0] / (0.75 * level), lying[:, 1] / (0.4 * level) + 1.3 * arc, np.full(len(lying), 5.0)]), 15)
     bent = 2.0 * ripple * (0.35 + 0.65 * calm)
     at_r = np.clip(np.round(r + bent * high / 150.0).astype(np.int64), 0, tall - 1)
     at_c = np.clip(np.round(c + bent * high / 90.0).astype(np.int64), 0, wide - 1)
@@ -389,22 +394,26 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     at_r[off], at_c[off] = r[off], c[off]
     soft = picture[at_r, at_c] / np.maximum(held[at_r, at_c], 1e-6)[:, None]
     faced = np.clip(-way[:, 2], 0.0, 1.0)
-    share = np.clip(0.05 + 0.78 * (1.0 - faced) ** 2.6 + 0.1 * ripple, 0.0, 0.78)
+    share = np.clip(0.04 + 0.76 * (1.0 - faced) ** 3.6 + 0.1 * ripple, 0.0, 0.78)
     # One half and half all over is a flat ribbon: where no wind goes it is a mirror, and where one does it shows its own depth.
     share = share * (1.0 - 0.5 * wind) + _eased(0.04, 0.2, faced) * (0.42 * share * (1.0 - wind) - 0.2 * share * wind)
     # The crests catch the sky, and some of them the sun.
     ahead = way - 2.0 * way[:, [2]] * (0.0, 0.0, 1.0)
-    sunny = np.clip(ahead @ toward, 0.0, 1.0) ** 14
-    # The sparks come in swarms: a crest that is all sun is a hole in the water.
+    sunny = np.clip(ahead @ toward, 0.0, 1.0) ** 30
+    # The sparks come where the wind is, and in dashes: strewn over all of it they are litter, and a crest that is all sun is a hole in the water.
     light = calm * (0.12 * _eased(0.55, 0.75, crest) * (0.3 + 0.7 * wind)
-                    + (0.1 + 0.9 * sunny) * (0.35 + 0.65 * wind) * _eased(0.77, 0.83, crest) * (1.0 - sunny * (1.0 - _eased(0.54, 0.66, dash))))
+                    + (0.1 + 0.9 * sunny) * (0.1 + 0.9 * wind) * _eased(0.77, 0.83, crest) * _eased(0.5, 0.62, dash))
     # Under a low sun in front lies its path: the crests there throw it back, each a spark, and far off all together a sheen.
     level = np.maximum(np.hypot(way[:, 0], way[:, 1]) * math.hypot(float(toward[0]), float(toward[1])), 1e-6)
     beside = np.arccos(np.clip((way[:, 0] * toward[0] + way[:, 1] * toward[1]) / level, -1.0, 1.0))
-    path = np.exp(-(beside / (0.07 + 0.12 * faced)) ** 2) * float(_eased(0.0, 0.08, toward[2])) * (1.0 - float(_eased(0.45, 0.8, toward[2])))
+    path = np.exp(-(beside / (0.05 + 0.08 * faced)) ** 2) * float(_eased(0.0, 0.03, toward[2])) * (1.0 - float(_eased(0.45, 0.8, toward[2])))
     path *= math.hypot(float(toward[0]), float(toward[1]))
-    light += path * (calm * _eased(0.58, 0.68, dash) * _eased(0.42, 0.6, crest) + 0.45 * (1.0 - calm) * (0.6 + 0.8 * crest) + 0.08)
-    sparks = (0.9, 1.0, 1.0) + np.maximum(sunny, path)[:, None] * (1.1 * sun - (0.9, 1.0, 1.0))
+    # They lie thick in some places and thin in others: strewn evenly they are noise.
+    swarm = 0.45 + 0.55 * _eased(0.42, 0.58, noise_at(np.column_stack([lying / (0.09 * float(np.median(far)) + 0.6) * (0.4, 1.0), np.full(len(lying), 6.0)]), 16))
+    light += path * (calm * _eased(0.64 - 0.12 * swarm, 0.74 - 0.12 * swarm, dash) * _eased(0.3, 0.55, crest) + 0.45 * (1.0 - calm) * (0.6 + 0.8 * crest) + 0.05 * (0.4 + 1.2 * crest))
+    # Gold, and no brighter than the picture can show: beyond that a spark is white, and a fleck of paint.
+    gold = sun * min(1.1, 1.15 / max(float(np.max(sun)), 1e-6))
+    sparks = (0.9, 1.0, 1.0) + np.maximum(sunny, path)[:, None] * (gold - (0.9, 1.0, 1.0))
     share, soft, light, sparks = share[own][:, None], soft[own], light[own][:, None], sparks[own]
     # As a painter mixes it: what is mirrored has more colour than the thing itself, or stone over blue water is grey mud.
     soft = np.maximum(soft + 0.3 * (soft - soft.mean(axis=1, keepdims=True)), 0.0)
@@ -414,6 +423,8 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     # A bright sky shows in water far more than a dark rock does at the same slant: what it mirrors is added to what it is.
     strong = np.sqrt(np.clip((soft.mean(axis=1) + 0.02) / (colours.mean(axis=1) + 0.02), 1.0, 9.0))[:, None]
     share = share * strong / (share * strong + 1.0 - share)
+    thrown = np.array([float(cast(Any, entry.owner).get(_MIRROR, 1.0)) for entry in sight.parts])
+    share *= thrown[sight.part[rows, columns]][:, None]
     # Looked down into, it tints what it mirrors a little; far off it is all sky. More of a tint is paint, not water.
     hue = colours / np.maximum(colours.max(axis=1, keepdims=True), 1e-6)
     tint = 1.0 - (0.14 * _eased(0.06, 0.34, faced)[own])[:, None] * (1.0 - hue)

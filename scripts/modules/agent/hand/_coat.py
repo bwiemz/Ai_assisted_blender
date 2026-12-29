@@ -35,7 +35,7 @@ from ._paint import noise_at, shows_at, with_vertices
 from ._picture import Paints, colours_on, paints_of
 from ._picture import skin as paint_skin
 from ._place import apart_from, size_range
-from ._work import LAID_OUT, SHEER, Work, check_colour, path_arg, resampled
+from ._work import GROWN, LAID_OUT, SHEER, Work, check_colour, path_arg, resampled
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -424,6 +424,7 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     mesh.normals_split_custom_set(cast(Any, np.concatenate(shading).astype(np.float32)))
     if deep > 0.0:
         _let_through(mesh, deep)
+        base[GROWN] = 1
         if under:  # what shows between the leaves is more leaves, or turf: left as it is, it is black flecks in what glows
             _let_through(form.data, deep, _beside(form, places, 2.5 * max(gap, math.sqrt(room / many))))
     if skin.uvs is None:

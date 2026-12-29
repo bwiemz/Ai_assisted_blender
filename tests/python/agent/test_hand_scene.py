@@ -417,6 +417,31 @@ class Lit(Case):
         sunny = self.seen(view)[130:200, 200:270].mean(axis=2)
         self.assertLess(float(np.abs(np.diff(sunny, axis=1)).mean()) / float(sunny.mean()), 0.05)
 
+    def test_what_stands_in_grass_shades_it_from_its_foot(self) -> None:
+        """Leaves take of the sun as they lie deeper over a place, but a post is no leaf: its shadow is whole, and begins where it stands."""
+        ground = plane(size=6.0)
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.5, 0.5))
+        post = bpy.context.object
+        assert post is not None
+        post.name, post.scale = "Post", (0.4, 0.05, 1.0)
+        view = str(hand.look(stand=(0, -5, 3.0), toward=(0, 0, 0.0), lens=35, size=SIZE)["view"])
+        blade = str(hand.look(view="front", at=(90, 0, 0.1), across=0.4, size=SIZE)["view"])
+        _ = self.do({"do": "poly", "points": [[190, 200], [210, 200], [200, 60]], "name": "Blade"}, view=blade)
+        _ = self.do({"do": "paint", "on": "Ground", "all": True, "colour": "#4f8a3c"},
+                    {"do": "coat", "what": "Blade", "on": "Ground", "count": 9000, "size": [0.6, 0.9], "tilt": 1, "toward": "UP", "turn": 180, "vary": 0,
+                     "shade": 1, "sheer": 0.8, "under": True, "through": True, "area": [[0, 90], [400, 90], [400, 225], [0, 225]], "name": "Grass"},
+                    {"do": "remove", "on": "Blade"}, {"do": "light", "side": 180, "height": 40, "glow": 0, "haze": 0}, view=view)
+        self.assertIn(_work.GROWN, ground.data)
+        eye = _eyes.held(view).view
+        picture = self.seen(view)[..., 1]
+
+        def around(x: float, y: float) -> float:
+            across, down = (int(v) for v in eye.project(np.array([[x, y, 0.05]]))[0][0])
+            return float(picture[down - 3:down + 4, across - 5:across + 6].mean())
+
+        for y in (0.32, 0.0):  # a hand's breadth before it, and further
+            self.assertLess(around(0.0, y), 0.8 * around(1.2, y), y)
+
     def test_what_is_smallest_is_left_out_first(self) -> None:
         """When there is more than can be drawn, the ground under everything stays, though its middle is far off, and it keeps its shadows."""
         ground = plane("Ground", 400.0, 60)
@@ -901,6 +926,26 @@ class Ground(Case):
         warm = seen[..., 0] - seen[..., 2]
         under, beside = warm[:, 170:230], np.concatenate([warm[:, 60:110], warm[:, 290:340]], axis=1)
         self.assertGreater(float(np.percentile(under, 98)), float(np.percentile(beside, 98)) + 0.1)
+
+    def test_water_can_be_told_to_mirror_less(self) -> None:
+        """With ``mirror`` at nothing it has its own colour under a red sky, and only sparks lie on it."""
+        _ = self.lake()
+        view = str(hand.look(stand=(0, -7, 1.6), toward=(0, 9, 0.0), lens=35, size=SIZE)["view"])
+        _ = self.do({"do": "sky", "colours": ["#ff4030", "#d02020"], "texture": 512}, {"do": "light", "side": 20, "height": 60, "glow": 0, "haze": 0}, view=view)
+        water = bpy.data.objects["Water"]
+        eye = _eyes.held(view).view
+        x, y = (int(v) for v in eye.project(np.array([[0.0, 2.0, water.location.z]]))[0][0])
+        reds = []
+        for much in (1.0, 0.4, 0.0):
+            water["agent_hand_mirror"] = much
+            spot = self.seen(view)[y - 6:y + 7, x - 40:x + 41]
+            reds.append(float(np.median(spot[..., 0] - spot[..., 1])))
+        self.assertGreater(reds[0], reds[1] + 0.05, reds)
+        self.assertGreater(reds[1], reds[2] + 0.05, reds)
+        told = self.do({"do": "water", "at": [200, 262], "rise": -0.05, "on": "Ground", "texture": 64, "mirror": 0.25, "name": "Dull"}, view=self.canvas(across=20.0, view="top"))
+        self.assertAlmostEqual(float(bpy.data.objects[told["steps"][0]["made"]]["agent_hand_mirror"]), 0.25)
+        with self.assertRaisesRegex(ValueError, "mirror"):
+            _ = self.do({"do": "water", "at": [200, 262], "on": "Ground", "mirror": 1.5}, view=self.canvas(across=20.0, view="top"))
 
     def test_the_suns_sparks_are_dashes(self) -> None:
         """Far off as close by they lie across the view, wider than they are tall: no blocks that stand on end."""
