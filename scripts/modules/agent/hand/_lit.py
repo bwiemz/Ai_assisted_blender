@@ -40,10 +40,21 @@ from ._picture import (
     seen_base,
     seen_values,
     skin,
+    whole_skin,
 )
 from ._relief import chipped
 from ._sky import FAR, behind, sky_towards
-from ._water import FALLING, MIST, WATER, mirrored, washed
+from ._water import (
+    BANK,
+    FALLING,
+    MIST,
+    WATER,
+    foam_on,
+    into,
+    mirrored,
+    under_water,
+    washed,
+)
 from ._work import CAST_ON, FINISHED, GROWN, HEWN, LOCK, SHEER, linear
 
 if TYPE_CHECKING:
@@ -564,6 +575,43 @@ def _through_hair(sight: Sight, looks: Sequence[ToonSettings | None], rows: Any,
     colours[over] = colours[over] * (1.0 - share) + drawn * share
 
 
+def _over_its_bed(sight: Sight, only: Any, light: Light, toward: Floats, rows: Any, columns: Any, part: Any, places: Floats, colours: Floats,
+                  foam: Floats, sunlit: Any) -> tuple[Floats, Floats]:
+    """The colours of water at pixels, lit, with what lies under it: that is in the same light as the bank is, and in the same shadows. And
+    how much of it is seen, 0 to 1."""
+    clear = np.zeros(len(colours))
+    if not (foam < 1.0).any():
+        return colours, clear
+    under = see(sight.view, only=under_water(sight, only), extra=whole_skin)
+    # Ripples bend the look: what lies deep is seen now here, now there.
+    view = sight.view
+    _part, _face, below, normals = under.at(rows, columns)
+    deep = np.nan_to_num(places[:, 2] - below[:, 2], nan=0.0)
+    far = np.linalg.norm(places - view.eye, axis=1) if view.perspective else np.full(len(places), 1.0)
+    much = 0.35 * np.clip(deep, 0.0, 1.0) / np.maximum(far * view.pixel_size(1.0), 1e-9) if view.perspective else 0.35 * np.clip(deep, 0.0, 1.0) / view.pixel_size(1.0)
+    own = np.zeros(sight.part.shape, dtype=np.bool_)
+    own[rows, columns] = True
+    bent = [np.round(much * (noise_at(places * (1.0, 1.0, 0.0) / 0.55 + k, 21 + k) - 0.5)).astype(np.int64) for k in (0, 1)]
+    down, across = np.clip(rows + bent[0], 0, view.height - 1), np.clip(columns + bent[1], 0, view.width - 1)
+    past = ~own[down, across] | (under.part[down, across] < 0)
+    down[past], across[past] = rows[past], columns[past]
+    shows = np.flatnonzero(under.part[down, across] >= 0)
+    if not len(shows):
+        return colours, clear
+    down, across = down[shows], across[shows]
+    _part, _face, below, normals = under.at(down, across)
+    normals = np.where((normals @ (0.0, 0.0, 1.0) < 0.0)[:, None], -normals, normals)
+    base = linear(seen_base(under, down, across, smooth=True))
+    sun, shade = linear(np.array(light.sun)) * light.strength, linear(np.array(light.shade))
+    filled = shade * (0.95 + 0.17 * normals[:, [2]])
+    if light.fill_much > 0.0:
+        filled = filled * _open_sky(normals, toward, light, 0.5)
+    bright = np.minimum(_step(0.44, 0.7, 0.5 * (normals @ toward) + 0.5), sunlit[shows])[:, None]
+    out = colours.copy()
+    out[shows], clear[shows] = into(sight, part[shows], places[shows], colours[shows], foam[shows], below, base * (filled + (sun - filled) * bright))
+    return out, clear
+
+
 def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Picture:
     """What a view shows, in the light of its scene, top row first."""
     from .. import toon
@@ -597,8 +645,10 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
             sunlit, free = np.minimum(sunlit, clouded), np.minimum(free, clouded)
         # Of a shadow on water little is seen: most of its light is the sky's, thrown back.
         wet = np.array([WATER in entry.owner for entry in sight.parts])
+        foam = foam_on(sight, part, rows, columns) if wet.any() else np.zeros(0)
         if wet.any():
-            washed(sight, part, places, base)
+            washed(sight, part, places, base, foam)
+        shone = sunlit
         sunlit = np.where(wet[part], 1.0 - _ON_WATER * (1.0 - sunlit), sunlit)
         flat, normals = normals, _broken(sight, part, places, normals, sight.depth[rows, columns])
         sun = linear(np.array(given.sun)) * given.strength
@@ -620,7 +670,11 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
             filled = filled * open_
         colours = base * (filled + (sun - filled) * bright)
         if len(grown):
-            colours[grown] = _shone_through(base[grown], normals[grown], toward, sunlit[grown], sun, filled[grown], free[grown])
+            shone_ = _shone_through(base[grown], normals[grown], toward, sunlit[grown], sun, filled[grown], free[grown])
+            # A bank goes over into the grass by and by.
+            full = np.array([float(cast(Any, entry.owner).get(BANK, 0.0)) for entry in sight.parts])[part[grown]]
+            shone_ += np.where(full > 0.0, np.clip(1.0 - cast(Floats, sheer)[grown] / np.maximum(full, 1e-9), 0.0, 1.0), 0.0)[:, None] * (colours[grown] - shone_)
+            colours[grown] = shone_
             corner[grown] *= 0.5
         triangles = sight.triangle[rows, columns]
         for k, here in by_part(part):
@@ -657,7 +711,8 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
                 continue
             seen = colours[here]
             if on_water[here[0]]:
-                seen = mirrored(sight, top, rows[here], columns[here], places[here], seen, toward, sun)
+                seen, clear = _over_its_bed(sight, only, given, toward, rows[here], columns[here], part[here], places[here], seen, foam[here], shone[here])
+                seen = mirrored(sight, top, rows[here], columns[here], places[here], seen, toward, sun, clear, foam[here])
             if view.perspective and (given.haze is not None or given.mist):
                 seen = _air(view, places[here], seen, given, toward)
             top[rows[here], columns[here], :3] = seen

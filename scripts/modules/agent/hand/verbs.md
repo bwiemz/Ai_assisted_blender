@@ -134,8 +134,15 @@ With `size` about as wide as the thing itself it is one boulder, whatever the ki
 
 ## water
 Fill a hollow of a ground with water. `at` a pixel of its shore, not of its bottom; `rise` metres higher or lower than the ground is there (-0.5 leaves a bank); `colour` where it is shallow,
-`deep`, `foam`; `clear` metres down to which the bed shows; `shore` metres of foam; `mirror` 1, how much of what it mirrors is seen (0.6: a river from high up keeps its own colour); `on` the ground; `texture`; `name`; `seed`. LIT mirrors in it, breaks it in foam round whatever stands in it now,
+`deep`, `foam`; `clear` metres of water at which a third of its bed is left to see (LIT: the real one, with its stones, in its own light and shade, tinted the more the deeper it lies); `shore` metres that foam is wide, `surf` 0.3 how much of the shore has any (1: a sea's, 0: none);
+`mirror` 1, how much of what it mirrors is seen (0.6: it keeps its own colour; up to 3: more sky than in nature; 0.15: clear and coloured under an evening sky); `sheen` 0, how much of the glow over the horizon lies on it far off, up to 1 (from above it mirrors the sky high up, which is grey in the evening; the glow ends where one looks more than 15 degrees down into it, and does not need `mirror`); `ripples` 1, how much it is ruffled: 0 is glass, 0.2 to 0.3 a river seen from a hill, for sparks and lines all over a narrow strip are gravel; `flow` a line drawn along a river, from where it comes: sky and water lie in long streaks that go with it, and foam drifts that way from what stands in it;
+`on` the ground; `texture`; `name`; `seed`. LIT mirrors in it, breaks it in foam round whatever stands in it now (not round what grows: reeds, grass),
 wets stone and sand just above it, `shore` wide, and lays the path of a low sun on it, in small sparks, thick here and thin there. Seen from high up it shows its own colours, and mirrors where it is calm; a bright sky shows even then, a dark rock hardly.
+
+## bank
+Give a water a bank: a strip along its shore as fine as this view shows, for a ground is made of squares metres wide. Bars of gravel run out flat under the water in the inner bends, bare earth stands in the others, pebbles of three sizes lie on both,
+and at its upper edge it goes over into the ground's own colour and light. `water` its name, if there are several; `on` the ground; `width` 2.5 metres of dry bank; `bars` 0.4, how much of the shore has gravel; `stones` 0.6, how thick pebbles lie; `colour` of the gravel, `earth`;
+`area` an outline that keeps it to a part; `name`; `seed`. Lay it in the view of the picture, after the `water` and the `land`: only what shows gets one. To change it, delete it and lay it again.
 
 ## fall
 Water that falls over a cliff. `path` from its lip down to where it lands (drawn from above the rock's edge, it begins at the edge; `lip` in the answer says where: set stones and grass on both sides of it, as where a stream comes out); `width` 40 pixels, or several along it; `on` the cliff: it follows the rock, and springs off what stands out;

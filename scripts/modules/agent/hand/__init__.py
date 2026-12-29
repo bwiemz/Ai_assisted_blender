@@ -50,6 +50,7 @@ from .._numbers import number, shown, whole
 from .._result import returns
 from ..schema import suggest
 from . import _eyes, _faces, _form, _make, _paint, _place
+from ._bank import bank
 from ._cel import toon
 from ._clear import clear
 from ._cloth import band, cloth
@@ -107,7 +108,7 @@ _GROUPED = 4  # copies of a thing named together in ``shows``
 VERBS: dict[str, Callable[..., dict[str, Any]]] = {
     "sculpt": _form.sculpt, "move": _form.move, "bend": _form.bend, "outline": _form.outline, "reshape": reshape, "detail": _form.detail, "clear": clear,
     "draw": _make.draw, "hair": hair, "form": _make.form, "block": _make.block, "revolve": _make.revolve, "add": _make.add,
-    "poly": _make.poly, "band": band, "cloth": cloth, "pleat": pleat, "settle": settle, "trim": trim, "ridge": _make.ridge, "land": land, "rock": rock, "water": water, "fall": fall,
+    "poly": _make.poly, "band": band, "cloth": cloth, "pleat": pleat, "settle": settle, "trim": trim, "ridge": _make.ridge, "land": land, "rock": rock, "water": water, "bank": bank, "fall": fall,
     "faces": _faces.faces, "edges": _faces.edges, "slice": _faces.slice_, "surface": _faces.surface, "merge": _faces.merge,
     "paint": _paint.paint, "gradient": _paint.gradient, "sky": sky, "cloud": cloud, "light": light, "mist": mist, "toon": toon, "finish": finish,
     "place": _place.place, "pose": pose, "limb": limb, "joint": joint, "hang": hang, "scatter": _place.scatter, "coat": coat, "remove": _place.remove,

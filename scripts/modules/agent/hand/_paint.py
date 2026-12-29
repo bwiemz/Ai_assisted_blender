@@ -193,8 +193,11 @@ def picture_size(work: Work, obj: bpy.types.Object) -> int:
     return 2 ** min(max(math.ceil(math.log2(max(math.sqrt(1.5 * area) / texel, 1.0)) - 0.2), 8), 11)
 
 
-def new_image(work: Work, obj: bpy.types.Object, size: int, colour: Floats) -> bpy.types.Image:
-    image = bpy.data.images.new(f"{obj.name}_paint", size, size, alpha=False)
+def new_image(work: Work, obj: bpy.types.Object, size: int, colour: Floats, *, alpha: bool = False) -> bpy.types.Image:
+    """An image of one colour. ``alpha``: its fourth channel is a measure of its own, and hides nothing."""
+    image = bpy.data.images.new(f"{obj.name}_paint", size, size, alpha=alpha)
+    if alpha:
+        image.alpha_mode = 'CHANNEL_PACKED'
     work.journal.made.append(image)
     value = np.array([*np.round(255.0 * colour), 255.0]).astype(np.uint8)
     write_part(image, 0, 0, np.broadcast_to(value, (size, size, 4)))
