@@ -206,9 +206,10 @@ stands; `colour`; `strength` 1; `shade` what is left of a colour in the shade; `
 `fill` 0 to 1, a second, weak light in the shade, from `fill_side` degrees (-90, the left) and `fill_height` (38), that parts the planes of rock which the sun does not reach (stone most, plants by halves, clothes not at all);
 `fill_colour`, the glow of the sky on that side (false: none): a warm one, a `fill_height` of 20 and a bluish `shade` give rock before a low sun warm planes against cool ones;
 `shadowless` names of things that cast no shadow (`Table*` for several, `[]` for none): a landmark before a low sun lays half a valley in the dark. Such a thing has no shadow on itself either;
-`vivid` 0 to 1, stronger colours in the end; `clouds` 0 to 1, how much of the land lies in the shadow of clouds (0.35 parts a wide green; in LIT pictures only), `cloud_size` 60 metres, `cloud_seed` where; `sunlit` and `shaded`, lists of `[x, y]` or `[x, y, wide]` in
+`vivid` 0 to 1, stronger colours in the end; `clouds` 0 to 1, how much of the land lies in the shadow of clouds (0.35 parts a wide green; in LIT pictures only), `cloud_size` 60 metres, `cloud_dark` 0.8, how much of the sun one takes, `cloud_seed` where; `sunlit` and `shaded`, lists of `[x, y]` or `[x, y, wide]` in
 pixels: there the clouds part, or one stands before the sun, whatever the seed (`[]` for none);
-for a sun in the picture, in LIT pictures only: `beams` 0 to 1, light that streams past what stands before it (0 at first; 0.5 is plain to see), and `rim` 0 to 2, the bright edge it gives to what stands against it, on the side towards it (0 at first; try 0.8); `off` true. What is left out stays as it was.
+for a sun in the picture, in LIT pictures only: `beams` 0 to 1, light that streams past what stands before it (0 at first; 0.5 is plain to see), and `rim` 0 to 2, the bright edge it gives to what stands against it, on the side towards it (0 at first; try 0.8), `rim_width` 1, a line, to 6 (3 is a band; far things keep a narrower one);
+`bind` 0 to 1, how much of the scene's `shade` lies on what has a toon look, which knows its own shade alone (that is then a third deeper as well), how golden the `rim` is on white cloth, and how dark the ground round a figure's feet (0 at first; 0.85 before a low sun, or a figure looks cut out and laid upon the picture); `off` true. What is left out stays as it was.
 
 ## gradient
 A run of colours over all of a thing, or an `area` of it. `from`, `to` pixels; `colours` two or more, or `[share, colour]` pairs; `round` true runs
