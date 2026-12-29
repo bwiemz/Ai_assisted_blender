@@ -190,6 +190,17 @@ class Runner(unittest.TestCase):
             with self.subTest(wrong=wrong), self.assertRaises(argparse.ArgumentTypeError):
                 _ = run_tests.part_of(wrong)
 
+    def test_a_failure_is_told_whole(self) -> None:
+        """By how much numbers differ stands below the line with the error's name, after an empty one."""
+        line, rule = "=" * 70, "-" * 70
+        first = ["FAIL: test_it (some.Tests.test_it)", "Traceback (most recent call last):", "AssertionError: ", "Arrays are not equal",
+                 "Max absolute difference among violations: 1.2e-07"]
+        second = ["ERROR: test_more (some.Tests.test_more)", "KeyError: 'x'"]
+        log = ["Blender 5.4", "warm-up", "Error: No active object", line, first[0], rule, *first[1:3], "", *first[3:], "", line, second[0], rule, second[1], "",
+               rule, "Ran 3 tests in 1.2s", "", "FAILED (failures=1, errors=1)", "Blender quit"]
+        self.assertEqual(run_tests.telling(log), ["Error: No active object", *first, *second, "FAILED (failures=1, errors=1)"])
+        self.assertEqual(run_tests.telling(["nothing", "special"]), ["nothing", "special"])
+
     def outcome(self, code: str, timeout: float = 30.0) -> run_tests.Outcome:
         """How a Python program goes as a test."""
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(run_tests, "LOGS", Path(folder)):
