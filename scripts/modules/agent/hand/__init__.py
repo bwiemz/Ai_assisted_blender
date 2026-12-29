@@ -381,7 +381,7 @@ def _drawn(held: Held, picture: str | None, notes: list[str], marks: Sequence[An
     if not order:
         notes = [*notes, "nothing shows in this view: it is an empty canvas to draw on"]
     if sight.left_out:
-        notes = [*notes, f"{sight.left_out} things were left out: there are too many faces to draw"]
+        notes = [*notes, f"{sight.left_out} things, the smallest here, were left out: there are too many faces to draw. Give what stands far off fewer"]
     reference = cast("Reference | None", how.get("reference"))
     if reference is not None:
         other, mask = laid(reference, covered, view.width, view.height)

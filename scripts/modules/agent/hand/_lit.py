@@ -61,6 +61,10 @@ _LOOKS = 28  # places round each, to see how much of them the sun reaches
 _ON_WATER = 0.3  # of a shadow, how much shows on water
 #: How deep into leaves the sun is asked for, in shares of how deep it shines: between these it fades.
 _INTO = (0.25, 0.6, 1.0)
+_ON_TOP = 1.9  # doublings: how much lighter a clump of leaves in the shade is above than at its side
+_INNER_EDGE = 0.15  # of the line of light at an edge: what is left of it where the next thing stands close behind
+_WORKED_THROUGH = 0.13  # of the sun: what reaches the shade of leaves through them
+_MASSED = 0.3  # of how deep it shines: how wide the brush is their shade is drawn with. Leaf by leaf it would be a speckle
 _ROUNDED = 0.007  # of the picture's height: how wide the brush is that shadows are drawn with
 _CORNER = np.array((0.42, 0.34, 0.5))  # what is left of the light in a deep corner: a warm violet, never grey
 
@@ -173,10 +177,12 @@ def _shadowed(sight: Sight, places: Floats, normals: Floats, away: Floats, towar
         out[here] = _drawn(depth, *spots, height, reach.astype(np.float32), falls.astype(np.float32), texel)
         if sheer is not None and len(grown := np.flatnonzero(sheer[here] > 0.0)):
             # Leaves over it take of the sun as they lie deeper over it, and no more than that.
-            own = tuple(entry[grown] for entry in (*spots, height, reach.astype(np.float32), falls.astype(np.float32)))
+            deep = sheer[here][grown]
+            wide = np.maximum(reach[grown], _MASSED * deep / texel).astype(np.float32)
             total = np.zeros(len(grown), dtype=np.float32)
-            for share in _INTO:
-                total += _drawn(depth, own[0], own[1], (own[2] + share * sheer[here][grown]).astype(np.float32), own[3], own[4], texel)
+            for k, share in enumerate(_INTO):
+                total += _drawn(depth, spots[0][grown], spots[1][grown], (height[grown] + share * deep).astype(np.float32), wide, np.zeros((len(grown), 2), dtype=np.float32), texel,
+                                turned=0.8 * k, soft=0.3)
             out[here[grown]] = total / len(_INTO)
     return out
 
@@ -219,12 +225,13 @@ def _on_the_curve(sight: Sight, rows: Any, columns: Any, part: Any, places: Floa
     return out
 
 
-def _drawn(depth: Floats32, x: Floats32, y: Floats32, height: Floats32, reach: Floats32, falls: Floats32, texel: float) -> Floats32:
+def _drawn(depth: Floats32, x: Floats32, y: Floats32, height: Floats32, reach: Floats32, falls: Floats32, texel: float, *, turned: float = 0.0, soft: float = 0.12) -> Floats32:
     """Shadows as they are drawn: their borders are as smooth as a brush of ``reach`` texels leaves them, and what is smaller than
-    that is not there. A place is lit when more than half of what lies round it sees the sun."""
+    that is not there. A place is lit when more than half of what lies round it sees the sun; ``soft`` is how far from half that fades,
+    and ``turned`` how far round, in radians, the looks begin."""
     size, flat = depth.shape[0], depth.reshape(-1)
     out = np.empty(len(x), dtype=np.float32)
-    turn, far = np.arange(_LOOKS) * 2.39996, np.sqrt((np.arange(_LOOKS) + 0.5) / _LOOKS)
+    turn, far = np.arange(_LOOKS) * 2.39996 + turned, np.sqrt((np.arange(_LOOKS) + 0.5) / _LOOKS)
     ways = np.column_stack([np.cos(turn) * far, np.sin(turn) * far]).astype(np.float32)
 
     def part(here: slice) -> None:
@@ -235,7 +242,7 @@ def _drawn(depth: Floats32, x: Floats32, y: Floats32, height: Floats32, reach: F
             across, along = one * wide, two * wide
             index = np.clip((up + along).astype(np.int32), 0, size - 1) * size + np.clip((at + across).astype(np.int32), 0, size - 1)
             total += flat[index] <= high + fall[:, 0] * across + fall[:, 1] * along + np.float32(0.12 * texel) * wide
-        out[here] = _step(0.38, 0.62, total / np.float32(_LOOKS))
+        out[here] = _step(0.5 - soft, 0.5 + soft, total / np.float32(_LOOKS))
 
     _ = in_pieces(len(x), part, 60_000)
     return out
@@ -313,7 +320,13 @@ def _toon_part(sight: Sight, k: int, own: ToonSettings, spots: Any, base: Floats
 
 def _shone_through(base: Floats, normals: Floats, toward: Floats, sunlit: Any, sun: Floats, filled: Floats) -> Floats:
     """The colours of leaves and grass: the side turned from the sun glows with the light that comes through, yellower and fuller than
-    what is thrown back, and in the shade is the green light of the leaves about."""
+    what is thrown back, and in the shade is the green light of the leaves about. There too each clump is light and warm above, on the
+    sun's side most, and dark and cool beneath: a crown whose shade is one tone is a dark middle in a bright outline."""
+    over = toward * (0.55, 0.55, 0.0) + (0.0, 0.0, 0.85)
+    turned = normals @ (over / np.linalg.norm(over))
+    tone = np.clip(np.exp2(_ON_TOP * (turned - 0.35)), 0.35, 1.7)[:, None]
+    # Of the sun a little comes through all of it, from leaf to leaf, or the shade of a crown is black.
+    filled = tone * (filled * (1.0 + turned[:, None] * (0.16, 0.05, -0.16)) + _WORKED_THROUGH * sun * (1.0, 1.0, 0.5))
     lit_ = np.asarray(sunlit, dtype=np.float64)
     faced = _step(0.34, 0.8, 0.5 * (normals @ toward) + 0.5)
     back, through = (faced * lit_)[:, None], ((1.0 - faced) * lit_)[:, None]
@@ -411,6 +424,12 @@ def _edged(sight: Sight, light: Light, toward: Floats, covered: Bools) -> Floats
     with np.errstate(invalid="ignore"):
         other = (at(-6.0 * max(wide, 0.6)) - far) / np.maximum(far, 1e-6)
     much *= 1.0 - 0.8 * np.nan_to_num(_step(0.004, 0.012, other), nan=0.0, posinf=1.0, neginf=0.0).astype(np.float32)
+    # What stands close behind hides the sun: a line round every slab of a cliff parts them like tiles. Things that are worn are smaller
+    # than that, and their lines tell one lock or sleeve from the next.
+    with np.errstate(invalid="ignore"):
+        clear = _step(0.08, 0.3, (np.minimum(at(10.0 * max(wide, 0.6)), at(24.0 * max(wide, 0.6))) - far) / np.maximum(far, 1e-6))
+    worn = np.array([_is_worn(part.owner) for part in sight.parts] + [False], dtype=np.bool_)[np.where(covered, sight.part, -1)]
+    much *= np.where(worn, 1.0, _INNER_EDGE + (1.0 - _INNER_EDGE) * np.nan_to_num(clear, nan=0.0, posinf=1.0, neginf=0.0)).astype(np.float32)
     much[~covered] = 0.0
     return light.rim * front * much
 

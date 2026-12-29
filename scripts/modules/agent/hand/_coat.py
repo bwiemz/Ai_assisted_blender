@@ -25,9 +25,11 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
+from mathutils.kdtree import KDTree
 
 from .._numbers import number, shown, whole
 from .._strokes import inside
+from .._surface import world_matrix
 from ._eyes import own_faces, things
 from ._paint import noise_at, shows_at, with_vertices
 from ._picture import Paints, colours_on, paints_of
@@ -250,7 +252,7 @@ def filled(name: str, places: Floats, faces: npt.NDArray[np.int64], starts: npt.
 
 def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2), apart: float | None = None, tilt: float = 0.4,
          toward: object = None, turn: float | None = None, lift: float = 0.0, shade: float = 1.0, colours: str = "FORM",
-         vary: float = 0.3, tips: object = None, tipped: float = 0.5, sheer: float = 0.0, drifts: float = 0.0, area: object = None, path: object = None, width: float = 60, through: bool = False,
+         vary: float = 0.3, tips: object = None, tipped: float = 0.5, sheer: float = 0.0, under: bool = False, drifts: float = 0.0, area: object = None, path: object = None, width: float = 60, through: bool = False,
          where: str | None = None, name: str = "Coat", on: str | None = None, seed: int = 0) -> dict[str, Any]:
     """Lay copies of a small thing all over a form, as one mesh that is shaded and coloured as the form is."""
     sources = things(what, "what")
@@ -261,7 +263,7 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     drawn = outline if outline is not None else stroke
     if drawn is None and on is None and work.on is None:
         raise ValueError("on: name the form to cover, or draw an 'area' or a 'path' on it")
-    form = work.target(np.zeros((1, 2)) if drawn is None else drawn, on, edit=False)
+    form = work.target(np.zeros((1, 2)) if drawn is None else drawn, on, edit=bool(under))
     if form in sources:
         raise ValueError(f"what: {form.name!r} is the form that is covered")
     many = whole(count, "count", low=1, high=_MOST)
@@ -276,6 +278,8 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
         raise ValueError("tips: only copies with the form's colours turn to another at their tips; leave 'colours' out, or paint the thing itself")
     low, high = size_range(size, "size")
     deep = number(sheer, "sheer", low=0.0, high=100.0)
+    if under and deep <= 0.0:
+        raise ValueError("under: this lets the sun into what shows between the leaves as deep as into them; say how deep with 'sheer'")
     way, uneven = _way(work, toward), number(drifts, "drifts", low=0.0, high=1.0)
     lean, out = number(tilt, "tilt", low=0.0, high=1.0), number(lift, "lift", low=-1e4, high=1e4)
     like, stray = number(shade, "shade", low=0.0, high=1.0), number(vary, "vary", low=0.0, high=10.0)
@@ -419,7 +423,9 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
         mesh.materials.append(material)
     mesh.normals_split_custom_set(cast(Any, np.concatenate(shading).astype(np.float32)))
     if deep > 0.0:
-        cast(Any, mesh.attributes.new(SHEER, 'FLOAT', 'POINT')).data.foreach_set("value", np.full(len(points), deep, dtype=np.float32))
+        _let_through(mesh, deep)
+        if under:  # what shows between the leaves is more leaves, or turf: left as it is, it is black flecks in what glows
+            _let_through(form.data, deep, _beside(form, places, 2.5 * max(gap, math.sqrt(room / many))))
     if skin.uvs is None:
         mesh[LAID_OUT] = 0  # its copies lie over each other in the UV map: painted, it is laid out anew
     obj = bpy.data.objects.new(name, mesh)
@@ -435,6 +441,33 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
         grown = colours_on(paint_skin(evaluated), skin.slots[colour_tris], colour_tris, skin.tris[colour_tris], shares)
         _tip(work, obj, grown[np.concatenate(owners)], np.concatenate(heights)[:, None], end, turned)
     return {"made": obj.name, "copies": count_, "faces": len(mesh.polygons), "metres_apart": round(gap, 4)}
+
+
+def _let_through(mesh: Any, deep: float, only: Bools | None = None) -> None:
+    """Note how many metres deep the sun shines into a mesh, or into some vertices of it."""
+    kept = mesh.attributes.get(SHEER) or mesh.attributes.new(SHEER, 'FLOAT', 'POINT')
+    values = np.zeros(len(mesh.vertices), dtype=np.float32)
+    kept.data.foreach_get("value", values)
+    values[slice(None) if only is None else only] = deep
+    kept.data.foreach_set("value", values)
+
+
+def _beside(form: bpy.types.Object, places: Floats, reach: float) -> Bools:
+    """Which vertices of a form have one of the places within ``reach`` metres."""
+    mesh = cast(bpy.types.Mesh, form.data)
+    flat = np.empty(3 * len(mesh.vertices), dtype=np.float32)
+    mesh.vertices.foreach_get("co", flat)
+    matrix = world_matrix(form)
+    corners = flat.reshape(-1, 3).astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3]
+    tree = KDTree(len(places))
+    for k, place in enumerate(places.tolist()):
+        tree.insert(place, k)
+    tree.balance()
+    out = np.zeros(len(corners), dtype=np.bool_)
+    low, high = places.min(axis=0) - reach, places.max(axis=0) + reach
+    for k in np.flatnonzero(((corners >= low) & (corners <= high)).all(axis=1)).tolist():
+        out[k] = bool(tree.find_range(corners[k], reach))
+    return out
 
 
 def _tip(work: Work, obj: bpy.types.Object, colours: Floats, heights: Floats, end: Floats, turned: float) -> None:
