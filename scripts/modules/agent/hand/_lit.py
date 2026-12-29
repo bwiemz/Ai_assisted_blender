@@ -29,6 +29,7 @@ import numpy.typing as npt
 from mathutils.kdtree import KDTree
 
 from .._eye import Ints, Sight, View, by_part, see, shadow_maps
+from ._eyes import place_at
 from ._mist import layers_of, misty, shafts
 from ._paint import in_pieces, noise_at
 from ._picture import (
@@ -80,6 +81,7 @@ _WORKED_THROUGH = 0.13  # of the sun: what reaches the shade of leaves through t
 _MASSED = 0.3  # of how deep it shines: how wide the brush is their shade is drawn with. Leaf by leaf it would be a speckle
 _ROUNDED = 0.007  # of the picture's height: how wide the brush is that shadows are drawn with
 _BAND = 0.012  # of how far a thing reaches from end to end: how wide a band of light at its edge may be
+_UNEVEN = 0.05  # of the same: how long it is broad, before it gets thin again
 _BOUND_HUE = 0.4  # of the hue of a scene's shade, how much a figure takes on with it: all of it, and white cloth is blue
 _BOUND_DEEP = 0.66  # and what is left of its light there besides
 _BOUND_GREY = 0.3  # how much of its colours' strength it loses there
@@ -504,6 +506,11 @@ def _edged(sight: Sight, light: Light, toward: Floats, covered: Bools) -> Floats
         long_ = np.array([2.0 * part.radius for part in sight.parts] + [0.0], dtype=np.float32)[np.where(covered, sight.part, -1)]
         each = sight.depth * view.pixel_size(1.0) if view.perspective else np.full_like(far, view.pixel_size(1.0))
         widest = np.where(worn, np.inf, np.maximum(_BAND * long_ / np.maximum(each, 1e-9), 4.5 * wide)).astype(np.float32)
+        # As wide all along it is a line drawn round the thing: light runs broad over what bulges towards it, and thin in between.
+        down_, across_ = np.nonzero(covered & ~worn)
+        places = place_at(view, np.column_stack([across_, down_]) + 0.5, sight.depth[down_, across_])
+        uneven = noise_at(places / np.maximum(_UNEVEN * long_[down_, across_], 1e-6)[:, None], 5)
+        widest[down_, across_] = np.minimum(widest[down_, across_], 4.5 * light.rim_width * max(wide, 0.6)) * (0.1 + 0.9 * _step(0.35, 0.7, uneven))
 
     def at(step: Any) -> Floats32:
         return far[np.clip(np.round(down + step * y).astype(np.intp), 0, view.height - 1), np.clip(np.round(across + step * x).astype(np.intp), 0, view.width - 1)]

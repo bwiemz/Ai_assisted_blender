@@ -403,6 +403,24 @@ class Lit(Case):
         with self.assertRaisesRegex(ValueError, "rim_width"):
             _ = self.do({"do": "light", "rim_width": 9})
 
+    def test_a_band_of_light_is_not_as_wide_all_along(self) -> None:
+        """Broad where it bulges, thin between: a band of one width round a cliff is an outline."""
+        swells = {}
+        for made in ("ROCK", "CLOTH"):
+            empty()
+            bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.0))
+            bpy.context.object.name, bpy.context.object.scale = "Slab", (6.0, 0.5, 6.0)
+            bpy.context.view_layer.update()
+            view = hand.look(stand=(0, -8, 0), toward=(0, 0, 0), lens=35, size=(SIZE, SIZE), grid=False)["view"]
+            _ = self.do({"do": "finish", "on": "Slab", "kind": made}, {"do": "light", "side": 180, "height": 25, "rim": 0}, view=view)
+            dull = self.seen(view)
+            _ = self.do({"do": "light", "rim": 1, "rim_width": 6}, view=view)
+            much = (self.seen(view) - dull)[:200, 80:320].mean(axis=-1).clip(0.0).sum(axis=0).reshape(-1, 12).mean(axis=1)
+            # Towards the sun it swells and then thins again: 1 for once, more for more often.
+            swells[made] = float(np.abs(np.diff(much)).sum() / (2.0 * much.max()))
+        self.assertLess(swells["CLOTH"], 1.05, swells)
+        self.assertGreater(swells["ROCK"], 1.3, swells)
+
     def test_a_figure_can_stand_in_the_shade_of_its_scene(self) -> None:
         """A toon look has a shade of its own, which knows of no scene: before a low sun it stands there as if cut out."""
         obj = ball()
@@ -1589,6 +1607,80 @@ class Ground(Case):
         for wrong, word in (({"high": 40}, "high"), ({"width": []}, "width"), ({"kind": "WISP"}, "width"), ({"much": 2}, "much")):
             with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, word):
                 _ = self.do({**step, **wrong}, view=view)
+
+    def test_a_cloud_with_a_body_is_lit_from_the_sun(self) -> None:
+        _ = plane(size=4.0)
+        view = str(hand.look(stand=(0, 0, 1.6), toward=(0, 10, 4.0), lens=24, size=(480, 270))["view"])
+        step = {"do": "cloud", "kind": "CUMULUS", "path": [[90, 80], [390, 80]], "width": 90, "much": 0.9, "colour": "#ffffff", "shade": "#203060", "seed": 2}
+        bright = []
+        for sun in ([20, 60], [460, 60]):
+            _ = self.do({"do": "light", "at": sun}, {"do": "sky", "colours": ["#4080d0"], "texture": 2048}, view=view)
+            before = self.seen(view, mode="FLAT")
+            _ = self.do({**step, "melt": 0.0}, view=view)
+            after = self.seen(view, mode="FLAT")
+            changed = np.abs(after - before).max(axis=-1) > 0.05
+            rows, columns = np.nonzero(changed)
+            self.assertGreater(len(rows), 4000)
+            self.assertLessEqual(float(np.abs(rows - 80.0).max()), 1.5 * 45.0 + 2.0)
+            self.assertTrue(60 < columns.min() and columns.max() < 420, (columns.min(), columns.max()))
+            light = after[rows, columns].mean(axis=-1)
+            bright.append(float(columns[light > np.percentile(light, 75)].mean()))
+            _ = hand.undo()
+            np.testing.assert_array_equal(self.seen(view, mode="FLAT"), before)
+        self.assertLess(bright[0] + 20.0, bright[1])
+
+        # The sun is on the right now. What melts takes the tone of the sky behind it where it lies in the shade, and there alone.
+        far = []
+        for melt in (0.0, 0.9):
+            _ = self.do({**step, "melt": melt}, view=view)
+            after = self.seen(view, mode="FLAT")
+            dark, light_ = after[changed].mean(axis=-1) < np.percentile(after[changed].mean(axis=-1), 25), after.max()
+            far.append((float(np.abs(after - before)[changed].mean()), float(light_), int(dark.sum())))
+            _ = hand.undo()
+        self.assertLess(far[1][0], 0.9 * far[0][0], far)
+        self.assertGreater(far[1][1], far[0][1] - 0.05, far)
+
+        for wrong, word in (({"high": 40}, "high"), ({"lump": 2}, "lump"), ({"crisp": -1}, "crisp"), ({"melt": 2}, "melt"), ({"much": 2}, "much"),
+                            ({"kind": "SWEEP", "lump": 0.3}, "CUMULUS"), ({"kind": "SWEEP", "melt": 0.3}, "CUMULUS")):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, word):
+                _ = self.do({**step, **wrong}, view=view)
+
+    def test_a_cloud_goes_on_beyond_the_picture(self) -> None:
+        """What reaches over the border is no other cloud for being seen in part: it is the one a wider picture shows, not cut off there."""
+        _ = plane(size=4.0)
+        view = str(hand.look(stand=(0, 0, 1.6), toward=(0, 10, 4.0), lens=24, size=(480, 270))["view"])
+        _ = self.do({"do": "light", "at": [400, 60]}, {"do": "sky", "colours": ["#4080d0"], "texture": 2048}, view=view)
+        before = self.seen(view, mode="FLAT")
+        _ = self.do({"do": "cloud", "kind": "CUMULUS", "path": [[-120, 10], [220, 30]], "width": 140, "much": 0.9, "seed": 4}, view=view)
+        changed = np.abs(self.seen(view, mode="FLAT") - before).max(axis=-1) > 0.05
+        self.assertGreater(float(changed[:60, 0].mean()), 0.3)
+        self.assertGreater(float(changed[0, :180].mean()), 0.3)
+        wide = str(hand.look(stand=(0, 0, 1.6), toward=(0, 10, 4.0), lens=14, size=(480, 270))["view"])
+        full = self.seen(wide, mode="FLAT")
+        _ = hand.undo()
+        there = np.abs(full - self.seen(wide, mode="FLAT")).max(axis=-1) > 0.05
+        rows, columns = np.nonzero(there)
+        # It ends by itself, a little at each of its rows and columns, and not all at once.
+        self.assertGreater(int(columns.min()), 0)
+        self.assertGreater(int(rows.min()), 0)
+        self.assertLess(int(there[:, columns.min()].sum()), 0.35 * int(there.sum(axis=0).max()))
+        self.assertLess(int(there[rows.min()].sum()), 0.35 * int(there.sum(axis=1).max()))
+
+    def test_a_sky_has_other_colours_round_the_sun(self) -> None:
+        _ = plane(size=4.0)
+        view = str(hand.look(stand=(0, 0, 1.6), toward=(0, 10, 4.0), lens=24, size=(480, 270))["view"])
+        plain = {"do": "sky", "colours": ["#2040a0"], "texture": 2048}
+        _ = self.do({"do": "light", "at": [380, 60]}, plain, view=view)
+        before = self.seen(view, mode="FLAT")
+        _ = self.do({**plain, "sunward": [[0, "#ffd080", 1], [12, "#ffb070", 0.6], [25, "#c08080", 0]]}, view=view)
+        after = self.seen(view, mode="FLAT")
+        np.testing.assert_allclose(after[60, 380], np.array((0xFF, 0xD0, 0x80)) / 255.0, atol=0.03)
+        warm = after[60, 380:60:-1, 0] - after[60, 380:60:-1, 2]
+        self.assertLess(float(np.diff(warm).max()), 0.03)  # less and less, with no ring to be seen
+        np.testing.assert_allclose(after[:100, :60], before[:100, :60], atol=0.012)
+        for wrong in ([[0, "#ffffff", 1]], [[0, "#ffffff"], [9, "#ffffff"]], [[9, "#ffffff", 1], [0, "#ffffff", 0]], [[0, "#ffffff", 2], [9, "#ffffff", 0]], "red"):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex((TypeError, ValueError), "sunward"):
+                _ = self.do({**plain, "sunward": wrong}, view=view)
 
     def test_a_cloud_stands_on_its_line(self) -> None:
         eye = {"stand": (0, 0, 1.6), "toward": (0, 10, 4.0), "lens": 24, "size": (480, 270)}

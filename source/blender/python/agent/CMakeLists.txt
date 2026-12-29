@@ -17,6 +17,7 @@ set(SRC
   agent_attribute_hash.cc
   agent_break.cc
   agent_checkpoint.cc
+  agent_cloud.cc
   agent_contact.cc
   agent_dense.cc
   agent_distance.cc
