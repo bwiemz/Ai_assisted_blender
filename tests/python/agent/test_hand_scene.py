@@ -706,11 +706,14 @@ class Ground(Case):
             grey = picture.mean(axis=2)[150:260, 160:260]
             return float(np.abs(np.diff(grey, n=2, axis=0)).mean())
 
+        def whole(_places: Any, normals: Any, *_rest: Any) -> Any:
+            return normals
+
         _ = self.hewn(kind="MASSES", seed=3)
         view = self.canvas(across=40.0)
         _ = self.do({"do": "light", "side": 100, "height": 25}, {"do": "finish", "on": "Cliff", "kind": "ROCK", "edges": 0, "corners": 0}, view=view)
         broken = self.seen(view)
-        with unittest.mock.patch.object(_lit, "chipped", side_effect=lambda places, normals, *rest: normals):
+        with unittest.mock.patch.object(_lit, "chipped", side_effect=whole):
             plain = self.seen(view)
         self.assertGreater(rough(broken), 1.3 * rough(plain))
         self.assertAlmostEqual(float(broken[150:260, 160:260].mean()), float(plain[150:260, 160:260].mean()), delta=0.05)
@@ -782,7 +785,10 @@ class Ground(Case):
 
         def told(sight: Any, top: Any, rows: Any, columns: Any, spots: Any, colours: Any, toward: Any, sun: Any) -> Any:
             for level in (0.1, 0.2, 0.5):
-                with unittest.mock.patch.object(_water, "_mirror", side_effect=lambda _sight, _top, own, *_rest, level=level: np.full((len(own), 3), level)):
+                def plain(_sight: Any, _top: Any, own: Any, *_rest: Any, level: float = level) -> Any:
+                    return np.full((len(own), 3), level)
+
+                with unittest.mock.patch.object(_water, "_mirror", side_effect=plain):
                     out = _water.mirrored(sight, top, rows, columns, spots, np.full_like(colours, 0.05), toward, 0.0 * sun)
                 shares.append((float(np.median(out)) - 0.05) / (level - 0.05))
             return colours
