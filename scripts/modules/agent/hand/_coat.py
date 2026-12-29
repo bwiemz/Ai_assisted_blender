@@ -227,7 +227,7 @@ def _way(work: Work, toward: object) -> Floats | None:
         if toward.upper() not in TOWARD:
             raise ValueError(f"toward must be UP, DOWN or [dx, dy] in the picture, not {shown(toward)}")
         return np.array((0.0, 0.0, 1.0 if toward.upper() == "UP" else -1.0))
-    drawn = path_arg([toward], "toward")
+    drawn = path_arg([toward], "toward")[0]
     if not drawn.any():
         raise ValueError("toward: [0, 0] is no direction")
     way = work.step(drawn / float(np.linalg.norm(drawn)), 1.0)[0]

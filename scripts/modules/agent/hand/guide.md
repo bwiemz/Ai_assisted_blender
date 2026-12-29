@@ -230,6 +230,20 @@ The order that works, each step looked at in LIT before the next:
     is hewn. Let the sun reach it at a slant (`side` 10 to 30 on the other side than the cliff stands). Then `cloud_seed` for the rest.
 11. A figure on a knoll near by, for scale, about a sixth of the picture high.
 
+The picture a game shows of its world is mostly another one: evening, from high up, against the light. What makes it:
+
+- Eye 30 to 40 metres up on a spur, the ground 1600 metres wide. Six depths: the grass and the figure (5 to 9 metres off, a quarter of the picture high, seen from behind), tops of firs just below the edge (80 to 120), a dark cliff that frames one side
+  (100), the valley with river, woods and ruins (150 to 400), the landmark on its rock (600), mountains (1400 and more). Draw each in the one view you compose in, with its `depth` in metres.
+- The sun low in the picture, behind the landmark or in its opening (`light` with `at`, `colour` #ffd9a0, `shade` a blue #5a6cb0, `strength` 1.15, `haze` 2200 to 3200, `beams` 0.5, `rim` 0.8, `glow` 0.35). `haze_colour` and the mist's `colour` a lavender (#a79bb6, #bca9b8): what is far
+  goes cool, and warm by itself round the sun. Left to the sky's colour, all the land turns yellow.
+- `mist` at the valley's floor (`half` 170 to 190, `patches` 0.75) with firs, piers and the landmark's rock standing in it.
+- Rock with `kind` MASSES, a darker `colour` for the frame than for what is far off, from the `form` on: paint laid over a `finish` covers its cracks. Bushes and leaning pines on the frame's ledges, a few trails of ivy.
+- Everything points to the landmark: the river in an S from the lower corner, the cloud banks (`cloud` SWEEP), a bridge, a fall straight below its gate. Give it one thing that is broken and does not fall, and something small beside it that tells how large it is: steps, a door, birds.
+- The river is carved last: first the hills on its banks, then a bed level with the ground (`land` with `to`), then deeper (`by` -5), then a narrow channel a little deeper still, or a rise in it dams the water.
+- Woods in groups with clear ground between, tall in the middle and small at the edge, two or three hundred firs in all; the river stays in sight. Tufts no higher than half a metre in the valley: larger ones make a model of it.
+- One accent of colour that is in the costume or the sky too, in three to five places: blossom trees by the ruins, petals in the wind.
+- Tones: half of the picture darker than a lightness of 55, the near third around 40, few strong colours, and the light ones warmer than the dark ones.
+
 What makes it look poor: one green everywhere; even waves and rows; a straight path; a landmark as small as a tree; the same tree many times; blurred ground at one's feet.
 
 - Three depths that differ in value: near and dark with crisp detail, the middle ground lit, where the eye goes, the far one pale and bluish with hardly any detail.

@@ -14,7 +14,7 @@ colour further out, foam where it meets the land and what stands in it, light th
 
 from __future__ import annotations
 
-__all__ = ("MIST", "WATER", "mirrored", "washed", "water")
+__all__ = ("FALLING", "MIST", "WATER", "mirrored", "washed", "water")
 
 import math
 from typing import Any, cast
@@ -41,6 +41,8 @@ Bools = npt.NDArray[np.bool_]
 WATER = "agent_hand_water"
 #: The object's property with the mist that stands about it: of each puff the place (its own space), the size in metres, and how thick it is.
 MIST = "agent_hand_mist"
+#: What falls: it shines white of itself, but in the colour of the scene's light.
+FALLING = "agent_hand_falling"
 #: The property of water with how wide its shore is, in metres.
 _EDGE = "agent_hand_shore"
 _CELLS = 360  # along the longer side of what is searched for hollows
@@ -341,7 +343,8 @@ def washed(sight: Sight, part: Any, places: Floats, base: Floats) -> None:
 
 
 
-def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats, colours: Floats, toward: Floats) -> Floats:
+def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats, colours: Floats, toward: Floats,
+             sun: Floats) -> Floats:
     """The colours of water at pixels with what it mirrors: of the picture so far (linear) where that shows it, else of the sky.
     What stands over the water is mirrored soft, drawn out downwards and bent by the ripples; close by, one sees into it."""
     view = sight.view
@@ -389,10 +392,18 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     ahead = way - 2.0 * way[:, [2]] * (0.0, 0.0, 1.0)
     sunny = np.clip(ahead @ toward, 0.0, 1.0) ** 5
     light = calm * (0.12 * _eased(0.55, 0.75, crest) * (0.3 + 0.7 * wind) + (0.1 + 0.9 * sunny) * (0.35 + 0.65 * wind) * _eased(0.77, 0.83, crest))
-    share, soft, light = share[own][:, None], soft[own], light[own][:, None]
+    # Under a low sun in front lies its path: the crests there throw it back, each a spark, and far off all together a sheen.
+    level = np.maximum(np.hypot(way[:, 0], way[:, 1]) * math.hypot(float(toward[0]), float(toward[1])), 1e-6)
+    beside = np.arccos(np.clip((way[:, 0] * toward[0] + way[:, 1] * toward[1]) / level, -1.0, 1.0))
+    path = np.exp(-(beside / (0.13 + 0.25 * faced)) ** 2) * float(_eased(0.0, 0.08, toward[2])) * (1.0 - float(_eased(0.45, 0.8, toward[2])))
+    path *= math.hypot(float(toward[0]), float(toward[1]))
+    fine = noise_at(np.column_stack([lying[:, 0] / (0.45 * size), lying[:, 1] / (0.2 * size), np.full(len(lying), 5.0)]), 15)
+    light += path * (calm * _eased(0.56, 0.66, crest) * _eased(0.50, 0.60, fine) + 0.45 * (1.0 - calm) * (0.6 + 0.8 * crest) + 0.08)
+    sparks = (0.9, 1.0, 1.0) + np.maximum(sunny, path)[:, None] * (1.1 * sun - (0.9, 1.0, 1.0))
+    share, soft, light, sparks = share[own][:, None], soft[own], light[own][:, None], sparks[own]
     # As a painter mixes it: what is mirrored has more colour than the thing itself, or stone over blue water is grey mud.
     soft = np.maximum(soft + 0.3 * (soft - soft.mean(axis=1, keepdims=True)), 0.0)
-    return colours + share * (soft * (0.82, 0.96, 1.0) - colours) + light * (np.array((0.9, 1.0, 1.0)) - 0.5 * colours)
+    return colours + share * (soft * (0.82, 0.96, 1.0) - colours) + light * (sparks - 0.5 * colours)
 
 
 def _drawn_out(picture: Picture, reach: int, axis: int) -> Picture:

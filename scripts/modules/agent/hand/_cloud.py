@@ -6,7 +6,8 @@
 
 """
 The step of ``agent.hand.do`` that paints a cloud on the sky, as background painters build one: billows on billows, those
-behind first, each lit from where the scene's light stands and going over into shade below, on a flat foot that fades.
+behind first, each lit from where the scene's light stands and going over into shade below, on a flat foot that fades. Or a
+long torn bank along a line, as wind draws it over a whole sky: its edges bright where they face the sun, its body in shade.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from ._work import Work, check_colour, linear, path_arg, resampled, smoothed
 Floats = npt.NDArray[np.float64]
 Floats32 = npt.NDArray[np.float32]
 
-KINDS = ("BILLOW", "WISP")
+KINDS = ("BILLOW", "WISP", "SWEEP")
 _WIDEST = 2600  # pixels of the picture a cloud is painted in, before it goes on the sky
 
 
@@ -46,8 +47,8 @@ class _Painted(Ink):
 
 
 def cloud(work: Work, *, path: object, high: object = None, kind: str = "BILLOW", colour: object = "#fffdf8", shade: object = "#a7bfe8",
-          opacity: float = 1.0, seed: int = 0) -> dict[str, Any]:
-    """Paint a cloud on the sky that stands on a line."""
+          width: object = None, much: float | None = None, opacity: float = 1.0, seed: int = 0) -> dict[str, Any]:
+    """Paint a cloud on the sky that stands on a line, or is drawn out along it."""
     if painted_sky() is None:
         raise ValueError("cloud: the scene has no sky to paint; make one first with the step sky")
     if not work.view.perspective:
@@ -59,8 +60,22 @@ def cloud(work: Work, *, path: object, high: object = None, kind: str = "BILLOW"
     length = float(np.linalg.norm(line[-1] - line[0]))
     if length < 8.0:
         raise ValueError("path: the foot of a cloud is a line from its one end to its other, at least 8 pixels long")
+    of_kind = kind.upper()
+    if of_kind == "SWEEP" and high is not None:
+        raise ValueError("high: a SWEEP is as wide as its 'width', one number or several along its path")
+    if of_kind != "SWEEP" and (width is not None or much is not None):
+        raise ValueError(f"{'width' if width is not None else 'much'} is for the kind SWEEP; a {of_kind} is as 'high' as you say")
+    lit, dark = linear(check_colour(colour, "colour")), linear(check_colour(shade, "shade"))
+    noise = np.random.default_rng(whole(seed, "seed", low=0, high=10**6))
+    if of_kind == "SWEEP":
+        wides = [0.3 * length] if width is None else list(width) if isinstance(width, (list, tuple)) else [width]
+        if not wides:
+            raise ValueError("width: give a number of pixels, or one for each part of the way")
+        breadth = np.array([number(value, "width", low=2.0, high=1e4) for value in wides * (2 if len(wides) == 1 else 1)])
+        low, scale, cover, rgb = _sweep(work, line, breadth, 0.55 if much is None else number(much, "much", low=0.0, high=1.0), lit, dark, noise)
+        return _laid(work, line, low, scale, cover, rgb, opacity)
     if high is None:
-        tops = np.full(3, 0.36 * length if kind.upper() == "BILLOW" else 0.12 * length)
+        tops = np.full(3, 0.36 * length if of_kind == "BILLOW" else 0.12 * length)
     else:
         given = list(high) if isinstance(high, (list, tuple)) else [high, high]
         if not given:
@@ -68,18 +83,21 @@ def cloud(work: Work, *, path: object, high: object = None, kind: str = "BILLOW"
         tops = np.array([number(value, "high", low=0.0, high=1e4) for value in given * (2 if len(given) == 1 else 1)])
     if float(tops.max()) < 2.0:
         raise ValueError("high: a cloud must be at least 2 pixels high")
-    lit, dark = linear(check_colour(colour, "colour")), linear(check_colour(shade, "shade"))
     tall = float(tops.max())
     low, top_ = line.min(axis=0) - (0.12 * length + 4.0, 1.25 * tall + 4.0), line.max(axis=0) + (0.12 * length + 4.0, 0.2 * tall + 4.0)
     scale = min(2.0, _WIDEST / float((top_ - low).max()))
     size = np.maximum(np.ceil((top_ - low) * scale).astype(int), 4)
-    noise = np.random.default_rng(whole(seed, "seed", low=0, high=10**6))
     foot = (line - low) * scale
-    if kind.upper() == "BILLOW":
+    if of_kind == "BILLOW":
         cover, rgb = _billows(foot, np.interp(np.linspace(0.0, 1.0, len(line)), np.linspace(0.0, 1.0, len(tops)), tops) * scale,
                               (int(size[0]), int(size[1])), _sun(work), lit, dark, noise)
     else:
         cover, rgb = _wisps(foot, tall * scale, (int(size[0]), int(size[1])), noise), np.broadcast_to(lit, (int(size[1]), int(size[0]), 3))
+    return _laid(work, line, low, scale, cover, rgb, opacity)
+
+
+def _laid(work: Work, line: Floats, low: Floats, scale: float, cover: Any, rgb: Any, opacity: float) -> dict[str, Any]:
+    """Lay a cloud's picture, its colours in linear light, on the sky: ``low`` is the pixel its corner lies at, ``scale`` its texels a pixel."""
     seen = np.where(rgb <= 0.0031308, 12.92 * rgb, 1.055 * np.power(np.maximum(rgb, 1e-9), 1.0 / 2.4) - 0.055).astype(np.float32)
 
     def layer(values: Any) -> Cover:
@@ -215,3 +233,95 @@ def _wisps(foot: Floats, tall: float, size: tuple[int, int], noise: np.random.Ge
     threads = 0.65 * noise_at(spots * (1.0, 2.6, 1.0), chance) + 0.35 * noise_at(spots * (2.0, 7.0, 1.0), chance + 9)
     body = np.exp(-0.5 * ((up - 0.45) / 0.26) ** 2) * _eased(-0.05, 0.3, along)[None] * _eased(1.05, 0.55, along)[None]
     return (np.clip(_eased(0.36, 0.78, threads.reshape(high, wide)) * body * 1.25, 0.0, 0.92)).astype(np.float32)
+
+
+def _between(coarse: Floats, each: int, size: tuple[int, int]) -> Floats32:
+    """A coarse picture, a value every so many texels from the first on, at every texel."""
+    c, r = np.arange(size[0]) / each, np.arange(size[1]) / each
+    c0, r0 = np.minimum(c.astype(int), coarse.shape[1] - 2), np.minimum(r.astype(int), coarse.shape[0] - 2)
+    fc, fr = (c - c0)[None], (r - r0)[:, None]
+    above = (1.0 - fc) * coarse[r0][:, c0] + fc * coarse[r0][:, c0 + 1]
+    below = (1.0 - fc) * coarse[r0 + 1][:, c0] + fc * coarse[r0 + 1][:, c0 + 1]
+    return ((1.0 - fr) * above + fr * below).astype(np.float32)
+
+
+def _sweep(work: Work, line: Floats, breadth: Floats, much: float, lit: Floats, dark: Floats,
+           noise: np.random.Generator) -> tuple[Floats, float, Floats32, Floats]:
+    """A torn bank along a line. What it is made of is as large as the bank is wide there, so that it runs into the distance where
+    that gets narrow."""
+    wide = np.interp(np.linspace(0.0, 1.0, len(line)), np.linspace(0.0, 1.0, len(breadth)), breadth)
+    low, top_ = (line - 0.75 * wide[:, None]).min(axis=0), (line + 0.75 * wide[:, None]).max(axis=0)
+    scale = min(2.0, _WIDEST / float((top_ - low).max()))
+    size = (max(int((top_[0] - low[0]) * scale), 8), max(int((top_[1] - low[1]) * scale), 8))
+    # Along the bank and across it, in widths of it: on a coarse net, for they change slowly.
+    each = max(4, round(max(size) / 220))
+    x, y = np.meshgrid(np.arange(0, size[0] + each, each), np.arange(0, size[1] + each, each))
+    spots = np.column_stack([x.ravel(), y.ravel()]) / scale + low
+    steps = np.linalg.norm(np.diff(line, axis=0), axis=1)
+    along = np.concatenate([[0.0], np.cumsum(2.0 * steps / (wide[1:] + wide[:-1]))])
+    thin = np.linspace(0, len(line) - 1, min(len(line), 160)).astype(int)
+    gaps = spots[:, None] - line[thin][None]
+    # The nearest places of the line count together, or a bend in it would crease the cloud.
+    share = np.square(gaps).sum(axis=2) / np.square(wide[thin])[None]
+    share = np.exp(-(share - share.min(axis=1, keepdims=True)) / 0.004)
+    share /= share.sum(axis=1, keepdims=True)
+    ways = np.gradient(line, axis=0)
+    ways /= np.linalg.norm(ways, axis=1)[:, None]
+    ahead, beside = (gaps * ways[thin][None]).sum(axis=2), gaps[..., 0] * -ways[thin, 1] + gaps[..., 1] * ways[thin, 0]
+    u = _between((share * (along[thin][None] + ahead / wide[thin][None])).sum(axis=1).reshape(x.shape), each, size)
+    v = _between((share * beside / wide[thin][None]).sum(axis=1).reshape(x.shape), each, size)
+    span = float(along[-1])
+    chance = int(noise.integers(10**5))
+
+    def layer(across: float, over: float, seed: int, bend: Any = 0.0) -> Floats32:
+        return noise_at(np.column_stack([(u * across + bend).ravel(), (v * over + bend).ravel(), np.zeros(u.size)]), chance + seed).reshape(u.shape).astype(np.float32)
+
+    bend = 1.2 * (layer(0.8, 1.2, 1) - 0.5)
+    # Long in the large, round in the small: heaps on a stream.
+    large = 0.62 * layer(0.8, 1.9, 2, bend) + 0.38 * layer(2.2, 3.6, 3, 1.4 * bend)
+    heaps = np.abs(2.0 * layer(4.6, 6.0, 4, 1.8 * bend) - 1.0)  # round tops with creases between them, as billows have
+    small = np.abs(2.0 * layer(10.0, 12.5, 5, 2.6 * bend) - 1.0)
+    hair = layer(0.9, 13.0, 6, 2.0 * bend)  # threads the wind draws out of it
+    room = np.clip(1.0 - np.square(2.0 * v / 1.25), 0.0, 1.0) * _eased(-0.25, 0.55, u) * _eased(span + 0.25, span - 0.55, u)
+    edge = 0.66 - 0.36 * much
+    body = large + 0.34 * (room - 0.72) - edge
+    over = np.where(room <= 0.0, -1.0, body - 0.085 * heaps - 0.035 * small + 0.04)
+    # Clear where it is heaped, and frayed where the wind takes it.
+    frayed = 0.03 + 0.11 * _eased(0.42, 0.62, layer(1.7, 2.6, 7, bend))
+    cover = _eased(-0.2 * frayed, 0.8 * frayed, over)
+    cover = np.maximum(cover, 0.4 * _eased(-0.14, 0.03, over) * _eased(0.45, 0.8, hair)) * _eased(0.0, 0.2, room)
+    # Light goes some way into it: what counts is how much of it lies between a place and the sun.
+    local = _between((share * wide[thin][None]).sum(axis=1).reshape(x.shape), each, size) * scale
+    toward = np.array(light_of(bpy.context.scene).toward, dtype=np.float64)
+    spot, deep = work.view.project((work.view.eye + toward / np.linalg.norm(toward) * 1000.0)[None])
+    columns, rows = np.arange(size[0], dtype=np.float32)[None], np.arange(size[1], dtype=np.float32)[:, None]
+    if deep[0] > 0.0:  # it stands behind the clouds: they are lit from its place in the picture
+        to_x, to_y = float((spot[0, 0] - low[0]) * scale) - columns, float((spot[0, 1] - low[1]) * scale) - rows
+        away = np.hypot(to_x, to_y)
+        to_x, to_y = to_x / np.maximum(away, 1.0), to_y / np.maximum(away, 1.0)
+        near = np.exp(-away / (0.45 * scale * work.view.width))
+        # Overhead they are seen from below, and lit from above.
+        to_y = to_y - 0.35
+    else:
+        sun = _sun(work)
+        to_x, to_y, near = np.full((1, 1), float(sun[0])), np.full((1, 1), -float(sun[1])), np.full((1, 1), 0.5)
+
+    def towards(values: Floats32, off: float) -> Floats32:
+        """What lies so many widths of the bank nearer to the sun."""
+        c = np.clip(columns + off * local * to_x, 0, size[0] - 1).astype(np.int64)
+        r = np.clip(rows + off * local * to_y, 0, size[1] - 1).astype(np.int64)
+        return values[r, c]
+
+    thick = (np.clip(over + 0.02, 0.0, 0.24) * 4.2).astype(np.float32)
+    before = 0.2 * thick
+    for off, weight in ((0.02, 0.2), (0.05, 0.35), (0.1, 0.5), (0.17, 0.5), (0.27, 0.4), (0.4, 0.3)):
+        before += weight * towards(thick, off)
+    # The heaps on it have a side to the sun too: one sees its form within the shade.
+    round_ = ((1.0 - heaps) + 0.35 * (1.0 - small)).astype(np.float32)
+    raised = 0.6 * (round_ - towards(round_, 0.05)) + 0.8 * (large - towards(large.astype(np.float32), 0.12)) / 0.25
+    light = np.exp(-1.05 * before) + 0.2 * np.clip(raised, -0.8, 1.0) * _eased(0.0, 0.3, thick)
+    tone = 0.45 * _eased(0.24, 0.42, light) + 0.55 * _eased(0.0, 0.95, light)
+    tone = np.clip(tone * (0.72 + 0.5 * near), 0.0, 1.0)[..., None].astype(np.float32)
+    middle = 0.45 * dark + 0.55 * lit
+    rgb = np.where(tone < 0.5, dark + 2.0 * tone * (middle - dark), middle + (2.0 * tone - 1.0) * (lit - middle))
+    return low, scale, cover.astype(np.float32), rgb

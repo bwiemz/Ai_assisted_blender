@@ -28,6 +28,7 @@ import numpy as np
 import numpy.typing as npt
 
 from .._eye import Sight, View, by_part, see, shadow_maps
+from ._mist import layers_of, misty, shafts
 from ._paint import in_pieces, noise_at
 from ._picture import (
     BACKGROUND,
@@ -40,9 +41,9 @@ from ._picture import (
     seen_values,
     skin,
 )
-from ._sky import behind, sky_towards
-from ._water import MIST, WATER, mirrored, washed
-from ._work import CAST_ON, LOCK, linear
+from ._sky import FAR, behind, sky_towards
+from ._water import FALLING, MIST, WATER, mirrored, washed
+from ._work import CAST_ON, HEWN, LOCK, linear
 
 if TYPE_CHECKING:
     from ..toon import ToonSettings
@@ -86,6 +87,12 @@ class Light:
     #: Places in the world, each with how far round it: there the clouds let the sun through, or there one stands before it.
     sunlit: tuple[tuple[float, float, float, float], ...] = ()
     shaded: tuple[tuple[float, float, float, float], ...] = ()
+    #: How strongly light streams from a sun in the picture past what stands before it.
+    beams: float = 0.0
+    #: How bright the edges are that a sun in front of the viewer catches.
+    rim: float = 0.0
+    #: Mists that lie in low places, one row each: see ``_mist``.
+    mist: tuple[Any, ...] = ()
 
     def to_json(self) -> str:
         return json.dumps(dataclasses.asdict(self))
@@ -289,19 +296,85 @@ def _toon_part(sight: Sight, k: int, own: ToonSettings, spots: Any, base: Floats
     return out, bright, face
 
 
+def _open_sky(normals: Floats, toward: Floats) -> Floats:
+    """How much more or less light a place in the shade gets from the sky the way it faces, a colour each: from above more than from
+    below, and more and warmer from the half of the sky the sun stands in. Without it stone in the shade is one flat shape."""
+    level = toward * (1.0, 1.0, 0.0)
+    level /= max(float(np.linalg.norm(level)), 1e-6)
+    side = (normals @ level) * (1.0 - 0.6 * max(float(toward[2]), 0.0))  # the higher the sun, the more alike are all sides
+    return (0.72 + 0.46 * (0.5 + 0.5 * normals[:, 2]))[:, None] * (1.0 + 0.42 * side[:, None] * (1.15, 1.0, 0.75))
+
+
+def _edged(sight: Sight, light: Light, toward: Floats, covered: Bools) -> Floats32 | None:
+    """How much of the sun each pixel catches at the edge of a thing: with the sun in front of the viewer, light creeps round what stands
+    before it, on the side towards the sun. A picture's edges are found in its depths: where the next place that way lies far behind."""
+    view = sight.view
+    front = float(_step(0.05, 0.6, toward @ view.direction))
+    if light.rim <= 0.0 or front <= 0.0:
+        return None
+    spot, deep = view.project((view.eye + toward * FAR)[None])
+    down, across = np.mgrid[:view.height, :view.width].astype(np.float32)
+    if view.perspective and deep[0] > 0.0:
+        x, y = float(spot[0, 0]) - across, float(spot[0, 1]) - down
+    else:
+        turned = view.view_to_world[:3, :3].T @ toward
+        x, y = np.full_like(across, turned[0]), np.full_like(down, -turned[1])
+    long = np.maximum(np.hypot(x, y), 1e-3)
+    x, y = x / long, y / long
+    far = np.where(covered, sight.depth, np.inf).astype(np.float32)
+    much = np.zeros_like(far)
+    wide = view.height / 1080.0
+
+    def at(step: float) -> Floats32:
+        return far[np.clip(np.round(down + step * y).astype(np.intp), 0, view.height - 1), np.clip(np.round(across + step * x).astype(np.intp), 0, view.width - 1)]
+
+    for reach, share in ((1.5, 0.45), (3.0, 0.35), (4.5, 0.2)):
+        step = max(reach * wide, 0.6 * reach)
+        # A floor that runs away from the viewer goes back as fast on this side as on that: it has no edge there. Past the border of
+        # the picture there is no telling.
+        back_x, back_y = across - step * x, down - step * y
+        told = (back_x > -0.5) & (back_x < view.width - 0.5) & (back_y > -0.5) & (back_y < view.height - 0.5)
+        with np.errstate(invalid="ignore"):
+            jump = ((at(step) - far) - 2.0 * np.maximum(far - at(-step), 0.0)) / np.maximum(far, 1e-6)
+        much += share * told * np.nan_to_num(_step(0.004, 0.012, jump), nan=0.0, posinf=1.0, neginf=0.0).astype(np.float32)
+    # A blade of grass is all edge, and a meadow of them would be bleached: what is hardly wider than the line keeps its colour.
+    with np.errstate(invalid="ignore"):
+        other = (at(-6.0 * max(wide, 0.6)) - far) / np.maximum(far, 1e-6)
+    much *= 1.0 - 0.8 * np.nan_to_num(_step(0.004, 0.012, other), nan=0.0, posinf=1.0, neginf=0.0).astype(np.float32)
+    much[~covered] = 0.0
+    return light.rim * front * much
+
+
+def _air_colour(way: Floats, light: Light, toward: Floats, own: Sequence[float] | None) -> Floats:
+    """What the air shows of itself each way (unit vectors), in linear light: the sky's colour there, brighter towards the sun."""
+    colour = sky_towards(way) if own is None else None
+    air = linear(np.array(own or (0.72, 0.82, 0.93))) if colour is None else linear(colour)
+    toward_sun = np.clip(way @ toward, 0.0, 1.0) ** 6
+    return air + (0.35 * toward_sun)[:, None] * linear(np.array(light.sun))
+
+
 def _air(view: View, places: Floats, colours: Floats, light: Light, toward: Floats) -> Floats:
-    """What the air between leaves of colours, and puts to them: more of it far off and low down."""
-    assert light.haze is not None
+    """What the air between leaves of colours, and puts to them: more of it far off and low down, and most in the mists."""
     way = places - view.eye
     far = np.linalg.norm(way, axis=1)
     way /= np.maximum(far, 1e-9)[:, None]
+    for layer in layers_of(light.mist):
+        much = misty(view.eye, places, layer)
+        here = np.flatnonzero(much > 1e-3)
+        if len(here):
+            white = _air_colour(way[here], light, toward, layer.colour or light.haze_colour)
+            colours[here] += much[here, None] * (white - colours[here])
+    if light.haze is None:
+        return colours
     thick = np.exp(-np.clip(places[:, 2] - view.eye[2], 0.0, None) / (1.2 * light.haze))
     taken = 1.0 - np.exp2(-far / light.haze * thick)
-    colour = sky_towards(way) if light.haze_colour is None else None
-    air = linear(np.array(light.haze_colour or (0.72, 0.82, 0.93))) if colour is None else linear(colour)
-    toward_sun = np.clip(way @ toward, 0.0, 1.0) ** 6
-    air = air + (0.35 * toward_sun)[:, None] * linear(np.array(light.sun))
-    return colours + taken[:, None] * (air - colours)
+    return colours + taken[:, None] * (_air_colour(way, light, toward, light.haze_colour) - colours)
+
+
+def _foamy(light: Light) -> Floats:
+    """The colour of white water, and of its mist: so fine, it is whiter than its light."""
+    white = 0.7 * linear(np.array(light.sun)) + 0.42 * linear(np.array(light.shade))
+    return 0.12 + 0.5 * white + 0.5 * float(white.mean()) * np.array((0.94, 1.0, 1.06))
 
 
 def _misted(sight: Sight, top: Floats32, light: Light) -> None:
@@ -321,8 +394,7 @@ def _misted(sight: Sight, top: Floats32, light: Light) -> None:
     every = np.concatenate(puffs)
     spots, depths = view.project(every[:, :3])
     behind_ = sight.depth
-    white = 0.7 * linear(np.array(light.sun)) + 0.42 * linear(np.array(light.shade))
-    white = 0.12 + 0.5 * white + 0.5 * float(white.mean()) * np.array((0.88, 1.0, 1.12))  # so fine, it is whiter than its light
+    white = _foamy(light)
     for (x, y), depth, size, much in zip(spots, depths, every[:, 3], every[:, 4], strict=True):
         if not np.isfinite(x) or depth <= 0.0:
             continue
@@ -418,9 +490,11 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
             found, is_lit, face = _toon_part(sight, k, own, (rows[here], columns[here], triangles[here]), base[here], normals[here], viewer[here],
                                              toward, sunlit[here])
             if min(own.shadow_tint[:3]) > 0.999:  # it shines of itself: neither sun nor corners change it
-                colours[here] = found
+                colours[here] = found * _foamy(given) if FALLING in cast(Any, sight.parts[k].owner) else found
                 corner[here] = 0.0
                 continue
+            if HEWN in cast(Any, sight.parts[k].owner).data:
+                found *= 1.0 + (_open_sky(normals[here], toward) - 1.0) * (1.0 - is_lit[:, None])
             colours[here] = found * (1.0 + (sun - 1.0) * is_lit[:, None])
             if face.any():
                 # A face stays clean: its form is in its own shadow and lines. So does the forehead over it, or a gap in the fringe shows an edge.
@@ -431,16 +505,31 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
         colours *= 1.0 + (_CORNER - 1.0) * corner * (0.75 - 0.4 * bright)
         looks = [toon.settings_of(entry.owner) for entry in sight.parts]
         _through_hair(sight, looks, rows, columns, part, places, colours)
-        if view.perspective and given.haze is not None:
-            colours = _air(view, places, colours, given, toward)
-        top[rows, columns, :3] = colours
-        if wet.any() and (here := np.flatnonzero(wet[part])).size:
-            colours[here] = mirrored(sight, top, rows[here], columns[here], places[here], colours[here], toward)
-            top[rows[here], columns[here], :3] = colours[here]
+        if (rim := _edged(sight, given, toward, covered)) is not None:
+            caught = np.where(wet[part], 0.0, rim[rows, columns])[:, None]
+            colours += caught * sun * (0.55 * base + 0.3)
+        # The air lies over what water mirrors too, so water comes last.
+        on_water = wet[part]
+        for here in (np.flatnonzero(~on_water), np.flatnonzero(on_water)):
+            if not len(here):
+                continue
+            seen = colours[here]
+            if on_water[here[0]]:
+                seen = mirrored(sight, top, rows[here], columns[here], places[here], seen, toward, sun)
+            if view.perspective and (given.haze is not None or given.mist):
+                seen = _air(view, places[here], seen, given, toward)
+            top[rows[here], columns[here], :3] = seen
         ink = np.array([(0.0, 0.0, 0.0) if own is None else own.outline_color[:3] for own in looks])
         edge_lines(sight, top, covered, places, normals, ink, [0.0 if own is None else own.outline_width for own in looks])
         _misted(sight, top, given)
-    out = _glow(top[..., :3], given.glow) if given.glow > 0.0 else top[..., :3]
+    out = top[..., :3]
+    if given.beams > 0.0 and view.perspective:
+        spots, deep = view.project((view.eye + toward * FAR)[None])
+        if deep[0] > 0.0 and abs(spots[0, 0] / view.width - 0.5) < 1.5 and abs(spots[0, 1] / view.height - 0.5) < 1.5:
+            air = np.where(covered, 1.0 - np.exp2(-sight.depth / (0.1 * (given.haze or 1200.0))), 0.45).astype(np.float32)
+            out = shafts(out, ~covered, (float(spots[0, 0]), float(spots[0, 1])), 1.15 * linear(np.array(given.sun)), given.beams, air)
+    if given.glow > 0.0:
+        out = _glow(out, given.glow)
     if given.vivid > 0.0:
         grey = (out @ np.array((0.2126, 0.7152, 0.0722), dtype=np.float32))[..., None]
         out = np.maximum(grey + (1.0 + 0.8 * given.vivid) * (out - grey), 0.0)

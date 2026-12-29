@@ -250,6 +250,73 @@ class Lit(Case):
                 _ = self.do({"do": "light", **step}, view=view)
 
 
+    def valley(self, *steps: dict[str, Any]) -> str:
+        """A wide flat land under a sky, a tall post on it, and a sun low behind the post."""
+        _ = plane(size=2000.0, cuts=8)
+        _ = ball("Post", at=(0.0, 60.0, 10.0), radius=8.0)
+        view = str(hand.look(stand=(0, 0, 12), toward=(0, 60, 10), lens=35, size=(SIZE, SIZE))["view"])
+        _ = self.do({"do": "sky", "colours": ["#ffe0b0", "#80a0d0"], "texture": 512}, {"do": "paint", "all": True, "on": ["Post", "Ground"], "colour": "#506040"},
+                    {"do": "light", "at": [200, 170], "colour": "#ffd9a0", "glow": 0}, *steps, view=view)
+        return view
+
+    def test_mist_lies_in_the_low_places(self) -> None:
+        view = self.valley()
+        before = self.seen(view)
+        with self.assertRaisesRegex(ValueError, "level"):
+            _ = self.do({"do": "mist"}, view=view)
+        with self.assertRaisesRegex(ValueError, "sky"):
+            _ = self.do({"do": "mist", "at": [20, 20]}, view=view)
+        told = self.do({"do": "mist", "level": 1, "fade": 1, "half": 40, "patches": 0, "colour": "#ff00ff"}, view=view)["steps"][0]
+        self.assertEqual((told["mist"], told["level"]), ("Mist", 1.0))
+        misty = self.seen(view)
+        far, near = misty[232:240, 20:60].reshape(-1, 3).mean(axis=0), misty[380:396, 20:60].reshape(-1, 3).mean(axis=0)
+        self.assertGreater(far[2] - far[1], 0.25, far)  # thick far off, thin close by
+        self.assertLess(near[2] - near[1], 0.6 * (far[2] - far[1]), near)
+        np.testing.assert_allclose(misty[150:180, 190:210], before[150:180, 190:210], atol=0.02)  # the post stands out of it
+        np.testing.assert_allclose(misty[:60], before[:60], atol=0.02)
+        # A change of one thing leaves the rest; a second one lies beside it; each goes by its name.
+        _ = self.do({"do": "mist", "half": 4000}, view=view)
+        thin = self.seen(view)[232:240, 20:60].reshape(-1, 3).mean(axis=0)
+        self.assertLess(thin[2] - thin[1], 0.6 * (far[2] - far[1]))
+        _ = self.do({"do": "mist", "level": 1, "name": "Other"}, {"do": "mist", "off": True}, view=view)
+        with self.assertRaisesRegex(ValueError, "there are Other"):
+            _ = self.do({"do": "mist", "off": True}, view=view)
+        _ = self.do({"do": "mist", "off": True, "name": "Other"}, view=view)
+        np.testing.assert_allclose(self.seen(view), before, atol=1e-6)
+
+    def test_banks_of_mist_leave_clear_air_between(self) -> None:
+        view = self.valley()
+        before = self.seen(view)
+        spread = []
+        for patches in (0, 1):
+            _ = self.do({"do": "mist", "level": 2, "half": 150, "patches": patches, "size": 60, "colour": "#ffffff"}, view=view)
+            row = (self.seen(view) - before)[260:300].mean(axis=(0, 2))
+            spread.append(float(row.std()))
+        self.assertGreater(spread[1], 3.0 * spread[0], spread)
+
+    def test_a_sun_behind_a_thing_edges_it_with_light(self) -> None:
+        """On the side towards the sun only, and neither its middle nor the land."""
+        view = self.valley({"do": "light", "at": [200, 100]})  # above the post, which reaches up to a height of 148
+        dull = self.seen(view)
+        _ = self.do({"do": "light", "rim": 1}, view=view)
+        change = (self.seen(view) - dull).mean(axis=2)
+        self.assertGreater(float(change[145:154, 200].max()), 0.05)
+        self.assertGreater(float(change[165:168, 150:170].max()), 0.05)
+        for part in (change[175:245, 185:215], change[244:256, 190:210], change[300:], change[:130]):
+            self.assertLess(float(np.abs(part).max()), 0.01)
+
+    def test_light_streams_from_a_sun_in_the_picture(self) -> None:
+        view = self.valley({"do": "light", "haze": 200})
+        still = self.seen(view)
+        _ = self.do({"do": "light", "beams": 1}, view=view)
+        change = (self.seen(view) - still).mean(axis=2)
+        self.assertGreaterEqual(float(change.min()), -0.01)  # light is only added
+        self.assertGreater(float(change[90:240, 100:300].max()), 0.02)
+        for step in ({"beams": 1.2}, {"rim": -1}):
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, next(iter(step))):
+                _ = self.do({"do": "light", **step}, view=view)
+
+
 class Ground(Case):
     """Land, rock, water, falls and clouds."""
 
@@ -493,6 +560,33 @@ class Ground(Case):
         kept = np.array([False, True, True, True])
         np.testing.assert_array_equal(_held(owner, kept, 1, ~kept), [False, True, False, False])
 
+    def test_masses_are_few_and_broad(self) -> None:
+        """The other kind of rock: closed, true to the outline, the same again, and much of it in broad planes."""
+        broad = {}
+        for kind in ("BEDS", "MASSES"):
+            empty()
+            obj = self.hewn(kind=kind, seed=3)
+            here, mesh = places(obj), obj.data
+            starts = np.empty(len(mesh.loops), dtype=np.int32)
+            mesh.loops.foreach_get("edge_index", starts)
+            self.assertEqual(int((np.bincount(starts, minlength=len(mesh.edges)) % 2).sum()), 0)
+            for axis, wanted in ((0, (-10.0, 11.0)), (2, (-10.0, 11.0))):  # three quarters of a block
+                self.assertAlmostEqual(here[:, axis].min(), wanted[0], delta=4.5)
+                self.assertAlmostEqual(here[:, axis].max(), wanted[1], delta=4.5)
+            depth = self.front(obj, np.linspace(-8.0, 6.0, 90))
+            bend = np.abs(np.diff(depth, n=2, axis=0))
+            broad[kind] = float(np.nanmean(bend < 0.02))
+        self.assertGreater(broad["MASSES"], broad["BEDS"], broad)
+        first = places(bpy.data.objects["Cliff"])
+        empty()
+        np.testing.assert_allclose(places(self.hewn(kind="masses", seed=3)), first, atol=1e-5)
+
+    def test_what_kind_of_rock_is_checked(self) -> None:
+        for step, word in (({"kind": "GRANITE"}, "BEDS, MASSES"), ({"kind": "MASSES", "strata": 0.5}, "strata")):
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, word):
+                empty()
+                _ = self.hewn(**step)
+
     def test_rock_is_not_hewn_from_a_sheet(self) -> None:
         _ = plane()
         with self.assertRaisesRegex(ValueError, "sheet"):
@@ -529,6 +623,19 @@ class Ground(Case):
         seen = self.seen(view)
         there, beside = seen[y - 2:y + 3, x - 2:x + 3].reshape(-1, 3).mean(axis=0), seen[y - 2:y + 3, x - 150:x - 145].reshape(-1, 3).mean(axis=0)
         self.assertGreater(there[0] - there[2], beside[0] - beside[2] + 0.1)
+
+    def test_a_low_sun_lays_its_path_on_the_water(self) -> None:
+        """Sparks lie on the water under the sun, in the sun's colour, and nowhere else."""
+        _ = self.lake()
+        view = str(hand.look(stand=(0, -7, 1.6), toward=(0, 9, 0.0), lens=35, size=SIZE)["view"])
+        _ = self.do({"do": "sky", "colours": ["#708090", "#405060"], "texture": 512}, {"do": "light", "at": [200, 60], "colour": "#ff9040", "glow": 0}, view=view)
+        eye = hand._eyes.held(view).view
+        level = bpy.data.objects["Water"].location.z + float(bpy.data.objects["Water"].data.vertices[0].co.z)
+        top, bottom = (int(v) for v in eye.project(np.array([[0.0, 5.0, level], [0.0, -1.0, level]]))[0][:, 1])
+        seen = self.seen(view)[min(top, bottom):max(top, bottom)]
+        warm = seen[..., 0] - seen[..., 2]
+        under, beside = warm[:, 170:230], np.concatenate([warm[:, 60:110], warm[:, 290:340]], axis=1)
+        self.assertGreater(float(np.percentile(under, 98)), float(np.percentile(beside, 98)) + 0.1)
 
     def test_what_far_water_mirrors_can_be_told(self) -> None:
         """Two posts on the far shore stand in the water as two, with a gap between them."""
@@ -679,6 +786,41 @@ class Ground(Case):
         fall.location.x += 6.0  # it goes where the water goes
         bpy.context.view_layer.update()
         self.assertGreater(float((self.seen(view) - clear).mean(axis=2)[255:300, 275:300].max()), 0.05)
+
+    def test_white_water_has_the_colour_of_the_light(self) -> None:
+        _ = self.hewn()
+        view = self.canvas(across=40.0)
+        _ = self.do({"do": "fall", "path": [[200, 108], [205, 200], [200, 296]], "width": [30, 40], "on": "Cliff", "mist": 0},
+                    {"do": "light", "side": 20, "height": 40, "colour": "#ffffff"}, view=view)
+        warmth = []
+        for colour in ("#ffffff", "#ff9040"):
+            _ = self.do({"do": "light", "colour": colour}, view=view)
+            here = self.seen(view)[150:250, 196:208].reshape(-1, 3).mean(axis=0)
+            warmth.append(float(here[0] - here[2]))
+        self.assertGreater(warmth[1], warmth[0] + 0.08, warmth)
+
+    def test_a_sweep_streams_along_its_path(self) -> None:
+        _ = plane(size=4.0)
+        view = str(hand.look(stand=(0, 0, 1.6), toward=(0, 10, 4.0), lens=24, size=(480, 270))["view"])
+        _ = self.do({"do": "sky", "colours": ["#4080d0"], "texture": 2048}, view=view)
+        before = self.seen(view, mode="FLAT")
+        step = {"do": "cloud", "kind": "SWEEP", "path": [[80, 60], [240, 90], [400, 150]], "width": [70, 30]}
+        share = []
+        for much in (0.3, 0.9):
+            _ = self.do({**step, "much": much}, view=view)
+            changed = np.abs(self.seen(view, mode="FLAT") - before).max(axis=-1) > 0.05
+            share.append(int(changed.sum()))
+            rows, columns = np.nonzero(changed)
+            line = np.interp(columns, [80, 240, 400], [60, 90, 150])
+            self.assertLess(float(np.percentile(np.abs(rows - line), 98)), 70)
+            wide = [float(np.ptp(rows[(columns > a) & (columns < a + 60)])) for a in (110, 320)]
+            self.assertGreater(wide[0], wide[1])  # narrower where it was asked to be
+            _ = hand.undo()
+            np.testing.assert_array_equal(self.seen(view, mode="FLAT"), before)
+        self.assertGreater(share[1], 1.2 * share[0], share)
+        for wrong, word in (({"high": 40}, "high"), ({"width": []}, "width"), ({"kind": "WISP"}, "width"), ({"much": 2}, "much")):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, word):
+                _ = self.do({**step, **wrong}, view=view)
 
     def test_a_cloud_stands_on_its_line(self) -> None:
         eye = {"stand": (0, 0, 1.6), "toward": (0, 10, 4.0), "lens": 24, "size": (480, 270)}

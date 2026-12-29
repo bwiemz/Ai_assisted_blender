@@ -29,7 +29,7 @@ from ._eyes import visible
 from ._finish import finish
 from ._paint import new_image, new_material, noise_at, paint, with_image
 from ._pixels import write_part
-from ._water import MIST, WATER
+from ._water import FALLING, MIST, WATER
 from ._work import (
     LAID_OUT,
     Work,
@@ -98,6 +98,7 @@ def fall(work: Work, *, path: object, width: object = 40, on: str | None = None,
     cast(bpy.types.Mesh, obj.data).materials.append(new_material(work, name, np.ones(3)))
     with_image(work, obj, 0, image, "UVMap")
     _ = finish(work, on=obj.name, kind="GLOW")
+    obj[FALLING] = True
     if spray > 0.0:
         _churned(work, places[-1], wide, noise)
     if hazy > 0.0:

@@ -63,7 +63,7 @@ from ._hair import hair
 from ._hang import hang
 from ._joint import joint
 from ._land import land
-from ._light import light
+from ._light import light, mist
 from ._limb import limb
 from ._lit import halved, lit
 from ._paint import BLENDS, keep_painted
@@ -109,7 +109,7 @@ VERBS: dict[str, Callable[..., dict[str, Any]]] = {
     "draw": _make.draw, "hair": hair, "form": _make.form, "block": _make.block, "revolve": _make.revolve, "add": _make.add,
     "poly": _make.poly, "band": band, "cloth": cloth, "pleat": pleat, "settle": settle, "trim": trim, "ridge": _make.ridge, "land": land, "rock": rock, "water": water, "fall": fall,
     "faces": _faces.faces, "edges": _faces.edges, "slice": _faces.slice_, "surface": _faces.surface, "merge": _faces.merge,
-    "paint": _paint.paint, "gradient": _paint.gradient, "sky": sky, "cloud": cloud, "light": light, "toon": toon, "finish": finish,
+    "paint": _paint.paint, "gradient": _paint.gradient, "sky": sky, "cloud": cloud, "light": light, "mist": mist, "toon": toon, "finish": finish,
     "place": _place.place, "pose": pose, "limb": limb, "joint": joint, "hang": hang, "scatter": _place.scatter, "coat": coat, "remove": _place.remove,
 }
 #: Steps done to each of several things when ``on`` names more than one.
