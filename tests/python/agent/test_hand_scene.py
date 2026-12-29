@@ -22,7 +22,7 @@ import bpy
 import numpy as np
 from agent import _eye, face_sdf, hand, hero, image, toon
 from agent._links import components
-from agent.hand import _eyes, _finish, _lit, _rock, _water, _work
+from agent.hand import _crag, _eyes, _finish, _lit, _rock, _water, _work
 from agent.hand._relief import chipped
 from agent.hand._work import CAST_ON, LAID_OUT, history
 from mathutils import Vector
@@ -898,6 +898,19 @@ class Ground(Case):
         empty()
         rougher = self.front(self.hewn(kind="CRAGS", seed=3, rough=1.0), np.linspace(-8.0, 5.0, 120)) + 6.0
         self.assertGreater(float(np.nanmean(rougher)), float(np.nanmean(back)))
+
+    def test_a_hairs_breadth_changes_no_crag(self) -> None:
+        """Opposite walls are as large as each other, and the middle of a plate is as far from one as from the other: such ties are settled
+        the same way on every machine, whatever its last digits are."""
+        corners = np.array([[x, y, z] for x in (-10.0, 11.0) for y in (-6.0, 6.0) for z in (-10.0, 11.0)])
+        sides = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+        dice = np.random.default_rng(6)
+        rocks = [_crag.split(corners + off, sides, 6.0, 0.4, 0.5, 0.3, np.random.default_rng(3))[0] > 0.0
+                 for off in (0.0, *dice.normal(scale=1e-5, size=(6, 8, 3)))]
+        self.assertTrue(0.2 < float(rocks[0].mean()) < 0.9)
+        for other in rocks[1:]:
+            self.assertEqual(other.shape, rocks[0].shape)
+            self.assertLess(float((other != rocks[0]).mean()), 0.0005)
 
     def test_each_solid_of_a_crag_is_a_buttress(self) -> None:
         """Two that stand in one another are hewn as one thing, and each keeps its top as a shelf."""

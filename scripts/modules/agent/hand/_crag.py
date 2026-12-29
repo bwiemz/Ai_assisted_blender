@@ -115,10 +115,14 @@ class _Solid:
         walls = np.abs(area[:, 2]) < 0.6 * np.maximum(flat, 1e-12)
         if not walls.any():
             return 0.0
-        angle = np.arctan2(area[:, 1], area[:, 0])
-        # Walls that look one way count together, whatever triangles they are of.
-        near = np.cos(angle[:, None] - angle[None, walls]) > 0.95 if len(angle) < 3000 else np.eye(len(angle), dtype=np.bool_)[:, walls]
-        return float(angle[int(np.argmax(np.where(walls, near @ flat[walls], 0.0)))])
+        # What looks about one way counts together. Opposite walls are often as large as each other: the first way round is taken then, and
+        # not what the last digit says, which is another one on another machine.
+        degree = np.round(np.degrees(np.arctan2(area[walls, 1], area[walls, 0]))).astype(np.int64) % 360
+        share = np.bincount(degree, flat[walls], 360)
+        about = sum(np.roll(share, by) * (1.0 - abs(by) / 18.0) for by in range(-17, 18))
+        greatest = int(np.flatnonzero(about > 0.999 * float(np.max(about)))[0])
+        of_it = area[walls][np.abs((degree - greatest + 180) % 360 - 180) <= 3].sum(axis=0)
+        return math.atan2(float(of_it[1]), float(of_it[0])) if of_it[:2].any() else math.radians(greatest)
 
 
 @dataclass(frozen=True)
@@ -222,20 +226,25 @@ class Crags:
 def _broken(solid: _Solid, middle: Floats, half: Floats, back: float, slab: float, much: float, noise: np.random.Generator) -> tuple[Floats, Floats]:
     """The planes that break a block where it shows: one or two wide and flat ones over its face, steep ones that take corners off, and one
     along the edge where it is at two walls. Which way each looks, and how far off it is."""
+    # A block that goes through from wall to wall is as far from one as from the other: a little beside its middle one is plainly nearer.
+    middle = middle + 0.004 * slab * np.array((0.61, -0.67, 0.42))
     depth, next_, look, other = (entry[0] for entry in solid.depths(middle[None]))
     ways: list[Floats] = []
     fars: list[float] = []
     wide = float(np.min(half[:2]))
+    # As many as ever are thrown for each block, or a hair's breadth at one of them would change all that come after it.
+    dice, share, luck, askew = noise.random((4, 4)), float(noise.uniform(0.3, 0.7)), float(noise.random()), float(noise.normal())
     if abs(depth) < 1.6 * float(half.max()) and look[2] < _LEVEL:
         across = np.cross((0.0, 0.0, 1.0), look)
         across /= max(float(np.linalg.norm(across)), 1e-9)
         up = np.cross(look, across)
         front = middle + (depth - back) * look
-        for steep, begins, most in ((noise.uniform(8.0, 24.0), noise.uniform(-0.1, 0.5), 1.0), (noise.uniform(10.0, 26.0), noise.uniform(0.0, 0.6), 0.6),
-                                    (noise.uniform(28.0, 55.0), noise.uniform(0.55, 0.9), 0.8), (noise.uniform(28.0, 55.0), noise.uniform(0.6, 0.95), 0.6)):
-            if noise.random() > most * (0.45 + 0.55 * much):
+        # How steep a break is, how far from the middle it begins and how often there is one.
+        for (least, greatest, near, far, most), (steep, begins, chance, turned) in zip(
+                ((8.0, 24.0, -0.1, 0.5, 1.0), (10.0, 26.0, 0.0, 0.6, 0.6), (28.0, 55.0, 0.55, 0.9, 0.8), (28.0, 55.0, 0.6, 0.95, 0.6)), dice.tolist(), strict=True):
+            if chance > most * (0.45 + 0.55 * much):
                 continue
-            turned = noise.random() * 2.0 * math.pi
+            steep, begins, turned = least + steep * (greatest - least), near + begins * (far - near), 2.0 * math.pi * turned
             to = math.cos(turned) * across + math.sin(turned) * up
             tall = 1.0 / max(abs(math.cos(turned)) / max(wide, 1e-9), abs(math.sin(turned)) / max(float(half[2]), 1e-9))  # how far it is to its border
             way = math.cos(math.radians(steep)) * look + math.sin(math.radians(steep)) * to
@@ -247,10 +256,9 @@ def _broken(solid: _Solid, middle: Floats, half: Floats, back: float, slab: floa
         a = (depth - next_ * meet) / (1.0 - meet * meet)
         edge = middle + a * look + (next_ - depth * meet) / (1.0 - meet * meet) * other
         along = np.cross(look, other)
-        share = float(noise.uniform(0.3, 0.7))
-        way = share * look + (1.0 - share) * other + float(noise.normal()) * 0.16 * along
+        way = share * look + (1.0 - share) * other + askew * 0.16 * along
         way /= np.linalg.norm(way)
-        gone = min(slab, 2.0 * wide) * (0.03 + 0.24 * much * float(noise.random()) ** 1.3) * (0.45 if max(look[2], other[2]) > _LEVEL else 1.0)
+        gone = min(slab, 2.0 * wide) * (0.03 + 0.24 * much * luck ** 1.3) * (0.45 if max(look[2], other[2]) > _LEVEL else 1.0)
         ways.append(way)
         fars.append(float(way @ edge) - gone)
     return np.array(ways, dtype=np.float64).reshape(-1, 3), np.array(fars, dtype=np.float64)
