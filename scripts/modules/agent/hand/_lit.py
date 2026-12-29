@@ -58,6 +58,7 @@ KEY = "agent_hand_light"
 _MAP = 2048  # texels: how wide a picture of what the sun sees is
 _CASCADES = 4
 _LOOKS = 28  # places round each, to see how much of them the sun reaches
+_GLOWS = 0.45  # how strong the light of a glowing sky is at a ``fill`` of 1
 _ON_WATER = 0.3  # of a shadow, how much shows on water
 #: How deep into leaves the sun is asked for, in shares of how deep it shines: between these it fades.
 _INTO = (0.25, 0.6, 1.0)
@@ -102,6 +103,9 @@ class Light:
     #: and then for hewn stone only.
     fill: tuple[float, float, float] | None = None
     fill_much: float = 0.0
+    #: The colour of a bright part of the sky on that side, as after the sun is down or before it: its light is added in the shade, on what
+    #: faces it, and what does not stays dark; None for a sky of one colour.
+    fill_colour: tuple[float, float, float] | None = None
     #: Mists that lie in low places, one row each: see ``_mist``.
     mist: tuple[Any, ...] = ()
 
@@ -370,7 +374,16 @@ def _open_sky(normals: Floats, toward: Floats, light: Light, hard: Any = 1.0) ->
     warm, cool = np.array((1.16, 1.0, 0.76)), np.array((0.9, 1.0, 1.12))
     high = np.clip(normals[:, 2], -1.0, 1.0)
     tone = np.exp2(much * (1.6 * side + 0.3 * high) - 0.1 * much)[:, None]
-    return tone * (1.0 + np.broadcast_to(much, side.shape)[:, None] * np.where(side[:, None] > 0.0, side[:, None] * (warm - 1.0), -side[:, None] * (cool - 1.0)))
+    tone = tone * (1.0 + np.broadcast_to(much, side.shape)[:, None] * np.where(side[:, None] > 0.0, side[:, None] * (warm - 1.0), -side[:, None] * (cool - 1.0)))
+    if light.fill_colour is None:
+        return tone
+    # A glow is wide, so planes a little past it still have some; what plainly faces it steps clear of what does not.
+    turned = normals @ np.array(light.fill)
+    lit_ = np.clip((turned + 0.25) / 1.25, 0.0, 1.0)
+    lit_ = (0.55 * lit_ + 0.45 * np.clip((turned - 0.12) / 0.3, 0.0, 1.0) * np.sqrt(lit_))[:, None]
+    hard_ = np.broadcast_to(hard, side.shape)[:, None]
+    own = linear(np.array(light.fill_colour)) / np.maximum(linear(np.array(light.shade)), 0.02)
+    return tone * (1.0 - 0.25 * hard_ * (1.0 - lit_)) + _GLOWS * light.fill_much * hard_ * lit_ * own
 
 
 def _broken(sight: Sight, part: Any, places: Floats, normals: Floats, depth: Any) -> Floats:

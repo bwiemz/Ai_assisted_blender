@@ -21,6 +21,7 @@ import bmesh
 import bpy
 import numpy as np
 from agent import _eye, face_sdf, hand, hero, image, toon
+from agent._links import components
 from agent.hand import _eyes, _finish, _lit, _rock, _water, _work
 from agent.hand._relief import chipped
 from agent.hand._work import CAST_ON, LAID_OUT, history
@@ -104,6 +105,29 @@ class Lit(Case):
                 seen = self.seen(view)
                 darker = slice(400 - brighter.stop, 400 - brighter.start)
                 self.assertGreater(seen[195:205, brighter].mean(), seen[195:205, darker].mean() + 0.1)
+
+    def test_a_glowing_sky_parts_the_walls_in_the_shade(self) -> None:
+        """With ``fill_colour`` a wall in the shade that faces the glow takes its colour, and one turned from it does not."""
+        view = self.canvas(at=(0.0, 0.0, 0.0))
+        _ = self.do({"do": "poly", "points": [[60, 100, -70], [200, 100, 70], [340, 100, -70]], "faces": "HULL", "foot": -1.0, "name": "Wedge", "colour": "#808080"},
+                    {"do": "finish", "on": "Wedge", "kind": "ROCK", "edges": 0, "corners": 0},
+                    {"do": "light", "side": 180, "height": 10, "shade": "#404a70", "fill": 0.8, "fill_side": -60}, view=view)
+
+        def walls() -> tuple[Any, Any]:
+            picture = self.seen(view)
+            return picture[150:250, 110:160].mean(axis=(0, 1)), picture[150:250, 240:290].mean(axis=(0, 1))
+
+        left, right = walls()
+        self.assertGreater(float(left.mean()), float(right.mean()))
+        _ = self.do({"do": "light", "fill_colour": "#ffb060"}, view=view)
+        lit, unlit = walls()
+        self.assertGreater(float(lit[0] / lit[2]), 1.25 * float(left[0] / left[2]))
+        self.assertAlmostEqual(float(unlit[0] / unlit[2]), float(right[0] / right[2]), delta=0.12)
+        self.assertGreater(float(lit.mean() / unlit.mean()), 1.15 * float(left.mean() / right.mean()))
+        _ = self.do({"do": "light", "fill_colour": False}, view=view)
+        np.testing.assert_allclose(np.stack(walls()), np.stack([left, right]), atol=1e-6)
+        with self.assertRaisesRegex(ValueError, "fill_side"):
+            _ = self.do({"do": "light", "fill_height": 20}, view=view)
 
     def test_a_thing_casts_a_shadow(self) -> None:
         _, _ = plane(size=10.0), ball(at=(0.0, 0.0, 1.5), radius=0.5)
@@ -851,8 +875,101 @@ class Ground(Case):
         self.assertTrue(5.0 < turned[1] < 30.0, turned)
         self.assertAlmostEqual(turned[2], 0.0, delta=1e-5)
 
+    def closed(self, mesh: bpy.types.Mesh) -> bool:
+        edges = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("edge_index", edges)
+        return not (np.bincount(edges, minlength=len(mesh.edges)) % 2).any()
+
+    def test_crags_keep_the_walls_that_were_drawn(self) -> None:
+        """The third kind of rock: closed, never before the wall and mostly close behind it, with gaps that go deep, and the same again."""
+        obj = self.hewn(kind="CRAGS", seed=3)
+        here = places(obj)
+        self.assertTrue(self.closed(obj.data))
+        for axis, wanted in ((0, (-10.0, 11.0)), (2, (-10.0, 11.0))):  # a tenth of a block at a corner, not half of one
+            self.assertAlmostEqual(here[:, axis].min(), wanted[0], delta=1.2)
+            self.assertAlmostEqual(here[:, axis].max(), wanted[1], delta=1.2)
+        self.assertGreater(here[:, 1].min(), -6.4)  # it was drawn 12 metres thick, and a corner is right to two cells
+        self.assertGreater(here[:, 1].max(), 5.5)
+        back = self.front(obj, np.linspace(-8.0, 5.0, 120)) + 6.0
+        self.assertLess(float(np.nanmedian(back)), 1.5)  # a quarter of a block
+        self.assertTrue(0.01 < float(np.nanmean(back > 1.6)) < 0.3, float(np.nanmean(back > 1.6)))
+        empty()
+        np.testing.assert_allclose(places(self.hewn(kind="crags", seed=3)), here, atol=1e-5)
+        empty()
+        rougher = self.front(self.hewn(kind="CRAGS", seed=3, rough=1.0), np.linspace(-8.0, 5.0, 120)) + 6.0
+        self.assertGreater(float(np.nanmean(rougher)), float(np.nanmean(back)))
+
+    def test_each_solid_of_a_crag_is_a_buttress(self) -> None:
+        """Two that stand in one another are hewn as one thing, and each keeps its top as a shelf."""
+        view = self.canvas(across=40.0)
+        for on, points in ({}, [[100, 100, 60], [220, 100, 60], [220, 100, -60], [100, 100, -60]]), ({"on": "Crag"}, [[190, 200, 90], [320, 200, 90], [320, 200, -40], [190, 200, -40]]):
+            _ = self.do({"do": "poly", "points": points, "faces": "HULL", "foot": -10.0, "spread": 1.0, "name": "Crag", **on}, view=view)
+        _ = self.do({"do": "rock", "on": "Crag", "kind": "CRAGS", "size": 60, "seed": 1}, view=view)
+        obj = bpy.data.objects["Crag"]
+        self.assertTrue(self.closed(obj.data))
+        for x, y, height in ((-5.0, -0.5, 10.0), (8.0, -8.0, 0.0)):
+            tops = [obj.ray_cast(obj.matrix_world.inverted() @ Vector((x + dx, y + dy, 60.0)), Vector((0.0, 0.0, -1.0)))
+                    for dx in np.linspace(-2.5, 2.5, 9) for dy in np.linspace(-2.5, 2.5, 9)]
+            level = np.array([(obj.matrix_world @ top[1]).z for top in tops if top[0]])
+            self.assertEqual(len(level), 81)
+            self.assertAlmostEqual(float(np.median(level)), height, delta=0.6)
+
+    def test_teeth_are_taken_down_and_edges_stay(self) -> None:
+        """A sheet bent at a right angle, with one corner pulled out of each half: only those two move."""
+        side = np.arange(12)
+        row, column = (part.ravel() for part in np.meshgrid(side, side, indexing="ij"))
+        sheet = np.column_stack([np.minimum(row, 6), column, np.maximum(row - 6, 0)]).astype(np.float64)
+        first = (row * 12 + column)[(row < 11) & (column < 11)]
+        quads = np.column_stack([first, first + 12, first + 13, first + 1])
+        pulled = sheet.copy()
+        pulled[3 * 12 + 5, 2] += 1.2
+        pulled[9 * 12 + 5, 0] -= 1.2
+        np.testing.assert_array_equal(_rock._without_teeth(sheet, quads), sheet)
+        self.assertLess(float(np.abs(_rock._without_teeth(pulled, quads) - sheet).max()), 0.5)
+
+    def test_stones_drawn_as_one_thing_stay_as_many(self) -> None:
+        """What stands apart is hewn apart, small beside large, and nothing else hangs beside it in the air."""
+        view = self.canvas(across=40.0)
+        stones = (((-8.0, 0.0, 0.0), 5.0), ((3.0, 0.0, 1.0), 2.0), ((9.0, 1.0, -1.0), 1.0))
+        dice = np.random.default_rng(4)
+        for index, (middle, wide) in enumerate(stones):
+            points = (np.array(middle) + wide * dice.uniform(-0.7, 0.7, (12, 3))).tolist()
+            _ = self.do({"do": "poly", "points": points, "space": "WORLD", "faces": "HULL", "name": "Stones", **({"on": "Stones"} if index else {})}, view=view)
+        _ = self.do({"do": "rock", "on": "Stones", "kind": "CRAGS", "size": 18, "rough": 1.0, "seed": 2}, view=view)
+        obj = bpy.data.objects["Stones"]
+        self.assertTrue(self.closed(obj.data))
+        here, edges = places(obj), np.array([edge.vertices[:] for edge in obj.data.edges])
+        label = np.asarray(components(len(here), edges))
+        middles = sorted(tuple(here[label == one].mean(axis=0)) for one in np.unique(label))
+        self.assertEqual(len(middles), len(stones))
+        for found, (middle, wide) in zip(middles, stones, strict=True):
+            np.testing.assert_allclose(found, middle, atol=0.5 * wide)
+
+    def test_paint_reaches_the_smallest_faces_of_a_rock(self) -> None:
+        """Many faces of what is hewn are smaller than a texel or thinner than one: they get their colour too, or they are white specks."""
+        obj = self.hewn(kind="CRAGS", seed=3)
+        _ = self.do({"do": "paint", "on": "Cliff", "all": True, "colour": "#336699"}, view=self.canvas(across=40.0))
+        mesh = obj.data
+        picture = next(node.image for node in mesh.materials[0].node_tree.nodes if node.type == "TEX_IMAGE")
+        wide, tall = picture.size
+        texels = np.array(picture.pixels[:]).reshape(tall, wide, -1)
+        spots = np.empty(2 * len(mesh.loops), dtype=np.float32)
+        mesh.uv_layers.active.uv.foreach_get("vector", spots)
+        corners = np.array([tri.loops[:] for tri in self.triangles(mesh)])
+        middles = spots.reshape(-1, 2)[corners].mean(axis=1) * (wide, tall)
+        found = texels[middles[:, 1].astype(int), middles[:, 0].astype(int), :3]
+        np.testing.assert_allclose(found, np.broadcast_to((0.2, 0.4, 0.6), found.shape), atol=0.01)
+
+    def test_a_small_rock_far_off_has_room_for_all_its_pieces(self) -> None:
+        view = str(hand.look(stand=(0.0, -90.0, 6.0), toward=(0.0, 0.0, 1.0), size=(640, 360), grid=False)["view"])
+        dice = np.random.default_rng(3)
+        _ = self.do({"do": "poly", "points": dice.uniform(-2.4, 2.4, (12, 3)).tolist(), "space": "WORLD", "faces": "HULL", "name": "Stone"},
+                    {"do": "rock", "on": "Stone", "kind": "CRAGS", "size": 12, "faces": 2500, "seed": 2},
+                    {"do": "paint", "on": "Stone", "all": True, "colour": "#777777"}, view=view)
+        self.assertLessEqual(max(next(node.image for node in bpy.data.objects["Stone"].data.materials[0].node_tree.nodes if node.type == "TEX_IMAGE").size), 512)
+
     def test_what_kind_of_rock_is_checked(self) -> None:
-        with self.assertRaisesRegex(ValueError, "BEDS, MASSES"):
+        with self.assertRaisesRegex(ValueError, "BEDS, MASSES, CRAGS"):
             _ = self.hewn(kind="GRANITE")
 
     def test_rock_is_not_hewn_from_a_sheet(self) -> None:

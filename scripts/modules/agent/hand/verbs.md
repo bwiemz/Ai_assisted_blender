@@ -91,6 +91,7 @@ one number, `[width, height]` or `[width, depth, height]`, or `metres` (all in t
 ## poly
 Faces given corner by corner. `points` pixels `[x, y]` or `[x, y, nearer]`, or metres with `space` WORLD; `faces` lists of point numbers
 (default: one face of them all); `on` adds them to a mesh, welding points that meet its own; `onto` lays the points on what shows; `depth`; `smooth`; `name`; `colour`; `mirror`.
+`faces` HULL: a solid round the points instead, all its sides plane (a stone, a crystal, a buttress of a cliff): the corners of its top, and `foot`, the height in metres it goes down to, there `spread` metres wider; with `on`, one more solid of the same thing.
 
 ## band
 A band right round a thing where you draw a line across it: belt, cuff, hem, collar, trim, hoop, bandage. It follows the form all round, back too, so never fit a ring by eye.
@@ -121,10 +122,12 @@ Shape a ground mesh from any view. An `area` or a `path` of `width` 60; `by` met
 which it goes over into what is round it; `rough` 0 to 1; `smooth` false keeps corners; `on` the ground; `seed`. From `view: "top"` a pixel is a place on a map.
 
 ## rock
-Hew a `form` or `block` that has about the right outline into rock. `on` one name or several; `kind` BEDS or MASSES. `size` 60 pixels, how large the middle blocks are; `ledges`, `rough` (0 to 1, how uneven), `faces` in all; `seed`. Then `finish` ROCK, then `paint` with `where` FLAT for grass on its ledges.
+Hew a `form` or `block` that has about the right outline into rock. `on` one name or several; `kind` BEDS, MASSES or CRAGS. `size` 60 pixels, how large the middle blocks are; `ledges`, `rough` (0 to 1, how uneven), `faces` in all; `seed`. Then `finish` ROCK, then `paint` with `where` FLAT for grass on its ledges.
 In LIT pictures the faces of what is hewn here and finished as ROCK are chipped: small planes in four sizes that catch the light, finer ones the nearer the eye. They are in the picture only, not in the mesh or a render.
 MASSES: great rounded masses that lie in one another, each a few broad planes with worn edges and a corner gone here and there, few cracks: calm rock that reads from far off, and the rock of a frame. `size` an eighth to a twelfth of its height; `ledges` 0 tall ones to 1 low ones, with more corners gone;
 `strata` 0 to 1 lays beds through all of them, which step out and back at one height and fade in places; `rough` also leaves small stones on the ledges and in the joints.
+CRAGS: keeps the walls that were drawn, for the cliff the eye rests on. Each solid of the thing (`poly` with `faces` HULL and `on`, or `block`s and `form`s after JOIN) is a buttress of its own, parted along its own walls by slanting joints: calm blocks beside broken ones, corners gone, narrow dark gaps, tops that stay level to plant on.
+`size` the middle block, a quarter to a third of a buttress across; `rough` how much is broken (0.75), `ledges` 0 upright blocks to 1 low ones. Several stones drawn as solids of one thing are hewn and painted at once.
 BEDS: blocks that lie in layers, with flat sides that thin flakes came off, level tops to plant on, ledges, worn beds and broken corners; what could not stand is left out. A cliff four to six blocks high also gets gullies from its top to its foot, blocks three times as large on the buttresses between them and small ones in them, and keeps the outline you drew;
 `ledges` 0 tall columns to 1 low slabs; `strata` 0 to 1, how much hard and soft beds run on through all blocks at one height, as in a real cliff.
 With `size` about as wide as the thing itself it is one boulder, whatever the kind: a few broad sides, shoulders aslant, `ledges` where pieces are gone.
@@ -193,7 +196,8 @@ Mist in the low places of a land, in LIT pictures with perspective. `at` a pixel
 ## light
 The light of the scene, in the pictures of mode LIT, in the file and in a render. `side` 35 degrees round from behind you to the right (below 0 to the left) and `height` 45 up, or `at` the pixel of the sky where the sun
 stands; `colour`; `strength` 1; `shade` what is left of a colour in the shade; `haze` metres at which air has taken half of a colour (a valley 400 to 1000; 0 none), `haze_colour` (left out: the sky's); `glow` 0.25;
-`fill` 0 to 1, a second, weak light in the shade, from `fill_side` degrees (-90, the left), that parts the planes of rock which the sun does not reach (stone most, plants by halves, clothes not at all);
+`fill` 0 to 1, a second, weak light in the shade, from `fill_side` degrees (-90, the left) and `fill_height` (38), that parts the planes of rock which the sun does not reach (stone most, plants by halves, clothes not at all);
+`fill_colour`, the glow of the sky on that side (false: none): a warm one, a `fill_height` of 20 and a bluish `shade` give rock before a low sun warm planes against cool ones;
 `shadowless` names of things that cast no shadow (`Table*` for several, `[]` for none): a landmark before a low sun lays half a valley in the dark. Such a thing has no shadow on itself either;
 `vivid` 0 to 1, stronger colours in the end; `clouds` 0 to 1, how much of the land lies in the shadow of clouds (0.35 parts a wide green; in LIT pictures only), `cloud_size` 60 metres, `cloud_seed` where; `sunlit` and `shaded`, lists of `[x, y]` or `[x, y, wide]` in
 pixels: there the clouds part, or one stands before the sun, whatever the seed (`[]` for none);

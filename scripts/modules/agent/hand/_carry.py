@@ -60,7 +60,7 @@ def carried(work: Work, obj: bpy.types.Object, before: bpy.types.Mesh, size: int
             here = np.flatnonzero((high[:, 0] >= x) & (low[:, 0] <= x + wide) & (high[:, 1] >= y) & (low[:, 1] <= y + tall))
             if not len(here):
                 continue
-            triangle, weights = laid_flat(uvs[here] - np.array((x, y), dtype=np.float32), wide, tall)
+            triangle, weights = laid_flat(uvs[here] - np.array((x, y), dtype=np.float32), wide, tall, every=True)
             texels = np.flatnonzero(triangle >= 0)
             if not len(texels):
                 continue

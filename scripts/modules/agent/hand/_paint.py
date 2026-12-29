@@ -960,7 +960,7 @@ def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_
              radius: float) -> int:
     x0, y0, x1, y1 = tile
     wide, tall = x1 - x0, y1 - y0
-    triangle, weights = laid_flat(places - np.array((x0, y0), dtype=np.float32), wide, tall)
+    triangle, weights = laid_flat(places - np.array((x0, y0), dtype=np.float32), wide, tall, every=True)
     inside = np.flatnonzero(triangle >= 0)
     inside = inside[chosen[triangle[inside]]]
     everywhere = cover is None and ink.line is None  # one colour over all: where it shows does not matter

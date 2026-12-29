@@ -767,7 +767,7 @@ def form(work: Work, *, outline: object, thick: float | None = None, back: float
         loop = _loop(faces, on_border)
         for k, (a, b) in enumerate(loop):
             u = 0.02 + 0.96 * np.array((k, k + 1)) / len(loop)
-            build.face([front + b, front + a, int(other[a]), int(other[b])], [(u[1], 0.56), (u[0], 0.56), (u[0], 0.52), (u[1], 0.52)])
+            build.face([front + a, front + b, int(other[b]), int(other[a])], [(u[0], 0.56), (u[1], 0.56), (u[1], 0.52), (u[0], 0.52)])
     axes = work.mirror if mirror is None else symmetry(mirror)
     axes = "".join(axis for axis in axes if not spans(middle[:, "XYZ".index(axis)]))
     obj = new_object(work, build, name, colour=colour, axes=axes)
@@ -1156,8 +1156,9 @@ def add(work: Work, *, kind: str = "BALL", at: object = None, size: object = Non
 
 
 def poly(work: Work, *, points: object, faces: object = None, on: str | None = None, name: str = "Form", space: str = "PICTURE",
-         depth: object = None, onto: object = None, colour: object = None, smooth: bool = False, mirror: object = None) -> dict[str, Any]:
-    """Faces given corner by corner: a new thing, or more of an old one (``on``), its near points welded to it."""
+         depth: object = None, onto: object = None, foot: float | None = None, spread: float = 0, colour: object = None, smooth: bool = False,
+         mirror: object = None) -> dict[str, Any]:
+    """Faces given corner by corner: a new thing, or more of an old one (``on``), its near points welded to it. Or a solid round the points."""
     kind = _one_of(space, "space", ("PICTURE", "WORLD"))
     if kind == "WORLD":
         given = np.array([[number(v, f"points[{k}]") for v in cast("Sequence[object]", entry)]
@@ -1177,6 +1178,15 @@ def poly(work: Work, *, points: object, faces: object = None, on: str | None = N
             good = np.isfinite(shown_).all(axis=1)
             places[good] = shown_[good] + normals[good] * (size * nearer[good])[:, None]
         work.marks.append(spots)
+    solid = isinstance(faces, str)
+    if solid and faces.upper() != "HULL":
+        raise ValueError(f"faces must be lists of point numbers, or HULL for a solid round the points, not {shown(faces)}")
+    if solid:
+        if foot is not None:
+            places = _down_to(places, number(foot, "foot"), number(spread, "spread", low=0.0))
+        places, faces = _hull(places)
+    elif foot is not None or spread:
+        raise ValueError("foot and spread go with faces HULL: a solid that stands on the ground")
     listed = [list(range(len(places)))] if faces is None else [list(cast("Sequence[int]", face)) for face in cast("Sequence[object]", faces)]
     for k, face in enumerate(listed):
         if len(face) < 3 or any(isinstance(v, bool) or not isinstance(cast(object, v), int) or not 0 <= v < len(places) for v in face) or len(set(face)) != len(face):
@@ -1188,7 +1198,12 @@ def poly(work: Work, *, points: object, faces: object = None, on: str | None = N
     laid = places @ turn[:, :2]
     laid = 0.02 + 0.96 * (laid - laid.min(axis=0)) / max(float(np.ptp(laid, axis=0).max()), 1e-12)
     for face in listed:
-        build.face(face, [(float(laid[k, 0]), float(laid[k, 1])) for k in face])
+        spots_ = [(float(laid[k, 0]), float(laid[k, 1])) for k in face]
+        if solid:  # what is turned from the viewer beside what is turned to them, or both would lie on one place
+            (ax, ay), (bx, by), (cx, cy) = spots_
+            away = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) < 0.0
+            spots_ = [(0.5 * u + (0.5 if away else 0.0), v) for u, v in spots_]
+        build.face(face, spots_)
     axes = work.mirror if mirror is None else symmetry(mirror)
     if on is None:
         axes = "".join(a for a in axes if low["XYZ".index(a)] > 0.0 or high["XYZ".index(a)] < 0.0)
@@ -1198,9 +1213,38 @@ def poly(work: Work, *, points: object, faces: object = None, on: str | None = N
     mesh = work.editable(obj)
     if mesh.shape_keys is not None:
         raise ValueError(f"{obj.name!r} has shape keys: adding faces to it would break them")
-    _joined(work, obj, build, 0.35 * _shortest(places, listed))
+    _joined(work, obj, build, -1.0 if solid else 0.35 * _shortest(places, listed))  # a solid stays one of its own
     work.touch(obj)
     return {"on": obj.name, "faces": len(cast(bpy.types.Mesh, obj.data).polygons), "added": len(listed)}
+
+
+def _down_to(places: Floats, foot: float, spread: float) -> Floats:
+    """Places, and each again at the height ``foot``, that many metres farther out from their middle."""
+    if not (places[:, 2] > foot).any():
+        raise ValueError(f"foot: all points lie below {foot:g} metres")
+    away = places[:, :2] - places[:, :2].mean(axis=0)
+    away *= spread / np.maximum(np.linalg.norm(away, axis=1), 1e-9)[:, None]
+    down = np.column_stack([places[:, :2] + away, np.full(len(places), foot)])
+    return np.concatenate([places, down[places[:, 2] > foot]])
+
+
+def _hull(places: Floats) -> tuple[Floats, list[list[int]]]:
+    """The convex solid round places: its corners, and its triangles, turned outwards."""
+    graph = bmesh.new()
+    try:
+        for place in places:
+            _ = graph.verts.new(place.tolist())
+        _ = bmesh.ops.convex_hull(graph, input=list(graph.verts))
+        bmesh.ops.delete(graph, geom=[vert for vert in graph.verts if not vert.link_faces], context='VERTS')
+        _ = bmesh.ops.recalc_face_normals(graph, faces=list(graph.faces))
+        graph.verts.index_update()
+        corners = np.array([vert.co[:] for vert in graph.verts], dtype=np.float64).reshape(-1, 3)
+        size = float(np.ptp(places, axis=0).max())
+        if len(corners) < 4 or abs(graph.calc_volume()) < 1e-6 * size ** 3:
+            raise ValueError("faces HULL: the points lie in one plane; give some a 'nearer', or a 'foot'")
+        return corners, [[vert.index for vert in face.verts] for face in graph.faces]
+    finally:
+        graph.free()
 
 
 def _shortest(places: Floats, faces: Sequence[Sequence[int]]) -> float:

@@ -854,6 +854,42 @@ class Making(Case):
         _ = self.do({"do": "poly", "points": [[200, 100], [300, 100], [300, 200], [200, 200]], "on": "Quad"}, view=view)
         self.assertEqual((len(obj.data.vertices), len(obj.data.polygons)), (6, 2))
 
+    def test_all_sides_of_a_form_look_out(self) -> None:
+        """The rim of a plate too, or its shade is wrong there, and what asks for the inside of it gets the outside."""
+        for profile in ("ROUND", "FLAT"):
+            empty()
+            _ = self.do({"do": "form", "profile": profile, "outline": [[100, 300], [110, 120], [180, 90], [300, 110], [310, 300]], "thick": 60, "name": "Plate"}, view=self.canvas())
+            mesh = bpy.data.objects["Plate"].data
+            ways = {(polygon.vertices[k - 1], polygon.vertices[k]) for polygon in mesh.polygons for k in range(len(polygon.vertices))}
+            self.assertEqual(len(ways), sum(len(polygon.vertices) for polygon in mesh.polygons), profile)
+            self.assertTrue(all((b, a) in ways for a, b in ways), profile)
+            here = np.array([vertex.co[:] for vertex in mesh.vertices]) - np.mean([vertex.co[:] for vertex in mesh.vertices], axis=0)
+            corners = np.array([[here[polygon.vertices[0]], here[polygon.vertices[k]], here[polygon.vertices[k + 1]]]
+                                for polygon in mesh.polygons for k in range(1, len(polygon.vertices) - 1)])
+            self.assertGreater(float(np.linalg.det(corners).sum()), 0.0, profile)
+
+    def test_poly_makes_a_solid_round_points(self) -> None:
+        view = self.canvas()  # 100 pixels are a metre
+        corners = [[100, 150, 50], [300, 150, 50], [300, 150, -50], [100, 150, -50], [200, 150, 0]]
+        _ = self.do({"do": "poly", "points": corners, "faces": "HULL", "foot": -1.0, "spread": 0.5, "name": "Rock"}, view=view)
+        obj = bpy.data.objects["Rock"]
+        graph = bmesh.new()
+        graph.from_mesh(obj.data)
+        self.assertEqual(len(graph.verts), 8)  # the four of its top and four at its foot: what lies between those is no corner
+        self.assertTrue(all(edge.is_manifold for edge in graph.edges))
+        self.assertTrue(2.0 * 1.5 < graph.calc_volume(signed=True) < 3.0 * 2.0 * 1.5, graph.calc_volume(signed=True))
+        graph.free()
+        here = places(obj)
+        np.testing.assert_allclose((here[:, 2].min(), here[:, 2].max()), (-1.0, 0.5), atol=1e-5)
+        self.assertGreater(np.ptp(here[here[:, 2] < 0.0, 0]), np.ptp(here[here[:, 2] > 0.0, 0]) + 0.5)
+        faces = len(obj.data.polygons)
+        _ = self.do({"do": "poly", "points": [[300, 150, 0], [350, 150, 0], [350, 200, 0], [320, 170, 60]], "faces": "HULL", "on": "Rock"}, view=view)
+        self.assertEqual((len(obj.data.vertices), len(obj.data.polygons)), (12, faces + 4))  # one that touches it stays a solid of its own
+        for step, wrong in (({"points": [[100, 100], [200, 100], [200, 200]], "faces": "HULL"}, "one plane"), ({"points": corners, "faces": "ROUND"}, "HULL"),
+                            ({"points": corners, "faces": "HULL", "foot": 9.0}, "below"), ({"points": [[100, 100], [200, 100], [200, 200]], "foot": -1.0}, "HULL")):
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, wrong):
+                _ = self.do({"do": "poly", **step}, view=view)
+
     def test_ridge_meets_its_skyline(self) -> None:
         ground = plane(size=60.0, cuts=200)
         told = hand.look(stand=(0, -20, 4), toward=(0, 0, 3), size=(640, 360))
