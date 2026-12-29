@@ -28,7 +28,7 @@ from .. import image
 from .._eye import Sight, by_part
 from .._links import components
 from ._pixels import read_part
-from ._work import LOCK, linear
+from ._work import LOCK, SHEER, linear
 
 if TYPE_CHECKING:
     from ..toon import ToonSettings
@@ -130,6 +130,8 @@ class _Skin:
     faces: dict[str, npt.NDArray[np.float32]] = field(default_factory=dict[str, "npt.NDArray[np.float32]"])
     #: The UV map a render takes.
     uv_map: str | None = None
+    #: How deep the sun shines into it at each vertex, in its own metres (``whole_skin``).
+    sheer: npt.NDArray[np.float32] | None = None
 
 
 def skin(mesh: bpy.types.Mesh) -> _Skin:
@@ -178,6 +180,10 @@ def whole_skin(mesh: bpy.types.Mesh) -> _Skin:
         values = np.empty(len(mesh.vertices), dtype=np.float32)
         face.data.foreach_get("value", values)
         out.faces[toon.FACE_ATTRIBUTE] = values
+    sheer = cast(Any, mesh.attributes.get(SHEER))
+    if sheer is not None and sheer.domain == 'POINT' and sheer.data_type == 'FLOAT':
+        out.sheer = np.empty(len(mesh.vertices), dtype=np.float32)
+        sheer.data.foreach_get("value", out.sheer)
     return out
 
 

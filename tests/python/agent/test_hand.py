@@ -1591,6 +1591,37 @@ class Placing(Case):
         told = self.do({"do": "coat", "what": "Leaf", "on": "Ball", "count": 200, "vary": 0, **how}, view=view)["steps"][0]
         return told, bpy.data.objects[told["made"]]
 
+    def test_what_is_fused_shares_a_material(self) -> None:
+        """Pieces of one colour take one, and so one picture once painted: a crown of thirty balls took thirty."""
+        view = self.canvas()
+        _ = self.do(*({"do": "add", "kind": "BALL", "at": [140 + 40 * k, 200], "size": [70, 70, 70], "name": f"P{k}", "colour": "#aa2211" if k == 3 else "#22aa33"} for k in range(4)),
+                    {"do": "merge", "op": "FUSE", "on": "P0", "with": ["P1", "P2", "P3"], "cell": 5}, view=view)
+        obj = bpy.data.objects["P0"]
+        self.assertEqual(len(obj.material_slots), 2)
+        _ = self.do({"do": "gradient", "on": "P0", "from": [200, 230], "to": [200, 170], "colours": ["#204020", "#a0c050"]}, view=view)
+        self.assertLessEqual(len([image for image in bpy.data.images if image.size[0]]), 2)
+        picture = shown(hand.look(view=view, mode="FLAT", grid=False))
+        self.assertGreater(float(picture[175, 140, 1]), float(picture[225, 140, 1]) + 0.2)
+        self.assertGreater(float(picture[175, 262, 1]), float(picture[225, 262, 1]) + 0.2)
+
+    def test_flat_is_less_than_up(self) -> None:
+        """Grass and its paint stay on level ground when told FLAT, where UP lets them run down slopes."""
+        reach = {}
+        for where in ("UP", "FLAT"):
+            empty()
+            _told, obj = self.coated(where=where)
+            places = np.array([(obj.matrix_world @ vertex.co)[:] for vertex in obj.data.vertices])
+            roots = places.reshape(-1, 4, 3)
+            roots = roots[np.arange(len(roots)), np.linalg.norm(roots, axis=2).argmin(axis=1)]
+            view = self.canvas()
+            _ = self.do({"do": "paint", "on": "Ball", "all": True, "colour": "#000000"}, {"do": "paint", "on": "Ball", "all": True, "colour": "#ffffff", "where": where}, {"do": "remove", "on": obj.name}, view=view)
+            white = shown(hand.look(view=view, mode="FLAT", grid=False))[..., 0][:, 200]
+            reach[where] = (float(roots[:, 2].min()), int((white[95:300] > 0.5).sum()))
+        self.assertGreater(reach["FLAT"][0], 0.75)
+        self.assertLess(reach["UP"][0], 0.5)
+        self.assertLess(reach["FLAT"][1], 0.7 * reach["UP"][1], reach)
+        self.assertGreater(reach["FLAT"][1], 5)
+
     def test_coat_lies_on_the_form_and_is_lit_as_it(self) -> None:
         told, obj = self.coated(tilt=0.3)
         self.assertEqual((told["copies"], told["faces"]), (200, 200))

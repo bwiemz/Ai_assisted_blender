@@ -823,9 +823,9 @@ class _Heaped:
         return out, way / np.maximum(np.linalg.norm(way, axis=1), 1e-9)[:, None]
 
 
-def _wedged(rock_: _Heaped, slab: float, much: float, many: int, foot: float, noise: np.random.Generator) -> list[_Mass]:
+def _wedged(rock_: _Heaped, slab: float, much: float, many: int, foot: float, top: float, noise: np.random.Generator) -> list[_Mass]:
     """Small stones where one mass of a cliff meets another: most lie on a ledge against the wall behind it, two or three together;
-    some stick in the joint."""
+    some stick in the joint. None stands out over the top of the form."""
     masses = rock_.masses
     out: list[_Mass] = []
     for _try in range(12 * many):
@@ -864,6 +864,8 @@ def _wedged(rock_: _Heaped, slab: float, much: float, many: int, foot: float, no
             tall = wide * float(noise.uniform(0.7, 1.3))
             reach = np.concatenate([[0.5 * tall], 0.5 * wide * noise.uniform(0.7, 1.1, sides), 0.5 * (wide * 0.6 + tall * 0.55) * noise.uniform(0.85, 1.15, shoulders), [0.6 * tall]])
             middle = spot[0] + (0.0, 0.0, 0.18 * tall if ledge else 0.0) - 0.15 * wide * wall
+            if middle[2] + 0.5 * tall > top:
+                break
             out.append(_Mass(faces, reach + faces @ middle, [], middle - 1.1 * max(wide, tall), middle + 1.1 * max(wide, tall)))
             spot = spot + along * wide * float(noise.uniform(0.7, 1.0))
             wide *= float(noise.uniform(0.5, 0.8))
@@ -885,7 +887,7 @@ def _massed(form: Surface, slab: float, step: float, much: float, steps: float, 
     grid = grid[grid[:, 2] > low[2]]
     within = _is_in(form, grid)
     filled, empty = np.concatenate([skin, grid[within]]), grid[~within]
-    soft = max(0.35 * step, 0.006 * slab)
+    soft = max(0.2 * step, 0.003 * slab)
     masses: list[_Mass] = []
 
     def between(least: float, most: float, many: int) -> Floats:
@@ -903,16 +905,21 @@ def _massed(form: Surface, slab: float, step: float, much: float, steps: float, 
         own = filled[(np.abs(off[:, :2]) < half[:2]).all(axis=1) & (filled[:, 2] > foot) & (filled[:, 2] < top)]
         if len(own) < 8:
             return None
-        sides, shoulders, feet = 5 + round(2.0 * much * noise.random()), 4, 3
-        rounds = [noise.random() * 6.3 + (np.arange(many) + 0.75 * (noise.random(many) - 0.5)) * 2.0 * math.pi / many for many in (sides, shoulders, feet)]
-        faces = np.concatenate([_facing(between(0.0, 6.3, 2), between(1.22, 1.52, 2)), _facing(rounds[0], between(-0.04, 0.3, sides)),
+        # Four or five sides, broad and narrow ones; more, and all alike, make a pillar of it.
+        sides, shoulders, feet = 4 + round(1.6 * much * noise.random()), 3, 3
+        rounds = [noise.random() * 6.3 + (np.arange(many) + 0.95 * (noise.random(many) - 0.5)) * 2.0 * math.pi / many for many in (sides, shoulders, feet)]
+        faces = np.concatenate([_facing(between(0.0, 6.3, 2), between(1.22, 1.52, 2)), _facing(rounds[0], between(-0.08, 0.34, sides)),
                                 _facing(rounds[1], between(0.45, 0.95, shoulders)), _facing(rounds[2], between(-0.8, -0.45, feet)), np.array([(0.0, 0.0, -1.0)])])
         centre = np.array((*own.mean(axis=0)[:2], own[:, 2].min()))
         reach = ((own - centre) @ faces.T).max(axis=0)
         span = own.max(axis=0) - own.min(axis=0)
         cut = float(min(span[0], span[1], span[2]))
-        reach -= cut * np.concatenate([between(0.0, 0.05, 2), between(0.0, 0.06 + 0.12 * much, sides), between(0.0, 0.1 + 0.14 * much, shoulders),
+        reach -= cut * np.concatenate([between(0.0, 0.05, 2), between(0.0, 0.06 + 0.12 * much, sides), (0.12 + 0.5 * much) * noise.random(shoulders) ** 3,
                                        between(0.0, 0.1, feet), np.full(1, -0.2 * cut if foot < low[2] else 0.0)])
+        # A corner between two sides that no rock of the form fills is cut off, or it stands out of the outline as a spike.
+        turned = np.sort(rounds[0] % (2.0 * math.pi))
+        corners = _facing(turned + 0.5 * (np.diff(turned, append=turned[0] + 2.0 * math.pi)), np.full(sides, 0.1))
+        faces, reach = np.concatenate([faces, corners]), np.concatenate([reach, ((own - centre) @ corners.T).max(axis=0) + 0.1 * cut])
         # Its edges broke off in chips, wide and narrow ones: planes that lie over an edge between two others, aslant.
         pairs = noise.integers(2 + sides + shoulders, size=(round((3 + 9 * much) * noise.uniform(0.6, 1.2)), 2))
         over = faces[pairs[:, 0]] + faces[pairs[:, 1]] * noise.uniform(0.5, 1.6, (len(pairs), 1)) + 0.25 * noise.normal(size=(len(pairs), 3))
@@ -962,7 +969,7 @@ def _massed(form: Surface, slab: float, step: float, much: float, steps: float, 
                 open_[still[made.inside(skin[still], soft)[0] > -0.16 * slab]] = False
     one_, two, three = (form.positions[form.triangles[:, k]] for k in range(3))
     area = 0.5 * float(np.linalg.norm(np.cross(two - one_, three - one_), axis=1).sum())
-    masses += _wedged(_Heaped(masses, soft), slab, much, round(min(0.55 * much * area / slab ** 2, 240)), float(low[2]), noise)
+    masses += _wedged(_Heaped(masses, soft), slab, much, round(min(0.55 * much * area / slab ** 2, 240)), float(low[2]), float(high[2]), noise)
     laid = None if common <= 0.0 else _Laid(0.34 * common * slab, 0.55 * slab, 0.8 * step, slab, int(noise.integers(1 << 16)))
     rock_ = _Heaped(masses, soft, laid)
     low, high = np.minimum(low, np.min([one.low for one in masses], axis=0)), np.maximum(high, np.max([one.high for one in masses], axis=0))

@@ -42,6 +42,7 @@ from ._eyes import own_faces, things, visible
 from ._paint import bleed, in_pieces, new_image, noise_at, picture_size, used_elsewhere
 from ._picture import encoded, paints_of
 from ._pixels import PAINTED, read_part, write_part
+from ._relief import chipped
 from ._work import CAST_ON, FINISHED, FLOW, HEWN, Work, box_of, check_colour, linear
 
 Floats = npt.NDArray[np.float64]
@@ -457,6 +458,9 @@ def _weathered(colours: Floats, normals: Floats, places: Floats, low: Floats, si
     # Some of it is another stone, greyer and cooler, whose border follows the beds.
     grey = _eased(np.clip((noise_at(np.column_stack([across[:, :2] / (2.2 * slab), level / 7.0]), 81) + 0.12 * (fine[:, 2] + bent[:, 2]) - 0.5) / 0.09, 0.0, 1.0))
     even = out @ np.array((0.3, 0.55, 0.15))
+    # The chips in its faces, lit from above: a little, as the light of a picture breaks on them once more.
+    turned = chipped(places, normals, slab, np.full(len(places), 1.34 * least)) - normals
+    out = out * (1.0 + 0.42 * (turned @ np.array((-0.25, -0.25, 0.94))))[:, None]
     out = out + 0.5 * grey[:, None] * (even[:, None] * np.array((0.9, 0.93, 1.04)) - out)
     out = out * (1.0 + np.clip(lines, 0.0, 1.0)[:, None] * (np.array((0.34, 0.33, 0.45)) - 1.0))
     out = out + 0.55 * np.clip(lips, 0.0, 1.0)[:, None] * (np.minimum(1.5 * out + 0.06, 1.0) - out)
