@@ -392,12 +392,11 @@ class Lit(Case):
                 _ = self.do({"do": "light", "rim": 1, "rim_width": much}, view=view)
                 wide[made, far, much] = int(((self.seen(view) - dull)[:, 195:205].mean(axis=(1, 2)) > 0.02).sum())
         # A scene made before there were bands keeps its line.
-        for much in (None, 1):
-            _ = self.do({"do": "light", "off": True}, {"do": "light", "side": 180, "height": 25, "rim": 1, **({} if much is None else {"rim_width": much, "bind": 0, "cloud_dark": 0.8})}, view=view)
-            line = self.seen(view)
-            if much is None:
-                before = line
-        np.testing.assert_array_equal(line, before)
+        lines = []
+        for told in ({}, {"rim_width": 1, "bind": 0, "cloud_dark": 0.8}):
+            _ = self.do({"do": "light", "off": True}, {"do": "light", "side": 180, "height": 25, "rim": 1, **told}, view=view)
+            lines.append(self.seen(view))
+        np.testing.assert_array_equal(lines[0], lines[1])
         self.assertGreater(wide["CLOTH", 8.0, 6], 2 * wide["CLOTH", 8.0, 1], wide)
         self.assertGreater(wide["ROCK", 8.0, 6], wide["ROCK", 8.0, 1], wide)
         self.assertLessEqual(wide["ROCK", 80.0, 6], wide["ROCK", 80.0, 1] + 1, wide)
