@@ -26,8 +26,9 @@ from typing import TYPE_CHECKING, Any, cast
 import bpy
 import numpy as np
 import numpy.typing as npt
+from mathutils.kdtree import KDTree
 
-from .._eye import Sight, View, by_part, see, shadow_maps
+from .._eye import Ints, Sight, View, by_part, see, shadow_maps
 from ._mist import layers_of, misty, shafts
 from ._paint import in_pieces, noise_at
 from ._picture import (
@@ -78,6 +79,12 @@ _INNER_EDGE = 0.15  # of the line of light at an edge: what is left of it where 
 _WORKED_THROUGH = 0.13  # of the sun: what reaches the shade of leaves through them
 _MASSED = 0.3  # of how deep it shines: how wide the brush is their shade is drawn with. Leaf by leaf it would be a speckle
 _ROUNDED = 0.007  # of the picture's height: how wide the brush is that shadows are drawn with
+_BAND = 0.012  # of how far a thing reaches from end to end: how wide a band of light at its edge may be
+_BOUND_HUE = 0.4  # of the hue of a scene's shade, how much a figure takes on with it: all of it, and white cloth is blue
+_BOUND_DEEP = 0.66  # and what is left of its light there besides
+_BOUND_GREY = 0.3  # how much of its colours' strength it loses there
+_UNDERFOOT = 0.05  # of a figure's height: how far round its feet the ground is darker
+_GREY = np.array((0.2126, 0.7152, 0.0722))
 _CORNER = np.array((0.42, 0.34, 0.5))  # what is left of the light in a deep corner: a warm violet, never grey
 
 
@@ -102,6 +109,8 @@ class Light:
     #: What share of the land lies in the shadow of clouds, how wide one is in metres, and which of their patterns.
     clouds: float = 0.0
     cloud_size: float = 60.0
+    #: How much of the sun a cloud takes from the land under it, 0 to 1.
+    cloud_dark: float = 0.8
     cloud_seed: int = 0
     #: Places in the world, each with how far round it: there the clouds let the sun through, or there one stands before it.
     sunlit: tuple[tuple[float, float, float, float], ...] = ()
@@ -110,6 +119,10 @@ class Light:
     beams: float = 0.0
     #: How bright the edges are that a sun in front of the viewer catches.
     rim: float = 0.0
+    #: How wide they are: 1 is a line, 3 a band.
+    rim_width: float = 1.0
+    #: How much of this shade lies on what has a toon look, which otherwise knows its own alone, 0 to 1. With 1 it is a third deeper too.
+    bind: float = 0.0
     #: Which way the brighter side of the sky lies for what stands in the shade, and how much brighter it is; None for the sun's side,
     #: and then for hewn stone only.
     fill: tuple[float, float, float] | None = None
@@ -235,7 +248,7 @@ def _clouded(places: Floats, toward: Floats, light: Light) -> Floats32:
             here = np.column_stack([ground[near], np.zeros(len(near))]) / wide
             torn = 0.7 * noise_at(1.3 * here, 7200 + light.cloud_seed + k) + 0.3 * noise_at(4.0 * here, 7300 + light.cloud_seed + k)
             form[near] += (level - form[near]) * _step(1.45, 0.85, off[near] * (1.0 - 0.62 * np.clip((torn - 0.36) / 0.28, 0.0, 1.0)))
-    return (1.0 - 0.8 * _step(edge - 0.035, edge + 0.035, form)).astype(np.float32)
+    return (1.0 - light.cloud_dark * _step(edge - 0.035, edge + 0.035, form)).astype(np.float32)
 
 
 def _on_the_curve(sight: Sight, rows: Any, columns: Any, part: Any, places: Floats, backs: Bools) -> Floats:
@@ -431,6 +444,38 @@ def _is_worn(owner: Any) -> bool:
     return owner.get(FINISHED, "ROCK") != "ROCK"
 
 
+def _underfoot(sight: Sight, stands: Bools, part: Ints, places: Floats) -> Floats32:
+    """How much each place lies under what a figure is or wears, 0 to 1: the ground is darkest where a foot meets it, whatever the sun
+    does. ``stands``: of each part, whether it is of a figure. How far it reaches is a share of the whole figure, not of its boot."""
+    out = np.zeros(len(places), dtype=np.float32)
+    left = np.flatnonzero(stands[:-1]).tolist()
+    while left:
+        # All that touches: a figure is a hundred things.
+        whole, at = [left.pop()], 0
+        while at < len(whole):
+            one, at = sight.parts[whole[at]], at + 1
+            touch = [k for k in left if float(np.linalg.norm(sight.parts[k].middle - one.middle)) < sight.parts[k].radius + one.radius]
+            whole += touch
+            left = [k for k in left if k not in touch]
+        its = places[np.isin(part, whole)]
+        if len(its) < 20:
+            continue
+        low, high = its.min(axis=0), its.max(axis=0)
+        reach = _UNDERFOOT * float((high - low).max())
+        near = np.flatnonzero(~stands[part] & ((places > low - 2.5 * reach) & (places < high + 2.5 * reach)).all(axis=1))
+        its = its[its[:, 2] < places[near, 2].max() + 2.5 * reach] if len(near) else its[:0]
+        if not len(its):
+            continue
+        cells = np.unique(np.round(its / (0.15 * reach)).astype(np.int64), axis=0) * (0.15 * reach)
+        tree = KDTree(len(cells))
+        for k, cell in enumerate(cells.tolist()):
+            tree.insert(cell, k)
+        tree.balance()
+        away = np.array([tree.find(place)[2] for place in places[near].tolist()], dtype=np.float32)
+        out[near] = np.maximum(out[near], np.exp(-((away / reach) ** 2)))
+    return out
+
+
 def _edged(sight: Sight, light: Light, toward: Floats, covered: Bools) -> Floats32 | None:
     """How much of the sun each pixel catches at the edge of a thing: with the sun in front of the viewer, light creeps round what stands
     before it, on the side towards the sun. A picture's edges are found in its depths: where the next place that way lies far behind, not
@@ -452,11 +497,22 @@ def _edged(sight: Sight, light: Light, toward: Floats, covered: Bools) -> Floats
     much = np.zeros_like(far)
     wide = view.height / 1080.0
 
-    def at(step: float) -> Floats32:
+    worn = np.array([_is_worn(part.owner) for part in sight.parts] + [False], dtype=np.bool_)[np.where(covered, sight.part, -1)]
+    widest: Any = np.inf
+    if light.rim_width > 1.0:
+        # A band as wide as that is an outline round what stands far off: there it is a share of the thing.
+        long_ = np.array([2.0 * part.radius for part in sight.parts] + [0.0], dtype=np.float32)[np.where(covered, sight.part, -1)]
+        each = sight.depth * view.pixel_size(1.0) if view.perspective else np.full_like(far, view.pixel_size(1.0))
+        widest = np.where(worn, np.inf, np.maximum(_BAND * long_ / np.maximum(each, 1e-9), 4.5 * wide)).astype(np.float32)
+
+    def at(step: Any) -> Floats32:
         return far[np.clip(np.round(down + step * y).astype(np.intp), 0, view.height - 1), np.clip(np.round(across + step * x).astype(np.intp), 0, view.width - 1)]
 
-    for reach, share in ((1.5, 0.45), (3.0, 0.35), (4.5, 0.2)):
-        step = max(reach * wide, 0.6 * reach)
+    # A line in three steps, a band in more of them, or one would see them.
+    many = 3 + round(3.0 * max(light.rim_width - 1.0, 0.0))
+    shares = np.interp(np.linspace(0.0, 2.0, many), (0.0, 1.0, 2.0), (0.45, 0.35, 0.2))
+    for reach, share in zip(np.linspace(1.5, 4.5 * light.rim_width, many).tolist(), (shares / shares.sum()).tolist(), strict=True):
+        step: Any = np.minimum(max(reach * wide, 0.6 * reach), widest * reach / (4.5 * light.rim_width))
         # A floor that runs away from the viewer goes back as fast on this side as on that: it has no edge there. Past the border of
         # the picture there is no telling.
         back_x, back_y = across - step * x, down - step * y
@@ -464,15 +520,15 @@ def _edged(sight: Sight, light: Light, toward: Floats, covered: Bools) -> Floats
         with np.errstate(invalid="ignore"):
             jump = ((at(step) - far) - 2.0 * np.maximum(far - at(-step), 0.0)) / np.maximum(far, 1e-6)
         much += share * told * np.nan_to_num(_step(0.012, 0.035, jump), nan=0.0, posinf=1.0, neginf=0.0).astype(np.float32)
-    # A blade of grass is all edge, and a meadow of them would be bleached: what is hardly wider than the line keeps its colour.
+    # A blade of grass is all edge, and a meadow of them would be bleached: what is hardly wider than the line keeps its colour. An arm
+    # is thin too, and glows from side to side.
     with np.errstate(invalid="ignore"):
-        other = (at(-6.0 * max(wide, 0.6)) - far) / np.maximum(far, 1e-6)
+        other = (at(-6.0 * np.where(worn, 1.0, max(0.5 + 0.5 * light.rim_width, 1.0)) * max(wide, 0.6)) - far) / np.maximum(far, 1e-6)
     much *= 1.0 - 0.8 * np.nan_to_num(_step(0.004, 0.012, other), nan=0.0, posinf=1.0, neginf=0.0).astype(np.float32)
     # What stands close behind hides the sun: a line round every slab of a cliff parts them like tiles. Things that are worn are smaller
     # than that, and their lines tell one lock or sleeve from the next.
     with np.errstate(invalid="ignore"):
         clear = _step(0.08, 0.3, (np.minimum(at(10.0 * max(wide, 0.6)), at(24.0 * max(wide, 0.6))) - far) / np.maximum(far, 1e-6))
-    worn = np.array([_is_worn(part.owner) for part in sight.parts] + [False], dtype=np.bool_)[np.where(covered, sight.part, -1)]
     much *= np.where(worn, 1.0, _INNER_EDGE + (1.0 - _INNER_EDGE) * np.nan_to_num(clear, nan=0.0, posinf=1.0, neginf=0.0)).astype(np.float32)
     much[~covered] = 0.0
     return light.rim * front * much
@@ -690,20 +746,31 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
                 continue
             if shaped[k]:
                 found *= 1.0 + (open_[here] - 1.0) * (1.0 - is_lit[:, None])
+            if given.bind > 0.0:
+                # Its own shade was mixed for no scene: in a dark valley a figure stands there as if cut out and laid upon it.
+                tone = np.minimum(shade / linear(np.array(Light().shade)), 1.5) ** given.bind
+                tone = _BOUND_DEEP ** given.bind * (float(tone.mean()) + _BOUND_HUE * (tone - float(tone.mean())))
+                dull = found + _BOUND_GREY * given.bind * ((found @ _GREY)[:, None] - found)
+                found += (dull * tone * (0.82 + 0.36 * up[here]) - found) * (1.0 - is_lit[:, None])
             colours[here] = found * (1.0 + (sun - 1.0) * is_lit[:, None])
             if face.any():
                 # A face stays clean: its form is in its own shadow and lines. So does the forehead over it, or a gap in the fringe shows an edge.
                 height = places[here] @ (sight.parts[k].matrix[:3, :3] @ np.array(own.up))
                 chin, brow = float(height[face].min()), float(height[face].max())
                 corner[here] *= np.where(face, 0.2, 1.0 - 0.8 * _step(chin, max(0.5 * (chin + brow), chin + 1e-6), height))[:, None]
+        looks = [toon.settings_of(entry.owner) for entry in sight.parts]
+        stands = np.array([own is not None and _is_worn(entry.owner) for own, entry in zip(looks, sight.parts, strict=True)] + [False], dtype=np.bool_)
+        if given.bind > 0.0 and stands.any():
+            corner = np.maximum(corner, given.bind * _underfoot(sight, stands, part, places)[:, None])
         corner[wet[part]] = 0.0  # a shore is no fold of the water
         colours *= 1.0 + (_CORNER - 1.0) * corner * (0.75 - 0.4 * bright)
-        looks = [toon.settings_of(entry.owner) for entry in sight.parts]
         _through_hair(sight, looks, rows, columns, part, places, colours)
         if (rim := _edged(sight, given, toward, covered)) is not None:
             caught = np.where(wet[part], 0.0, rim[rows, columns])[:, None]
             caught[grown] *= 0.3  # it glows of itself, and a line round every leaf is a scribble
-            colours += caught * sun * (0.55 * base + 0.3)
+            edge = sun * (0.55 * base + 0.3)
+            # Laid over white cloth, gold is white: in the scene's shade it takes the place of what is there.
+            colours += caught * edge - given.bind * np.minimum(caught, 1.0) * stands[part][:, None] * colours
         # The air lies over what water mirrors too, so water comes last.
         on_water = wet[part]
         for here in (np.flatnonzero(~on_water), np.flatnonzero(on_water)):

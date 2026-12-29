@@ -189,6 +189,10 @@ class Lit(Case):
         self.assertGreater(float(dark.mean()), 0.15)
         self.assertLess(float(dark.mean()), 0.85)
         self.assertLess(float(np.abs(clouded - clear)[~dark].mean()), 0.02)
+        for much, deeper in ((1, True), (0.3, False)):
+            _ = self.do({"do": "light", "cloud_dark": much}, view=view)
+            change = float((self.seen(view).mean(axis=-1) - clouded)[dark].mean())
+            self.assertGreater(-change if deeper else change, 0.02, much)
         _ = self.do({"do": "light", "clouds": 0}, view=view)
         np.testing.assert_allclose(self.seen(view).mean(axis=-1), clear, atol=1e-3)
 
@@ -372,6 +376,101 @@ class Lit(Case):
             shares.append(line[0] / line[1])
         self.assertLess(shares[0], 0.35, shares)
         self.assertGreater(shares[1], 0.7, shares)
+
+    def test_an_edge_of_light_can_be_a_band(self) -> None:
+        """As wide as told on what is worn; on what is far off and is not, no wider than suits its size, or it is an outline."""
+        wide = {}
+        for made, far in (("CLOTH", 8.0), ("ROCK", 8.0), ("ROCK", 80.0)):
+            empty()
+            bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.0))
+            bpy.context.object.name, bpy.context.object.scale = "Slab", (6.0, 0.5, 6.0)
+            bpy.context.view_layer.update()
+            view = hand.look(stand=(0, -far, 0), toward=(0, 0, 0), lens=35, size=(SIZE, SIZE), grid=False)["view"]
+            _ = self.do({"do": "finish", "on": "Slab", "kind": made}, {"do": "light", "side": 180, "height": 25, "rim": 0}, view=view)
+            dull = self.seen(view)
+            for much in (1, 6):
+                _ = self.do({"do": "light", "rim": 1, "rim_width": much}, view=view)
+                wide[made, far, much] = int(((self.seen(view) - dull)[:, 195:205].mean(axis=(1, 2)) > 0.02).sum())
+        # A scene made before there were bands keeps its line.
+        for much in (None, 1):
+            _ = self.do({"do": "light", "off": True}, {"do": "light", "side": 180, "height": 25, "rim": 1, **({} if much is None else {"rim_width": much, "bind": 0, "cloud_dark": 0.8})}, view=view)
+            line = self.seen(view)
+            if much is None:
+                before = line
+        np.testing.assert_array_equal(line, before)
+        self.assertGreater(wide["CLOTH", 8.0, 6], 2 * wide["CLOTH", 8.0, 1], wide)
+        self.assertGreater(wide["ROCK", 8.0, 6], wide["ROCK", 8.0, 1], wide)
+        self.assertLessEqual(wide["ROCK", 80.0, 6], wide["ROCK", 80.0, 1] + 1, wide)
+        with self.assertRaisesRegex(ValueError, "rim_width"):
+            _ = self.do({"do": "light", "rim_width": 9})
+
+    def test_a_figure_can_stand_in_the_shade_of_its_scene(self) -> None:
+        """A toon look has a shade of its own, which knows of no scene: before a low sun it stands there as if cut out."""
+        obj = ball()
+        _ = toon.setup(obj, base_color=(0.8, 0.8, 0.8, 1.0))
+        view = self.canvas()
+        middle = (slice(190, 211), slice(190, 211))
+
+        def looked(**light: Any) -> Any:
+            _ = self.do({"do": "light", "glow": 0, **light}, view=view)
+            return self.seen(view)[middle].reshape(-1, 3).mean(axis=0)
+
+        own = looked(side=180, height=10, shade="#40528c")
+        half, whole = looked(bind=0.5), looked(bind=1)
+        self.assertLess(float(half.mean()), 0.92 * float(own.mean()))
+        self.assertLess(float(whole.mean()), 0.92 * float(half.mean()))
+        self.assertGreater(float(whole[2] / whole[0]), float(own[2] / own[0]))  # cooler, and still not blue paint
+        self.assertLess(float(whole[2] / whole[0]), 2.0 * float(own[2] / own[0]))
+        # The sun side has none of it. Under a common shade it is deeper all the same, by no more than a third of its light.
+        np.testing.assert_allclose(looked(side=0, height=10, bind=1), looked(bind=0), atol=0.02)
+        plain = tuple(_lit.Light().shade)
+        deeper = looked(side=180, height=10, shade=plain, bind=1) / looked(bind=0)
+        self.assertLess(float(deeper.max()), 0.92)
+        self.assertGreater(float(deeper.min()), 0.7)
+        with self.assertRaisesRegex(ValueError, "bind"):
+            _ = self.do({"do": "light", "bind": 2}, view=view)
+
+    def test_white_cloth_has_an_edge_of_gold(self) -> None:
+        """Light laid over a white sleeve is white: bound into its scene, the sun's colour takes the place of what is there."""
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.0))
+        slab = bpy.context.object
+        slab.name, slab.scale = "Slab", (6.0, 0.5, 6.0)
+        bpy.context.view_layer.update()
+        _ = toon.setup(slab, base_color=(0.9, 0.9, 0.95, 1.0))
+        view = hand.look(stand=(0, -8, 0), toward=(0, 0, 0), lens=35, size=(SIZE, SIZE), grid=False)["view"]
+        _ = self.do({"do": "finish", "on": "Slab", "kind": "CLOTH"}, {"do": "light", "side": 180, "height": 25, "colour": "#ffd9a0", "glow": 0}, view=view)
+        hue = []
+        for bind in (0, 1):
+            _ = self.do({"do": "light", "rim": 0, "bind": bind}, view=view)
+            dull = self.seen(view)
+            _ = self.do({"do": "light", "rim": 2, "rim_width": 3}, view=view)
+            seen = self.seen(view)
+            edge = np.abs(seen - dull).sum(axis=2) > 0.2
+            self.assertGreater(int(edge.sum()), 30)
+            hue.append(float((seen[edge][:, 0] / seen[edge][:, 2]).mean()))
+        self.assertGreater(hue[1], 1.1 * hue[0], hue)
+
+    def test_the_ground_is_darkest_under_a_foot(self) -> None:
+        """What a figure stands on is dark round its feet, in the shade too, a share of the figure's height wide; a stone does without."""
+        shade = {}
+        for kind in ("CLOTH", "ROCK"):
+            empty()
+            bpy.ops.mesh.primitive_plane_add(size=8.0, location=(0.0, 0.0, 0.0))
+            bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.9))
+            post = bpy.context.object
+            post.name, post.scale = "Post", (0.3, 0.3, 1.8)
+            bpy.context.view_layer.update()
+            _ = toon.setup(post, base_color=(0.5, 0.5, 0.5, 1.0))
+            view = hand.look(stand=(0, -4, 2), toward=(0, 0, 0.6), size=(SIZE, SIZE), grid=False)["view"]
+            _ = self.do({"do": "finish", "on": "Post", "kind": kind}, {"do": "light", "side": 180, "height": 20, "glow": 0, "bind": 0}, view=view)
+            before = self.seen(view)
+            _ = self.do({"do": "light", "bind": 1}, view=view)
+            change = self.seen(view).mean(axis=2) / np.maximum(before.mean(axis=2), 1e-6)
+            pixel = hand._eyes.held(view).view.project(np.array([[0.0, -0.15 - away, 0.0] for away in (0.03, 0.6)]))[0].astype(int)
+            shade[kind] = [float(change[y, x - 4:x + 5].mean()) for x, y in pixel]
+        self.assertLess(shade["CLOTH"][0], 0.93, shade)
+        self.assertGreater(shade["CLOTH"][1], 0.99, shade)
+        self.assertGreater(min(shade["ROCK"]), 0.99, shade)
 
     def test_the_shade_of_a_crown_has_a_light_and_a_dark_side(self) -> None:
         """With the sun behind it, a crown is lighter and warmer above than beneath, and not a dark middle in a bright outline."""

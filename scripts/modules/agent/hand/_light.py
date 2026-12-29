@@ -76,8 +76,8 @@ def _spots(work: Work, value: object, arg: str, size: float) -> tuple[tuple[floa
 def light(work: Work, *, side: float | None = None, height: float | None = None, at: object = None, colour: object = None,
           strength: float | None = None, shade: object = None, haze: float | None = None, haze_colour: object = None,
           glow: float | None = None, vivid: float | None = None, clouds: float | None = None, cloud_size: float | None = None,
-          cloud_seed: int | None = None, sunlit: object = None, shaded: object = None, beams: float | None = None,
-          rim: float | None = None, fill: float | None = None, fill_side: float | None = None,
+          cloud_dark: float | None = None, cloud_seed: int | None = None, sunlit: object = None, shaded: object = None, beams: float | None = None,
+          rim: float | None = None, rim_width: float | None = None, bind: float | None = None, fill: float | None = None, fill_side: float | None = None,
           fill_height: float | None = None, fill_colour: object = None, shadowless: object = None, off: bool = False) -> dict[str, Any]:
     """The light of the scene: what is left out stays as it was."""
     scene = bpy.context.scene
@@ -119,6 +119,10 @@ def light(work: Work, *, side: float | None = None, height: float | None = None,
         given["beams"] = number(beams, "beams", low=0.0, high=1.0)
     if rim is not None:
         given["rim"] = number(rim, "rim", low=0.0, high=2.0)
+    if rim_width is not None:
+        given["rim_width"] = number(rim_width, "rim_width", low=0.3, high=6.0)
+    if bind is not None:
+        given["bind"] = number(bind, "bind", low=0.0, high=1.0)
     if fill is not None:
         given["fill_much"] = number(fill, "fill", low=0.0, high=1.0)
     if fill_side is not None or fill_height is not None or (fill is not None and before.fill is None):
@@ -135,6 +139,8 @@ def light(work: Work, *, side: float | None = None, height: float | None = None,
         given["clouds"] = number(clouds, "clouds", low=0.0, high=1.0)
     if cloud_size is not None:
         given["cloud_size"] = number(cloud_size, "cloud_size", low=0.01, high=1e6)
+    if cloud_dark is not None:
+        given["cloud_dark"] = number(cloud_dark, "cloud_dark", low=0.0, high=1.0)
     if cloud_seed is not None:
         given["cloud_seed"] = whole(cloud_seed, "cloud_seed", low=0, high=10**6)
     for arg, value in (("sunlit", sunlit), ("shaded", shaded)):
