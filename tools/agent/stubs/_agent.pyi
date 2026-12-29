@@ -219,6 +219,24 @@ def tex_flood_fill(
     offset: Sequence[float] = (0.0, 0.0),
 ) -> dict[str, Any]: ...
 def noise_at(points: Any, seed: int, /) -> bytes: ...
+def cloud_light(
+    width: int,
+    height: int,
+    each: int,
+    places: Any,
+    suns: Any,
+    *,
+    span: float,
+    size: float = 1.6,
+    stretch: float = 1.2,
+    much: float = 0.6,
+    soft: float = 0.12,
+    crisp: float = 0.6,
+    flat: float = 0.8,
+    torn: float = 0.5,
+    dense: float = 16.0,
+    seed: int = 0,
+) -> bytes: ...
 def mask_fill_holes(mask: Any, width: int, height: int) -> bytes: ...
 def tex_slope_blur(
     image: Any,

@@ -189,12 +189,16 @@ run on over parts in front of or behind the one its line is on; `through` paints
 
 ## sky
 A sky behind everything, to paint on. `colours` from the horizon up to overhead: one or more, or `[share, colour]` pairs (0 the horizon, 1 overhead); `strength` 1, its light
-in a render; `texture` 4096. It shows in views with perspective. Then `paint` and `gradient` with `on` SKY, or whose first pixel is on the sky, paint it: a sun, stars, haze.
+in a render; `texture` 4096 (8192 for a picture 1920 wide). It shows in views with perspective. `sunward` two or more `[degrees from the sun, colour, how much of it 0 to 1]`, from the sun outwards, the last with 0: the sky's other colours round the sun of `light`, which is set first.
+A low sun has a wide warm side and a cool one away from it: `[[0,"#ffd596",1],[16,"#f3b88c",0.85],[40,"#e8a98c",0.12],[58,"#e0a090",0]]` over `colours` that go from rose to slate. Then `paint` and `gradient` with `on` SKY, or whose first pixel is on the sky, paint it: a sun, stars, haze.
 
 ## cloud
-A cloud painted on the sky, lit from where the scene's light stands. `kind` BILLOW (heaps on a flat foot, `path`) or WISP (thin streaks high up), both `high` pixels, one number or several along it, so that it has a tower and low ends;
-or SWEEP: a torn bank that streams along its `path`, `width` pixels, one or several along it, `much` 0 to 1 how closed it is (0.55), bright on the side of the sun: draw three or four of them from the picture's edges towards one place, narrower the nearer to it, a thin veil (`opacity` 0.45) behind them.
-`colour`, `shade`; `opacity`; `seed`. First `sky` and `light`. One large heap, two or three small ones, much of the sky clear.
+A cloud painted on the sky, lit from where the scene's light stands: first `light`, then `sky`, then clouds, those farthest off first. `kind`
+CUMULUS: a cloud with a body, through which the light is followed, along its `path` (it may begin and end beyond the picture) and `width` pixels wide, one or several along it; `much` 0 scraps to 1 closed (0.6); `lump` 0.05 to 1, how large its largest forms are for its width (0.3; 0.4 to 0.5 for a great one);
+`crisp` 0 round to 1 broken up at its edges (0.6; 0.4 is calm); `melt` 0 to 1, how far its shaded side takes the tone of the sky behind it (0.5). Try five or six `seed`s and look at each in FLAT, with `undo` between them.
+BILLOW: heaps on a flat foot, `path`, or WISP: thin streaks high up, both `high` pixels, one number or several along it, so that it has a tower and low ends.
+SWEEP: a torn bank that streams along its `path`, `width` pixels, one or several along it, `much` 0 to 1 how closed it is (0.55), bright on the side of the sun: three or four of them from the picture's edges towards one place, narrower the nearer to it, a thin veil (`opacity` 0.45) behind them.
+`colour` where the sun reaches it, `shade`; `opacity`; `seed`. One large cloud, two or three small ones, much of the sky clear.
 
 ## mist
 Mist in the low places of a land, in LIT pictures with perspective. `at` a pixel of the land as high as it reaches, or `level` in metres; `fade` 12 metres over which it thins out above that; `half` 260 metres of it that take half of a colour; `patches` 0 even to 1 torn into banks (0.6), `size` 90 metres each; `clear` metres from the eye that it leaves free, so that the near ground keeps its colours;
@@ -208,7 +212,7 @@ stands; `colour`; `strength` 1; `shade` what is left of a colour in the shade; `
 `shadowless` names of things that cast no shadow (`Table*` for several, `[]` for none): a landmark before a low sun lays half a valley in the dark. Such a thing has no shadow on itself either;
 `vivid` 0 to 1, stronger colours in the end; `clouds` 0 to 1, how much of the land lies in the shadow of clouds (0.35 parts a wide green; in LIT pictures only), `cloud_size` 60 metres, `cloud_dark` 0.8, how much of the sun one takes, `cloud_seed` where; `sunlit` and `shaded`, lists of `[x, y]` or `[x, y, wide]` in
 pixels: there the clouds part, or one stands before the sun, whatever the seed (`[]` for none);
-for a sun in the picture, in LIT pictures only: `beams` 0 to 1, light that streams past what stands before it (0 at first; 0.5 is plain to see), and `rim` 0 to 2, the bright edge it gives to what stands against it, on the side towards it (0 at first; try 0.8), `rim_width` 1, a line, to 6 (3 is a band; far things keep a narrower one);
+for a sun in the picture, in LIT pictures only: `beams` 0 to 1, light that streams past what stands before it (0 at first; 0.5 is plain to see), and `rim` 0 to 2, the bright edge it gives to what stands against it, on the side towards it (0 at first; try 0.8), `rim_width` 1, a line, to 6 (3 is a band; far things keep a narrower one, and on what is not worn it is broad in some places and thin in others);
 `bind` 0 to 1, how much of the scene's `shade` lies on what has a toon look, which knows its own shade alone (that is then a third deeper as well), how golden the `rim` is on white cloth, and how dark the ground round a figure's feet (0 at first; 0.85 before a low sun, or a figure looks cut out and laid upon the picture); `off` true. What is left out stays as it was.
 
 ## gradient

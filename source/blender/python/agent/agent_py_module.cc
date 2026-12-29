@@ -37,6 +37,7 @@ static Span<const PyMethodDef *> feature_tables()
       xpbd_methods,
       tex2d_methods,
       terrain_methods,
+      cloud_methods,
       voxel_hull_methods,
       dense_methods,
       attribute_hash_methods,

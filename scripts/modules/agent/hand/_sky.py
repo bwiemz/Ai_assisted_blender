@@ -29,6 +29,7 @@ from .._numbers import number, shown, whole
 from ._eyes import place_at
 from ._picture import Picture, texels
 from ._pixels import write_part
+from ._sun import light_of
 from ._work import Work, check_colour
 
 Floats = npt.NDArray[np.float64]
@@ -185,9 +186,40 @@ def _nodes(tree: Any, image: bpy.types.Image, strength: float) -> None:
     link(light.outputs[0], node("ShaderNodeOutputWorld", 600, 0))
 
 
-def sky(work: Work, *, colours: object, strength: float = 1.0, texture: int = 4096) -> dict[str, Any]:
-    """A sky, its colours given from the horizon up; clouds are then painted on it."""
+def _rings(sunward: object) -> Floats:
+    """What a sky is towards the sun: red, green, blue and how much of that there is, for every quarter of a degree away from it."""
+    if isinstance(sunward, str) or not isinstance(sunward, (list, tuple)) or len(cast("Sequence[Any]", sunward)) < 2:
+        raise TypeError(f"sunward must be [degrees from the sun, colour, how much of it] for two or more rings, not {shown(sunward)}")
+    rings: list[tuple[float, ...]] = []
+    for ring in cast("Sequence[Any]", sunward):
+        if not isinstance(ring, (list, tuple)) or len(cast("Sequence[Any]", ring)) != 3:
+            raise TypeError(f"sunward must be [degrees from the sun, colour, how much of it] for each ring, not {shown(ring)}")
+        away, colour, much = cast("Sequence[Any]", ring)
+        rings.append((number(away, "sunward", low=0.0, high=180.0), *check_colour(colour, "sunward"), number(much, "sunward", low=0.0, high=1.0)))
+    told = np.array(rings)
+    at, values, gaps = told[:, 0], told[:, 1:], np.diff(told[:, 0])
+    if (gaps <= 0.0).any():
+        raise ValueError("sunward: the degrees must go up from ring to ring")
+    # In straight lines from ring to ring each would show as an edge: a curve through them that never overshoots.
+    climbs = np.diff(values, axis=0) / gaps[:, None]
+    before, after = climbs[:-1], climbs[1:]
+    slopes = np.zeros_like(values)
+    slopes[1:-1] = np.where(before * after > 0.0, 2.0 * before * after / np.where(before * after > 0.0, before + after, 1.0), 0.0)
+    off = np.clip(np.arange(721) * 0.25, at[0], at[-1])
+    k = np.clip(np.searchsorted(at, off, side="right") - 1, 0, len(gaps) - 1)
+    t, gap = ((off - at[k]) / gaps[k])[:, None], gaps[k][:, None]
+    return ((2.0 * t**3 - 3.0 * t**2 + 1.0) * values[k] + (t**3 - 2.0 * t**2 + t) * gap * slopes[k]
+            + (3.0 * t**2 - 2.0 * t**3) * values[k + 1] + (t**3 - t**2) * gap * slopes[k + 1])
+
+
+def sky(work: Work, *, colours: object, sunward: object = None, strength: float = 1.0, texture: int = 4096) -> dict[str, Any]:
+    """A sky, its colours given from the horizon up, and others round the sun; clouds are then painted on it."""
     shares, tones = colour_runs(colours, least=1)
+    rings = None if sunward is None else _rings(sunward)
+    sun = np.zeros(3)
+    if rings is not None:
+        sun = np.array(light_of(bpy.context.scene).toward, dtype=np.float64)
+        sun /= np.linalg.norm(sun)
     size = whole(texture, "texture", low=512, high=8192) // 2 * 2
     power = number(strength, "strength", low=0.0, high=100.0)
     scene = bpy.context.scene
@@ -203,6 +235,13 @@ def sky(work: Work, *, colours: object, strength: float = 1.0, texture: int = 40
     for start in range(0, size, 256):
         rows = line[np.arange(start, min(start + 256, size)) % half][:, None]
         band = np.repeat(rows * 255.0, size, axis=1)
+        if rings is not None:
+            off = 4.0 * np.degrees(np.arccos(np.clip(directions(np.arange(size), np.arange(start, start + len(rows)), size) @ sun, -1.0, 1.0)))
+            much = np.interp(off, np.arange(len(rings)), rings[:, 3]).reshape(len(rows), size)
+            if much.any():
+                for k in range(3):
+                    tone = np.interp(off, np.arange(len(rings)), rings[:, k]).reshape(len(rows), size)
+                    band[..., k] += much * (255.0 * tone - band[..., k])
         band[..., :3] += noise.random((len(rows), size, 1)) - 0.5
         write_part(image, 0, start, np.round(np.clip(band, 0.0, 255.0)).astype(np.uint8))
     world = bpy.data.worlds.new("Painted Sky")

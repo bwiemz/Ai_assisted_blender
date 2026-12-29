@@ -8,6 +8,8 @@
 The step of ``agent.hand.do`` that paints a cloud on the sky, as background painters build one: billows on billows, those
 behind first, each lit from where the scene's light stands and going over into shade below, on a flat foot that fades. Or a
 long torn bank along a line, as wind draws it over a whole sky: its edges bright where they face the sun, its body in shade.
+Or one with a body, through which the light is followed (``_agent.cloud_light``): lumps on lumps, scraps about it, bright on the
+side of the sun alone, while its shade takes on the tone of the sky behind it.
 """
 
 from __future__ import annotations
@@ -18,20 +20,25 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, cast, override
 
+import _agent
 import bpy
 import numpy as np
 import numpy.typing as npt
 
 from .._numbers import number, shown, whole
-from ._lit import light_of
+from ._eyes import place_at
 from ._paint import Cover, Ink, noise_at, on_sky
 from ._sky import painted_sky
+from ._sun import light_of
 from ._work import Work, check_colour, linear, path_arg, resampled, smoothed
 
 Floats = npt.NDArray[np.float64]
 Floats32 = npt.NDArray[np.float32]
 
-KINDS = ("BILLOW", "WISP", "SWEEP")
+KINDS = ("CUMULUS", "BILLOW", "WISP", "SWEEP")
+_BANDS = ("CUMULUS", "SWEEP")  # those that have a width along their line
+_PLANES = 0.7  # how much of a cloud's light is drawn together into planes
+_FRONT = 0.05  # how far from the front a sun behind the clouds lights them all the same, or one saw no form in their shade
 _WIDEST = 2600  # pixels of the picture a cloud is painted in, before it goes on the sky
 
 
@@ -47,7 +54,9 @@ class _Painted(Ink):
 
 
 def cloud(work: Work, *, path: object, high: object = None, kind: str = "BILLOW", colour: object = "#fffdf8", shade: object = "#a7bfe8",
-          width: object = None, much: float | None = None, opacity: float = 1.0, seed: int = 0) -> dict[str, Any]:
+          width: object = None, much: float | None = None, lump: float | None = None, crisp: float | None = None,
+          melt: float | None = None, opacity: float = 1.0,
+          seed: int = 0) -> dict[str, Any]:
     """Paint a cloud on the sky that stands on a line, or is drawn out along it."""
     if painted_sky() is None:
         raise ValueError("cloud: the scene has no sky to paint; make one first with the step sky")
@@ -61,17 +70,26 @@ def cloud(work: Work, *, path: object, high: object = None, kind: str = "BILLOW"
     if length < 8.0:
         raise ValueError("path: the foot of a cloud is a line from its one end to its other, at least 8 pixels long")
     of_kind = kind.upper()
-    if of_kind == "SWEEP" and high is not None:
-        raise ValueError("high: a SWEEP is as wide as its 'width', one number or several along its path")
-    if of_kind != "SWEEP" and (width is not None or much is not None):
-        raise ValueError(f"{'width' if width is not None else 'much'} is for the kind SWEEP; a {of_kind} is as 'high' as you say")
+    if of_kind in _BANDS and high is not None:
+        raise ValueError(f"high: a {of_kind} is as wide as its 'width', one number or several along its path")
+    if of_kind not in _BANDS and (width is not None or much is not None):
+        raise ValueError(f"{'width' if width is not None else 'much'} is for the kinds {' and '.join(_BANDS)}; a {of_kind} is as 'high' as you say")
+    for name, value in (("lump", lump), ("crisp", crisp), ("melt", melt)):
+        if value is not None and of_kind != "CUMULUS":
+            raise ValueError(f"{name} is for the kind CUMULUS")
     lit, dark = linear(check_colour(colour, "colour")), linear(check_colour(shade, "shade"))
     noise = np.random.default_rng(whole(seed, "seed", low=0, high=10**6))
-    if of_kind == "SWEEP":
+    if of_kind in _BANDS:
         wides = [0.3 * length] if width is None else list(width) if isinstance(width, (list, tuple)) else [width]
         if not wides:
             raise ValueError("width: give a number of pixels, or one for each part of the way")
         breadth = np.array([number(value, "width", low=2.0, high=1e4) for value in wides * (2 if len(wides) == 1 else 1)])
+        if of_kind == "CUMULUS":
+            low, scale, cover, rgb = _cumulus(work, line, breadth, lit, dark, much=0.6 if much is None else number(much, "much", low=0.0, high=1.0),
+                                              lump=0.3 if lump is None else number(lump, "lump", low=0.05, high=1.0),
+                                              crisp=0.6 if crisp is None else number(crisp, "crisp", low=0.0, high=1.0),
+                                              melt=0.5 if melt is None else number(melt, "melt", low=0.0, high=1.0), seed=int(noise.integers(2**20)))
+            return _laid(work, line, low, scale, cover, rgb, opacity)
         low, scale, cover, rgb = _sweep(work, line, breadth, 0.55 if much is None else number(much, "much", low=0.0, high=1.0), lit, dark, noise)
         return _laid(work, line, low, scale, cover, rgb, opacity)
     if high is None:
@@ -331,3 +349,70 @@ def _sweep(work: Work, line: Floats, breadth: Floats, much: float, lit: Floats, 
     middle = 0.5 * dark + 0.5 * lit * (1.0, 0.95, 0.93)
     rgb = np.where(tone < 0.5, dark + 2.0 * tone * (middle - dark), middle + (2.0 * tone - 1.0) * (lit - middle))
     return low, scale, cover.astype(np.float32), rgb
+
+
+def _cumulus(work: Work, line: Floats, breadth: Floats, lit: Floats, dark: Floats, *, much: float, lump: float, crisp: float,
+             melt: float, seed: int) -> tuple[Floats, float, Floats32, Floats32]:
+    """A cloud with a body along a line, as thick as it is wide there, and the light that finds its way through."""
+    half = 0.5 * np.interp(np.linspace(0.0, 1.0, len(line)), np.linspace(0.0, 1.0, len(breadth)), breadth)
+    # What lies beyond the picture counts too: the light comes from there.
+    low, top_ = (line - 1.5 * half[:, None]).min(axis=0), (line + 1.5 * half[:, None]).max(axis=0)
+    sky = painted_sky()
+    assert sky is not None
+    fine = 1.15 * int(sky.size[0]) / math.pi * work.view.pixel_size(1.0)  # no finer than the sky can hold
+    scale = min(2.0, fine, _WIDEST / float((top_ - low).max()))
+    size = (max(int((top_[0] - low[0]) * scale), 8), max(int((top_[1] - low[1]) * scale), 8))
+    each = max(4, round(max(size) / 340))
+    x, y = np.meshgrid(np.arange(size[0] // each + 2) * each, np.arange(size[1] // each + 2) * each)
+    spots = np.column_stack([x.ravel(), y.ravel()]) / scale + low
+    # How far along and beside the line, in half widths of it: lumps are small where it is narrow.
+    steps = np.linalg.norm(np.diff(line, axis=0), axis=1)
+    along = np.concatenate([[0.0], np.cumsum(2.0 * steps / (half[1:] + half[:-1]))])
+    ways = np.gradient(line, axis=0)
+    ways /= np.linalg.norm(ways, axis=1)[:, None]
+    down = np.where(ways[:, 0] < 0.0, -1.0, 1.0)
+    thin = np.linspace(0, len(line) - 1, min(len(line), 200)).astype(int)
+    places = np.empty((len(spots), 3))
+    for start in range(0, len(spots), 16384):
+        gaps = spots[start:start + 16384, None] - line[thin][None]
+        # The nearest places of the line count together, or a bend in it would crease the cloud.
+        share = np.square(gaps).sum(axis=2) / (0.005 * float(np.mean(half)) ** 2)
+        share = np.exp(share.min(axis=1, keepdims=True) - share)
+        share /= share.sum(axis=1, keepdims=True)
+        ahead = (gaps * ways[thin][None]).sum(axis=2)
+        beside = (gaps[..., 1] * ways[thin, 0] - gaps[..., 0] * ways[thin, 1]) * down[thin]
+        places[start:start + 16384] = np.column_stack([(share * (along[thin] + ahead / half[thin])).sum(axis=1),
+                                                       (share * beside / half[thin]).sum(axis=1), (share * half[thin]).sum(axis=1) * scale])
+    # The way to the sun at each place of the sky: right, up and towards the viewer. It never quite stands behind the cloud, or one saw
+    # nothing of its forms.
+    light = light_of(bpy.context.scene)
+    toward = np.array(light.toward, dtype=np.float64)
+    toward /= np.linalg.norm(toward)
+    ahead_ = place_at(work.view, spots, 1.0) - work.view.eye
+    ahead_ /= np.linalg.norm(ahead_, axis=1)[:, None]
+    right = np.cross(ahead_, (0.0, 0.0, 1.0))
+    right /= np.maximum(np.linalg.norm(right, axis=1), 1e-6)[:, None]
+    suns = np.column_stack([right @ toward, np.cross(right, ahead_) @ toward + 0.25, np.maximum(-(ahead_ @ toward), _FRONT)])
+    suns /= np.linalg.norm(suns, axis=1)[:, None]
+    told = np.frombuffer(_agent.cloud_light(size[0], size[1], each, places.astype(np.float32), suns.astype(np.float32), span=float(along[-1]),
+                                            size=0.5 / lump, much=much, crisp=crisp, seed=seed), dtype=np.float32).reshape(size[1], size[0], 3)
+    cover, sunny, open_ = told[..., 0], told[..., 1], told[..., 2:]
+    # Close to the sun all of it glows.
+    off = np.degrees(np.arccos(np.clip(ahead_ @ toward, -1.0, 1.0))).reshape(x.shape)
+    glow = _between(np.exp(-off / 16.0), each, size)[..., None]
+    tone = (np.clip((sunny - 0.12) / 0.83, 0.0, 1.0)[..., None] * (0.86 + 0.3 * glow)).astype(np.float32)
+    # A painter's clouds have planes: most of each tone lies close to one of three.
+    planes = np.interp(tone, (0.0, 0.16, 0.34, 0.60, 0.80, 1.16), (0.0, 0.04, 0.36, 0.52, 0.86, 1.10)).astype(np.float32)
+    tone = (1.0 - _PLANES) * tone + _PLANES * planes
+    sun = linear(np.array(light.sun, dtype=np.float64))
+    warm = float(np.clip(1.0 - lit[2] / max(float(lit[0]), 1e-6), 0.0, 1.0))
+    middle = (0.55 * dark + 0.45 * lit) * (1.0, 1.0 - 0.16 * warm, 1.0 - 0.08 * warm)  # redder than both where light is about to end
+    shade = dark * (0.78 + 0.42 * open_)
+    shade = shade + 0.5 * glow * (0.55 * sun - shade)
+    half_lit = middle + 0.5 * glow * (0.8 * sun - middle)
+    bright = lit * (1.0 + 0.25 * glow)
+    hottest = (lit + 0.55 * (np.array((1.0, 1.0, 0.92)) - lit)) * (1.0 + 0.3 * glow)
+    runs = np.clip(np.concatenate([tone / 0.36, (tone - 0.36) / 0.42, (tone - 0.78) / 0.32], axis=2), 0.0, 1.0)
+    rgb = shade + runs[..., :1] * (half_lit - shade) + runs[..., 1:2] * (bright - half_lit) + runs[..., 2:] * (hottest - bright)
+    cover = _eased(0.02, 0.92, cover) * (1.0 - melt * (1.0 - _eased(0.0, 0.5, tone[..., 0])))
+    return low, scale, cover.astype(np.float32), np.clip(rgb, 0.0, 1.0).astype(np.float32)

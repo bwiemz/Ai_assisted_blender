@@ -31,6 +31,7 @@ extern PyMethodDef mesh_maps_methods[];
 extern PyMethodDef xpbd_methods[];
 extern PyMethodDef tex2d_methods[];
 extern PyMethodDef terrain_methods[];
+extern PyMethodDef cloud_methods[];
 extern PyMethodDef voxel_hull_methods[];
 extern PyMethodDef dense_methods[];
 extern PyMethodDef attribute_hash_methods[];
