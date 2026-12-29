@@ -23,6 +23,7 @@ import numpy as np
 from agent import _eye, face_sdf, hand, hero, image, toon
 from agent._links import components
 from agent.hand import _crag, _eyes, _finish, _lit, _rock, _water, _work
+from agent.hand._picture import blurred
 from agent.hand._relief import chipped
 from agent.hand._work import CAST_ON, LAID_OUT, history
 from mathutils import Vector
@@ -1028,7 +1029,7 @@ class Ground(Case):
         view = str(hand.look(stand=(0, -7, 4.0), toward=(0, 2, 0.0), lens=35, size=SIZE)["view"])
         shares = []
 
-        def told(sight: Any, top: Any, rows: Any, columns: Any, spots: Any, colours: Any, toward: Any, sun: Any) -> Any:
+        def told(sight: Any, top: Any, rows: Any, columns: Any, spots: Any, colours: Any, toward: Any, sun: Any, *_seen: Any) -> Any:
             for level in (0.1, 0.2, 0.5):
                 def plain(_sight: Any, _top: Any, own: Any, *_rest: Any, level: float = level) -> Any:
                     return np.full((len(own), 3), level)
@@ -1075,7 +1076,50 @@ class Ground(Case):
         told = self.do({"do": "water", "at": [200, 262], "rise": -0.05, "on": "Ground", "texture": 64, "mirror": 0.25, "name": "Dull"}, view=self.canvas(across=20.0, view="top"))
         self.assertAlmostEqual(float(bpy.data.objects[told["steps"][0]["made"]]["agent_hand_mirror"]), 0.25)
         with self.assertRaisesRegex(ValueError, "mirror"):
-            _ = self.do({"do": "water", "at": [200, 262], "on": "Ground", "mirror": 1.5}, view=self.canvas(across=20.0, view="top"))
+            _ = self.do({"do": "water", "at": [200, 262], "on": "Ground", "mirror": 3.5}, view=self.canvas(across=20.0, view="top"))
+
+    def test_water_far_off_can_have_the_glow_of_the_low_sky(self) -> None:
+        """From above it mirrors the sky high up, which is dull in the evening; ``sheen`` gives it what glows over the horizon, but not
+        where one looks steeply into it: there gold over blue is mud."""
+        _ = self.lake()
+        far, steep = (str(hand.look(stand=stand, toward=(0, 2, 0.0), lens=lens, size=SIZE)["view"]) for stand, lens in (((0, -48, 6.5), 135), ((0, -4, 9.0), 35)))
+        _ = self.do({"do": "sky", "colours": [[0, "#ff9040"], [0.1, "#ff9040"], [0.14, "#404a60"], [1, "#404a60"]], "texture": 512},
+                    {"do": "light", "side": 20, "height": 60, "glow": 0, "haze": 0}, view=far)
+        water = bpy.data.objects["Water"]
+        self.assertEqual(float(water["agent_hand_sheen"]), 0.0)
+        water["agent_hand_mirror"], water["agent_hand_ripples"] = 0.2, 0.0  # nor does the glow need the rest of what it mirrors
+        warm: dict[str, list[float]] = {far: [], steep: []}
+        for view, got in warm.items():
+            x, y = (int(v) for v in _eyes.held(view).view.project(np.array([[0.0, 2.0, water.location.z]]))[0][0])
+            for much in (0.0, 0.5, 1.0):
+                water["agent_hand_sheen"] = much
+                spot = self.seen(view)[y - 4:y + 5, x - 30:x + 31]
+                got.append(float(np.mean(spot[..., 0] - spot[..., 2])))
+        self.assertGreater(warm[far][1], warm[far][0] + 0.04, warm)
+        self.assertGreater(warm[far][2], warm[far][1] + 0.04, warm)
+        self.assertAlmostEqual(warm[steep][2], warm[steep][0], delta=0.01)
+        water["agent_hand_mirror"], water["agent_hand_ripples"] = 1.7, 1.0  # all at their most, low over the water: still a colour everywhere
+        self.assertTrue(np.isfinite(self.seen(str(hand.look(stand=(0, -9, 1.2), toward=(0, 2, 0.0), lens=35, size=SIZE)["view"]))).all())
+        with self.assertRaisesRegex(ValueError, "sheen"):
+            _ = self.do({"do": "water", "at": [200, 262], "on": "Ground", "sheen": 1.5}, view=self.canvas(across=20.0, view="top"))
+
+    def test_water_can_lie_still(self) -> None:
+        """Without ``ripples`` it has no sparks and no lines, only broad shapes."""
+        _ = self.lake()
+        view = str(hand.look(stand=(0, -7, 3.0), toward=(0, 2, 0.0), lens=35, size=SIZE)["view"])
+        _ = self.do({"do": "sky", "colours": ["#708090", "#405060"], "texture": 512},
+                    {"do": "light", "side": 180, "height": 25, "colour": "#ff9040", "glow": 0, "haze": 0}, view=view)
+        water, lit = bpy.data.objects["Water"], []
+        self.assertEqual(float(water["agent_hand_ripples"]), 1.0)
+        for much in (1.0, 0.4, 0.0):
+            water["agent_hand_ripples"] = much
+            seen = self.seen(view)[..., 0]
+            lit.append(int((seen > blurred(seen, 12) + 0.12).sum()))
+        self.assertGreater(lit[0], 60)
+        self.assertGreater(lit[0], lit[1], lit)
+        self.assertGreater(lit[1], lit[2], lit)
+        with self.assertRaisesRegex(ValueError, "ripples"):
+            _ = self.do({"do": "water", "at": [200, 262], "on": "Ground", "ripples": 2}, view=self.canvas(across=20.0, view="top"))
 
     def test_the_suns_sparks_are_dashes(self) -> None:
         """Far off as close by they lie across the view, wider than they are tall: no blocks that stand on end."""
@@ -1087,8 +1131,9 @@ class Ground(Case):
             corners = _eyes.held(view).view.project(np.array([[x, y, 0.0] for x in (-2.0, 2.0) for y in (0.0, 4.0)]))[0]
             left, top = corners.min(axis=0).astype(int)
             right, bottom = corners.max(axis=0).astype(int)
-            seen = self.seen(view)[top:bottom, left:right]  # open water, without its shore
-            bright = seen[..., 0] > np.median(seen[..., 0]) + 0.2
+            seen = self.seen(view)[top:bottom, left:right, 0]  # open water, without its shore
+            # What stands out from the water about it: under the sun the whole path is lighter.
+            bright = seen > blurred(seen, 12) + 0.12
             self.assertGreater(int(bright.sum()), 60)
             runs = []
             for lines in (bright, bright.T):
@@ -1209,14 +1254,179 @@ class Ground(Case):
         bpy.ops.mesh.primitive_cylinder_add(vertices=48, radius=1.5, depth=4.0, location=(0.0, 0.0, 0.0))
         post = bpy.context.object
         assert post is not None
+
+        def ring(change: Any, x: float) -> Any:
+            """How much whiter it is just beside the post, in sixteen parts of the way round."""
+            turns = np.arange(320) / 320.0 * 2.0 * np.pi
+            beside = [change[(200 + away * np.sin(turns)).astype(int), (x + away * np.cos(turns)).astype(int)].mean(axis=-1) for away in (38.5, 39.5, 40.5, 41.5)]
+            return np.mean(beside, axis=0).reshape(16, 20).mean(axis=1)
+
         broken = self.seen(view) - still
-        self.assertGreater(float(broken[190:211, 238:242].mean()), 0.15)  # just beside it, white
+        white = ring(broken, 200.0)
+        # Foam just beside it, that comes and goes: a ring that is white all the way round is drawn with compasses.
+        self.assertGreater(float(white.mean()), 0.1, white)
+        self.assertGreater(float(white.max()), 1.6 * float(white.min()), white)
         self.assertLess(float(np.abs(broken[200, 300:380]).mean()), 0.02)  # and nothing further off
         post.location.x += 4.0
         bpy.context.view_layer.update()
         moved = self.seen(view) - still
         self.assertLess(float(np.abs(moved[200, 150:200]).mean()), 0.02)
-        self.assertGreater(float(moved[190:211, 338:342].mean()), 0.15)
+        self.assertGreater(float(ring(moved, 300.0).mean()), 0.1)
+
+    def basin(self, *, clear: float = 1.0, **more: Any) -> tuple[str, dict[str, Any]]:
+        """A round basin whose floor slopes from its middle, two metres deep, to its shore. Seen from above."""
+        ground = plane(size=40.0, cuts=160)
+        for vertex in ground.data.vertices:
+            vertex.co.z = -2.0 + 0.2 * vertex.co.xy.length
+        ground.data.update()
+        view = str(hand.look(view="top", at=(0, 0, 0), across=24.0, size=SIZE)["view"])  # 17 pixels a metre
+        _ = self.do({"do": "paint", "all": True, "on": "Ground", "colour": "#808080"}, {"do": "light", "side": 20, "height": 70, "glow": 0, "haze": 0}, view=view)
+        told = self.do({"do": "water", "at": [366, 200], "rise": 0.0, "on": "Ground", "texture": 512, "clear": clear, "mirror": 0, **more}, view=view)["steps"][0]
+        return view, told
+
+    def test_the_bed_shows_through_shallow_water_and_not_through_deep(self) -> None:
+        view, _told = self.basin(clear=0.6, shore=0.0)
+        shown = []
+        for colour in ("#808080", "#ff2010"):
+            _ = self.do({"do": "paint", "all": True, "on": "Ground", "colour": colour}, view=view)
+            shown.append(self.seen(view))
+        change = np.abs(shown[1] - shown[0]).max(axis=2)
+        shallow, deep = float(change[190:210, 340:352].mean()), float(change[190:210, 190:210].mean())
+        self.assertGreater(shallow, 0.12)
+        self.assertLess(deep, 0.25 * shallow)
+
+    def test_water_made_before_one_could_see_into_it_looks_as_it_did(self) -> None:
+        view, _told = self.basin(clear=0.6, shore=0.0)
+        del bpy.data.objects["Water"]["agent_hand_clear"]
+        shown = []
+        for colour in ("#808080", "#ff2010"):
+            _ = self.do({"do": "paint", "all": True, "on": "Ground", "colour": colour}, view=view)
+            shown.append(self.seen(view))
+        self.assertLess(float(np.abs(shown[1] - shown[0])[190:210, 340:352].max()), 0.02)
+
+    def test_foam_lies_along_as_much_of_the_shore_as_told(self) -> None:
+        shares = []
+        for surf in (0.0, 0.3, 1.0):
+            empty()
+            _ = self.basin(shore=1.0, surf=surf)
+            picture = next(entry for entry in bpy.data.images if entry.alpha_mode == 'CHANNEL_PACKED')
+            values = np.empty(len(picture.pixels), dtype=np.float32)
+            picture.pixels.foreach_get(values)
+            foam = values.reshape(picture.size[1], picture.size[0], 4)[..., 3]
+            down, across = np.mgrid[:foam.shape[0], :foam.shape[1]] + 0.5
+            turn = np.arctan2(down - 0.5 * foam.shape[0], across - 0.5 * foam.shape[1])
+            shares.append(float(np.mean([foam[np.abs(turn - at) < 0.02].max() > 0.5 for at in np.linspace(-3.0, 3.0, 120)])))
+        self.assertLess(shares[0], 0.05, shares)
+        self.assertTrue(0.1 < shares[1] < 0.6, shares)
+        self.assertGreater(shares[2], 0.9, shares)
+        with self.assertRaisesRegex(ValueError, "surf"):
+            _ = self.basin(surf=2.0)
+
+    def test_reeds_make_no_foam(self) -> None:
+        _ = self.basin(shore=1.0, surf=0.0)
+        view = str(hand.look(view="top", at=(0, 0, 0), across=8.0, size=SIZE)["view"])
+        bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=0.6, depth=4.0, location=(0.0, 0.0, 0.0))
+        reed = bpy.context.object
+        assert reed is not None
+        broken = self.seen(view)
+        _ = reed.data.attributes.new(_work.SHEER, 'FLOAT', 'POINT')
+        calm = self.seen(view)
+        ring = slice(190, 211), slice(232, 238)
+        self.assertGreater(float((broken - calm)[ring].mean()), 0.1)
+
+    def test_foam_drifts_the_way_water_flows(self) -> None:
+        bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=0.8, depth=4.0, location=(0.0, 0.0, 0.0))
+        post = bpy.context.object
+        assert post is not None
+        view, _told = self.basin(shore=1.0, surf=0.0, flow=[[60, 200], [200, 200], [340, 200]])
+        run = self.seen(view)
+        post.hide_set(True)
+        still = self.seen(view)
+        white = (run - still).mean(axis=2)[188:213]
+        self.assertGreater(float(white[:, 225:275].mean()), 0.03)
+        self.assertLess(float(np.abs(white[:, 125:175]).mean()), 0.2 * float(white[:, 225:275].mean()))
+        with self.assertRaisesRegex(ValueError, "flow"):
+            _ = self.do({"do": "water", "at": [366, 200], "on": "Ground", "texture": 64, "flow": [[200, 100], [200, 50]]},
+                        view=str(hand.look(stand=(0, -7, 1.6), toward=(0, 9, 3.0), lens=35, size=SIZE)["view"]))
+
+    def test_a_river_is_streaked_the_way_it_flows(self) -> None:
+        """Sky and its own colour lie in long streaks that go with it, whichever way that is."""
+        steps = []
+        for flow in ([[60, 200], [200, 200], [340, 200]], [[200, 60], [200, 200], [200, 340]]):
+            empty()
+            view, _told = self.basin(shore=0.5, surf=0.0, mirror=3.0, texture=256, flow=flow)
+            _ = self.do({"do": "sky", "colours": ["#ffd0a0", "#ffd0a0"], "texture": 512}, view=view)
+            ruffled = self.seen(view)
+            bpy.data.objects["Water"]["agent_hand_ripples"] = 0.0
+            streaks = blurred((self.seen(view) - ruffled).mean(axis=2), 10)[120:281, 120:281]  # ripples go, for they lie across the view
+            self.assertGreater(float(streaks.std()), 0.01)
+            steps.append((float(np.abs(np.diff(streaks, axis=0)).mean()), float(np.abs(np.diff(streaks, axis=1)).mean())))
+        # What lies across the view stays when the river is turned; the streaks turn with it.
+        (down, along), (down_, along_) = steps
+        self.assertGreater(down, 1.2 * along, steps)
+        self.assertGreater(along_, 1.2 * down_, steps)
+        self.assertGreater(along_ / down_, 1.7 * along / down, steps)
+
+    def test_a_bank_lies_along_the_shore(self) -> None:
+        view, told = self.basin(shore=0.0)
+        got = self.do({"do": "bank", "width": 1.5, "colour": "#d0c0a0", "earth": "#805030"}, view=view)["steps"][0]
+        self.assertEqual((got["along"], got["on"]), ("Water", "Ground"))
+        bank = places(bpy.data.objects["Bank"])
+        away = np.hypot(bank[:, 0], bank[:, 1])
+        self.assertTrue(((away > 10.0 - 8.0) & (away < 10.0 + 4.0)).all(), (away.min(), away.max()))
+        # Some of it lies over the water and some under it, and all of it on the ground or a little over that.
+        self.assertGreater(float((bank[:, 2] > told["level"]).mean()), 0.15)
+        self.assertGreater(float((bank[:, 2] < told["level"]).mean()), 0.15)
+        over = bank[:, 2] - (-2.0 + 0.2 * away)
+        self.assertGreater(float(over.min()), -0.2)
+        self.assertLess(float(over.max()), 1.0)
+        turn = np.arctan2(bank[:, 1], bank[:, 0])[bank[:, 2] > told["level"]]
+        self.assertGreater(len(np.unique(np.floor(turn / 0.2))), 28)  # all the way round
+        _ = hand.undo()
+        self.assertNotIn("Bank", bpy.data.objects)
+
+    def test_a_bank_goes_over_into_the_ground(self) -> None:
+        """At its upper edge it has the ground's own colour, and is lit as that is: no ribbon on the grass."""
+        view, _told = self.basin(shore=0.0)
+        _ = self.do({"do": "paint", "all": True, "on": "Ground", "colour": "#40a020"}, view=view)
+        ground = bpy.data.objects["Ground"]
+        ground.data.attributes.new(_work.SHEER, 'FLOAT', 'POINT').data.foreach_set("value", np.full(len(ground.data.vertices), 0.3, dtype=np.float32))
+        _ = self.do({"do": "bank", "width": 1.5, "colour": "#d0c0a0", "earth": "#805030", "stones": 0}, view=view)
+        mesh = bpy.data.objects["Bank"].data
+        bank = places(bpy.data.objects["Bank"])
+        away = np.hypot(bank[:, 0], bank[:, 1])
+        deep = np.empty(len(bank), dtype=np.float32)
+        values = np.empty(4 * len(bank), dtype=np.float32)
+        mesh.color_attributes[0].data.foreach_get("color_srgb", values)
+        mesh.attributes[_work.SHEER].data.foreach_get("value", deep)
+        green = values.reshape(-1, 4)[:, 1] - values.reshape(-1, 4)[:, 0]
+        rim, shore = away > np.quantile(away, 0.99), np.abs(away - 10.0) < 0.2
+        self.assertGreater(float(green[rim].mean()), 0.3)
+        self.assertLess(float(green[shore].mean()), 0.0)
+        self.assertGreater(float(deep[rim].mean()), 0.2)
+        self.assertLess(float(deep[shore].mean()), 0.05)
+
+    def test_a_bank_lies_where_told(self) -> None:
+        view, _told = self.basin(shore=0.0)
+        _ = self.do({"do": "bank", "width": 1.0, "area": [[300, 100], [399, 100], [399, 300], [300, 300]]}, view=view)
+        self.assertGreater(float(places(bpy.data.objects["Bank"])[:, 0].min()), 4.0)
+        for wrong, why in (({"area": [[190, 190], [210, 190], [200, 210]]}, "area"), ({"water": "Ground"}, "water"), ({"width": -1}, "width"), ({"bars": 2}, "bars"),
+                           ({"on": "Nothing"}, "Nothing")):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, why):
+                _ = self.do({"do": "bank", **wrong}, view=view)
+        _ = bpy.data.objects.remove(bpy.data.objects["Water"])
+        with self.assertRaisesRegex(ValueError, "water"):
+            _ = self.do({"do": "bank"}, view=view)
+
+    def test_gravel_lies_as_much_as_told(self) -> None:
+        view, _told = self.basin(shore=0.0)
+        shares = []
+        for bars in (0.0, 0.5, 1.0):
+            shares.append(float(self.do({"do": "bank", "bars": bars}, view=view)["steps"][0]["bars"]))
+            _ = hand.undo()
+        self.assertLess(shares[0], 0.05, shares)
+        self.assertTrue(0.25 < shares[1] < 0.75, shares)
+        self.assertGreater(shares[2], 0.95, shares)
 
     def test_what_stands_just_above_water_is_wet(self) -> None:
         ground = plane(size=40.0)

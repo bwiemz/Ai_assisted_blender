@@ -9,12 +9,13 @@ The step of ``agent.hand.do`` that lets water into the hollows of a ground: a la
 
 It fills what lies lower than it from one place on, and is painted for the depth it stands over: clear at the shore, deep
 colour further out, foam where it meets the land and what stands in it, light that dances on the shallows.
-``look``'s mode LIT lets it mirror what is behind it (``mirrored``), and break in foam round what stands in it (``washed``).
+``look``'s mode LIT shows what lies under it (``into``), lets it mirror what is behind it (``mirrored``), and break in foam round
+what stands in it (``washed``).
 """
 
 from __future__ import annotations
 
-__all__ = ("FALLING", "MIST", "WATER", "mirrored", "washed", "water")
+__all__ = ("BANK", "FALLING", "MIST", "WATER", "as_lines", "cut_at", "flooded", "foam_on", "in_world", "into", "mirrored", "under_water", "washed", "water")
 
 import math
 from typing import Any, cast
@@ -27,12 +28,23 @@ from .._eye import Sight
 from .._nearest import Surface
 from .._numbers import number, shown, whole
 from .._surface import world_matrix
-from ._eyes import visible
+from ._eyes import place_at, visible
 from ._paint import new_image, new_material, noise_at, with_image
-from ._picture import Picture, encoded
+from ._picture import Picture, encoded, paints_of, seen_values
 from ._pixels import write_part
-from ._sky import sky_at
-from ._work import LAID_OUT, Work, check_colour, linear, point_arg
+from ._sky import sky_at, sky_towards
+from ._work import (
+    GROWN,
+    LAID_OUT,
+    SHEER,
+    Work,
+    check_colour,
+    linear,
+    path_arg,
+    point_arg,
+    resampled,
+    smoothed,
+)
 
 Floats = npt.NDArray[np.float64]
 Bools = npt.NDArray[np.bool_]
@@ -41,19 +53,36 @@ Bools = npt.NDArray[np.bool_]
 WATER = "agent_hand_water"
 #: The object's property with the mist that stands about it: of each puff the place (its own space), the size in metres, and how thick it is.
 MIST = "agent_hand_mist"
+#: The property of a bank laid along a water's shore: water does not break on it, as it does not on the ground.
+BANK = "agent_hand_bank"
 #: What falls: it shines white of itself, but in the colour of the scene's light.
 FALLING = "agent_hand_falling"
 #: The property of water with how wide its shore is, in metres.
 _EDGE = "agent_hand_shore"
-#: The property of water with how much of what it mirrors is seen, 0 to 1.
+#: The property of water with how much of what it mirrors is seen: 1 as in nature, up to 3 as a painter has it.
 _MIRROR = "agent_hand_mirror"
+#: The property of water one sees into: at how many metres of water a third is left of what lies under it. Where its picture is foam
+#: that hides all, the picture's fourth channel says.
+_CLEAR = "agent_hand_clear"
+#: The property of water with how much of the glow over the horizon lies on it, 0 to 1.
+_SHEEN = "agent_hand_sheen"
+#: The property of water with how much it is ruffled, 0 (glass) to 1.
+_RIPPLES = "agent_hand_ripples"
+#: The property of water that flows: places along its way (its own space), from where it comes to where it goes.
+_FLOW = "agent_hand_flow"
+_WAKE = 9.0  # of the width of its shore: how far foam drifts from what it breaks on
+_SHALLOW = 0.62  # how much less is mirrored where one sees all of the bed
+_GLOWS = 2.2  # how much brighter than the sky over the horizon its glow on water is: any darker, and an evening's gold is mud
+_STEEP = (0.12, 0.26)  # between which slants (the sine of the angle) it goes: a veil of peach over blue green is mud, so it is short
+_RUFFLED = 0.9  # how much less of it lies where the wind goes, between its streaks
+_FULLER = 0.8  # how much more of a hue what is mirrored has than the thing itself
 _CELLS = 360  # along the longer side of what is searched for hollows
 _FACES = 72
 
 
 def water(work: Work, *, at: object, rise: float = 0.0, colour: object = "#7fe0d4", deep: object = "#1c78b4", foam: object = "#ffffff",
           clear: float | None = None, shore: float | None = None, on: str | None = None, name: str = "Water", texture: int | None = None,
-          mirror: float = 1.0, seed: int = 0) -> dict[str, Any]:
+          mirror: float = 1.0, sheen: float = 0.0, ripples: float = 1.0, surf: float = 0.3, flow: object = None, seed: int = 0) -> dict[str, Any]:
     """Fill the hollow of a ground with water, as high as the ground is at a pixel."""
     point = point_arg(at, "at")
     ground = work.target(point[None], on)
@@ -64,11 +93,12 @@ def water(work: Work, *, at: object, rise: float = 0.0, colour: object = "#7fe0d
         raise TypeError(f"name must be a name, not {shown(name)}")
     level = float(places[0, 2]) + number(rise, "rise", low=-1e4, high=1e4)
     chance = whole(seed, "seed", low=0, high=10**6)
-    thrown = number(mirror, "mirror", low=0.0, high=1.0)
-    land = _in_world(ground)
+    thrown, lapped = number(mirror, "mirror", low=0.0, high=3.0), number(surf, "surf", low=0.0, high=1.0)
+    glowing, ruffled = number(sheen, "sheen", low=0.0, high=1.0), number(ripples, "ripples", low=0.0, high=1.0)
+    land = in_world(ground)
     low, high = land.positions[:, :2].min(axis=0), land.positions[:, :2].max(axis=0)
     # Twice: over all of the ground, then closer over what is wet of it.
-    wet, bed = _flooded(land, low, high, level, places[0, :2])
+    wet, bed = flooded(land, low, high, level, places[0, :2])
     for round_ in range(2):
         rows, columns = np.nonzero(wet)
         if not len(rows) and round_ == 0:
@@ -77,7 +107,7 @@ def water(work: Work, *, at: object, rise: float = 0.0, colour: object = "#7fe0d
         step = (high - low) / (wet.shape[1], wet.shape[0])
         first, last = low + step * (columns.min() - 1.5, rows.min() - 1.5), low + step * (columns.max() + 2.5, rows.max() + 2.5)
         first, last = np.maximum(first, land.positions[:, :2].min(axis=0)), np.minimum(last, land.positions[:, :2].max(axis=0))
-        finer = _flooded(land, first, last, level, places[0, :2])
+        finer = flooded(land, first, last, level, places[0, :2])
         if not finer[0].any():
             break
         (wet, bed), low, high = finer, first, last
@@ -90,13 +120,23 @@ def water(work: Work, *, at: object, rise: float = 0.0, colour: object = "#7fe0d
     edge = min(14.0 * pixel, 0.05 * float(span.max())) if shore is None else number(shore, "shore", low=0.0, high=1e4)
     size = 2048 if texture is None else whole(texture, "texture", low=64, high=8192)
     obj = _sheet(work, name, low, high, level, wet)
-    obj[_EDGE], obj[_MIRROR] = max(edge, 1e-6), thrown
-    texels = _painted(_others(obj, ground, low, high, level), low, high, level, wet, bed, size, chance, max(edge, 1e-6),
-                      None if clear is None else number(clear, "clear", low=1e-3, high=1e4),
-                      (linear(check_colour(colour, "colour")), linear(check_colour(deep, "deep")), linear(check_colour(foam, "foam"))))
-    image = new_image(work, obj, size, encoded(texels[0, 0]))
-    out = np.full((size, size, 4), 255, dtype=np.uint8)
-    out[..., :3] = np.round(255.0 * encoded(texels))
+    way: Floats | None = None
+    if flow is not None:
+        line, _away = resampled(smoothed(path_arg(flow, "flow", 2)[:, :2]), 12.0)
+        course = _on_level(work.view, line, level)
+        way = course[np.isfinite(course).all(axis=1)]
+        if len(way) < 2:
+            raise ValueError("flow: that line does not lie on the water; draw it along the river as the view shows it, from where it comes")
+    # As deep as one sees into it, or half as deep as it mostly is.
+    clearly = max(0.55 * float(np.quantile(bed[wet], 0.7)), 1e-3) if clear is None else number(clear, "clear", low=1e-3, high=1e4)
+    obj[_EDGE], obj[_MIRROR], obj[_CLEAR], obj[_SHEEN], obj[_RIPPLES] = max(edge, 1e-6), thrown, clearly, glowing, ruffled
+    if way is not None:
+        obj[_FLOW] = (way - np.array(obj.location[:])).astype(np.float64).ravel().tolist()
+    texels, white = _painted(_others(obj, ground, low, high, level), low, high, level, wet, bed, size, chance, max(edge, 1e-6), clearly, lapped,
+                             (linear(check_colour(colour, "colour")), linear(check_colour(deep, "deep")), linear(check_colour(foam, "foam"))))
+    image = new_image(work, obj, size, encoded(texels[0, 0]), alpha=True)
+    out = np.empty((size, size, 4), dtype=np.uint8)
+    out[..., :3], out[..., 3] = np.round(255.0 * encoded(texels)), np.round(255.0 * white)
     write_part(image, 0, 0, out)
     material = new_material(work, name, encoded(texels.reshape(-1, 3).mean(axis=0)))
     cast(bpy.types.Mesh, obj.data).materials.append(material)
@@ -106,7 +146,17 @@ def water(work: Work, *, at: object, rise: float = 0.0, colour: object = "#7fe0d
     return {"made": obj.name, "level": round(level, 3), "metres": [round(float(v), 2) for v in span], "deepest": round(deepest, 3)}
 
 
-def _in_world(obj: bpy.types.Object) -> Surface:
+def _on_level(view: Any, pixels: Floats, level: float) -> Floats:
+    """The places so high that show at pixels, NaN where the view does not look down on any."""
+    near, far = place_at(view, pixels, 1.0), place_at(view, pixels, 2.0)
+    fall = far[:, 2] - near[:, 2]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        steps = np.where(np.abs(fall) > 1e-9, (level - near[:, 2]) / fall, np.nan)
+    steps[steps < (-1.0 if view.perspective else -1e9)] = np.nan
+    return near + steps[:, None] * (far - near)
+
+
+def in_world(obj: bpy.types.Object) -> Surface:
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
     mesh = evaluated.to_mesh()
     assert mesh is not None
@@ -123,7 +173,7 @@ def _middles(low: Floats, high: Floats, wide: int, tall: int) -> Floats:
     return np.stack(np.meshgrid(x, y), axis=-1)
 
 
-def _flooded(land: Surface, low: Floats, high: Floats, level: float, start: Floats) -> tuple[Bools, Floats]:
+def flooded(land: Surface, low: Floats, high: Floats, level: float, start: Floats) -> tuple[Bools, Floats]:
     """Which cells of a box are under water that spreads from a place, and how deep it is in each."""
     span = high - low
     each = float(span.max()) / _CELLS
@@ -197,33 +247,39 @@ def _others(own: bpy.types.Object, ground: bpy.types.Object | None, low: Floats,
     """What else stands in the water, cut at its level: segments, as triangles without width. Without ``ground``, what the water lies in is none of it."""
     found: list[Floats] = []
     for obj in visible():
-        if obj.type != 'MESH' or obj in (own, ground) or WATER in obj:
+        if obj.type != 'MESH' or obj in (own, ground) or WATER in obj or BANK in obj:
+            continue
+        mesh = cast(bpy.types.Mesh, obj.data)
+        if SHEER in mesh.attributes or GROWN in mesh:  # reeds and grass: water does not break on them
             continue
         corners = np.array(obj.bound_box, dtype=np.float64) @ world_matrix(obj)[:3, :3].T + world_matrix(obj)[:3, 3]
         a, b = corners.min(axis=0), corners.max(axis=0)
-        if a[2] > level or b[2] < level or (a[:2] > high).any() or (b[:2] < low).any() or ((a[:2] <= low) & (b[:2] >= high)).all() or len(cast(bpy.types.Mesh, obj.data).polygons) > 400_000:
+        if a[2] > level or b[2] < level or (a[:2] > high).any() or (b[:2] < low).any() or ((a[:2] <= low) & (b[:2] >= high)).all() or len(mesh.polygons) > 400_000:
             continue
-        surface = _in_world(obj)
-        tris = surface.positions[surface.triangles] - (0.0, 0.0, level)
-        tris = tris[(tris[..., 2].min(axis=1) < 0.0) & (tris[..., 2].max(axis=1) > 0.0)]
-        if not len(tris):
-            continue
-        cuts: list[Floats] = []
-        for i, j in ((0, 1), (1, 2), (2, 0)):
-            p, q = tris[:, i], tris[:, j]
-            t = p[:, 2] / np.where(np.abs(p[:, 2] - q[:, 2]) < 1e-12, 1.0, p[:, 2] - q[:, 2])
-            cuts.append(np.where(((p[:, 2] > 0.0) != (q[:, 2] > 0.0))[:, None], p + t[:, None] * (q - p), np.nan))
-        ends = np.stack(cuts, axis=1)
-        good = np.isfinite(ends[..., 0])
-        order = np.argsort(~good, axis=1, kind="stable")
-        ends = np.take_along_axis(ends, order[..., None], axis=1)[good.sum(axis=1) == 2][:, :2]
-        found.append(ends)
-    if not found or not sum(len(entry) for entry in found):
-        return None
-    ends = np.concatenate(found)
+        found.append(cut_at(in_world(obj), level))
+    return as_lines(np.concatenate(found)) if sum(len(entry) for entry in found) else None
+
+
+def cut_at(surface: Surface, level: float) -> Floats:
+    """Where a surface comes through a level: segments, n x 2 x 3."""
+    tris = surface.positions[surface.triangles] - (0.0, 0.0, level)
+    tris = tris[(tris[..., 2].min(axis=1) < 0.0) & (tris[..., 2].max(axis=1) > 0.0)]
+    cuts: list[Floats] = []
+    for i, j in ((0, 1), (1, 2), (2, 0)):
+        p, q = tris[:, i], tris[:, j]
+        t = p[:, 2] / np.where(np.abs(p[:, 2] - q[:, 2]) < 1e-12, 1.0, p[:, 2] - q[:, 2])
+        cuts.append(np.where(((p[:, 2] > 0.0) != (q[:, 2] > 0.0))[:, None], p + t[:, None] * (q - p), np.nan))
+    ends = np.stack(cuts, axis=1)
+    good = np.isfinite(ends[..., 0])
+    order = np.argsort(~good, axis=1, kind="stable")
+    ends = np.take_along_axis(ends, order[..., None], axis=1)[good.sum(axis=1) == 2][:, :2]
     ends[..., 2] = level
-    count = len(ends)
-    k = np.arange(count)
+    return ends
+
+
+def as_lines(ends: Floats) -> Surface:
+    """Segments as triangles without width, to look up what is near them."""
+    k = np.arange(len(ends))
     return Surface(ends.reshape(-1, 3), np.column_stack([2 * k, 2 * k + 1, 2 * k + 1]))
 
 
@@ -260,15 +316,13 @@ def _between(values: Floats, x: Floats, y: Floats) -> Floats:
 
 
 def _painted(others: Surface | None, low: Floats, high: Floats, level: float, wet: Bools, bed: Floats, size: int, seed: int,
-             edge: float, clear: float | None, colours: tuple[Floats, Floats, Floats]) -> Floats:
-    """The water's picture (linear), its first row the lowest."""
+             edge: float, clear: float, surf: float, colours: tuple[Floats, Floats, Floats]) -> tuple[Floats, Floats]:
+    """The water's picture (linear), its first row the lowest, and how much of each texel is foam."""
     shallow, deep, foam = colours
     spots = _middles(low, high, size, size)
     # How deep it is, between the cells.
     tall, wide = wet.shape
     depth = _between(bed, np.clip((np.arange(size) + 0.5) / size * wide - 0.5, 0.0, wide - 1.0), np.clip((np.arange(size) + 0.5) / size * tall - 0.5, 0.0, tall - 1.0))
-    usual = float(np.quantile(bed[wet], 0.7))
-    clearly = max(0.55 * usual, 1e-3) if clear is None else clear
     span = high - low
 
     def noise(cell: float, chance: int) -> Floats:
@@ -281,7 +335,7 @@ def _painted(others: Surface | None, low: Floats, high: Floats, level: float, we
 
     # Light breaks into a net on the bed; big soft patches keep it from being even.
     patches = noise(9.0 * edge, seed)
-    share = 1.0 - np.exp(-np.maximum(depth, 0.0) / clearly * (0.8 + 0.4 * patches))
+    share = 1.0 - np.exp(-np.maximum(depth, 0.0) / clear * (0.8 + 0.4 * patches))
     out = shallow + share[..., None] * (deep - shallow)
     dance = np.exp(-1.6 * share) * _eased(0.35, 0.6, patches)
     lively = np.flatnonzero(dance > 0.02)
@@ -292,29 +346,49 @@ def _painted(others: Surface | None, low: Floats, high: Floats, level: float, we
         out.reshape(-1, 3)[lively] += lines[:, None] * (foam - out.reshape(-1, 3)[lively])
     # Foam: a full edge, and a thin line that has come loose from it.
     half = size // 2
-    away = np.full(half * half, 4.0 * edge)
     places = np.column_stack([_middles(low, high, half, half).reshape(-1, 2), np.full(half * half, level)])
-    for line in (_shore(wet, bed, low, high, level), others):
-        if line is not None:
-            near = line.nearest(places, reach=4.0 * edge)
-            away = np.minimum(away, np.where(near.triangle >= 0, near.distance, np.inf))
     finer: Floats = np.clip((np.arange(size, dtype=np.float64) + 0.5) / 2.0 - 0.5, 0.0, half - 1.0)
-    away = _between(away.reshape(half, half), finer, finer) / edge
     wobble, torn = noise(1.3 * edge, seed + 7), noise(0.45 * edge, seed + 8)
-    full = _eased(0.12, 0.0, away - 0.25 - 0.7 * wobble - 0.35 * (torn - 0.5))
-    loose = _eased(0.16, 0.08, np.abs(away - 1.75 - 0.9 * (wobble - 0.5))) * _eased(0.42, 0.52, torn * 0.5 + wobble * 0.5)
-    white = np.maximum(full, 0.75 * loose)
-    pale = _eased(2.2, 0.0, away) * 0.3
-    out = out + pale[..., None] * (0.5 * (shallow + foam) - out)
-    return np.clip(out + (0.94 * white)[..., None] * (foam - out), 0.0, 1.0)
+    white = np.zeros((size, size))
+    for line, share_of in ((_shore(wet, bed, low, high, level), surf), (others, 1.0)):
+        if line is None or share_of <= 0.0:
+            continue
+        near = line.nearest(places, reach=4.0 * edge)
+        away = _between(np.where(near.triangle >= 0, near.distance, 4.0 * edge).reshape(half, half), finer, finer) / edge
+        # A line of foam all along a river is a hem. It lies here and there, and runs out thin at both its ends.
+        some = np.ones((size, size))
+        if share_of < 1.0:
+            stretch = noise(14.0 * edge, seed + 9)
+            along = stretch[away < 1.0]
+            much = float(np.quantile(along, 1.0 - share_of)) if len(along) else 1.0
+            some = _eased(much - 0.05, much + 0.05, stretch)
+        full = _eased(0.12, 0.0, away + 1.2 * (1.0 - some) - 0.25 - 0.7 * wobble - 0.35 * (torn - 0.5))
+        loose = _eased(0.16, 0.08, np.abs(away - 1.75 - 0.9 * (wobble - 0.5))) * _eased(0.42, 0.52, torn * 0.5 + wobble * 0.5) * some
+        out = out + (0.3 * _eased(2.2, 0.0, away) * some)[..., None] * (0.5 * (shallow + foam) - out)
+        white = np.maximum(white, np.maximum(full, 0.75 * loose))
+    return np.clip(out + (0.94 * white)[..., None] * (foam - out), 0.0, 1.0), white
 
 
 # -- In a picture ---------------------------------------------------------------------------------
 
 
-def washed(sight: Sight, part: Any, places: Floats, base: Floats) -> None:
-    """Let the colours at pixels (linear, changed in place) show where water meets things: it breaks in foam round what stands in it now,
-    and what lies just above it is wet, and so darker."""
+def foam_on(sight: Sight, part: Any, rows: Any, columns: Any) -> Floats:
+    """How much of what is seen at pixels is the foam that a water's own picture has; 1 for water one does not see into."""
+    out = np.zeros(len(part))
+    for k, entry in enumerate(sight.parts):
+        if WATER not in entry.owner or not len(here := np.flatnonzero(part == k)):
+            continue
+        out[here] = 1.0
+        materials = cast(bpy.types.Mesh, entry.owner.data).materials
+        image = paints_of(materials[0]).image if _CLEAR in entry.owner and len(materials) else None
+        if image is not None and (seen := seen_values(sight, k, image.name, None, rows[here], columns[here], sight.triangle[rows[here], columns[here]])) is not None:
+            out[here] = seen[:, 3]
+    return out
+
+
+def washed(sight: Sight, part: Any, places: Floats, base: Floats, foam: Floats) -> None:
+    """Let the colours at pixels (linear, changed in place, as is ``foam``) show where water meets things: it breaks in foam round what
+    stands in it now, and what lies just above it is wet, and so darker."""
     for k, entry in enumerate(sight.parts):
         own = entry.owner
         if WATER not in own:
@@ -333,23 +407,104 @@ def washed(sight: Sight, part: Any, places: Floats, base: Floats) -> None:
         here = np.flatnonzero(part == k)
         if lines is None or not len(here):
             continue
-        met = lines.nearest(places[here], reach=2.6 * edge)
+        # In water that flows foam drifts far from what it breaks on.
+        met = lines.nearest(places[here], reach=2.6 * edge if own.get(_FLOW) is None else (2.6 + 2.5 * _WAKE) * edge)
         close = met.triangle >= 0
         here, away = here[close], met.distance[close] / edge
+        if not len(here):
+            continue
         flat = places[here] * (1.0, 1.0, 0.0)
         wobble, torn = noise_at(flat / (1.3 * edge), 7), noise_at(flat / (0.45 * edge), 8)
-        full = _eased(0.14, 0.0, away - 0.15 - 0.6 * wobble - 0.35 * (torn - 0.5))
+        full = _eased(0.16, 0.0, away - 0.9 * wobble - 0.5 * (torn - 0.5))
         loose = _eased(0.2, 0.08, np.abs(away - 1.6 - 0.9 * (wobble - 0.5))) * _eased(0.42, 0.52, 0.5 * (torn + wobble))
-        white = np.maximum(full, 0.7 * loose)
+        # It comes and goes round a thing: a whole ring is drawn with compasses.
+        some = 0.25 + 0.75 * _eased(0.38, 0.56, noise_at(flat / (5.0 * edge), 9))
+        white = np.maximum(0.85 * full, 0.6 * loose) * some
+        course = _course(own, places[here])
+        if course is not None:
+            white = np.maximum(white, _wake(lines, places[here], course, edge))
         base[here] += (0.9 * white)[:, None] * (0.95 - base[here])
+        foam[here] = np.maximum(foam[here], white)
 
 
+def _course(own: Any, places: Floats) -> tuple[Floats, Floats, Floats] | None:
+    """Which way a water flows at places, how far along its way they lie and how far beside it, in metres; None for water that is still."""
+    kept = own.get(_FLOW)
+    if kept is None:
+        return None
+    matrix = world_matrix(own)
+    line = (np.array(kept, dtype=np.float64).reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3])[:, :2]
+    legs = np.diff(line, axis=0)
+    long = np.maximum(np.linalg.norm(legs, axis=1), 1e-9)
+    legs /= long[:, None]
+    near = as_lines(np.stack([line[:-1], line[1:]], axis=1) @ np.eye(2, 3)).nearest(places * (1.0, 1.0, 0.0))
+    leg = np.maximum(near.triangle, 0)
+    drift, off = legs[leg], places[:, :2] - line[leg]
+    # On its own way it goes no further than the leg is long: past a bend's corner many places share one.
+    along = np.concatenate([[0.0], np.cumsum(long)])[leg] + np.clip(np.einsum("nk,nk->n", off, drift), 0.0, long[leg])
+    return drift, along, np.where(off[:, 1] * drift[:, 0] - off[:, 0] * drift[:, 1] < 0.0, -1.0, 1.0) * near.distance
+
+
+def _wake(lines: Surface, places: Floats, course: tuple[Floats, Floats, Floats], edge: float) -> Floats:
+    """How much foam there is at places downstream of what a water breaks on: threads that tear as they go."""
+    out = np.zeros(len(places))
+    far = 2.5 * _WAKE * edge
+    drift, along, across = course
+    # Drawn out along its way, and finer across it.
+    thread = noise_at(np.column_stack([along / (9.0 * edge), across / (0.8 * edge), np.zeros(len(places))]), 31)
+    lump = noise_at(np.column_stack([along / (2.2 * edge), across / (1.1 * edge), np.ones(len(places))]), 32)
+    for share in np.linspace(0.06, 1.0, 12).tolist():
+        spots = places.copy()
+        spots[:, :2] -= share * far * drift
+        met = lines.nearest(spots, reach=2.6 * edge)
+        near = np.where(met.triangle >= 0, met.distance, np.inf) / edge
+        fades = (1.0 - share) ** 0.8
+        out = np.maximum(out, fades * _eased(2.4, 0.6, near) * _eased(0.32 + 0.24 * share, 0.46 + 0.24 * share, 0.6 * thread + 0.4 * lump))
+    return 0.9 * out
+
+
+def under_water(sight: Sight, only: Any) -> set[int]:
+    """What may lie under the waters in a view, as ``see`` wants it: what reaches down to one's level, and is none itself."""
+    waters: list[tuple[Floats, Floats]] = []
+    for entry in sight.parts:
+        if _CLEAR in entry.owner:
+            corners = np.array(entry.owner.bound_box, dtype=np.float64) @ world_matrix(entry.owner)[:3, :3].T + world_matrix(entry.owner)[:3, 3]
+            waters.append((corners.min(axis=0), corners.max(axis=0)))
+    out: set[int] = set()
+    for obj in visible():
+        if WATER in obj or FALLING in obj or (only is not None and obj.session_uid not in only):
+            continue
+        corners = np.array(obj.bound_box, dtype=np.float64) @ world_matrix(obj)[:3, :3].T + world_matrix(obj)[:3, 3]
+        low, high = corners.min(axis=0), corners.max(axis=0)
+        if obj.is_instancer or any((low <= b).all() and (high[:2] >= a[:2]).all() for a, b in waters):
+            out.add(obj.session_uid)
+    return out
+
+
+def into(sight: Sight, part: Any, places: Floats, colours: Floats, foam: Floats, below: Floats, bed: Floats) -> tuple[Floats, Floats]:
+    """The colours of water at pixels with what lies under it, seen there at the places ``below`` (NaN for nothing) in its colours ``bed``,
+    all linear and lit. The deeper it lies, the more of the water's own colour is before it; ``foam`` hides it. And how much of the bed is
+    left at each, 0 to 1."""
+    clear = np.array([float(cast(Any, entry.owner).get(_CLEAR, 0.0)) for entry in sight.parts])[part]
+    # Light goes down to it and comes back up to the eye, both steeply: water bends a slanted look downwards.
+    way = below - places
+    slant = np.clip(np.abs(way[:, 2]) / np.maximum(np.linalg.norm(way, axis=1), 1e-9), 0.0, 1.0)
+    deep = np.abs(way[:, 2]) / np.sqrt(1.0 - (1.0 - slant ** 2) / 1.77)
+    seen = np.isfinite(deep) & (clear > 0.0)
+    deep = np.where(seen, deep, 0.0)
+    # What it takes first is what it has not itself: earth under green water turns green before it is gone.
+    hue = colours / np.maximum(colours.max(axis=1, keepdims=True), 1e-6)
+    left = np.exp(-(deep / np.maximum(clear, 1e-6))[:, None] * (1.0 + 0.9 * (1.0 - hue)))
+    left = left * (seen * (1.0 - foam))[:, None]
+    # Wet earth is darker than dry.
+    return colours + left * (0.82 * np.where(seen[:, None], bed, 0.0) - colours), left.mean(axis=1)
 
 
 def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats, colours: Floats, toward: Floats,
-             sun: Floats) -> Floats:
+             sun: Floats, clear: Floats | None = None, foam: Floats | None = None) -> Floats:
     """The colours of water at pixels with what it mirrors: of the picture so far (linear) where that shows it, else of the sky.
-    What stands over the water is mirrored soft, drawn out downwards and bent by the ripples; close by, one sees into it."""
+    What stands over the water is mirrored soft, drawn out downwards and bent by the ripples; close by, one sees into it. ``clear``: how
+    much of its bed is seen in ``colours``; where that is most of them, less is mirrored, or no shore has shallows."""
     view = sight.view
     each = 2 if len(rows) > 60_000 else 1  # water is never quite still: four pixels may mirror the same
     tall, wide = view.height // each + 1, view.width // each + 1
@@ -374,6 +529,21 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     lying = there[:, :2] @ turn.T
     # Wind in patches: where it ruffles the water one sees the water, and what is mirrored lies between them.
     wind = _eased(0.46, 0.64, noise_at(np.column_stack([lying / (0.16 * float(np.median(far)) + 1.0) * (0.45, 1.0), np.full(len(lying), 2.0)]), 13))
+    # Where it flows, it is smooth and rough in long streaks that go with it: that is how one sees from far off which way.
+    here_ = sight.part[rows[first], columns[first]]
+    for k, entry in enumerate(sight.parts):
+        if _FLOW in entry.owner and len(these := np.flatnonzero(here_ == k)) and (course := _course(entry.owner, there[these])) is not None:
+            wide_ = max(4.0 * float(cast(Any, entry.owner).get(_EDGE, 1.0)), 1e-6)
+            _way, along, across = course
+            # They wind and end, some broad and some thin: even ones are the lines on a road.
+            across = across + 1.5 * wide_ * (noise_at(np.column_stack([along / (9.0 * wide_), across / (4.0 * wide_), np.full(len(these), 9.0)]), 19) - 0.5)
+            streaks = 0.6 * noise_at(np.column_stack([along / (9.0 * wide_), across / wide_, np.full(len(these), 7.0)]), 17)
+            streaks += 0.4 * noise_at(np.column_stack([along / (3.5 * wide_), across / (0.4 * wide_), np.full(len(these), 8.0)]), 18)
+            # Sky or water, and little between: gold half over blue green is grey.
+            wind[these] = _eased(0.43, 0.55, 0.85 * streaks + 0.15 * wind[these])
+    # Still water has none of this: broad shapes are what makes it water from far off, and lines all over a narrow river are gravel.
+    rough = np.array([float(cast(Any, entry.owner).get(_RIPPLES, 1.0)) for entry in sight.parts])[here_]
+    wind *= rough
     ripple, crest, dash = np.zeros(len(there)), np.zeros(len(there)), np.zeros(len(there))
     octave, finer = np.log2(size), np.log2(np.where(row > 0.0, np.clip(0.4 * size, 1.7 * row, 2.6 * row), 0.4 * size))
     for step in (0, 1):  # between two sizes, so that there is no seam where one takes over from the other
@@ -387,6 +557,7 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
         level = np.exp2(np.floor(finer) + step)
         share = np.abs(1.0 - step - (finer - np.floor(finer)))
         dash += share * noise_at(np.column_stack([lying[:, 0] / (0.75 * level), lying[:, 1] / (0.4 * level) + 1.3 * arc, np.full(len(lying), 5.0)]), 15)
+    ripple *= 0.25 + 0.75 * rough
     bent = 2.0 * ripple * (0.35 + 0.65 * calm)
     at_r = np.clip(np.round(r + bent * high / 150.0).astype(np.int64), 0, tall - 1)
     at_c = np.clip(np.round(c + bent * high / 90.0).astype(np.int64), 0, wide - 1)
@@ -410,25 +581,49 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     path *= math.hypot(float(toward[0]), float(toward[1]))
     # They lie thick in some places and thin in others: strewn evenly they are noise.
     swarm = 0.45 + 0.55 * _eased(0.42, 0.58, noise_at(np.column_stack([lying / (0.09 * float(np.median(far)) + 0.6) * (0.4, 1.0), np.full(len(lying), 6.0)]), 16))
-    light += path * (calm * _eased(0.64 - 0.12 * swarm, 0.74 - 0.12 * swarm, dash) * _eased(0.3, 0.55, crest) + 0.45 * (1.0 - calm) * (0.6 + 0.8 * crest) + 0.05 * (0.4 + 1.2 * crest))
-    # Gold, and no brighter than the picture can show: beyond that a spark is white, and a fleck of paint.
-    gold = sun * min(1.1, 1.15 / max(float(np.max(sun)), 1e-6))
-    sparks = (0.9, 1.0, 1.0) + np.maximum(sunny, path)[:, None] * (gold - (0.9, 1.0, 1.0))
-    share, soft, light, sparks = share[own][:, None], soft[own], light[own][:, None], sparks[own]
-    # As a painter mixes it: what is mirrored has more colour than the thing itself, or stone over blue water is grey mud.
-    soft = np.maximum(soft + 0.3 * (soft - soft.mean(axis=1, keepdims=True)), 0.0)
+    light += path * (calm * _eased(0.68 - 0.13 * swarm, 0.76 - 0.13 * swarm, dash) * _eased(0.3, 0.55, crest) + 0.45 * (1.0 - calm) * (0.6 + 0.8 * crest) + 0.12 * (0.4 + 1.2 * crest))
+    light *= rough
+    # As a painter mixes it: what is mirrored has more colour than the thing itself, or an evening sky over green water is grey mud.
+    soft = _fuller(soft, _FULLER)
+    # Looked down on, water mirrors the sky high up, grey as the clouds are from below. A painter gives it the glow over the horizon that the
+    # eye goes to: all of it far off, and less the more steeply one looks into it. What is dark in it, a cliff, a tree, stays so by half.
+    shine = np.array([float(cast(Any, entry.owner).get(_SHEEN, 0.0)) for entry in sight.parts])[here_]
+    if (shine > 0.0).any() and (low_sky := sky_towards(ahead)) is not None:
+        glow = _GLOWS * _fuller(linear(low_sky), 0.25)
+        dark = _eased(0.12, 0.45, soft.mean(axis=1) / np.maximum(glow.mean(axis=1), 1e-6))
+        shine = np.clip(shine * (1.0 - _eased(*_STEEP, faced)) * (0.4 + 0.6 * dark) * (1.0 - _RUFFLED * wind) * (0.85 + 0.9 * ripple), 0.0, 1.0)
+        soft = soft + shine[:, None] * (glow - soft)
+    # Gold, and no brighter than the picture can show: beyond that a spark is white, and a fleck of paint. A crest that is none has the sky's colour.
+    gold = _fuller(np.asarray(sun, dtype=np.float64)[None], 0.35)[0]
+    gold *= min(1.1, 1.15 / max(float(np.max(gold)), 1e-6))
+    pale = soft / np.maximum(soft.max(axis=1, keepdims=True), 1e-6)
+    pale = 0.35 + 0.65 * pale
+    sparks = pale + np.maximum(sunny, path)[:, None] * (gold - pale)
+    share, soft, light, sparks, shine = share[own][:, None], soft[own], light[own][:, None], sparks[own], shine[own]
     # Glare lies in dashes on it as the sparks do: whole, it is a hole in the water.
-    glare = np.clip(1.6 * (soft.mean(axis=1) - 0.45), 0.0, 1.0) * (calm * _eased(0.06, 0.2, faced) * (1.0 - _eased(0.5, 0.64, dash)))[own]
-    soft *= 1.0 - 0.65 * glare[:, None]
+    glare = np.clip(1.6 * (soft.mean(axis=1) - 0.45), 0.0, 1.0) * (calm * _eased(0.06, 0.2, faced) * (1.0 - rough * _eased(0.5, 0.64, dash)))[own]
+    soft *= 1.0 - (0.65 * glare * (1.0 - 0.6 * shine))[:, None]
     # A bright sky shows in water far more than a dark rock does at the same slant: what it mirrors is added to what it is.
     strong = np.sqrt(np.clip((soft.mean(axis=1) + 0.02) / (colours.mean(axis=1) + 0.02), 1.0, 9.0))[:, None]
     share = share * strong / (share * strong + 1.0 - share)
     thrown = np.array([float(cast(Any, entry.owner).get(_MIRROR, 1.0)) for entry in sight.parts])
-    share *= thrown[sight.part[rows, columns]][:, None]
+    much = thrown[sight.part[rows, columns]][:, None]
+    share = np.where(much > 1.0, 1.0 - (1.0 - share) ** np.maximum(much, 1.0), share * much)
+    share = np.maximum(share, 0.95 * shine[:, None])  # the glow lies on it however little else it mirrors
+    if clear is not None:
+        share *= (1.0 - _SHALLOW * _eased(0.1, 0.8, clear))[:, None]
+    if foam is not None:  # nor is anything in foam
+        share *= 1.0 - (0.8 * foam * np.array([_CLEAR in entry.owner for entry in sight.parts])[sight.part[rows, columns]])[:, None]
     # Looked down into, it tints what it mirrors a little; far off it is all sky. More of a tint is paint, not water.
     hue = colours / np.maximum(colours.max(axis=1, keepdims=True), 1e-6)
     tint = 1.0 - (0.14 * _eased(0.06, 0.34, faced)[own])[:, None] * (1.0 - hue)
-    return colours + share * (soft * (0.9, 0.96, 1.0) * tint - colours) + light * (sparks - 0.5 * colours)
+    return colours + share * (soft * tint - colours) + light * (sparks - 0.5 * colours)
+
+
+def _fuller(colours: Floats, much: float) -> Floats:
+    """Colours, as bright as they were, with more of a hue."""
+    grey = colours @ (0.2126, 0.7152, 0.0722)
+    return np.maximum(grey[:, None] + (1.0 + much) * (colours - grey[:, None]), 0.0)
 
 
 def _drawn_out(picture: Picture, reach: int, axis: int) -> Picture:

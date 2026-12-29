@@ -423,10 +423,10 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
         mesh.materials.append(material)
     mesh.normals_split_custom_set(cast(Any, np.concatenate(shading).astype(np.float32)))
     if deep > 0.0:
-        _let_through(mesh, deep)
+        let_through(mesh, deep)
         base[GROWN] = 1
         if under:  # what shows between the leaves is more leaves, or turf: left as it is, it is black flecks in what glows
-            _let_through(form.data, deep, _beside(form, places, 2.5 * max(gap, math.sqrt(room / many))))
+            let_through(form.data, deep, _beside(form, places, 2.5 * max(gap, math.sqrt(room / many))))
     if skin.uvs is None:
         mesh[LAID_OUT] = 0  # its copies lie over each other in the UV map: painted, it is laid out anew
     obj = bpy.data.objects.new(name, mesh)
@@ -444,7 +444,7 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     return {"made": obj.name, "copies": count_, "faces": len(mesh.polygons), "metres_apart": round(gap, 4)}
 
 
-def _let_through(mesh: Any, deep: float, only: Bools | None = None) -> None:
+def let_through(mesh: Any, deep: float | npt.NDArray[np.float64], only: Bools | None = None) -> None:
     """Note how many metres deep the sun shines into a mesh, or into some vertices of it."""
     kept = mesh.attributes.get(SHEER) or mesh.attributes.new(SHEER, 'FLOAT', 'POINT')
     values = np.zeros(len(mesh.vertices), dtype=np.float32)
