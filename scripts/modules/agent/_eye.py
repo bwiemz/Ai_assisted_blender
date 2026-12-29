@@ -498,7 +498,7 @@ def shadow_maps(squares: Sequence[tuple[Floats, Floats, float]], size: int, only
     clip[0, :3], clip[1, :3], clip[3, 3] = 2.0 * axes[0] / (high[0] - low[0]), 2.0 * axes[1] / (high[1] - low[1]), 1.0
     clip[0, 3], clip[1, 3] = -(high[0] + low[0]) / (high[0] - low[0]), -(high[1] + low[1]) / (high[1] - low[1])
     depsgraph = bpy.context.evaluated_depsgraph_get()
-    casters = _gather(View("OWN", np.eye(4), clip, size, size, perspective=False), depsgraph, only)
+    casters = [part for part in _gather(View("OWN", np.eye(4), clip, size, size, perspective=False), depsgraph, only) if part.owner.visible_shadow]
     heights = [float(part.middle @ axes[2]) for part in casters]
     top = max((height + part.radius for height, part in zip(heights, casters, strict=True)), default=1.0)
     bottom = min((height - part.radius for height, part in zip(heights, casters, strict=True)), default=0.0)

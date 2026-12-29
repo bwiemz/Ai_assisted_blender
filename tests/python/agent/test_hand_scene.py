@@ -14,13 +14,14 @@ figures that are posed.
 import importlib
 import math
 import unittest
+import unittest.mock
 from typing import Any, ClassVar, override
 
 import bmesh
 import bpy
 import numpy as np
 from agent import face_sdf, hand, hero, image, toon
-from agent.hand import _eyes, _finish
+from agent.hand import _eyes, _finish, _rock
 from agent.hand._work import CAST_ON, LAID_OUT, history
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -112,6 +113,27 @@ class Lit(Case):
         row = self.seen(view)[200].mean(axis=-1)
         self.assertLess(row[270], row[370] - 0.15)
         self.assertAlmostEqual(row[30], row[370], delta=0.06)
+
+    def test_a_thing_can_be_kept_from_casting_one(self) -> None:
+        _, one, other = plane(size=10.0), ball(at=(0.0, 1.5, 1.5), radius=0.5), ball("Other", at=(0.0, -1.5, 1.5), radius=0.5)
+        view = self.canvas(view="top", across=8.0)
+        _ = self.do({"do": "light", "side": -90, "height": 45}, view=view)
+        dark = self.seen(view)[[125, 275], 270].mean(axis=-1)  # beside each of them
+        _ = self.do({"do": "light", "shadowless": "Ball"}, view=view)
+        self.assertEqual((one.visible_shadow, other.visible_shadow), (False, True))
+        seen = self.seen(view)[[125, 275], 270].mean(axis=-1)
+        self.assertGreater(seen[0], dark[0] + 0.15)
+        self.assertAlmostEqual(seen[1], dark[1], places=4)
+        # Another list takes the place of the first; what the file itself keeps from casting one stays so.
+        _ = self.do({"do": "light", "shadowless": ["Oth*"]}, view=view)
+        self.assertEqual((one.visible_shadow, other.visible_shadow), (True, False))
+        _ = hand.undo()
+        self.assertEqual((one.visible_shadow, other.visible_shadow), (False, True))
+        other.visible_shadow = False
+        _ = self.do({"do": "light", "shadowless": []}, view=view)
+        self.assertEqual((one.visible_shadow, other.visible_shadow), (True, False))
+        with self.assertRaisesRegex(ValueError, "Bal"):
+            _ = self.do({"do": "light", "shadowless": ["Bal"]}, view=view)
 
     def test_little_of_a_shadow_shows_on_cloth(self) -> None:
         """A costume is shaded by its own form, not by what hangs before it; stone takes every shadow."""
@@ -304,6 +326,36 @@ class Lit(Case):
         self.assertGreater(float(change[165:168, 150:170].max()), 0.05)
         for part in (change[175:245, 185:215], change[244:256, 190:210], change[300:], change[:130]):
             self.assertLess(float(np.abs(part).max()), 0.01)
+
+    def test_a_fill_light_parts_the_planes_of_stone_in_the_shade(self) -> None:
+        """Stone most, what grows by halves, and what a figure wears not at all; and only what lies in the shade."""
+        steps = []
+        for kind in ("ROCK", None, "CLOTH"):
+            empty()
+            _ = ball()
+            view = self.canvas()
+            if kind is not None:
+                _ = self.do({"do": "finish", "on": "Ball", "kind": kind, "corners": 0, "edges": 0}, view=view)
+            _ = self.do({"do": "light", "side": 180, "height": 5, "shade": "#8080a0"}, view=view)  # from behind it
+            before = self.seen(view).mean(axis=2)
+            _ = self.do({"do": "light", "fill": 1, "fill_side": -90}, view=view)
+            after = self.seen(view).mean(axis=2)
+            steps.append(float((after - before)[190:210, 130:150].mean() - (after - before)[190:210, 250:270].mean()))
+            np.testing.assert_allclose(after[:40], before[:40], atol=1e-6)
+            _ = self.do({"do": "light", "fill": 0}, view=view)
+            np.testing.assert_allclose(self.seen(view).mean(axis=2), before, atol=1e-6)
+        self.assertGreater(steps[0], 0.12, steps)
+        self.assertTrue(0.3 * steps[0] < steps[1] < 0.8 * steps[0], steps)
+        self.assertAlmostEqual(steps[2], 0.0, places=4)
+
+    def test_mist_begins_as_far_off_as_it_is_told(self) -> None:
+        view = self.valley({"do": "mist", "level": 2, "half": 60, "patches": 0, "colour": "#ff00ff"})
+        thick = self.seen(view)
+        _ = self.do({"do": "mist", "clear": 60}, view=view)
+        clear = self.seen(view)
+        purple = [[float((seen[rows, 20:60, 2] - seen[rows, 20:60, 1]).mean()) for rows in (slice(216, 224), slice(330, 350))] for seen in (thick, clear)]
+        self.assertLess(purple[1][1], 0.1 * purple[0][1] + 0.01, purple)  # some thirty metres off
+        self.assertGreater(purple[1][0], 0.6 * purple[0][0], purple)
 
     def test_light_streams_from_a_sun_in_the_picture(self) -> None:
         view = self.valley({"do": "light", "haze": 200})
@@ -581,11 +633,53 @@ class Ground(Case):
         empty()
         np.testing.assert_allclose(places(self.hewn(kind="masses", seed=3)), first, atol=1e-5)
 
-    def test_what_kind_of_rock_is_checked(self) -> None:
-        for step, word in (({"kind": "GRANITE"}, "BEDS, MASSES"), ({"kind": "MASSES", "strata": 0.5}, "strata")):
-            with self.subTest(step=step), self.assertRaisesRegex(ValueError, word):
+    def test_beds_run_through_masses(self) -> None:
+        """All along the cliff the rock steps out and back at the same heights, and stays closed and true to its outline."""
+        rows = np.linspace(-7.0, 7.0, 160)
+        stepped = []
+        for strata in (0.0, 1.0):
+            told = []
+            for seed in range(2):
                 empty()
-                _ = self.hewn(**step)
+                obj = self.hewn(kind="MASSES", seed=seed, strata=strata, faces=60_000)
+                mesh = obj.data
+                starts = np.empty(len(mesh.loops), dtype=np.int32)
+                mesh.loops.foreach_get("edge_index", starts)
+                self.assertEqual(int((np.bincount(starts, minlength=len(mesh.edges)) % 2).sum()), 0)
+                steps = np.abs(np.diff(self.front(obj, rows), axis=0))
+                told.append(float(np.nanmean((steps > 0.12) & (steps < 1.2))))
+            stepped.append(told)
+        self.assertGreater(min(stepped[1]), 1.5 * max(stepped[0]), stepped)
+
+    def test_small_stones_lie_on_masses(self) -> None:
+        """Something bears each of them and something is behind it: none floats beside the cliff or stands out of its outline."""
+        with unittest.mock.patch.object(_rock, "_wedged", return_value=[]):
+            bare = self.hewn(kind="MASSES", seed=2, rough=1.0, faces=60_000)
+            without, depth = places(bare), self.front(bare, np.linspace(-7.0, 7.0, 90))
+        empty()
+        obj = self.hewn(kind="MASSES", seed=2, rough=1.0, faces=60_000)
+        here, nearer = places(obj), depth - self.front(obj, np.linspace(-7.0, 7.0, 90))
+        for axis in (0, 2):
+            self.assertAlmostEqual(here[:, axis].min(), without[:, axis].min(), delta=0.6)
+            self.assertAlmostEqual(here[:, axis].max(), without[:, axis].max(), delta=0.6)
+        stones = nearer > 0.3
+        self.assertTrue(0.005 < float(np.nanmean(stones)) < 0.25, float(np.nanmean(stones)))
+        graph = bmesh.new()
+        graph.from_mesh(obj.data)
+        ahead = [next(iter(graph.verts))]
+        seen = set(ahead)
+        while ahead:
+            for edge in ahead.pop().link_edges:
+                for vertex in edge.verts:
+                    if vertex not in seen:
+                        seen.add(vertex)
+                        ahead.append(vertex)
+        self.assertEqual(len(seen), len(graph.verts))  # all of it is one piece
+        graph.free()
+
+    def test_what_kind_of_rock_is_checked(self) -> None:
+        with self.assertRaisesRegex(ValueError, "BEDS, MASSES"):
+            _ = self.hewn(kind="GRANITE")
 
     def test_rock_is_not_hewn_from_a_sheet(self) -> None:
         _ = plane()
@@ -636,6 +730,26 @@ class Ground(Case):
         warm = seen[..., 0] - seen[..., 2]
         under, beside = warm[:, 170:230], np.concatenate([warm[:, 60:110], warm[:, 290:340]], axis=1)
         self.assertGreater(float(np.percentile(under, 98)), float(np.percentile(beside, 98)) + 0.1)
+
+    def test_the_suns_sparks_are_dashes(self) -> None:
+        """Far off as close by they lie across the view, wider than they are tall: no blocks that stand on end."""
+        _ = self.lake()
+        for back, up in ((-7, 3.0), (-60, 24.0)):
+            view = str(hand.look(stand=(0, back, up), toward=(0, 2, 0.0), lens=35 if back > -10 else 180, size=SIZE)["view"])
+            _ = self.do({"do": "sky", "colours": ["#708090", "#405060"], "texture": 512},
+                        {"do": "light", "side": 180, "height": 25, "colour": "#ff9040", "glow": 0, "haze": 0}, view=view)
+            corners = _eyes.held(view).view.project(np.array([[x, y, 0.0] for x in (-2.0, 2.0) for y in (0.0, 4.0)]))[0]
+            left, top = corners.min(axis=0).astype(int)
+            right, bottom = corners.max(axis=0).astype(int)
+            seen = self.seen(view)[top:bottom, left:right]  # open water, without its shore
+            bright = seen[..., 0] > np.median(seen[..., 0]) + 0.2
+            self.assertGreater(int(bright.sum()), 60)
+            runs = []
+            for lines in (bright, bright.T):
+                edges = np.diff(np.pad(lines.astype(np.int8), ((0, 0), (1, 1))), axis=1)
+                runs.append(np.nonzero(edges == -1)[1] - np.nonzero(edges == 1)[1])
+            self.assertGreater(float(runs[0].mean()), 1.6 * float(runs[1].mean()), (back, runs[0].mean(), runs[1].mean()))
+            self.assertLess(int(runs[1].max()), 16)
 
     def test_what_far_water_mirrors_can_be_told(self) -> None:
         """Two posts on the far shore stand in the water as two, with a gap between them."""

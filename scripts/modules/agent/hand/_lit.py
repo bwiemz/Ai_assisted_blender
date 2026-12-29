@@ -43,7 +43,7 @@ from ._picture import (
 )
 from ._sky import FAR, behind, sky_towards
 from ._water import FALLING, MIST, WATER, mirrored, washed
-from ._work import CAST_ON, HEWN, LOCK, linear
+from ._work import CAST_ON, FINISHED, HEWN, LOCK, linear
 
 if TYPE_CHECKING:
     from ..toon import ToonSettings
@@ -91,6 +91,10 @@ class Light:
     beams: float = 0.0
     #: How bright the edges are that a sun in front of the viewer catches.
     rim: float = 0.0
+    #: Which way the brighter side of the sky lies for what stands in the shade, and how much brighter it is; None for the sun's side,
+    #: and then for hewn stone only.
+    fill: tuple[float, float, float] | None = None
+    fill_much: float = 0.0
     #: Mists that lie in low places, one row each: see ``_mist``.
     mist: tuple[Any, ...] = ()
 
@@ -296,18 +300,34 @@ def _toon_part(sight: Sight, k: int, own: ToonSettings, spots: Any, base: Floats
     return out, bright, face
 
 
-def _open_sky(normals: Floats, toward: Floats) -> Floats:
+def _open_sky(normals: Floats, toward: Floats, light: Light, hard: Any = 1.0) -> Floats:
     """How much more or less light a place in the shade gets from the sky the way it faces, a colour each: from above more than from
-    below, and more and warmer from the half of the sky the sun stands in. Without it stone in the shade is one flat shape."""
-    level = toward * (1.0, 1.0, 0.0)
-    level /= max(float(np.linalg.norm(level)), 1e-6)
-    side = (normals @ level) * (1.0 - 0.6 * max(float(toward[2]), 0.0))  # the higher the sun, the more alike are all sides
-    return (0.72 + 0.46 * (0.5 + 0.5 * normals[:, 2]))[:, None] * (1.0 + 0.42 * side[:, None] * (1.15, 1.0, 0.75))
+    below, and more and warmer from the brighter side of the sky. Without it stone in the shade is one flat shape. What grows lets
+    light through, and so is ``hard`` by halves."""
+    if light.fill is None or light.fill_much <= 0.0:
+        level = toward * (1.0, 1.0, 0.0)
+        level /= max(float(np.linalg.norm(level)), 1e-6)
+        side = (normals @ level) * (1.0 - 0.6 * max(float(toward[2]), 0.0))  # the higher the sun, the more alike are all sides
+        return (0.72 + 0.46 * (0.5 + 0.5 * normals[:, 2]))[:, None] * (1.0 + 0.42 * side[:, None] * (1.15, 1.0, 0.75))
+    # A plane turned to it is plainly light, one turned from it plainly dark, and those between are nearer to the one or the other.
+    side = normals @ np.array(light.fill)
+    side = 0.6 * side + 0.4 * np.tanh(3.0 * side)
+    much = light.fill_much * hard
+    warm, cool = np.array((1.16, 1.0, 0.76)), np.array((0.9, 1.0, 1.12))
+    high = np.clip(normals[:, 2], -1.0, 1.0)
+    tone = np.exp2(much * (1.6 * side + 0.3 * high) - 0.1 * much)[:, None]
+    return tone * (1.0 + np.broadcast_to(much, side.shape)[:, None] * np.where(side[:, None] > 0.0, side[:, None] * (warm - 1.0), -side[:, None] * (cool - 1.0)))
+
+
+def _is_worn(owner: Any) -> bool:
+    """Whether a thing is of the kind figures wear or are made of, whose shade is kept clean."""
+    return owner.get(FINISHED, "ROCK") != "ROCK"
 
 
 def _edged(sight: Sight, light: Light, toward: Floats, covered: Bools) -> Floats32 | None:
     """How much of the sun each pixel catches at the edge of a thing: with the sun in front of the viewer, light creeps round what stands
-    before it, on the side towards the sun. A picture's edges are found in its depths: where the next place that way lies far behind."""
+    before it, on the side towards the sun. A picture's edges are found in its depths: where the next place that way lies far behind, not
+    where one tuft of a meadow stands before the next."""
     view = sight.view
     front = float(_step(0.05, 0.6, toward @ view.direction))
     if light.rim <= 0.0 or front <= 0.0:
@@ -336,7 +356,7 @@ def _edged(sight: Sight, light: Light, toward: Floats, covered: Bools) -> Floats
         told = (back_x > -0.5) & (back_x < view.width - 0.5) & (back_y > -0.5) & (back_y < view.height - 0.5)
         with np.errstate(invalid="ignore"):
             jump = ((at(step) - far) - 2.0 * np.maximum(far - at(-step), 0.0)) / np.maximum(far, 1e-6)
-        much += share * told * np.nan_to_num(_step(0.004, 0.012, jump), nan=0.0, posinf=1.0, neginf=0.0).astype(np.float32)
+        much += share * told * np.nan_to_num(_step(0.012, 0.035, jump), nan=0.0, posinf=1.0, neginf=0.0).astype(np.float32)
     # A blade of grass is all edge, and a meadow of them would be bleached: what is hardly wider than the line keeps its colour.
     with np.errstate(invalid="ignore"):
         other = (at(-6.0 * max(wide, 0.6)) - far) / np.maximum(far, 1e-6)
@@ -480,6 +500,16 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
         bright = np.minimum(_step(0.44, 0.7, 0.5 * (normals @ toward) + 0.5), sunlit)[:, None]
         up = (0.5 + 0.5 * normals[:, 2])[:, None]
         filled = shade * (0.78 + 0.34 * up)
+        if given.fill_much > 0.0:
+            shaped = np.array([not _is_worn(entry.owner) for entry in sight.parts]) & ~wet
+        else:
+            shaped = np.array([HEWN in cast(Any, entry.owner).data for entry in sight.parts])
+        open_ = np.ones_like(places)
+        if (of_these := np.flatnonzero(shaped[part])).size:
+            stone = np.array([entry.owner.get(FINISHED) == "ROCK" or HEWN in cast(Any, entry.owner).data for entry in sight.parts])
+            open_[of_these] = _open_sky(normals[of_these], toward, given, np.where(stone[part[of_these]], 1.0, 0.5))
+        if given.fill_much > 0.0:
+            filled = filled * open_
         colours = base * (filled + (sun - filled) * bright)
         triangles = sight.triangle[rows, columns]
         for k, here in by_part(part):
@@ -493,8 +523,8 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
                 colours[here] = found * _foamy(given) if FALLING in cast(Any, sight.parts[k].owner) else found
                 corner[here] = 0.0
                 continue
-            if HEWN in cast(Any, sight.parts[k].owner).data:
-                found *= 1.0 + (_open_sky(normals[here], toward) - 1.0) * (1.0 - is_lit[:, None])
+            if shaped[k]:
+                found *= 1.0 + (open_[here] - 1.0) * (1.0 - is_lit[:, None])
             colours[here] = found * (1.0 + (sun - 1.0) * is_lit[:, None])
             if face.any():
                 # A face stays clean: its form is in its own shadow and lines. So does the forehead over it, or a gap in the fringe shows an edge.

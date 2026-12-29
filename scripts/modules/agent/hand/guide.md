@@ -236,11 +236,22 @@ The picture a game shows of its world is mostly another one: evening, from high 
   (100), the valley with river, woods and ruins (150 to 400), the landmark on its rock (600), mountains (1400 and more). Draw each in the one view you compose in, with its `depth` in metres.
 - The sun low in the picture, behind the landmark or in its opening (`light` with `at`, `colour` #ffd9a0, `shade` a blue #5a6cb0, `strength` 1.15, `haze` 2200 to 3200, `beams` 0.5, `rim` 0.8, `glow` 0.35). `haze_colour` and the mist's `colour` a lavender (#a79bb6, #bca9b8): what is far
   goes cool, and warm by itself round the sun. Left to the sky's colour, all the land turns yellow.
+  With such a sun nearly all one sees lies in shade: `fill` 0.6 to 1 gives the frame's rock its planes back, and `shadowless` for the landmark and its rock lets the sun into the valley. Not for hills with slopes to the sun: what casts no shadow has none on itself either, and they glow in streaks.
 - `mist` at the valley's floor (`half` 170 to 190, `patches` 0.75) with firs, piers and the landmark's rock standing in it.
-- Rock with `kind` MASSES, a darker `colour` for the frame than for what is far off, from the `form` on: paint laid over a `finish` covers its cracks. Bushes and leaning pines on the frame's ledges, a few trails of ivy.
+- Rock with `kind` MASSES, a darker `colour` for the frame than for what is far off, from the `form` on: paint laid over a `finish` covers its cracks. For the frame `size` a tenth of its height, `ledges` 0.35, `rough` 1, `strata` 0.25 at most and 60,000 `faces`; hew
+  five or six `seed`s and keep the one with a few great slanted planes and upright cracks. Smaller masses, or beds at even heights from top to bottom, look like stacked boxes;
+  great ones that stay bare look inflated: they want a second size of cracks and chips on their faces, which `rock` does not give them, so `paint` it in (thin dark strokes with `taper` that branch, then `where` EDGE for the light along them), most of all near the eye. Then two large, faint patches of a warmer and a cooler stone (`paint` with `grain` 1, `opacity` 0.45). Bushes in eight to ten clumps, large in the middle and small round it, with bare rock between them, fine grass on the ledges, a few trails of ivy: one bush every
+  few metres is a pattern.
+- The landmark is as dark as its place says: with the sun behind it, its front is in shade, and only its edge is bright. Hundreds of small blocks make it colossal, a few large ones a toy; stains and moss in faint patches.
 - Everything points to the landmark: the river in an S from the lower corner, the cloud banks (`cloud` SWEEP), a bridge, a fall straight below its gate. Give it one thing that is broken and does not fall, and something small beside it that tells how large it is: steps, a door, birds.
-- The river is carved last: first the hills on its banks, then a bed level with the ground (`land` with `to`), then deeper (`by` -5), then a narrow channel a little deeper still, or a rise in it dams the water.
-- Woods in groups with clear ground between, tall in the middle and small at the edge, two or three hundred firs in all; the river stays in sight. Tufts no higher than half a metre in the valley: larger ones make a model of it.
+- The river is carved last: first the hills on its banks, then a bed level with the ground (`land` with `to`), then deeper (`by` -5), then a narrow channel a little deeper still, or a rise in it dams the water. Let it swell in its bends and narrow to half between them, or it is a ribbon.
+  Water `clear` about 2, shallow colour a green, deep one a dark blue: with much more it turns milky. Stones, reeds and shrubs along both banks (copies set where the ground is just below and just above the water), or its edge is a cut in paper.
+- Falls in two or three strands of unequal width, stones at the lip and at the foot of each.
+- Behind the last hill a flat sea to the horizon, or mist: the edge of the ground shows as a bright line.
+- Woods in groups with clear ground between, tall in the middle and small at the edge, two or three hundred trees in all, not only firs: every third or fourth one a broad tree, and a few of those in autumn colours; the river stays in sight.
+  A fir is a trunk with fifty to a hundred separate boughs that hang and thin out towards the top, in four or five kinds, one of them half bare; a cone with needles on it is a toy. Make a light version of each (a tenth of the faces) for all that stand more than 200 metres off.
+  Tufts no higher than half a metre in the valley: larger ones make a model of it.
+  At the figure's feet more and finer blades rather than larger ones, in drifts, with a few tall stalks and flowers of two colours; stiff thick blades steal the eye from the figure.
 - One accent of colour that is in the costume or the sky too, in three to five places: blossom trees by the ruins, petals in the wind.
 - Tones: half of the picture darker than a lightness of 55, the near third around 40, few strong colours, and the light ones warmer than the dark ones.
 

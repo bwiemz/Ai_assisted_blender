@@ -122,7 +122,8 @@ which it goes over into what is round it; `rough` 0 to 1; `smooth` false keeps c
 
 ## rock
 Hew a `form` or `block` that has about the right outline into rock. `on` one name or several; `kind` BEDS or MASSES. `size` 60 pixels, how large the middle blocks are; `ledges`, `rough` (0 to 1, how uneven), `faces` in all; `seed`. Then `finish` ROCK, then `paint` with `where` UP for grass on its ledges.
-MASSES: great rounded masses that lie in one another, each a few broad planes with worn edges and a corner gone here and there, few cracks: calm rock that reads from far off, and the rock of a frame. `size` an eighth to a twelfth of its height; `ledges` 0 tall ones to 1 low ones, with more corners gone.
+MASSES: great rounded masses that lie in one another, each a few broad planes with worn edges and a corner gone here and there, few cracks: calm rock that reads from far off, and the rock of a frame. `size` an eighth to a twelfth of its height; `ledges` 0 tall ones to 1 low ones, with more corners gone;
+`strata` 0 to 1 lays beds through all of them, which step out and back at one height and fade in places; `rough` also leaves small stones on the ledges and in the joints.
 BEDS: blocks that lie in layers, with flat sides that thin flakes came off, level tops to plant on, ledges, worn beds and broken corners; what could not stand is left out. A cliff four to six blocks high also gets gullies from its top to its foot, blocks three times as large on the buttresses between them and small ones in them, and keeps the outline you drew;
 `ledges` 0 tall columns to 1 low slabs; `strata` 0 to 1, how much hard and soft beds run on through all blocks at one height, as in a real cliff.
 With `size` about as wide as the thing itself it is one boulder, whatever the kind: a few broad sides, shoulders aslant, `ledges` where pieces are gone.
@@ -130,7 +131,7 @@ With `size` about as wide as the thing itself it is one boulder, whatever the ki
 ## water
 Fill a hollow of a ground with water. `at` a pixel of its shore, not of its bottom; `rise` metres higher or lower than the ground is there (-0.5 leaves a bank); `colour` where it is shallow,
 `deep`, `foam`; `clear` metres down to which the bed shows; `shore` metres of foam; `on` the ground; `texture`; `name`; `seed`. LIT mirrors in it, breaks it in foam round whatever stands in it now,
-wets stone and sand just above it, `shore` wide, and lays the path of a low sun on it.
+wets stone and sand just above it, `shore` wide, and lays the path of a low sun on it, in dashes. Seen from high up it shows its own colours, and mirrors only where it is calm.
 
 ## fall
 Water that falls over a cliff. `path` from its lip down to where it lands (drawn from above the rock's edge, it begins at the edge; `lip` in the answer says where: set stones and grass on both sides of it, as where a stream comes out); `width` 40 pixels, or several along it; `on` the cliff: it follows the rock, and springs off what stands out;
@@ -185,12 +186,14 @@ or SWEEP: a torn bank that streams along its `path`, `width` pixels, one or seve
 `colour`, `shade`; `opacity`; `seed`. First `sky` and `light`. One large heap, two or three small ones, much of the sky clear.
 
 ## mist
-Mist in the low places of a land, in LIT pictures with perspective. `at` a pixel of the land as high as it reaches, or `level` in metres; `fade` 12 metres over which it thins out above that; `half` 260 metres of it that take half of a colour; `patches` 0 even to 1 torn into banks (0.6), `size` 90 metres each;
+Mist in the low places of a land, in LIT pictures with perspective. `at` a pixel of the land as high as it reaches, or `level` in metres; `fade` 12 metres over which it thins out above that; `half` 260 metres of it that take half of a colour; `patches` 0 even to 1 torn into banks (0.6), `size` 90 metres each; `clear` metres from the eye that it leaves free, so that the near ground keeps its colours;
 `colour` (left out: the air's); `seed`; `name`, for more than one; `off` true. What is left out stays as it was. Trees, piers and rocks that rise out of it part the depths.
 
 ## light
 The light of the scene, in the pictures of mode LIT, in the file and in a render. `side` 35 degrees round from behind you to the right (below 0 to the left) and `height` 45 up, or `at` the pixel of the sky where the sun
 stands; `colour`; `strength` 1; `shade` what is left of a colour in the shade; `haze` metres at which air has taken half of a colour (a valley 400 to 1000; 0 none), `haze_colour` (left out: the sky's); `glow` 0.25;
+`fill` 0 to 1, a second, weak light in the shade, from `fill_side` degrees (-90, the left), that parts the planes of rock which the sun does not reach (stone most, plants by halves, clothes not at all);
+`shadowless` names of things that cast no shadow (`Table*` for several, `[]` for none): a landmark before a low sun lays half a valley in the dark. Such a thing has no shadow on itself either;
 `vivid` 0 to 1, stronger colours in the end; `clouds` 0 to 1, how much of the land lies in the shadow of clouds (0.35 parts a wide green; in LIT pictures only), `cloud_size` 60 metres, `cloud_seed` where; `sunlit` and `shaded`, lists of `[x, y]` or `[x, y, wide]` in
 pixels: there the clouds part, or one stands before the sun, whatever the seed (`[]` for none);
 for a sun in the picture, in LIT pictures only: `beams` 0 to 1, light that streams past what stands before it (0 at first; 0.5 is plain to see), and `rim` 0 to 2, the bright edge it gives to what stands against it, on the side towards it (0 at first; try 0.8); `off` true. What is left out stays as it was.

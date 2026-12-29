@@ -316,12 +316,18 @@ def _sweep(work: Work, line: Floats, breadth: Floats, much: float, lit: Floats, 
     before = 0.2 * thick
     for off, weight in ((0.02, 0.2), (0.05, 0.35), (0.1, 0.5), (0.17, 0.5), (0.27, 0.4), (0.4, 0.3)):
         before += weight * towards(thick, off)
-    # The heaps on it have a side to the sun too: one sees its form within the shade.
+    # The heaps on it have a side to the sun too, in three sizes: one sees its form within the shade.
     round_ = ((1.0 - heaps) + 0.35 * (1.0 - small)).astype(np.float32)
-    raised = 0.6 * (round_ - towards(round_, 0.05)) + 0.8 * (large - towards(large.astype(np.float32), 0.12)) / 0.25
-    light = np.exp(-1.05 * before) + 0.2 * np.clip(raised, -0.8, 1.0) * _eased(0.0, 0.3, thick)
-    tone = 0.45 * _eased(0.24, 0.42, light) + 0.55 * _eased(0.0, 0.95, light)
-    tone = np.clip(tone * (0.72 + 0.5 * near), 0.0, 1.0)[..., None].astype(np.float32)
-    middle = 0.45 * dark + 0.55 * lit
+    broad = large.astype(np.float32)
+    raised = 0.42 * (round_ - towards(round_, 0.05)) + 3.2 * (broad - towards(broad, 0.12)) + 0.9 * (thick - towards(thick, 0.09))
+    formed = 0.5 + 0.5 * np.tanh(1.3 * raised)
+    through = np.exp(-1.05 * before)
+    deep_ = _eased(0.0, 0.35, thick)  # where it is thin there is no form to see, only light
+    light = through * (0.8 + 0.2 * formed) + (0.42 * formed + 0.10 * near) * (1.0 - through) * deep_
+    tone = 0.25 * _eased(0.36, 0.62, light) + 0.75 * np.clip(1.05 * light, 0.0, 1.0)
+    tone = np.clip(tone * (0.76 + 0.44 * near), 0.0, 1.0)[..., None].astype(np.float32)
+    # The sun shines through it close by: there its shade is warm, and coolest far off.
+    dark = dark * (0.9, 0.94, 1.0) + 0.45 * np.asarray(near, dtype=np.float32)[..., None] * (0.55 * lit + 0.45 * dark - dark * (0.9, 0.94, 1.0))
+    middle = 0.5 * dark + 0.5 * lit * (1.0, 0.95, 0.93)
     rgb = np.where(tone < 0.5, dark + 2.0 * tone * (middle - dark), middle + (2.0 * tone - 1.0) * (lit - middle))
     return low, scale, cover.astype(np.float32), rgb
