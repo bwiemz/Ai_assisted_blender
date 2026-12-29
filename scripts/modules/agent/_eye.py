@@ -424,6 +424,21 @@ def _gather(view: View, depsgraph: bpy.types.Depsgraph, only: Collection[int] | 
     return sorted(parts, key=lambda part: part.distance)
 
 
+def _that_fit(parts: list[Part], eye: Floats | None) -> list[Part]:
+    """As many of the parts as can be drawn, in their order. What is smallest as seen from ``eye`` is left out first (from nowhere, as the
+    sun: what is smallest), and not what is farthest: the middle of the ground under everything is far off, too."""
+    if sum(part.triangles for part in parts) <= _MOST_TRIANGLES:
+        return parts
+    seen = [part.radius if eye is None else part.radius / max(float(np.linalg.norm(part.middle - eye)) - part.radius, 1e-3 * part.radius, 1e-9) for part in parts]
+    kept: set[int] = set()
+    total = 0
+    for k in sorted(range(len(parts)), key=lambda k: -seen[k]):
+        if total + parts[k].triangles <= _MOST_TRIANGLES:
+            total += parts[k].triangles
+            kept.add(k)
+    return [part for k, part in enumerate(parts) if k in kept]
+
+
 def see(view: View, cache: dict[int, _Table] | None = None, *, only: Collection[int] | None = None,
         extra: Callable[[bpy.types.Mesh], Any] | None = None) -> Sight:
     """What a view shows of the scene as it is now; ``cache``: an earlier ``Sight``'s, if nothing changed since.
@@ -438,7 +453,6 @@ def see(view: View, cache: dict[int, _Table] | None = None, *, only: Collection[
     depth = np.full(pixels, np.inf, dtype=np.float32)
     drawn: list[Part] = []
     tables: dict[int, _Table] = {}
-    total = 0
     to_clip = view.to_clip.copy()
     if view.perspective:
         # Depths of -near / distance: the same order, but far things keep their precision in 32 bits.
@@ -450,10 +464,7 @@ def see(view: View, cache: dict[int, _Table] | None = None, *, only: Collection[
                                depth_buffer=depth, tri_buffer=triangle, bary_buffer=weights, object_buffer=part,
                                id_seed=index, skip_attribute=SKIP_ATTRIBUTE)
 
-    for entry in waiting:
-        if total + entry.triangles > _MOST_TRIANGLES:
-            continue
-        total += entry.triangles
+    for entry in _that_fit(waiting, view.eye if view.perspective else None):
         index = len(drawn)
         if entry.mesh is not None:
             draw(entry.mesh, entry.matrix, index)
@@ -510,11 +521,7 @@ def shadow_maps(squares: Sequence[tuple[Floats, Floats, float]], size: int, only
         view[0, :3], view[1, :3], view[2, :3] = axes[0] / half, axes[1] / half, -axes[2] / reach
         view[0, 3], view[1, 3], view[2, 3] = -centre[0] / half, -centre[1] / half, middle / reach
         views.append(view)
-    total = 0
-    for part in casters:
-        total += part.triangles
-        if total > _MOST_TRIANGLES:
-            break
+    for part in _that_fit(casters, None):
         on = [k for k, (_axes, centre, half) in enumerate(squares) if (np.abs(axes[:2] @ part.middle - centre[:2]) < half + part.radius).all()]
         evaluated = None
         mesh = part.mesh

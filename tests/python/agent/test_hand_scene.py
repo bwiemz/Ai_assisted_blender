@@ -20,7 +20,7 @@ from typing import Any, ClassVar, override
 import bmesh
 import bpy
 import numpy as np
-from agent import face_sdf, hand, hero, image, toon
+from agent import _eye, face_sdf, hand, hero, image, toon
 from agent.hand import _eyes, _finish, _lit, _rock, _water, _work
 from agent.hand._relief import chipped
 from agent.hand._work import CAST_ON, LAID_OUT, history
@@ -328,10 +328,44 @@ class Lit(Case):
         for part in (change[175:245, 185:215], change[244:256, 190:210], change[300:], change[:130]):
             self.assertLess(float(np.abs(part).max()), 0.01)
 
+    def test_a_thing_close_behind_hides_the_sun_from_an_edge(self) -> None:
+        """A line of light is for what stands against the sky: round every slab of a cliff it parts them like tiles. What is worn keeps its lines."""
+        shares = []
+        for made in ("ROCK", "CLOTH"):
+            line = []
+            for behind in (0.6, 9.0):
+                empty()
+                for name, at, size in (("Slab", (0.0, 0.0, 0.0), (1.0, 0.2, 1.0)), ("Wall", (0.0, behind, 0.0), (9.0, 0.2, 9.0))):
+                    bpy.ops.mesh.primitive_cube_add(size=1.0, location=at)
+                    bpy.context.object.name, bpy.context.object.scale = name, size
+                bpy.context.view_layer.update()
+                view = hand.look(stand=(0, -6, 0), toward=(0, 0, 0), size=(SIZE, SIZE), grid=False)["view"]
+                _ = self.do({"do": "finish", "on": "Slab", "kind": made}, {"do": "light", "side": 160, "height": 25, "rim": 0}, view=view)
+                dull = self.seen(view)
+                _ = self.do({"do": "light", "rim": 1}, view=view)
+                line.append(float((self.seen(view) - dull)[140:165, 180:220].max()))  # the top edge of the slab
+            shares.append(line[0] / line[1])
+        self.assertLess(shares[0], 0.35, shares)
+        self.assertGreater(shares[1], 0.7, shares)
+
+    def test_the_shade_of_a_crown_has_a_light_and_a_dark_side(self) -> None:
+        """With the sun behind it, a crown is lighter and warmer above than beneath, and not a dark middle in a bright outline."""
+        _ = ball()
+        view = self.canvas()
+        _ = self.do({"do": "poly", "points": [[200, 40], [212, 25], [200, 10], [188, 25]], "name": "Leaf"}, view=view)
+        _ = self.do({"do": "paint", "on": "Ball", "all": True, "colour": "#4f8a3c"},
+                    {"do": "coat", "what": "Leaf", "on": "Ball", "count": 900, "tilt": 0.1, "sheer": 0.2, "under": True, "vary": 0, "name": "Leaves"},
+                    {"do": "remove", "on": "Leaf"}, {"do": "light", "side": 180, "height": 5}, view=view)
+        picture = self.seen(view)
+        above, beneath = picture[125:145, 180:220].reshape(-1, 3).mean(axis=0), picture[255:275, 180:220].reshape(-1, 3).mean(axis=0)
+        self.assertGreater(float(above.mean()), 1.5 * float(beneath.mean()))
+        self.assertGreater(float(above[0] / above[2]), 1.05 * float(beneath[0] / beneath[2]))
+        self.assertGreater(float(beneath[1]), 0.06)  # and not black
+
     def test_the_sun_shines_through_what_grows(self) -> None:
         """With the sun behind a crown its rim glows and its middle does not, as deep as is told, also once it is one with its trunk."""
         seen = []
-        for deep in (0.0, 0.3, 0.8):
+        for deep in (0.0, 0.8, 1.4):
             empty()
             _ = ball()
             view = self.canvas()
@@ -340,15 +374,71 @@ class Lit(Case):
                         {"do": "remove", "on": "Leaf"}, {"do": "merge", "op": "JOIN", "on": "Ball", "with": "Leaves"}, {"do": "light", "side": 180, "height": 5}, view=view)
             self.assertEqual(_work.SHEER in bpy.data.objects["Ball"].data.attributes, deep > 0.0)
             seen.append(self.seen(view))
+        # From its side to its middle, half way up, where its shade is neither the light one above nor the dark one beneath.
         glow = []
         for picture in seen:
-            green = picture[90:310, 90:310, 1]
-            glow.append(int((green > 1.2 * float(green[100:140, 90:130].mean())).sum()))
-        self.assertGreater(glow[1], 4 * glow[0], glow)
-        self.assertGreater(glow[2], 1.5 * glow[1], glow)
-        self.assertLess(glow[2], 0.4 * 38_000, glow)  # of all of the crown
+            row = picture[185:215, 101:200, 1].mean(axis=0)
+            glow.append(int((row > 1.3 * float(row[-20:].mean())).sum()))
+        self.assertLess(glow[0], 2, glow)
+        self.assertGreater(glow[1], 1, glow)
+        self.assertGreater(glow[2], 2.5 * glow[1], glow)
+        self.assertLess(glow[2], 50, glow)
         with self.assertRaisesRegex(ValueError, "sheer"):
             _ = self.do({"do": "poly", "points": [[200, 40], [212, 25], [200, 10], [188, 25]], "name": "Leaf"}, {"do": "coat", "what": "Leaf", "on": "Ball", "sheer": -1})
+
+    def test_a_crown_is_leaves_all_through(self) -> None:
+        """What shows between the leaves of a crown lets the sun in as they do: left as it is, it is black flecks in what glows."""
+        dark = []
+        for under in (False, True):
+            empty()
+            _ = ball()
+            view = self.canvas()
+            _ = self.do({"do": "poly", "points": [[200, 40], [212, 25], [200, 10], [188, 25]], "name": "Leaf"}, view=view)
+            _ = self.do({"do": "paint", "on": "Ball", "all": True, "colour": "#4f8a3c"},
+                        {"do": "coat", "what": "Leaf", "on": "Ball", "count": 500, "tilt": 0.1, "sheer": 0.8, "under": under, "name": "Leaves"},
+                        {"do": "light", "side": 125, "height": 20}, view=view)
+            self.assertEqual(_work.SHEER in bpy.data.objects["Ball"].data.attributes, under)
+            sunny = self.seen(view)[120:280, 215:275, 1]
+            about = np.lib.stride_tricks.sliding_window_view(np.pad(sunny, 7, mode="edge"), (15, 15))
+            dark.append(float((sunny < 0.7 * np.median(about, axis=(2, 3))).mean()))  # than what is round it: a fleck, and no shade
+        self.assertGreater(dark[0], 0.04, dark)
+        self.assertLess(dark[1], 0.1 * dark[0], dark)
+        with self.assertRaisesRegex(ValueError, "under"):
+            _ = self.do({"do": "coat", "what": "Leaves", "on": "Ball", "under": True})
+
+    def test_the_shade_of_leaves_lies_in_masses(self) -> None:
+        """Leaves that stand off a crown shade it together, and not each the next: that would be a speckle."""
+        _ = ball()
+        view = self.canvas()
+        _ = self.do({"do": "poly", "points": [[200, 40], [212, 25], [200, 10], [188, 25]], "name": "Leaf"}, view=view)
+        _ = self.do({"do": "paint", "on": "Ball", "all": True, "colour": "#4f8a3c"},
+                    {"do": "coat", "what": "Leaf", "on": "Ball", "count": 900, "tilt": 0.6, "sheer": 0.4, "under": True, "name": "Leaves"},
+                    {"do": "remove", "on": "Leaf"}, {"do": "light", "side": 35, "height": 45}, view=view)
+        sunny = self.seen(view)[130:200, 200:270].mean(axis=2)
+        self.assertLess(float(np.abs(np.diff(sunny, axis=1)).mean()) / float(sunny.mean()), 0.05)
+
+    def test_what_is_smallest_is_left_out_first(self) -> None:
+        """When there is more than can be drawn, the ground under everything stays, though its middle is far off, and it keeps its shadows."""
+        ground = plane("Ground", 400.0, 60)
+        ground.location.y = 150.0
+        for k in range(12):
+            _ = ball(f"Ball{k}", (-3.3 + 0.6 * k, 2.0, 0.25), 0.25)
+        great = ball("Great", (2.0, 12.0, 2.0), 2.0)
+        bpy.context.view_layer.update()
+        counts = [sum(len(polygon.vertices) - 2 for polygon in obj.data.polygons) for obj in (ground, great)]
+        view = hand.look(stand=(0, -6, 3), toward=(0, 4, 0.5), size=(SIZE, SIZE), grid=False)["view"]
+        whole = self.seen(view)
+        with unittest.mock.patch.object(_eye, "_MOST_TRIANGLES", sum(counts) + 4 * counts[1]):
+            told = hand.look(view=view, mode="LIT", grid=False)
+        self.assertTrue(any("8 things, the smallest here, were left out" in note for note in told["notes"]), told["notes"])
+        held = shown(told)[..., :3]
+        beside = (slice(300, 390), slice(20, 380))  # the ground before the balls
+        self.assertLess(float(np.abs(held[beside] - whole[beside]).max()), 0.02)
+        with unittest.mock.patch.object(_eye, "_MOST_TRIANGLES", sum(counts)):
+            axes = np.array(((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)))
+            high = _eye.shadow_maps([(axes, np.array((0.0, 6.0, 0.0)), 9.0)], 90)[0]
+        self.assertTrue(np.isfinite(high).all())  # the ground is there
+        self.assertAlmostEqual(float(high.max()), 4.0, delta=0.05)  # and so is the great one
 
     def test_a_fill_light_parts_the_planes_of_stone_in_the_shade(self) -> None:
         """Stone most, what grows by halves, and what a figure wears not at all; and only what lies in the shade."""
