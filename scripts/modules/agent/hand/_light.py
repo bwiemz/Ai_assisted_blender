@@ -17,6 +17,7 @@ __all__ = ("light", "mist")
 import dataclasses
 import json
 import math
+from functools import partial
 from typing import Any, cast
 
 import bpy
@@ -24,7 +25,7 @@ import numpy as np
 import numpy.typing as npt
 
 from .._numbers import number, shown, whole
-from ._eyes import place_at
+from ._eyes import place_at, things
 from ._lit import KEY, Light, light_from, light_of
 from ._mist import Layer, layers_of, row_of
 from ._sky import painted_sky, sky_towards
@@ -34,6 +35,7 @@ Floats = npt.NDArray[np.float64]
 
 _AIR = "Hand Air"  # the compositor's nodes made here
 _OWN = "agent_hand_air"
+_NO_SHADOW = "agent_hand_no_shadow"  # on an object: 'light' took its shadow away
 _DEEP = 20000.0  # metres: how far the mist is measured
 _POWER = 3.2  # a sun of this many watts a square metre shows a plain colour about as it is
 
@@ -75,7 +77,7 @@ def light(work: Work, *, side: float | None = None, height: float | None = None,
           strength: float | None = None, shade: object = None, haze: float | None = None, haze_colour: object = None,
           glow: float | None = None, vivid: float | None = None, clouds: float | None = None, cloud_size: float | None = None,
           cloud_seed: int | None = None, sunlit: object = None, shaded: object = None, beams: float | None = None,
-          rim: float | None = None, off: bool = False) -> dict[str, Any]:
+          rim: float | None = None, fill: float | None = None, fill_side: float | None = None, shadowless: object = None, off: bool = False) -> dict[str, Any]:
     """The light of the scene: what is left out stays as it was."""
     scene = bpy.context.scene
     assert scene is not None
@@ -83,6 +85,7 @@ def light(work: Work, *, side: float | None = None, height: float | None = None,
     if off:
         if kept is None:
             raise ValueError("off: the scene has no light from here")
+        _shadows(work, [])
         _put(work, scene, None)
         return {"sun": None}
     before = light_of(scene)
@@ -115,6 +118,11 @@ def light(work: Work, *, side: float | None = None, height: float | None = None,
         given["beams"] = number(beams, "beams", low=0.0, high=1.0)
     if rim is not None:
         given["rim"] = number(rim, "rim", low=0.0, high=2.0)
+    if fill is not None:
+        given["fill_much"] = number(fill, "fill", low=0.0, high=1.0)
+    if fill_side is not None or (fill is not None and before.fill is None):
+        side_ = _from_side(work, number(-90.0 if fill_side is None else fill_side, "fill_side", low=-360.0, high=360.0), 38.0)
+        given["fill"] = tuple(round(float(v), 6) for v in side_)
     if clouds is not None:
         given["clouds"] = number(clouds, "clouds", low=0.0, high=1.0)
     if cloud_size is not None:
@@ -124,6 +132,8 @@ def light(work: Work, *, side: float | None = None, height: float | None = None,
     for arg, value in (("sunlit", sunlit), ("shaded", shaded)):
         if value is not None:
             given[arg] = _spots(work, value, arg, given.get("cloud_size", before.cloud_size))
+    if shadowless is not None:
+        _shadows(work, [] if isinstance(shadowless, (list, tuple)) and not shadowless else things(shadowless, "shadowless"))
     now = dataclasses.replace(before, **given)
     _put(work, scene, now)
     if now.haze is not None and not work.view.perspective:
@@ -132,8 +142,24 @@ def light(work: Work, *, side: float | None = None, height: float | None = None,
     return {"sun": [round(v, 3) for v in now.toward], "haze": now.haze, "glow": now.glow, "vivid": now.vivid, "clouds": now.clouds}
 
 
+def _shadows(work: Work, without: list[bpy.types.Object]) -> None:
+    """Let these things, and of those that lost it here no others, throw no shadow."""
+
+    def turn(obj: bpy.types.Object, throws: bool) -> None:
+        obj.visible_shadow = throws
+        if throws:
+            del obj[_NO_SHADOW]
+        else:
+            obj[_NO_SHADOW] = True
+
+    for obj in bpy.data.objects:
+        if (_NO_SHADOW in obj) != (obj in without) and (_NO_SHADOW in obj or obj.visible_shadow):
+            work.journal.ways.append(partial(turn, obj, _NO_SHADOW not in obj))
+            turn(obj, _NO_SHADOW in obj)
+
+
 def mist(work: Work, *, at: object = None, level: float | None = None, fade: float | None = None, half: float | None = None, patches: float | None = None,
-         size: float | None = None, colour: object = None, seed: int | None = None, name: str = "Mist", off: bool = False) -> dict[str, Any]:
+         size: float | None = None, clear: float | None = None, colour: object = None, seed: int | None = None, name: str = "Mist", off: bool = False) -> dict[str, Any]:
     """Lay a mist in the low places of the land, or change the one of that name."""
     if not isinstance(cast(object, name), str) or not name:
         raise ValueError(f"name must be a word, not {shown(name)}")
@@ -168,7 +194,8 @@ def mist(work: Work, *, at: object = None, level: float | None = None, fade: flo
                  old.patches if patches is None else number(patches, "patches", low=0.0, high=1.0),
                  old.size if size is None else number(size, "size", low=0.01, high=1e6),
                  old.seed if seed is None else whole(seed, "seed", low=0, high=10**6),
-                 old.colour if colour is None else cast(Any, tuple(round(float(v), 4) for v in check_colour(colour, "colour"))))
+                 old.colour if colour is None else cast(Any, tuple(round(float(v), 4) for v in check_colour(colour, "colour"))),
+                 old.clear if clear is None else number(clear, "clear", low=0.0, high=1e6))
     _put(work, scene, dataclasses.replace(now, mist=(*rest, row_of(made))))
     if not work.view.perspective:
         work.note("mist shows in views with perspective: look with stand and toward, or through the camera")

@@ -14,7 +14,7 @@ changes, so keeping a mesh costs only what a step then alters. Of a picture the 
 
 from __future__ import annotations
 
-__all__ = ("CAST_ON", "FLOW", "HEWN", "LAID_OUT", "LOCK", "Journal", "Missed", "Work", "box_of", "check_colour", "flips", "history", "linear", "off_line", "path_arg", "point_arg", "replaced", "resampled",
+__all__ = ("CAST_ON", "FINISHED", "FLOW", "HEWN", "LAID_OUT", "LOCK", "Journal", "Missed", "Work", "box_of", "check_colour", "flips", "history", "linear", "off_line", "path_arg", "point_arg", "replaced", "resampled",
            "smoothed", "symmetry", "through")
 
 import math
@@ -47,6 +47,7 @@ CAST_ON = "agent_hand_cast_on"
 #: The property of a mesh made here: how many faces its own UVs were laid out for; 0 for none yet, -1 for not all of them.
 LAID_OUT = "agent_hand_faces"
 #: The mesh property with the size of the blocks that a rock was hewn into, in metres.
+FINISHED = "agent_hand_finish"  # the kind of finish a thing has
 HEWN = "agent_hand_hewn"
 _REACH = 14  # pixels: a point this near a thing's edge is meant to be on it
 

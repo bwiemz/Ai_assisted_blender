@@ -42,7 +42,7 @@ from ._eyes import own_faces, things, visible
 from ._paint import bleed, in_pieces, new_image, noise_at, picture_size, used_elsewhere
 from ._picture import encoded, paints_of
 from ._pixels import PAINTED, read_part, write_part
-from ._work import CAST_ON, FLOW, HEWN, Work, box_of, check_colour, linear
+from ._work import CAST_ON, FINISHED, FLOW, HEWN, Work, box_of, check_colour, linear
 
 Floats = npt.NDArray[np.float64]
 Floats32 = npt.NDArray[np.float32]
@@ -51,7 +51,6 @@ Bools = npt.NDArray[np.bool_]
 _RAYS = 16  # to each place, to find how much is in its way
 _MOST = 3_000_000  # triangles that can be in the way
 #: The object's property that says it was finished: once is enough for the corners.
-_DONE = "agent_hand_finish"
 
 
 @dataclass(frozen=True)
@@ -648,7 +647,7 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
         size = int(image.size[0])
         uv_map = settings.get("uv_map") or next((layer.name for layer in mesh.uv_layers if layer.active_render), mesh.uv_layers[0].name)
         _turned_out(work, obj, mesh)
-        again = _DONE in obj
+        again = FINISHED in obj
         if (calm is not None or not (again or only is not None)) and (look.even if calm is None else calm) > 0.0:
             _evened(work, obj, look.even if calm is None else calm)
         laid = _laid(obj, uv_map, size, calm=min(max(round(len(mesh.vertices) / 800), 6), 24) if look.metal > 0.0 else 0)
@@ -674,8 +673,8 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
             settings["outline_width"] = look.line * min(LINE, 0.004 * max(obj.dimensions[:]))
         settings["uv_map"] = uv_map if len(mesh.uv_layers) > 1 else None
         _ = toon.setup(obj, settings)
-        kept = {key: obj.get(key) for key in (_DONE, CAST_ON)}
-        obj[_DONE] = name
+        kept = {key: obj.get(key) for key in (FINISHED, CAST_ON)}
+        obj[FINISHED] = name
         if shaded is not None or not (again or only is not None):
             obj[CAST_ON] = look.cast_on if shaded is None else shaded
         work.journal.ways.append(look_again(obj, before))

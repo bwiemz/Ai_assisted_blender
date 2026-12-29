@@ -62,8 +62,6 @@ def rock(work: Work, *, on: object, size: float = 60, rough: float = 0.5, ledges
     if not isinstance(cast(object, kind), str) or kind.upper() not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(KINDS)}, not {shown(kind)}")
     massive = kind.upper() == "MASSES"
-    if massive and strata:
-        raise ValueError("strata: beds run through rock of the kind BEDS; MASSES have none")
     wide = number(size, "size", low=2.0, high=4000.0)
     much, steps = number(rough, "rough", low=0.0, high=1.0), number(ledges, "ledges", low=0.0, high=1.0)
     chance, common = whole(seed, "seed", low=0, high=10**6), number(strata, "strata", low=0.0, high=1.0)
@@ -94,7 +92,7 @@ def rock(work: Work, *, on: object, size: float = 60, rough: float = 0.5, ledges
             mesh.loop_triangles.foreach_get("vertices", cast(Any, own))
             form = Surface(work.world(obj, mesh), own)
             noise = np.random.default_rng(chance + 31 * index)
-            hewn = (_boulder(form, fine, much, steps, noise) if one else _massed(form, slab, fine, much, steps, noise) if massive
+            hewn = (_boulder(form, fine, much, steps, noise) if one else _massed(form, slab, fine, much, steps, common, noise) if massive
                     else _hewn(form, slab, fine, much, steps, common, noise))
             places, quads = _without_crumbs(*hewn, 0.02 * slab ** 3)
             take_over(work, mesh, _meshed(obj, places, quads))
@@ -760,28 +758,122 @@ class _Mass:
 
 
 @dataclass(frozen=True)
+class _Laid:
+    """Beds that run through a cliff at one height, thick and thin, as hard and soft ones wear: each stands out or back as a whole,
+    in some places more than in others."""
+
+    much: float  # metres
+    thick: float
+    edge: float  # metres over which one goes over into the next
+    slab: float
+    seed: int
+
+    def out(self, places: Floats) -> tuple[Floats, Floats]:
+        """How far the rock stands out at places, in metres, and how fast that grows upwards."""
+        flat = np.column_stack([places[:, :2] / (1.6 * self.slab), np.zeros(len(places))])
+        lean = 0.07 * places[:, 0] - 0.05 * places[:, 1] + 0.5 * self.thick * (noise_at(flat, self.seed) - 0.5)
+        level = (places[:, 2] + lean) / self.thick
+        stretch = 1.6 * (noise_at(np.column_stack([np.zeros((len(level), 2)), 0.55 * level]), self.seed + 1) - 0.5)
+        level += stretch
+        bed = np.floor(level)
+        proud = np.random.default_rng(self.seed).uniform(-1.0, 0.0, 512)
+        proud[::2] = 0.35 * proud[::2]  # hard ones and soft ones, by turns
+        own, over = proud[bed.astype(np.int64) & 511], proud[(bed.astype(np.int64) + 1) & 511]
+        near = np.clip((level - bed - 1.0) * self.thick / self.edge + 1.0, 0.0, 1.0)
+        shown = np.clip(3.2 * noise_at(places / (self.slab * np.array((2.4, 2.4, 1.5))), self.seed + 2) - 1.05, 0.0, 1.0)
+        return self.much * shown * (own + (over - own) * near), self.much * shown * (over - own) / self.edge * ((near > 0.0) & (near < 1.0))
+
+
+@dataclass(frozen=True)
 class _Heaped:
-    """A cliff of masses that lie in one another."""
+    """A cliff of masses that lie in one another, and the beds that run through all of them."""
 
     masses: list[_Mass]
     soft: float
+    laid: _Laid | None = None
 
     def inside(self, places: Floats) -> tuple[npt.NDArray[np.float32], Floats]:
+        out, way = self._massive(places)
+        if self.laid is not None:
+            more, grows = self.laid.out(places)
+            way = way + np.column_stack([np.zeros((len(places), 2)), grows])
+            long_ = np.linalg.norm(way, axis=1)
+            return ((out + more) / long_).astype(np.float32), way / long_[:, None]
+        return out.astype(np.float32), way
+
+    def _massive(self, places: Floats) -> tuple[Floats, Floats]:
         out, way = np.full(len(places), -1e3), np.zeros((len(places), 3))
         way[:, 2] = 1.0
-        for mass in self.masses:
-            here = np.flatnonzero((places > mass.low).all(axis=1) & (places < mass.high).all(axis=1))
-            if not len(here):
-                continue
-            off, faced = mass.inside(places[here], self.soft)
-            more = off > out[here]
-            out[here[more]], way[here[more]] = off[more], faced[more]
-        return out.astype(np.float32), way / np.maximum(np.linalg.norm(way, axis=1), 1e-9)[:, None]
+
+        def look(piece: slice) -> None:
+            # Places that follow one another lie close together, so most of the masses are out of reach of a piece as a whole.
+            some, far, faces = places[piece], out[piece], way[piece]
+            first, last = some.min(axis=0), some.max(axis=0)
+            for mass in self.masses:
+                if (mass.low >= last).any() or (mass.high <= first).any():
+                    continue
+                here = np.flatnonzero(((some > mass.low) & (some < mass.high)).all(axis=1))
+                if not len(here):
+                    continue
+                off, faced = mass.inside(some[here], self.soft)
+                more = off > far[here]
+                far[here[more]], faces[here[more]] = off[more], faced[more]
+
+        _ = in_pieces(len(places), look, _AT_ONCE)
+        return out, way / np.maximum(np.linalg.norm(way, axis=1), 1e-9)[:, None]
 
 
-def _massed(form: Surface, slab: float, step: float, much: float, steps: float, noise: np.random.Generator) -> tuple[Floats, Ints]:
+def _wedged(rock_: _Heaped, slab: float, much: float, many: int, foot: float, noise: np.random.Generator) -> list[_Mass]:
+    """Small stones where one mass of a cliff meets another: most lie on a ledge against the wall behind it, two or three together;
+    some stick in the joint."""
+    masses = rock_.masses
+    out: list[_Mass] = []
+    for _try in range(12 * many):
+        if len(out) >= many or len(masses) < 2:
+            break
+        one = masses[int(noise.integers(len(masses)))]
+        beside = [other for other in masses if other is not one and (other.low < one.high).all() and (other.high > one.low).all()]
+        if not beside:
+            continue
+        other = beside[int(noise.integers(len(beside)))]
+        spot = (np.maximum(one.low, other.low) + noise.random(3) * (np.minimum(one.high, other.high) - np.maximum(one.low, other.low)))[None]
+        faced = [np.zeros((1, 3))] * 2
+        for _turn in range(8):  # on to the line where the two skins cross
+            for k, mass in enumerate((one, other)):
+                off, faced[k] = mass.inside(spot, rock_.soft)
+                spot = spot - off[:, None] * faced[k] / np.maximum(np.linalg.norm(faced[k], axis=1), 1e-9)[:, None]
+        if spot[0, 2] < foot + 0.2 * slab or abs(float(rock_.inside(spot)[0][0])) > 0.12 * slab:
+            continue
+        ways = np.concatenate(faced)
+        ways /= np.maximum(np.linalg.norm(ways, axis=1), 1e-9)[:, None]
+        floor, wall = (ways[0], ways[1]) if ways[0, 2] < ways[1, 2] else (ways[1], ways[0])  # both point into the rock
+        ledge = floor[2] < -0.6 and abs(float(wall[2])) < 0.6
+        if float(floor @ wall) > 0.45 or (not ledge and noise.random() < 0.8):
+            continue
+        wide = slab * float(noise.uniform(0.28, 0.62))
+        # Something bears it, and something is behind it.
+        if (rock_.inside(spot + np.stack([0.3 * wide * floor - 0.3 * wide * wall, 0.35 * wide * wall]))[0] < 0.0).any():
+            continue
+        along = np.cross(faced[0][0], faced[1][0])
+        along /= max(float(np.linalg.norm(along)), 1e-9)
+        for k in range(1 + int(noise.random() < 0.6) + int(noise.random() < 0.35)):
+            sides, shoulders = 4 + int(noise.random() < 0.5 + 0.4 * much), 3
+            rounds = [noise.random() * 6.3 + (np.arange(n) + 0.6 * (noise.random(n) - 0.5)) * 2.0 * math.pi / n for n in (sides, shoulders)]
+            faces = np.concatenate([_facing(np.array([noise.random() * 6.3]), noise.uniform(1.2, 1.5, 1)), _facing(rounds[0], noise.uniform(-0.05, 0.25, sides)),
+                                    _facing(rounds[1], noise.uniform(0.5, 0.95, shoulders)), np.array([(0.0, 0.0, -1.0)])])
+            tall = wide * float(noise.uniform(0.7, 1.3))
+            reach = np.concatenate([[0.5 * tall], 0.5 * wide * noise.uniform(0.7, 1.1, sides), 0.5 * (wide * 0.6 + tall * 0.55) * noise.uniform(0.85, 1.15, shoulders), [0.6 * tall]])
+            middle = spot[0] + (0.0, 0.0, 0.18 * tall if ledge else 0.0) - 0.15 * wide * wall
+            out.append(_Mass(faces, reach + faces @ middle, [], middle - 1.1 * max(wide, tall), middle + 1.1 * max(wide, tall)))
+            spot = spot + along * wide * float(noise.uniform(0.7, 1.0))
+            wide *= float(noise.uniform(0.5, 0.8))
+    return out
+
+
+def _massed(form: Surface, slab: float, step: float, much: float, steps: float, common: float, noise: np.random.Generator) -> tuple[Floats, Ints]:
     """A form as great masses, each a few broad planes with worn edges, and lesser ones between and before them: every one is
-    what a part of the form comes to when only few planes may bound it, and so together they keep its outline."""
+    what a part of the form comes to when only few planes may bound it, and so together they keep its outline. Small stones lie on
+    their ledges and in their joints, and beds may run through all of them."""
     low, high = form.positions.min(axis=0), form.positions.max(axis=0)
     skin = form.positions
     normals = form.normals(np.arange(len(form.triangles)))
@@ -793,7 +885,7 @@ def _massed(form: Surface, slab: float, step: float, much: float, steps: float, 
     grid = grid[grid[:, 2] > low[2]]
     within = _is_in(form, grid)
     filled, empty = np.concatenate([skin, grid[within]]), grid[~within]
-    soft = max(0.5 * step, 0.011 * slab)
+    soft = max(0.35 * step, 0.006 * slab)
     masses: list[_Mass] = []
 
     def between(least: float, most: float, many: int) -> Floats:
@@ -821,6 +913,16 @@ def _massed(form: Surface, slab: float, step: float, much: float, steps: float, 
         cut = float(min(span[0], span[1], span[2]))
         reach -= cut * np.concatenate([between(0.0, 0.05, 2), between(0.0, 0.06 + 0.12 * much, sides), between(0.0, 0.1 + 0.14 * much, shoulders),
                                        between(0.0, 0.1, feet), np.full(1, -0.2 * cut if foot < low[2] else 0.0)])
+        # Its edges broke off in chips, wide and narrow ones: planes that lie over an edge between two others, aslant.
+        pairs = noise.integers(2 + sides + shoulders, size=(round((3 + 9 * much) * noise.uniform(0.6, 1.2)), 2))
+        over = faces[pairs[:, 0]] + faces[pairs[:, 1]] * noise.uniform(0.5, 1.6, (len(pairs), 1)) + 0.25 * noise.normal(size=(len(pairs), 3))
+        over = over[np.linalg.norm(over, axis=1) > 0.8]
+        over /= np.linalg.norm(over, axis=1)[:, None]
+        corners = own - centre
+        within_ = corners[(corners @ faces.T <= reach).all(axis=1)]
+        if len(within_) and len(over):
+            chipped = (within_ @ over.T).max(axis=0) - cut * (0.015 + 0.10 * noise.random(len(over)) ** 2)
+            faces, reach = np.concatenate([faces, over]), np.concatenate([reach, chipped])
         gone: list[tuple[Floats, Floats]] = []
         for _ledge in range(int(noise.random() < 0.35 + 0.5 * steps) + int(noise.random() < steps - 0.2)):
             # Where a piece fell off a corner there is a bed below and a wall behind.
@@ -858,7 +960,11 @@ def _massed(form: Surface, slab: float, step: float, much: float, steps: float, 
             still = np.flatnonzero(open_ & (skin > made.low).all(axis=1) & (skin < made.high).all(axis=1))
             if len(still):
                 open_[still[made.inside(skin[still], soft)[0] > -0.16 * slab]] = False
-    rock_ = _Heaped(masses, soft)
+    one_, two, three = (form.positions[form.triangles[:, k]] for k in range(3))
+    area = 0.5 * float(np.linalg.norm(np.cross(two - one_, three - one_), axis=1).sum())
+    masses += _wedged(_Heaped(masses, soft), slab, much, round(min(0.55 * much * area / slab ** 2, 240)), float(low[2]), noise)
+    laid = None if common <= 0.0 else _Laid(0.34 * common * slab, 0.55 * slab, 0.8 * step, slab, int(noise.integers(1 << 16)))
+    rock_ = _Heaped(masses, soft, laid)
     low, high = np.minimum(low, np.min([one.low for one in masses], axis=0)), np.maximum(high, np.max([one.high for one in masses], axis=0))
     low[2] = form.positions[:, 2].min()
     margin = np.full(3, 2.37 * step)
@@ -875,6 +981,10 @@ def _massed(form: Surface, slab: float, step: float, much: float, steps: float, 
     for part in in_pieces(len(masses), lambda here: [fill(one) for one in masses[here]], 1):
         for piece, values in part:
             grid_[piece] = np.maximum(grid_[piece], values)
+    if laid is not None:
+        # Only where the skin can come to lie: elsewhere the beds change nothing.
+        near = np.argwhere((grid_ > -step) & (grid_ < laid.much + 2.0 * step))
+        _ = in_pieces(len(near), lambda here: grid_.__setitem__(tuple(near[here].T), grid_[tuple(near[here].T)] + laid.out(np.asarray(low + step * near[here], dtype=np.float64))[0]), _AT_ONCE)
     grid_[[0, -1]] = grid_[:, [0, -1]] = grid_[:, :, [0, -1]] = -1.0
     return _skin(grid_, low, step, rock_)
 

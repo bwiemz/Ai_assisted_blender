@@ -50,20 +50,22 @@ class Layer:
     seed: int
     #: As displayed; None for the colour of the air there.
     colour: tuple[float, float, float] | None = None
+    #: Metres round the viewer that stay clear: beyond them it begins, little by little.
+    clear: float = 0.0
 
 
 def layers_of(kept: object) -> tuple[Layer, ...]:
     """The mists a light was written down with."""
     out: list[Layer] = []
     for entry in cast("list[list[Any]]", kept or ()):
-        name, level, fade, half, patches, size, seed, colour = entry
-        out.append(Layer(name, level, fade, half, patches, size, seed, None if colour is None else cast(Any, tuple(colour))))
+        name, level, fade, half, patches, size, seed, colour, *clear = entry
+        out.append(Layer(name, level, fade, half, patches, size, seed, None if colour is None else cast(Any, tuple(colour)), *clear))
     return tuple(out)
 
 
 def row_of(layer: Layer) -> tuple[object, ...]:
     """A mist as it is written down with the light."""
-    return (layer.name, layer.level, layer.fade, layer.half, layer.patches, layer.size, layer.seed, layer.colour)
+    return (layer.name, layer.level, layer.fade, layer.half, layer.patches, layer.size, layer.seed, layer.colour, layer.clear)
 
 
 @functools.lru_cache(maxsize=4)
@@ -119,7 +121,10 @@ def misty(eye: Floats, places: Floats, layer: Layer) -> Floats32:
             # A bank is higher than the air between, and thicker.
             over = np.maximum(spot[:, 2] - np.float32(layer.level) - np.float32(2.6 * layer.patches * layer.fade) * (found - 0.5), 0.0)
             bank = 1.0 - layer.patches + 2.0 * layer.patches * found
-            thick += bank * np.exp(-over / np.float32(layer.fade))
+            there = bank * np.exp(-over / np.float32(layer.fade))
+            if layer.clear > 0.0:
+                there *= np.clip(share * far / np.float32(layer.clear) - 1.0, 0.0, 1.0)
+            thick += there
         out[own] = 1.0 - np.exp2(-thick / _LOOKS * far * (last - first) / np.float32(layer.half))
 
     _ = in_pieces(len(near), part, 60_000)
