@@ -77,7 +77,8 @@ def light(work: Work, *, side: float | None = None, height: float | None = None,
           strength: float | None = None, shade: object = None, haze: float | None = None, haze_colour: object = None,
           glow: float | None = None, vivid: float | None = None, clouds: float | None = None, cloud_size: float | None = None,
           cloud_seed: int | None = None, sunlit: object = None, shaded: object = None, beams: float | None = None,
-          rim: float | None = None, fill: float | None = None, fill_side: float | None = None, shadowless: object = None, off: bool = False) -> dict[str, Any]:
+          rim: float | None = None, fill: float | None = None, fill_side: float | None = None,
+          fill_height: float | None = None, fill_colour: object = None, shadowless: object = None, off: bool = False) -> dict[str, Any]:
     """The light of the scene: what is left out stays as it was."""
     scene = bpy.context.scene
     assert scene is not None
@@ -120,9 +121,16 @@ def light(work: Work, *, side: float | None = None, height: float | None = None,
         given["rim"] = number(rim, "rim", low=0.0, high=2.0)
     if fill is not None:
         given["fill_much"] = number(fill, "fill", low=0.0, high=1.0)
-    if fill_side is not None or (fill is not None and before.fill is None):
-        side_ = _from_side(work, number(-90.0 if fill_side is None else fill_side, "fill_side", low=-360.0, high=360.0), 38.0)
+    if fill_side is not None or fill_height is not None or (fill is not None and before.fill is None):
+        if fill_side is None and before.fill is not None:
+            raise ValueError("fill_height goes with fill_side: which way the brighter side of the sky lies")
+        side_ = _from_side(work, number(-90.0 if fill_side is None else fill_side, "fill_side", low=-360.0, high=360.0),
+                           number(38.0 if fill_height is None else fill_height, "fill_height", low=-5.0, high=90.0))
         given["fill"] = tuple(round(float(v), 6) for v in side_)
+    if fill_colour is not None:
+        given["fill_colour"] = None if fill_colour is False else tuple(round(float(v), 4) for v in check_colour(fill_colour, "fill_colour"))
+    if given.get("fill_colour") is not None and given.get("fill_much", before.fill_much) <= 0.0:
+        work.note("fill_colour shows only with fill above 0")
     if clouds is not None:
         given["clouds"] = number(clouds, "clouds", low=0.0, high=1.0)
     if cloud_size is not None:

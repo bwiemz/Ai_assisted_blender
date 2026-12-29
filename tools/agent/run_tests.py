@@ -172,8 +172,22 @@ def run(test: Test, timeout: float) -> Outcome:
     if code == 0:
         return Outcome(test, seconds)
     lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
-    telling = [line for line in lines if TELLING.search(line)][:20] or lines[-12:]
-    return Outcome(test, seconds, "\n".join([late or f"exit code {code}", *telling]))
+    return Outcome(test, seconds, "\n".join([late or f"exit code {code}", *telling(lines)]))
+
+
+def telling(lines: Sequence[str]) -> list[str]:
+    """What a log says about why a test failed: each failure whole, such as by how much numbers differ, and what else looks like one."""
+    out: list[str] = []
+    left = 0
+    for line in lines:
+        if re.match(r"(FAIL|ERROR): \w+ \(", line):
+            left = 40
+        elif re.match(r"={60}|Ran \d+ tests? in ", line):
+            left = 0
+        if line.strip() and not re.match(r"[-=]{60}", line) and (left > 0 or TELLING.search(line)):
+            out.append(line)
+            left -= 1
+    return out[:80] or list(lines[-12:])
 
 
 def on_github(outcomes: Sequence[Outcome], title: str) -> None:

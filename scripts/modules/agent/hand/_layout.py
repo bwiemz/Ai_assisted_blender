@@ -14,6 +14,7 @@ from __future__ import annotations
 
 __all__ = ("laid_flat", "lay_out", "overlapping")
 
+import math
 from typing import Any, cast
 
 import _agent
@@ -57,8 +58,9 @@ def _uv_mesh(places: npt.NDArray[np.float32]) -> bpy.types.Mesh:
     return mesh
 
 
-def laid_flat(places: npt.NDArray[np.float32], wide: int, tall: int) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]:
-    """Which triangle of a UV map (T x 3 x 2, in texels) is on each texel, -1 for none, and its weights there."""
+def laid_flat(places: npt.NDArray[np.float32], wide: int, tall: int, *, every: bool = False) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]:
+    """Which triangle of a UV map (T x 3 x 2, in texels) is on each texel, -1 for none, and its weights there. With ``every``, a triangle
+    too small or thin to be over the middles of the texels it crosses has those too, where no other has them."""
     flat = _uv_mesh(places)
     triangle, weights = np.full(wide * tall, -1, dtype=np.int32), np.zeros(2 * wide * tall, dtype=np.float32)
     depth = np.full(wide * tall, np.inf, dtype=np.float32)
@@ -69,7 +71,39 @@ def laid_flat(places: npt.NDArray[np.float32], wide: int, tall: int) -> tuple[np
                                bary_buffer=weights)
     finally:
         bpy.data.meshes.remove(flat)
+    if every:
+        owner, share = _along_thin(places)
+        spots = np.einsum("nk,nkj->nj", share, places[owner])
+        columns, rows = np.floor(spots).astype(np.int64).T
+        within = (columns >= 0) & (columns < wide) & (rows >= 0) & (rows < tall)
+        texels, first = np.unique((rows * wide + columns)[within], return_index=True)
+        bare = triangle[texels] < 0
+        texels, first = texels[bare], np.flatnonzero(within)[first[bare]]
+        triangle[texels] = owner[first]
+        weights.reshape(-1, 2)[texels] = share[first, 1:]
     return triangle, weights
+
+
+def _along_thin(places: npt.NDArray[np.float32]) -> tuple[Ints, Floats]:
+    """Places all along those triangles that are thinner than two texels: which one each is on, and its weights there."""
+    sides = np.stack([places[:, (k + 1) % 3] - places[:, k] for k in range(3)], axis=1).astype(np.float64)
+    lengths = np.linalg.norm(sides, axis=2)
+    longest = lengths.argmax(axis=1)
+    length = np.take_along_axis(lengths, longest[:, None], axis=1)[:, 0]
+    room = np.abs(sides[:, 0, 0] * sides[:, 1, 1] - sides[:, 0, 1] * sides[:, 1, 0])
+    thin = np.flatnonzero(room < 2.0 * np.maximum(length, 1e-9))
+    many = np.ceil(1.5 * length[thin]).astype(np.int64) + 1
+    owner = np.repeat(thin, many)
+    along = (np.arange(len(owner)) - np.repeat(np.cumsum(many) - many, many) + 0.5) / np.repeat(many, many)
+    # In two lines beside its longest side: close to it, and through the middle of its height.
+    both: list[Floats] = []
+    for high in (0.02, 0.4):
+        share = np.zeros((len(owner), 3))
+        corner = longest[owner]
+        rows = np.arange(len(owner))
+        share[rows, corner], share[rows, (corner + 1) % 3], share[rows, (corner + 2) % 3] = (1.0 - high) * (1.0 - along), (1.0 - high) * along, high
+        both.append(share)
+    return np.concatenate([owner, owner]), np.concatenate(both)
 
 
 def _read(items: Any, prop: str, kind: Any, width: int = 1) -> Any:
@@ -154,7 +188,9 @@ def _pressed(obj: bpy.types.Object, charts: Ints, faces: Ints, sides: Floats, si
         _ = mesh.uv_layers.new(name="UVMap")
     name = next((layer.name for layer in mesh.uv_layers if layer.active), mesh.uv_layers[0].name)
     cast(Any, mesh.uv_layers[name].uv).foreach_set("vector", flat.astype(np.float32).ravel())
-    return int(uv.pack([obj], name, texture_size=size)["islands"])
+    # Many pieces in a small picture stand closer to one another, or they would not go in at all.
+    margin = min(8, max(1, int(0.25 * size / math.sqrt(len(looks)))))
+    return int(uv.pack([obj], name, texture_size=size, margin_px=margin)["islands"])
 
 
 def _around(obj: bpy.types.Object, mesh: bpy.types.Mesh) -> tuple[Ints, Ints, Floats, Floats, Floats]:

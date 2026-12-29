@@ -15,6 +15,7 @@ Break panel.
 import json
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from typing import Any, cast, override
 
@@ -331,12 +332,26 @@ class MovementTests(Clean):
         first = breaking.smash(wall(), "HIT", pieces=30, seconds=1.0, frame=1)
         kept = [obj.name for obj in pieces_of(first["broken"])]
         actions = len(bpy.data.actions)
-        end = []
+        end, given, moved = [], [], []
+        real = _agent.rigid_break
+
+        def noted(*values: Any, **options: Any) -> Any:
+            given.append([*(np.array(value) for value in values if not isinstance(value, list)), *map(np.array, options.values())])
+            moved.append(real(*values, **options))
+            return moved[-1]
+
         for _time in range(2):
-            told = breaking.simulate(first["broken"], "BLAST", strength=2.0, seconds=1.0, frame=1)
+            with unittest.mock.patch.object(_agent, "rigid_break", noted):
+                told = breaking.simulate(first["broken"], "BLAST", strength=2.0, seconds=1.0, frame=1)
             self.assertEqual((told["way"], [obj.name for obj in pieces_of(first["broken"])]), ("BLAST", kept))
             end.append(places(first["broken"], 25))
-        np.testing.assert_array_equal(end[0], end[1])
+        # From cause to effect, so that the first that fails says where it comes from: what is given, how it moves, where it is seen.
+        for number, (one, other) in enumerate(zip(*given, strict=True)):
+            np.testing.assert_array_equal(one, other, f"what goes into the simulation, number {number}")
+        for number, (one, other) in enumerate(zip(*moved, strict=True)):
+            kind = np.int32 if number == 1 else np.float64
+            np.testing.assert_array_equal(np.frombuffer(one, dtype=kind), np.frombuffer(other, dtype=kind), f"what comes out of it, number {number}")
+        np.testing.assert_array_equal(end[0], end[1], "where the pieces are seen")
         self.assertLessEqual(len(bpy.data.actions), actions)
 
     def test_it_can_be_looked_at(self) -> None:

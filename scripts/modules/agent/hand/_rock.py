@@ -38,6 +38,7 @@ from .._links import components
 from .._nearest import Surface
 from .._numbers import number, shown, whole
 from ._carry import carried, is_pictured
+from ._crag import Crags, split
 from ._eyes import things
 from ._faces import fewer
 from ._form import take_over
@@ -47,7 +48,7 @@ from ._work import HEWN, LAID_OUT, Work
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
 
-KINDS = ("BEDS", "MASSES")
+KINDS = ("BEDS", "MASSES", "CRAGS")
 _GREAT, _SMALL = np.array((3.2, 3.0, 3.3)), np.array((0.5, 0.5, 0.45))  # how large the greatest and the least blocks are, in blocks
 _HOLD = 0.45  # of what is under a block has to carry it
 _BESIDE = 0.25  # as much as that, what is beside it holds
@@ -61,7 +62,7 @@ def rock(work: Work, *, on: object, size: float = 60, rough: float = 0.5, ledges
     """Hew things into rock: slabs about ``size`` pixels across, with ledges, or great masses that lie in one another."""
     if not isinstance(cast(object, kind), str) or kind.upper() not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(KINDS)}, not {shown(kind)}")
-    massive = kind.upper() == "MASSES"
+    massive, drawn = kind.upper() == "MASSES", kind.upper() == "CRAGS"
     wide = number(size, "size", low=2.0, high=4000.0)
     much, steps = number(rough, "rough", low=0.0, high=1.0), number(ledges, "ledges", low=0.0, high=1.0)
     chance, common = whole(seed, "seed", low=0, high=10**6), number(strata, "strata", low=0.0, high=1.0)
@@ -84,17 +85,18 @@ def rock(work: Work, *, on: object, size: float = 60, rough: float = 0.5, ledges
             wide_, one = float(np.median(box)), slab > 0.45 * float(np.median(box))
             slab = min(slab, 0.5 * wide_ if one else 0.5 * float(box.min()))  # a rock is no smaller than what it is made of
             area = 2.0 * float(np.sum(box * box[[1, 2, 0]]))
-            fine = float(box.max()) / 170.0 if one else max(slab / 17.0, math.sqrt(area / _MOST))
-            _sculpt.remesh(obj, max(2.5 * fine, 0.3 * slab))  # one skin, whatever it was put together from
-            mesh = cast(bpy.types.Mesh, obj.data)
+            fine = float(box.max()) / (80.0 if drawn else 170.0) if one else max(slab / (30.0 if drawn else 17.0), math.sqrt(area / _MOST))
+            if not drawn:
+                _sculpt.remesh(obj, max(2.5 * fine, 0.3 * slab))  # one skin, whatever it was put together from
+                mesh = cast(bpy.types.Mesh, obj.data)
             mesh.calc_loop_triangles()
             own = np.empty(3 * len(mesh.loop_triangles), dtype=np.int32)
             mesh.loop_triangles.foreach_get("vertices", cast(Any, own))
             form = Surface(work.world(obj, mesh), own)
             noise = np.random.default_rng(chance + 31 * index)
-            hewn = (_boulder(form, fine, much, steps, noise) if one else _massed(form, slab, fine, much, steps, common, noise) if massive
+            hewn = (_cragged(form, slab, fine, much, steps, noise) if drawn else _boulder(form, fine, much, steps, noise) if one else _massed(form, slab, fine, much, steps, common, noise) if massive
                     else _hewn(form, slab, fine, much, steps, common, noise))
-            places, quads = _without_crumbs(*hewn, 0.02 * slab ** 3)
+            places, quads = hewn if drawn else _without_crumbs(*hewn, 0.02 * slab ** 3)  # small stones drawn beside large ones are no crumbs
             take_over(work, mesh, _meshed(obj, places, quads))
             many = max(200, min(40_000, round(90.0 * area / slab ** 2))) if faces is None else whole(faces, "faces", low=20, high=200_000)
             if len(cast(bpy.types.Mesh, obj.data).polygons) * 2 > many:
@@ -424,7 +426,22 @@ def _weathered(piled: list[tuple[_Blocks, float]], low: Floats, high: Floats, ma
     return _Broken(piles, flakes, pieces if gone.any() else None, 0.3 * slab, level, feet)
 
 
-def _skin(values: npt.NDArray[np.float32], low: Floats, step: float, blocks: _Broken | _Masses | _Heaped) -> tuple[Floats, Ints]:
+def _cragged(form: Surface, slab: float, step: float, much: float, steps: float, noise: np.random.Generator) -> tuple[Floats, Ints]:
+    """The solids of a form, each parted along joints, with the walls it was drawn with."""
+    grid, low, rock_ = split(form.positions, form.triangles, slab, step, much, steps, noise)
+    places, quads = _skin(grid, low, step, rock_)
+    # Nothing hangs in the air: of what is in one of the solids only the greatest piece is left.
+    label, volume = _pieces(places, quads)
+    owner = rock_.owner(places)
+    order = np.argsort(volume[label])
+    greatest = np.full(len(rock_.parts), -1, dtype=np.int64)
+    greatest[owner[order]] = label[order]  # the last one written is the greatest
+    used, index = np.unique(quads[np.isin(label[quads[:, 0]], greatest)], return_inverse=True)
+    quads = index.reshape(-1, 4)
+    return _without_teeth(places[used], quads), quads
+
+
+def _skin(values: npt.NDArray[np.float32], low: Floats, step: float, blocks: _Broken | _Masses | _Heaped | Crags) -> tuple[Floats, Ints]:
     """The surface where a grid of values goes through 0, as quads; each corner is where the planes that pass its cell meet,
     so that edges are sharp."""
     inside = values > 0.0
@@ -481,11 +498,42 @@ def _skin(values: npt.NDArray[np.float32], low: Floats, step: float, blocks: _Br
     return places, np.concatenate(quads)
 
 
-def _without_crumbs(places: Floats, quads: Ints, least: float) -> tuple[Floats, Ints]:
-    """A skin without the small bits that float beside it, and without the hollows shut in it."""
+def _without_teeth(places: Floats, quads: Ints) -> Floats:
+    """The corners of a skin with its teeth taken down: where a step is less than a cell, the skin goes up and down it from one face to
+    the next. Such a face looks another way than nearly all beside it, which none does at a sharp edge."""
+    ends = np.concatenate([quads[:, [k, (k + 1) % 4]] for k in range(4)])
+    ends.sort(axis=1)
+    key = ends[:, 0] * len(places) + ends[:, 1]
+    order = np.argsort(key, kind="stable")
+    twice = np.flatnonzero(key[order][1:] == key[order][:-1])
+    one, two = order[twice] % len(quads), order[twice + 1] % len(quads)
+    lines = ends[order[twice]]
+    around = np.maximum(np.bincount(lines.ravel(), minlength=len(places)), 1)
+    places = places.copy()
+    for _again in range(6):
+        looks = np.cross(places[quads[:, 2]] - places[quads[:, 0]], places[quads[:, 3]] - places[quads[:, 1]])
+        looks /= np.maximum(np.linalg.norm(looks, axis=1), 1e-12)[:, None]
+        alike = np.einsum("nk,nk->n", looks[one], looks[two]) > 0.8
+        alone = np.bincount(one[alike], minlength=len(quads)) + np.bincount(two[alike], minlength=len(quads)) < 2
+        if not alone.any():
+            break
+        moved = np.unique(quads[alone])
+        middle = np.stack([np.bincount(lines[:, 0], places[lines[:, 1], k], len(places)) + np.bincount(lines[:, 1], places[lines[:, 0], k], len(places))
+                           for k in range(3)], axis=1) / around[:, None]
+        places[moved] = 0.4 * places[moved] + 0.6 * middle[moved]
+    return places
+
+
+def _pieces(places: Floats, quads: Ints) -> tuple[Ints, Floats]:
+    """Which piece of a skin each corner is of, and how much there is in each: below 0 for a hollow."""
     label = np.asarray(components(len(places), np.concatenate([quads[:, :2], quads[:, 1:3], quads[:, 2:]])), dtype=np.int64)
     a, b, c, d = (places[quads[:, k]] for k in range(4))
-    volume = np.bincount(label[quads[:, 0]], np.einsum("nk,nk->n", a, np.cross(b, c) + np.cross(c, d)) / 6.0, len(places))
+    return label, np.bincount(label[quads[:, 0]], np.einsum("nk,nk->n", a, np.cross(b, c) + np.cross(c, d)) / 6.0, len(places))
+
+
+def _without_crumbs(places: Floats, quads: Ints, least: float) -> tuple[Floats, Ints]:
+    """A skin without the small bits that float beside it, and without the hollows shut in it."""
+    label, volume = _pieces(places, quads)
     quads = quads[volume[label[quads[:, 0]]] > max(min(least, 0.5 * float(volume.max())), 0.08 * float(volume.max()))]
     used, quads = np.unique(quads, return_inverse=True)
     return places[used], quads.reshape(-1, 4)
