@@ -33,13 +33,13 @@ from ._paint import noise_at, shows_at, with_vertices
 from ._picture import Paints, colours_on, paints_of
 from ._picture import skin as paint_skin
 from ._place import apart_from, size_range
-from ._work import LAID_OUT, Work, check_colour, path_arg, resampled
+from ._work import LAID_OUT, SHEER, Work, check_colour, path_arg, resampled
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
 Bools = npt.NDArray[np.bool_]
 
-WHERE = ("UP", "DOWN", "SIDE")
+WHERE = ("UP", "FLAT", "DOWN", "SIDE")
 TOWARD = ("UP", "DOWN")
 
 _MOST = 20_000  # copies
@@ -250,7 +250,7 @@ def filled(name: str, places: Floats, faces: npt.NDArray[np.int64], starts: npt.
 
 def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2), apart: float | None = None, tilt: float = 0.4,
          toward: object = None, turn: float | None = None, lift: float = 0.0, shade: float = 1.0, colours: str = "FORM",
-         vary: float = 0.3, tips: object = None, tipped: float = 0.5, drifts: float = 0.0, area: object = None, path: object = None, width: float = 60, through: bool = False,
+         vary: float = 0.3, tips: object = None, tipped: float = 0.5, sheer: float = 0.0, drifts: float = 0.0, area: object = None, path: object = None, width: float = 60, through: bool = False,
          where: str | None = None, name: str = "Coat", on: str | None = None, seed: int = 0) -> dict[str, Any]:
     """Lay copies of a small thing all over a form, as one mesh that is shaded and coloured as the form is."""
     sources = things(what, "what")
@@ -275,6 +275,7 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     if end is not None and colouring == "OWN":
         raise ValueError("tips: only copies with the form's colours turn to another at their tips; leave 'colours' out, or paint the thing itself")
     low, high = size_range(size, "size")
+    deep = number(sheer, "sheer", low=0.0, high=100.0)
     way, uneven = _way(work, toward), number(drifts, "drifts", low=0.0, high=1.0)
     lean, out = number(tilt, "tilt", low=0.0, high=1.0), number(lift, "lift", low=-1e4, high=1e4)
     like, stray = number(shade, "shade", low=0.0, high=1.0), number(vary, "vary", low=0.0, high=10.0)
@@ -301,7 +302,7 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     good = np.ones(len(places), dtype=np.bool_)
     if side is not None:
         height = normals[:, 2]
-        good &= height > 0.35 if side == "UP" else height < -0.35 if side == "DOWN" else np.abs(height) < 0.65
+        good &= height > 0.35 if side == "UP" else height > 0.8 if side == "FLAT" else height < -0.35 if side == "DOWN" else np.abs(height) < 0.65
     if drawn is not None:
         spots, depths = work.view.project(places)
         if outline is not None:
@@ -417,6 +418,8 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     for material in materials:
         mesh.materials.append(material)
     mesh.normals_split_custom_set(cast(Any, np.concatenate(shading).astype(np.float32)))
+    if deep > 0.0:
+        cast(Any, mesh.attributes.new(SHEER, 'FLOAT', 'POINT')).data.foreach_set("value", np.full(len(points), deep, dtype=np.float32))
     if skin.uvs is None:
         mesh[LAID_OUT] = 0  # its copies lie over each other in the UV map: painted, it is laid out anew
     obj = bpy.data.objects.new(name, mesh)

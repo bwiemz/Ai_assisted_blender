@@ -67,7 +67,7 @@ _T = TypeVar("_T")
 Ints = npt.NDArray[np.int64]
 
 BLENDS = ("MIX", "MULTIPLY", "SCREEN", "OVERLAY", "ADD", "BLUR")
-WHERE = ("UP", "DOWN", "SIDE", "CAVITY", "EDGE")
+WHERE = ("UP", "FLAT", "DOWN", "SIDE", "CAVITY", "EDGE")
 INTO = ("AUTO", "TEXTURE", "VERTICES")
 
 _TEXEL = 0.0005  # metres: what a pixel of a new picture covers, unless that takes more than 2048 of them
@@ -589,6 +589,8 @@ class Ink:
         out: Any = self.opacity
         if self.where in {"UP", "DOWN"}:
             out = out * _eased((normals[:, 2] * (1.0 if self.where == "UP" else -1.0) - 0.15) / 0.6)
+        elif self.where == "FLAT":
+            out = out * _eased((normals[:, 2] - 0.74) / 0.14)
         elif self.where == "SIDE":
             out = out * _eased((1.0 - np.abs(normals[:, 2]) - 0.25) / 0.5)
         elif hollow is not None:
@@ -987,7 +989,7 @@ def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_
                 if not kept.all():
                     texels, share, verts, world, spots, amount = texels[kept], share[kept], verts[kept], world[kept], spots[kept], amount[kept]
                     normals = normals[kept] if turned else normals
-            if ink.where in {"UP", "DOWN", "SIDE"} and not turned:
+            if ink.where in {"UP", "FLAT", "DOWN", "SIDE"} and not turned:
                 normals = np.einsum("nk,nkj->nj", share, surface.normals[surface.loops[here[triangle[texels]]]])
             if surface.hollow is not None:
                 hollow = np.einsum("nk,nk->n", share, surface.hollow[verts])

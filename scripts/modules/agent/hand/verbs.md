@@ -121,7 +121,8 @@ Shape a ground mesh from any view. An `area` or a `path` of `width` 60; `by` met
 which it goes over into what is round it; `rough` 0 to 1; `smooth` false keeps corners; `on` the ground; `seed`. From `view: "top"` a pixel is a place on a map.
 
 ## rock
-Hew a `form` or `block` that has about the right outline into rock. `on` one name or several; `kind` BEDS or MASSES. `size` 60 pixels, how large the middle blocks are; `ledges`, `rough` (0 to 1, how uneven), `faces` in all; `seed`. Then `finish` ROCK, then `paint` with `where` UP for grass on its ledges.
+Hew a `form` or `block` that has about the right outline into rock. `on` one name or several; `kind` BEDS or MASSES. `size` 60 pixels, how large the middle blocks are; `ledges`, `rough` (0 to 1, how uneven), `faces` in all; `seed`. Then `finish` ROCK, then `paint` with `where` FLAT for grass on its ledges.
+In LIT pictures the faces of what is hewn here and finished as ROCK are chipped: small planes in four sizes that catch the light, finer ones the nearer the eye. They are in the picture only, not in the mesh or a render.
 MASSES: great rounded masses that lie in one another, each a few broad planes with worn edges and a corner gone here and there, few cracks: calm rock that reads from far off, and the rock of a frame. `size` an eighth to a twelfth of its height; `ledges` 0 tall ones to 1 low ones, with more corners gone;
 `strata` 0 to 1 lays beds through all of them, which step out and back at one height and fade in places; `rough` also leaves small stones on the ledges and in the joints.
 BEDS: blocks that lie in layers, with flat sides that thin flakes came off, level tops to plant on, ledges, worn beds and broken corners; what could not stand is left out. A cliff four to six blocks high also gets gullies from its top to its foot, blocks three times as large on the buttresses between them and small ones in them, and keeps the outline you drew;
@@ -131,7 +132,7 @@ With `size` about as wide as the thing itself it is one boulder, whatever the ki
 ## water
 Fill a hollow of a ground with water. `at` a pixel of its shore, not of its bottom; `rise` metres higher or lower than the ground is there (-0.5 leaves a bank); `colour` where it is shallow,
 `deep`, `foam`; `clear` metres down to which the bed shows; `shore` metres of foam; `on` the ground; `texture`; `name`; `seed`. LIT mirrors in it, breaks it in foam round whatever stands in it now,
-wets stone and sand just above it, `shore` wide, and lays the path of a low sun on it, in dashes. Seen from high up it shows its own colours, and mirrors only where it is calm.
+wets stone and sand just above it, `shore` wide, and lays the path of a low sun on it, in dashes. Seen from high up it shows its own colours, and mirrors where it is calm; a bright sky shows even then, a dark rock hardly.
 
 ## fall
 Water that falls over a cliff. `path` from its lip down to where it lands (drawn from above the rock's edge, it begins at the edge; `lip` in the answer says where: set stones and grass on both sides of it, as where a stream comes out); `width` 40 pixels, or several along it; `on` the cliff: it follows the rock, and springs off what stands out;
@@ -169,7 +170,7 @@ Put forms together. `op` JOIN (one object; pieces keep their outlines in TOON), 
 ## paint
 Colour on a surface, into its texture (made and unwrapped if there is none) or its vertices. One of `path` (a stroke), `area` (an outline to
 fill) or `all` true; `colour`; `width` 30, or several spread along the path; `hardness` 0.7; `opacity` 1; `pressure`; `taper` true thins both ends; `softness` pixels an area's edge fades over;
-`blend` MIX, MULTIPLY, SCREEN, OVERLAY, ADD, BLUR; `grain` 0 to 1 breaks it up like a dry brush (`grain_size`); `where` UP, DOWN, SIDE, CAVITY or EDGE only;
+`blend` MIX, MULTIPLY, SCREEN, OVERLAY, ADD, BLUR; `grain` 0 to 1 breaks it up like a dry brush (`grain_size`); `where` UP, FLAT (level places only), DOWN, SIDE, CAVITY or EDGE only;
 `dabs` makes a stroke of separate round dabs of many sizes, thrown that share of the width to its sides (0.2 to 0.6: leaves, moss, pebbles, freckles; `dab` pixels, how large, where the stroke is wide; `seed`);
 `facing` degrees, such as 60: only what is turned no further away from you, so that nothing smears round the side; `spill` true lets a stroke's width
 run on over parts in front of or behind the one its line is on; `through` paints what is hidden too, straight through to the back;
@@ -252,9 +253,9 @@ Copies of things over the ground that shows. `what` names; `area` an outline or 
 ## coat
 Many copies of a small thing all over a form, as one mesh shaded as the form is: leaves on a crown, feathers, fur, scales, shingles, petals. `what` names (draw it
 large and flat with `poly` or `form`, its root down); `on` the form, all of it, or an `area` or `path` (with `width`) of it; `count` 300; `size` [0.8, 1.2]; `tilt` 0 flat on it
-to 1 standing; `toward` UP, DOWN or `[dx, dy]` in the picture, else every way; `turn` degrees at random; `where` UP, DOWN or SIDE; `apart` metres; `lift` pixels;
+to 1 standing; `toward` UP, DOWN or `[dx, dy]` in the picture, else every way; `turn` degrees at random; `where` UP, FLAT (level ground only), DOWN or SIDE; `apart` metres; `lift` pixels;
 `colours` FORM (each takes the form's paint where it grows: paint the form first) or OWN; `vary` 0.3, how far off it takes it from; `tips` a colour each turns to at its tip, `tipped` 0.5 how far (grass: without it, blades vanish in the ground they are coloured by); `drifts` 0 to 1 how far tall and short patches
-alternate, as in a meadow (0.6); `shade` 1 lit as the form, 0 each as itself; `through`; `name`; `seed`.
+alternate, as in a meadow (0.6); `shade` 1 lit as the form, 0 each as itself (0.7 for leaves: with 1, those that lie flat melt into one surface); `sheer` 0 metres that the sun shines into them, in LIT pictures: leaves and grass against the light then glow at their edge, and their shade is green (a tree's crown 1.5, a bush 0.5, grass 0.3); `through`; `name`; `seed`.
 
 ## remove
 Take things out of the scene. `on` one name or several.

@@ -21,7 +21,8 @@ import bmesh
 import bpy
 import numpy as np
 from agent import face_sdf, hand, hero, image, toon
-from agent.hand import _eyes, _finish, _rock
+from agent.hand import _eyes, _finish, _lit, _rock, _water, _work
+from agent.hand._relief import chipped
 from agent.hand._work import CAST_ON, LAID_OUT, history
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -326,6 +327,28 @@ class Lit(Case):
         self.assertGreater(float(change[165:168, 150:170].max()), 0.05)
         for part in (change[175:245, 185:215], change[244:256, 190:210], change[300:], change[:130]):
             self.assertLess(float(np.abs(part).max()), 0.01)
+
+    def test_the_sun_shines_through_what_grows(self) -> None:
+        """With the sun behind a crown its rim glows and its middle does not, as deep as is told, also once it is one with its trunk."""
+        seen = []
+        for deep in (0.0, 0.3, 0.8):
+            empty()
+            _ = ball()
+            view = self.canvas()
+            _ = self.do({"do": "poly", "points": [[200, 40], [212, 25], [200, 10], [188, 25]], "name": "Leaf"}, view=view)
+            _ = self.do({"do": "paint", "on": "Ball", "all": True, "colour": "#4f8a3c"}, {"do": "coat", "what": "Leaf", "on": "Ball", "count": 900, "tilt": 0.1, "sheer": deep, "name": "Leaves"},
+                        {"do": "remove", "on": "Leaf"}, {"do": "merge", "op": "JOIN", "on": "Ball", "with": "Leaves"}, {"do": "light", "side": 180, "height": 5}, view=view)
+            self.assertEqual(_work.SHEER in bpy.data.objects["Ball"].data.attributes, deep > 0.0)
+            seen.append(self.seen(view))
+        glow = []
+        for picture in seen:
+            green = picture[90:310, 90:310, 1]
+            glow.append(int((green > 1.2 * float(green[100:140, 90:130].mean())).sum()))
+        self.assertGreater(glow[1], 4 * glow[0], glow)
+        self.assertGreater(glow[2], 1.5 * glow[1], glow)
+        self.assertLess(glow[2], 0.4 * 38_000, glow)  # of all of the crown
+        with self.assertRaisesRegex(ValueError, "sheer"):
+            _ = self.do({"do": "poly", "points": [[200, 40], [212, 25], [200, 10], [188, 25]], "name": "Leaf"}, {"do": "coat", "what": "Leaf", "on": "Ball", "sheer": -1})
 
     def test_a_fill_light_parts_the_planes_of_stone_in_the_shade(self) -> None:
         """Stone most, what grows by halves, and what a figure wears not at all; and only what lies in the shade."""
@@ -677,6 +700,42 @@ class Ground(Case):
         self.assertEqual(len(seen), len(graph.verts))  # all of it is one piece
         graph.free()
 
+    def test_the_faces_of_hewn_stone_are_broken(self) -> None:
+        """In a picture of stone its broad faces have chips in them, in the light and in the shade. A thing of another finish has none."""
+        def rough(picture: Any) -> float:
+            grey = picture.mean(axis=2)[150:260, 160:260]
+            return float(np.abs(np.diff(grey, n=2, axis=0)).mean())
+
+        def whole(_places: Any, normals: Any, *_rest: Any) -> Any:
+            return normals
+
+        _ = self.hewn(kind="MASSES", seed=3)
+        view = self.canvas(across=40.0)
+        _ = self.do({"do": "light", "side": 100, "height": 25}, {"do": "finish", "on": "Cliff", "kind": "ROCK", "edges": 0, "corners": 0}, view=view)
+        broken = self.seen(view)
+        with unittest.mock.patch.object(_lit, "chipped", side_effect=whole):
+            plain = self.seen(view)
+        self.assertGreater(rough(broken), 1.3 * rough(plain))
+        self.assertAlmostEqual(float(broken[150:260, 160:260].mean()), float(plain[150:260, 160:260].mean()), delta=0.05)
+        np.testing.assert_array_equal(broken[:40], plain[:40])  # the sky
+        np.testing.assert_array_equal(self.seen(view), broken)
+        _ = self.do({"do": "finish", "on": "Cliff", "kind": "CLOTH", "edges": 0, "corners": 0}, view=view)
+        with unittest.mock.patch.object(_lit, "chipped", side_effect=AssertionError):
+            _ = self.seen(view)
+
+    def test_chips_are_no_smaller_than_can_be_seen(self) -> None:
+        dice = np.random.default_rng(4)
+        spots, ways = dice.uniform(-20.0, 20.0, (4000, 3)), dice.normal(size=(4000, 3))
+        ways /= np.linalg.norm(ways, axis=1)[:, None]
+        turned = []
+        for pixel in (0.001, 0.1, 4.0):
+            out = chipped(spots, ways, 6.0, np.full(4000, pixel))
+            np.testing.assert_allclose(np.linalg.norm(out, axis=1), 1.0, atol=1e-9)
+            turned.append(float(np.degrees(np.arccos(np.clip((out * ways).sum(axis=1), -1.0, 1.0))).mean()))
+        self.assertGreater(turned[0], turned[1])
+        self.assertTrue(5.0 < turned[1] < 30.0, turned)
+        self.assertAlmostEqual(turned[2], 0.0, delta=1e-5)
+
     def test_what_kind_of_rock_is_checked(self) -> None:
         with self.assertRaisesRegex(ValueError, "BEDS, MASSES"):
             _ = self.hewn(kind="GRANITE")
@@ -717,6 +776,28 @@ class Ground(Case):
         seen = self.seen(view)
         there, beside = seen[y - 2:y + 3, x - 2:x + 3].reshape(-1, 3).mean(axis=0), seen[y - 2:y + 3, x - 150:x - 145].reshape(-1, 3).mean(axis=0)
         self.assertGreater(there[0] - there[2], beside[0] - beside[2] + 0.1)
+
+    def test_a_bright_sky_shows_more_in_water_than_a_dull_one(self) -> None:
+        """Not by its brightness alone: more of the water is sky then."""
+        _ = self.lake()
+        view = str(hand.look(stand=(0, -7, 4.0), toward=(0, 2, 0.0), lens=35, size=SIZE)["view"])
+        shares = []
+
+        def told(sight: Any, top: Any, rows: Any, columns: Any, spots: Any, colours: Any, toward: Any, sun: Any) -> Any:
+            for level in (0.1, 0.2, 0.5):
+                def plain(_sight: Any, _top: Any, own: Any, *_rest: Any, level: float = level) -> Any:
+                    return np.full((len(own), 3), level)
+
+                with unittest.mock.patch.object(_water, "_mirror", side_effect=plain):
+                    out = _water.mirrored(sight, top, rows, columns, spots, np.full_like(colours, 0.05), toward, 0.0 * sun)
+                shares.append((float(np.median(out)) - 0.05) / (level - 0.05))
+            return colours
+
+        with unittest.mock.patch.object(_lit, "mirrored", side_effect=told):
+            _ = self.seen(view)
+        self.assertGreater(shares[1], 1.1 * shares[0], shares)
+        self.assertGreater(shares[2], 1.1 * shares[1], shares)
+        self.assertLess(shares[2], 1.0, shares)
 
     def test_a_low_sun_lays_its_path_on_the_water(self) -> None:
         """Sparks lie on the water under the sun, in the sun's colour, and nowhere else."""

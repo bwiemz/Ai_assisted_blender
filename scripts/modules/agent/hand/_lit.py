@@ -41,6 +41,7 @@ from ._picture import (
     seen_values,
     skin,
 )
+from ._relief import chipped
 from ._sky import FAR, behind, sky_towards
 from ._water import FALLING, MIST, WATER, mirrored, washed
 from ._work import CAST_ON, FINISHED, HEWN, LOCK, linear
@@ -58,6 +59,8 @@ _MAP = 2048  # texels: how wide a picture of what the sun sees is
 _CASCADES = 4
 _LOOKS = 28  # places round each, to see how much of them the sun reaches
 _ON_WATER = 0.3  # of a shadow, how much shows on water
+#: How deep into leaves the sun is asked for, in shares of how deep it shines: between these it fades.
+_INTO = (0.25, 0.6, 1.0)
 _ROUNDED = 0.007  # of the picture's height: how wide the brush is that shadows are drawn with
 _CORNER = np.array((0.42, 0.34, 0.5))  # what is left of the light in a deep corner: a warm violet, never grey
 
@@ -132,9 +135,9 @@ def _basis(toward: Floats) -> Floats:
     return np.stack([right, np.cross(toward, right), toward])
 
 
-def _shadowed(sight: Sight, places: Floats, normals: Floats, away: Floats, toward: Floats, only: Any) -> Floats32:
+def _shadowed(sight: Sight, places: Floats, normals: Floats, away: Floats, toward: Floats, only: Any, sheer: Floats | None = None) -> Floats32:
     """How much of the sun each place gets, 0 to 1. The nearer, the finer: what is seen is parted by how far off it is, and
-    each part has a picture from the sun of its own."""
+    each part has a picture from the sun of its own. ``sheer``: how deep the sun shines into each."""
     out = np.ones(len(places), dtype=np.float32)
     basis = _basis(toward)
     slope = np.clip(normals @ toward, 0.0, 1.0)
@@ -166,7 +169,15 @@ def _shadowed(sight: Sight, places: Floats, normals: Floats, away: Floats, towar
         height = (lifted[:, 2] + 0.6 * texel).astype(np.float32)
         reach = _ROUNDED * sight.view.height * sight.view.pixel_size(1.0) * (away[here] if sight.view.perspective else np.ones(len(here))) / texel
         falls = np.clip(-ways[:, :2] / np.maximum(ways[:, [2]], 0.2), -3.0, 3.0) * texel  # how much higher the surface is, a texel on
-        out[here] = _drawn(depth, x.astype(np.float32), y.astype(np.float32), height, reach.astype(np.float32), falls.astype(np.float32), texel)
+        spots = (x.astype(np.float32), y.astype(np.float32))
+        out[here] = _drawn(depth, *spots, height, reach.astype(np.float32), falls.astype(np.float32), texel)
+        if sheer is not None and len(grown := np.flatnonzero(sheer[here] > 0.0)):
+            # Leaves over it take of the sun as they lie deeper over it, and no more than that.
+            own = tuple(entry[grown] for entry in (*spots, height, reach.astype(np.float32), falls.astype(np.float32)))
+            total = np.zeros(len(grown), dtype=np.float32)
+            for share in _INTO:
+                total += _drawn(depth, own[0], own[1], (own[2] + share * sheer[here][grown]).astype(np.float32), own[3], own[4], texel)
+            out[here[grown]] = total / len(_INTO)
     return out
 
 
@@ -300,6 +311,16 @@ def _toon_part(sight: Sight, k: int, own: ToonSettings, spots: Any, base: Floats
     return out, bright, face
 
 
+def _shone_through(base: Floats, normals: Floats, toward: Floats, sunlit: Any, sun: Floats, filled: Floats) -> Floats:
+    """The colours of leaves and grass: the side turned from the sun glows with the light that comes through, yellower and fuller than
+    what is thrown back, and in the shade is the green light of the leaves about."""
+    lit_ = np.asarray(sunlit, dtype=np.float64)
+    faced = _step(0.34, 0.8, 0.5 * (normals @ toward) + 0.5)
+    back, through = (faced * lit_)[:, None], ((1.0 - faced) * lit_)[:, None]
+    full = np.maximum(base + 0.2 * (base - base.mean(axis=1, keepdims=True)), 0.0) * (1.0, 1.0, 0.62)
+    return base * (filled * (1.16, 1.14, 0.72) * (1.0 - 0.5 * through - back) + sun * back) + 0.8 * full * sun * through
+
+
 def _open_sky(normals: Floats, toward: Floats, light: Light, hard: Any = 1.0) -> Floats:
     """How much more or less light a place in the shade gets from the sky the way it faces, a colour each: from above more than from
     below, and more and warmer from the brighter side of the sky. Without it stone in the shade is one flat shape. What grows lets
@@ -317,6 +338,35 @@ def _open_sky(normals: Floats, toward: Floats, light: Light, hard: Any = 1.0) ->
     high = np.clip(normals[:, 2], -1.0, 1.0)
     tone = np.exp2(much * (1.6 * side + 0.3 * high) - 0.1 * much)[:, None]
     return tone * (1.0 + np.broadcast_to(much, side.shape)[:, None] * np.where(side[:, None] > 0.0, side[:, None] * (warm - 1.0), -side[:, None] * (cool - 1.0)))
+
+
+def _broken(sight: Sight, part: Any, places: Floats, normals: Floats, depth: Any) -> Floats:
+    """The normals at places, with the chips of hewn stone in them."""
+    view = sight.view
+    out = normals
+    for k, here in by_part(part):
+        owner = cast(Any, sight.parts[k].owner)
+        if owner.get(FINISHED) != "ROCK" or HEWN not in owner.data:
+            continue
+        if out is normals:
+            out = normals.copy()
+        pixel = np.asarray(depth, dtype=np.float64)[here] * view.pixel_size(1.0) if view.perspective else np.full(len(here), view.pixel_size(1.0))
+        out[here] = chipped(places[here], normals[here], float(owner.data[HEWN]), pixel)
+    return out
+
+
+def _sheer(sight: Sight, rows: Any, columns: Any, part: Any) -> Floats | None:
+    """How many metres deep the sun shines into what is seen at pixels; None if it does into nothing."""
+    out: Floats | None = None
+    for k, here in by_part(part):
+        table = sight.table(k)
+        values = table.extra.sheer
+        if values is None:
+            continue
+        out = np.zeros(len(part)) if out is None else out
+        size = abs(float(np.linalg.det(sight.parts[k].matrix[:3, :3]))) ** (1.0 / 3.0)
+        out[here] = size * values[table.verts[sight.triangle[rows[here], columns[here]]]].min(axis=1)
+    return out
 
 
 def _is_worn(owner: Any) -> bool:
@@ -485,7 +535,11 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
         backs = np.einsum("nk,nk->n", normals, viewer) < -0.2
         normals = np.where(backs[:, None], -normals, normals)
         base = linear(seen_base(sight, rows, columns, smooth=True))
-        sunlit = _shadowed(sight, _on_the_curve(sight, rows, columns, part, places, backs), normals, away, toward, only)
+        sheer = _sheer(sight, rows, columns, part)
+        grown = np.zeros(0, dtype=np.int64) if sheer is None else np.flatnonzero(sheer > 0.0)
+        facing = normals.copy() if len(grown) else normals
+        facing[grown] = toward  # what lets light through is lit on its far side too
+        sunlit = _shadowed(sight, _on_the_curve(sight, rows, columns, part, places, backs), facing, away, toward, only, sheer)
         if (given.clouds > 0.0 or given.shaded) and toward[2] > 0.0:
             sunlit = np.minimum(sunlit, _clouded(places, toward, given))
         # Of a shadow on water little is seen: most of its light is the sky's, thrown back.
@@ -493,9 +547,10 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
         if wet.any():
             washed(sight, part, places, base)
         sunlit = np.where(wet[part], 1.0 - _ON_WATER * (1.0 - sunlit), sunlit)
+        flat, normals = normals, _broken(sight, part, places, normals, sight.depth[rows, columns])
         sun = linear(np.array(given.sun)) * given.strength
         shade = linear(np.array(given.shade))
-        corner = np.clip(1.6 * hollows(sight, covered, normals)[rows, columns], 0.0, 1.0)[:, None]
+        corner = np.clip(1.6 * hollows(sight, covered, flat)[rows, columns], 0.0, 1.0)[:, None]
         # What has no look of its own: two soft tones, the shade bluer above and warmer below.
         bright = np.minimum(_step(0.44, 0.7, 0.5 * (normals @ toward) + 0.5), sunlit)[:, None]
         up = (0.5 + 0.5 * normals[:, 2])[:, None]
@@ -511,6 +566,9 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
         if given.fill_much > 0.0:
             filled = filled * open_
         colours = base * (filled + (sun - filled) * bright)
+        if len(grown):
+            colours[grown] = _shone_through(base[grown], normals[grown], toward, sunlit[grown], sun, filled[grown])
+            corner[grown] *= 0.5
         triangles = sight.triangle[rows, columns]
         for k, here in by_part(part):
             own = toon.settings_of(sight.parts[k].owner)
@@ -537,6 +595,7 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
         _through_hair(sight, looks, rows, columns, part, places, colours)
         if (rim := _edged(sight, given, toward, covered)) is not None:
             caught = np.where(wet[part], 0.0, rim[rows, columns])[:, None]
+            caught[grown] *= 0.3  # it glows of itself, and a line round every leaf is a scribble
             colours += caught * sun * (0.55 * base + 0.3)
         # The air lies over what water mirrors too, so water comes last.
         on_water = wet[part]
@@ -550,7 +609,7 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
                 seen = _air(view, places[here], seen, given, toward)
             top[rows[here], columns[here], :3] = seen
         ink = np.array([(0.0, 0.0, 0.0) if own is None else own.outline_color[:3] for own in looks])
-        edge_lines(sight, top, covered, places, normals, ink, [0.0 if own is None else own.outline_width for own in looks])
+        edge_lines(sight, top, covered, places, flat, ink, [0.0 if own is None else own.outline_width for own in looks])
         _misted(sight, top, given)
     out = top[..., :3]
     if given.beams > 0.0 and view.perspective:

@@ -1126,7 +1126,8 @@ def merge(work: Work, *, op: str, on: str, with_: object, cell: float | None = N
                 part.transform(obj.matrix_world.inverted() @ other.matrix_world)
                 if (obj.matrix_world.inverted() @ other.matrix_world).determinant() < 0.0:
                     part.flip_normals()
-            apart = _laid_apart(obj, parts) if kind == "JOIN" else set[int]()
+            # One skin is laid out anew, so what is plainly of one colour can share a material, and later one picture, in any case.
+            apart = _laid_apart(obj, parts) if kind == "JOIN" else {entry.as_pointer() for entry in (mesh, *parts)}
             graph.from_mesh(mesh)
             looks = [_plain_look(entry) if mesh.as_pointer() in apart else None for entry in mesh.materials]
             for part in parts:
