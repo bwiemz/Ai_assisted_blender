@@ -29,6 +29,7 @@ from .._numbers import number, shown, whole
 from ._eyes import place_at
 from ._picture import Picture, texels
 from ._pixels import write_part
+from ._sun import light_of
 from ._work import Work, check_colour
 
 Floats = npt.NDArray[np.float64]
@@ -217,8 +218,6 @@ def sky(work: Work, *, colours: object, sunward: object = None, strength: float 
     rings = None if sunward is None else _rings(sunward)
     sun = np.zeros(3)
     if rings is not None:
-        from ._lit import light_of
-
         sun = np.array(light_of(bpy.context.scene).toward, dtype=np.float64)
         sun /= np.linalg.norm(sun)
     size = whole(texture, "texture", low=512, high=8192) // 2 * 2

@@ -14,13 +14,10 @@ record of the scene's (``light_of``), set by the step ``light`` of ``agent.hand.
 
 from __future__ import annotations
 
-__all__ = ("KEY", "Light", "light_of", "lit")
+__all__ = ("Light", "light_of", "lit")
 
-import dataclasses
-import json
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import bpy
@@ -46,6 +43,7 @@ from ._picture import (
 )
 from ._relief import chipped
 from ._sky import FAR, behind, sky_towards
+from ._sun import Light, light_of
 from ._water import (
     BANK,
     FALLING,
@@ -66,8 +64,6 @@ Floats = npt.NDArray[np.float64]
 Floats32 = npt.NDArray[np.float32]
 Bools = npt.NDArray[np.bool_]
 
-#: The scene's custom property with its light, as JSON.
-KEY = "agent_hand_light"
 _MAP = 2048  # texels: how wide a picture of what the sun sees is
 _CASCADES = 4
 _LOOKS = 28  # places round each, to see how much of them the sun reaches
@@ -88,74 +84,6 @@ _BOUND_GREY = 0.3  # how much of its colours' strength it loses there
 _UNDERFOOT = 0.05  # of a figure's height: how far round its feet the ground is darker
 _GREY = np.array((0.2126, 0.7152, 0.0722))
 _CORNER = np.array((0.42, 0.34, 0.5))  # what is left of the light in a deep corner: a warm violet, never grey
-
-
-@dataclass(frozen=True)
-class Light:
-    """What a scene is lit by. Colours are as displayed (sRGB)."""
-
-    #: Toward the sun, in the world.
-    toward: tuple[float, float, float] = (0.4, -0.6, 0.7)
-    sun: tuple[float, float, float] = (1.0, 0.97, 0.91)
-    #: How bright the sunlit side is.
-    strength: float = 1.0
-    #: What is left of a colour in the shade.
-    shade: tuple[float, float, float] = (0.66, 0.66, 0.82)
-    #: Metres at which the air has taken half of a colour; None for clear air.
-    haze: float | None = None
-    #: The colour of the air; None for the sky's at the horizon.
-    haze_colour: tuple[float, float, float] | None = None
-    glow: float = 0.25
-    #: How much stronger all colours are in the end, as games grade their pictures.
-    vivid: float = 0.0
-    #: What share of the land lies in the shadow of clouds, how wide one is in metres, and which of their patterns.
-    clouds: float = 0.0
-    cloud_size: float = 60.0
-    #: How much of the sun a cloud takes from the land under it, 0 to 1.
-    cloud_dark: float = 0.8
-    cloud_seed: int = 0
-    #: Places in the world, each with how far round it: there the clouds let the sun through, or there one stands before it.
-    sunlit: tuple[tuple[float, float, float, float], ...] = ()
-    shaded: tuple[tuple[float, float, float, float], ...] = ()
-    #: How strongly light streams from a sun in the picture past what stands before it.
-    beams: float = 0.0
-    #: How bright the edges are that a sun in front of the viewer catches.
-    rim: float = 0.0
-    #: How wide they are: 1 is a line, 3 a band.
-    rim_width: float = 1.0
-    #: How much of this shade lies on what has a toon look, which otherwise knows its own alone, 0 to 1. With 1 it is a third deeper too.
-    bind: float = 0.0
-    #: Which way the brighter side of the sky lies for what stands in the shade, and how much brighter it is; None for the sun's side,
-    #: and then for hewn stone only.
-    fill: tuple[float, float, float] | None = None
-    fill_much: float = 0.0
-    #: The colour of a bright part of the sky on that side, as after the sun is down or before it: its light is added in the shade, on what
-    #: faces it, and what does not stays dark; None for a sky of one colour.
-    fill_colour: tuple[float, float, float] | None = None
-    #: Mists that lie in low places, one row each: see ``_mist``.
-    mist: tuple[Any, ...] = ()
-
-    def to_json(self) -> str:
-        return json.dumps(dataclasses.asdict(self))
-
-
-def light_from(kept: str) -> Light:
-    """A light as it was written down."""
-    given = cast("dict[str, Any]", json.loads(kept))
-    return cast(Any, Light)(**{key: tuple(cast("list[Any]", value)) if isinstance(value, list) else value for key, value in given.items()})
-
-
-def light_of(scene: bpy.types.Scene | None) -> Light:
-    """The light a scene is looked at in: as set by hand, else its sun, else as the toon look starts."""
-    kept = None if scene is None else scene.get(KEY)
-    if isinstance(kept, str):
-        try:
-            return light_from(kept)
-        except (TypeError, ValueError):
-            pass
-    from .. import toon
-
-    return Light(toward=toon._toon_light_direction())  # pyright: ignore[reportPrivateUsage]
 
 
 # -- Shadows --------------------------------------------------------------------------------------
@@ -508,7 +436,7 @@ def _edged(sight: Sight, light: Light, toward: Floats, covered: Bools) -> Floats
         widest = np.where(worn, np.inf, np.maximum(_BAND * long_ / np.maximum(each, 1e-9), 4.5 * wide)).astype(np.float32)
         # As wide all along it is a line drawn round the thing: light runs broad over what bulges towards it, and thin in between.
         down_, across_ = np.nonzero(covered & ~worn)
-        places = place_at(view, np.column_stack([across_, down_]) + 0.5, sight.depth[down_, across_])
+        places = place_at(view, np.column_stack([across_, down_]).astype(np.float64) + 0.5, sight.depth[down_, across_])
         uneven = noise_at(places / np.maximum(_UNEVEN * long_[down_, across_], 1e-6)[:, None], 5)
         widest[down_, across_] = np.minimum(widest[down_, across_], 4.5 * light.rim_width * max(wide, 0.6)) * (0.1 + 0.9 * _step(0.35, 0.7, uneven))
 

@@ -27,9 +27,9 @@ import numpy.typing as npt
 
 from .._numbers import number, shown, whole
 from ._eyes import place_at
-from ._lit import light_of
 from ._paint import Cover, Ink, noise_at, on_sky
 from ._sky import painted_sky
+from ._sun import light_of
 from ._work import Work, check_colour, linear, path_arg, resampled, smoothed
 
 Floats = npt.NDArray[np.float64]

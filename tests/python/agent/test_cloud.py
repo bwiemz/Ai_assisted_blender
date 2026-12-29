@@ -23,7 +23,8 @@ def cloud(sun: tuple[float, float, float] = (0.6, 0.6, 0.5), *, each: int = 4, m
     x, y = np.meshgrid(np.arange(WIDE // each + 2) * each, np.arange(TALL // each + 2) * each)
     places = np.stack([(x - 30.0) / HALF, (y - middle) / HALF, np.full(x.shape, HALF)], axis=-1).astype(np.float32)
     suns = np.broadcast_to(np.array(sun, dtype=np.float32), places.shape)
-    data = _agent.cloud_light(WIDE, TALL, each, places, np.ascontiguousarray(suns), **{"span": (WIDE - 60.0) / HALF, "seed": 3, **told})
+    given: dict[str, Any] = {"span": (WIDE - 60.0) / HALF, "seed": 3, **told}
+    data = _agent.cloud_light(WIDE, TALL, each, places, np.ascontiguousarray(suns), **given)
     values = np.frombuffer(data, dtype=np.float32).reshape(TALL, WIDE, 3)
     return values[..., 0], values[..., 1], values[..., 2]
 
@@ -102,12 +103,14 @@ class CloudLight(unittest.TestCase):
                 self.assertEqual(int(((here > around.max(axis=0) + 0.05) | (here < around.min(axis=0) - 0.05)).sum()), 0)
 
     def test_what_makes_no_sense_is_refused(self) -> None:
+        good = np.ones((18, 18, 3), dtype=np.float32)
+        given: dict[str, Any] = {"each": 4, "places": good, "suns": 0.5 * good, "span": 1.0}
+        self.assertEqual(len(_agent.cloud_light(64, 64, **given)), 64 * 64 * 3 * 4)
         for wrong, word in (({"much": 2.0}, "much"), ({"soft": 0.0}, "soft"), ({"span": float("nan")}, "span"), ({"size": -1.0}, "size"),
                             ({"crisp": -0.1}, "crisp"), ({"each": 0}, "each")):
+            asked: dict[str, Any] = {**given, **wrong}
             with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, word):
-                _ = _agent.cloud_light(64, 64, **{"each": 4, "places": np.ones((18, 18, 3), dtype=np.float32), "suns": np.zeros((18, 18, 3), dtype=np.float32),
-                                                  "span": 1.0, **wrong})
-        good = np.ones((18, 18, 3), dtype=np.float32)
+                _ = _agent.cloud_light(64, 64, **asked)
         for places, suns, word in ((good[:-1], good * 0.5, "places"), (good, good[:-1], "suns"), (good * np.nan, good * 0.5, "places"),
                                    (good * (1, 1, 0), good * 0.5, "places"), (good, good * 3, "suns")):
             with self.subTest(word=word), self.assertRaisesRegex((ValueError, TypeError), word):
