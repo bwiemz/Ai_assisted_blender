@@ -131,8 +131,8 @@ With `size` about as wide as the thing itself it is one boulder, whatever the ki
 
 ## water
 Fill a hollow of a ground with water. `at` a pixel of its shore, not of its bottom; `rise` metres higher or lower than the ground is there (-0.5 leaves a bank); `colour` where it is shallow,
-`deep`, `foam`; `clear` metres down to which the bed shows; `shore` metres of foam; `on` the ground; `texture`; `name`; `seed`. LIT mirrors in it, breaks it in foam round whatever stands in it now,
-wets stone and sand just above it, `shore` wide, and lays the path of a low sun on it, in dashes. Seen from high up it shows its own colours, and mirrors where it is calm; a bright sky shows even then, a dark rock hardly.
+`deep`, `foam`; `clear` metres down to which the bed shows; `shore` metres of foam; `mirror` 1, how much of what it mirrors is seen (0.6: a river from high up keeps its own colour); `on` the ground; `texture`; `name`; `seed`. LIT mirrors in it, breaks it in foam round whatever stands in it now,
+wets stone and sand just above it, `shore` wide, and lays the path of a low sun on it, in small sparks, thick here and thin there. Seen from high up it shows its own colours, and mirrors where it is calm; a bright sky shows even then, a dark rock hardly.
 
 ## fall
 Water that falls over a cliff. `path` from its lip down to where it lands (drawn from above the rock's edge, it begins at the edge; `lip` in the answer says where: set stones and grass on both sides of it, as where a stream comes out); `width` 40 pixels, or several along it; `on` the cliff: it follows the rock, and springs off what stands out;
@@ -255,7 +255,7 @@ Many copies of a small thing all over a form, as one mesh shaded as the form is:
 large and flat with `poly` or `form`, its root down); `on` the form, all of it, or an `area` or `path` (with `width`) of it; `count` 300; `size` [0.8, 1.2]; `tilt` 0 flat on it
 to 1 standing; `toward` UP, DOWN or `[dx, dy]` in the picture, else every way; `turn` degrees at random; `where` UP, FLAT (level ground only), DOWN or SIDE; `apart` metres; `lift` pixels;
 `colours` FORM (each takes the form's paint where it grows: paint the form first) or OWN; `vary` 0.3, how far off it takes it from; `tips` a colour each turns to at its tip, `tipped` 0.5 how far (grass: without it, blades vanish in the ground they are coloured by); `drifts` 0 to 1 how far tall and short patches
-alternate, as in a meadow (0.6); `shade` 1 lit as the form, 0 each as itself (0.7 for leaves: with 1, those that lie flat melt into one surface); `sheer` 0 metres that the sun shines into them, in LIT pictures: leaves and grass against the light then glow at their edge, and their shade is green (a tree's crown 1.5, a bush 0.5, grass 0.3); `under` the sun shines as deep into the form where they grow on it, so that no black flecks show between them (crowns, turf); `through`; `name`; `seed`.
+alternate, as in a meadow (0.6); `shade` 1 lit as the form, 0 each as itself (0.7 for leaves: with 1, those that lie flat melt into one surface); `sheer` 0 metres that the sun shines into them, in LIT pictures: leaves and grass against the light then glow at their edge, and their shade is green; what is no leaf (a figure, a stone) and the clouds throw a whole shadow on them (a tree's crown 1.5, a bush 0.5, grass 0.3); `under` the sun shines as deep into the form where they grow on it, so that no black flecks show between them (crowns, turf); `through`; `name`; `seed`.
 
 ## remove
 Take things out of the scene. `on` one name or several.
