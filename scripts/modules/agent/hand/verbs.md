@@ -277,9 +277,11 @@ Copies of things over the ground that shows. `what` names; `area` an outline or 
 ## coat
 Many copies of a small thing all over a form, as one mesh shaded as the form is: leaves on a crown, feathers, fur, scales, shingles, petals. `what` names (draw it
 large and flat with `poly` or `form`, its root down); `on` the form, all of it, or an `area` or `path` (with `width`) of it; `count` 300; `size` [0.8, 1.2]; `tilt` 0 flat on it
-to 1 standing; `toward` UP, DOWN or `[dx, dy]` in the picture, else every way; `turn` degrees at random; `where` UP, FLAT (level ground only), DOWN or SIDE; `apart` metres; `lift` pixels;
+to 1 standing; `toward` UP, DOWN or `[dx, dy]` in the picture, else every way; `turn` degrees at random; `where` UP, FLAT (level ground only), DOWN, SIDE, LIP or CAVITY; `apart` metres; `lift` pixels;
 `colours` FORM (each takes the form's paint where it grows: paint the form first) or OWN; `vary` 0.3, how far off it takes it from; `tips` a colour each turns to at its tip, `tipped` 0.5 how far (grass: without it, blades vanish in the ground they are coloured by); `drifts` 0 to 1 how far tall and short patches
 alternate, as in a meadow (0.6); `shade` 1 lit as the form, 0 each as itself (0.7 for leaves: with 1, those that lie flat melt into one surface); `sheer` 0 metres that the sun shines into them, in LIT pictures: leaves and grass against the light then glow at their edge, and their shade is green; what is no leaf (a figure, a stone) and the clouds throw a whole shadow on them (a tree's crown 1.5, a bush 0.5, grass 0.3); `under` the sun shines as deep into the form where they grow on it, so that no black flecks show between them (crowns, turf); `through`; `name`; `seed`.
+LIP: rooted at the brink of a ledge and hanging over the drop beside it, held off the wall where that bulges: grass over the edge of turf, ivy, vines; `tilt` 0 straight down the wall to 1 straight out, `turn` small. The drop has to be as deep as they are long; the open edge of a sheet of ground is a brink as well.
+CAVITY: rooted in cracks and joints about as wide as they are long, and at the foot of walls. What hangs from stone takes the stone's paint: give it `colours` OWN and paint the thing itself.
 
 ## remove
 Take things out of the scene. `on` one name or several.
