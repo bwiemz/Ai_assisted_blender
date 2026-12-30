@@ -612,6 +612,63 @@ class Trodden(Case):
                 _ = self.do({"do": "tread", **step}, view=view)
 
 
+class Hanging(Case):
+    """What roots at the brink of a ledge, and in its cracks. In the pictures a pixel is 0.01."""
+
+    def grown(self, *boxes: tuple[tuple[float, float, float], tuple[float, float, float]], **how: Any) -> Any:
+        """Strands 0.3 long and 0.1 wide on boxes (their middles and sizes) that are one thing: the corners of each, two by two from its root down."""
+        view = self.canvas()
+        for at, size in boxes:
+            bpy.ops.mesh.primitive_cube_add(size=1.0, location=at)
+            bpy.context.object.scale = size
+        names = [obj.name for obj in bpy.context.scene.objects]
+        rows = [[[195, 50 - 10 * k], [205, 50 - 10 * k]] for k in range(4)]
+        steps: list[dict[str, Any]] = [{"do": "merge", "op": "JOIN", "on": names[0], "with": names[1:]}] if len(names) > 1 else []
+        _ = self.do(*steps, {"do": "poly", "points": [place for row in rows for place in row], "faces": [[2 * k, 2 * k + 1, 2 * k + 3, 2 * k + 2] for k in range(3)], "name": "Strand"}, view=view)
+        _ = self.do({"do": "coat", "what": "Strand", "on": names[0], "size": [1, 1], "tilt": 0, "turn": 0, "vary": 0, "colours": "OWN", "count": 80, "name": "Grown", **how}, view=view)
+        return places(bpy.data.objects["Grown"]).reshape(-1, 4, 2, 3)
+
+    def test_it_hangs_from_the_brink(self) -> None:
+        """Rooted at the edge of the top, on every side, and down the wall from there."""
+        strands = self.grown(((0.0, 0.0, 0.0), (2.0, 2.0, 2.0)), where="LIP")
+        self.assertGreater(len(strands), 60)
+        middles = strands.mean(axis=2)
+        out = np.abs(middles[..., :2]).max(axis=2)
+        np.testing.assert_allclose(out[:, 0], 1.0, atol=0.02)
+        np.testing.assert_allclose(middles[:, 0, 2], 1.0, atol=0.02)
+        np.testing.assert_allclose(middles[:, 3, 2], 0.7, atol=0.03)
+        self.assertGreater(float(out.min()), 0.99)  # not in the wall
+        sides = {(int(np.argmax(np.abs(place[:2]))), bool(place[np.argmax(np.abs(place[:2]))] > 0.0)) for place in middles[:, 3]}
+        self.assertEqual(len(sides), 4)
+
+    def test_it_hangs_over_what_stands_out(self) -> None:
+        """A bulge under the brink holds it off the wall, and below that it hangs plumb; no leaf is torn long on the way."""
+        strands = self.grown(((0.0, 0.0, 0.0), (2.0, 2.0, 2.0)), ((0.0, -1.0, 0.75), (1.9, 0.16, 0.2)), where="LIP", count=200)
+        middles = strands.mean(axis=2)
+        over = (middles[:, 0, 2] > 0.98) & (np.abs(middles[:, 0, 0]) < 0.8) & (middles[:, 0, 1] < 0.0)
+        self.assertGreater(int(over.sum()), 8)
+        self.assertLess(float(middles[over, 2:, 1].max()), -1.079)
+        np.testing.assert_allclose(middles[over, 0, 1], -1.0, atol=0.02)  # and is rooted where it was
+        wide = np.linalg.norm(strands[:, :, 0] - strands[:, :, 1], axis=2)
+        np.testing.assert_allclose(wide, 0.1, atol=0.005)
+
+    def test_it_roots_in_a_joint(self) -> None:
+        """Where a block stands on another, and nowhere on their faces."""
+        strands = self.grown(((0.0, 0.0, -0.5), (3.0, 3.0, 1.0)), ((0.0, 0.0, 0.5), (1.0, 1.0, 1.0)), where="CAVITY", toward="UP", count=60)
+        roots = strands[:, 0].mean(axis=1)
+        beside = np.abs(roots[:, :2]).max(axis=1) - 0.5
+        self.assertGreater(len(roots), 30)
+        self.assertLess(float(np.abs(beside).max()), 0.16)
+        self.assertLess(float(np.abs(roots[:, 2]).max()), 0.16)
+
+    def test_it_says_when_there_is_no_such_place(self) -> None:
+        for where, words in (("LIP", "with a drop of 0.3 m beside it"), ("CAVITY", "with a crack about 0.3 m wide")):
+            empty()
+            bpy.ops.mesh.primitive_uv_sphere_add(radius=3.0, segments=256, ring_count=180)
+            with self.subTest(where=where), self.assertRaisesRegex(ValueError, words):
+                _ = self.grown(where=where)
+
+
 if __name__ == "__main__":
     import sys
     sys.argv = [__file__] + (sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])

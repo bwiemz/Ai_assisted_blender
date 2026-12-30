@@ -41,12 +41,18 @@ Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
 Bools = npt.NDArray[np.bool_]
 
-WHERE = ("UP", "FLAT", "DOWN", "SIDE")
+WHERE = ("UP", "FLAT", "DOWN", "SIDE", "LIP", "CAVITY")
 TOWARD = ("UP", "DOWN")
 
 _MOST = 20_000  # copies
 _MOST_CORNERS = 1_000_000
 _TRIED = 14  # places tried for each copy
+_RARE = 5  # so many times more where there is little of what is looked for: a brink, a crack
+_ROWS = 12  # heights at which what hangs is held off its wall
+_ROUND = 12  # ways looked in for a drop
+_LEVEL = 0.6  # how far up what counts as the top of a ledge is turned
+_HOLLOW = 0.8  # how much nearer the form is over a crack than over a plain
+_DOWN = Vector((0.0, 0.0, -1.0))
 
 
 @dataclass(eq=False)
@@ -84,6 +90,64 @@ class _Skin:
         for k, (place, way) in enumerate(zip((places + ways * step).tolist(), ways.tolist(), strict=True)):
             hit = self.tree.ray_cast(Vector(place), Vector(way))
             out[k] = hit[1] is None or float(hit[1].dot(Vector(way))) <= 0.0
+        return out
+
+    def is_hollow(self, places: Floats, normals: Floats, wide: float) -> Bools:
+        """Whether places lie in a crack or a joint, or at the foot of a wall: so far off them, more of the form is near."""
+        out = np.zeros(len(places), dtype=np.bool_)
+        for k, over in enumerate((places + normals * (0.5 * wide)).tolist()):
+            far = self.tree.find_nearest(Vector(over))[3]
+            out[k] = far is not None and far < 0.5 * _HOLLOW * wide
+        return out
+
+    def _drop(self, place: tuple[float, float, float], way: tuple[float, float], far: float, room: float, least: float = 0.0) -> float:
+        """How many metres the form lies lower, so ``far`` off a place on it one way: inf where there is nothing, less than nothing where a wall is in between."""
+        over, level = Vector((place[0], place[1], place[2] + room)), Vector((*way, 0.0))
+        hit = self.tree.ray_cast(over + level * far, _DOWN)[0]
+        drop = math.inf if hit is None else place[2] - hit.z
+        # Beyond a wall that ray began inside the rock, and fell through it.
+        return -math.inf if drop > least and self.tree.ray_cast(over, level, far)[0] is not None else drop
+
+    def brinks(self, places: Floats, long: float) -> tuple[Ints, Floats, Floats]:
+        """Which places have a drop beside them that what is ``long`` can hang down, where its brink is, and the level way out over it."""
+        ways = [(math.cos(turn), math.sin(turn)) for turn in (np.arange(_ROUND) * (2.0 * math.pi / _ROUND)).tolist()]
+        which: list[int] = []
+        found: list[tuple[float, ...]] = []
+        reach, deep, step, room = 0.5 * long, 0.8 * long, 0.25 * long, 0.3 * long
+        for k, (x, y, z) in enumerate(places.tolist()):
+            place = (x, y, z)
+            over = [way for way in ways if self._drop(place, way, reach, room, deep) > deep]
+            if not over or len(over) == _ROUND:  # a needle's top has no side to hang down
+                continue
+            east, north = sum(way[0] for way in over), sum(way[1] for way in over)
+            off = math.hypot(east, north)
+            out = (east / off, north / off) if off >= 0.5 else over[0]
+            if self._drop(place, out, reach, room, deep) <= deep:
+                out = over[0]
+            near, far = 0.0, reach
+            for _halved in range(6):
+                middle = 0.5 * (near + far)
+                near, far = (near, middle) if self._drop(place, out, middle, room, step) > step else (middle, far)
+            down = self._drop(place, out, near, room, step) if near > 0.0 else 0.0
+            which.append(k)
+            found.append((x + out[0] * near, y + out[1] * near, z - down, *out, 0.0))
+        table = np.array(found, dtype=np.float64).reshape(-1, 6)
+        return np.array(which, dtype=np.int64), table[:, :3], table[:, 3:]
+
+    def over_it(self, spots: Floats, ways: Floats, longs: Floats, down: Floats) -> Floats:
+        """What hangs from a brink (each copy's corners, the way out from the wall, how long it is, and how far down it each corner is, 0 to 1), out where the
+        wall bulges: below a bulge it hangs plumb. All of one height goes out alike, or a leaf that lies over a step would be torn long."""
+        out = spots.copy()
+        rows = np.minimum((down * _ROWS).astype(np.int64), _ROWS - 1)
+        marks = np.append(0.0, (np.arange(_ROWS) + 0.2) / _ROWS)
+        for k, (way, long) in enumerate(zip(ways.tolist(), longs.tolist(), strict=True)):
+            outward, reach = Vector(way), 0.5 * long
+            needed = np.zeros(_ROWS)
+            for row, spot in zip(rows.tolist(), spots[k].tolist(), strict=True):
+                near = self.tree.ray_cast(Vector(spot) + outward * reach, -outward, reach)[3]
+                if near is not None:
+                    needed[row] = max(needed[row], reach - near + 0.01 * long)
+            out[k] += np.interp(down, marks, np.append(0.0, np.maximum.accumulate(needed)))[:, None] * ways[k]
         return out
 
 
@@ -280,6 +344,8 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     deep = number(sheer, "sheer", low=0.0, high=100.0)
     if under and deep <= 0.0:
         raise ValueError("under: this lets the sun into what shows between the leaves as deep as into them; say how deep with 'sheer'")
+    if side == "LIP" and toward is None:
+        toward = "DOWN"
     way, uneven = _way(work, toward), number(drifts, "drifts", low=0.0, high=1.0)
     lean, out = number(tilt, "tilt", low=0.0, high=1.0), number(lift, "lift", low=-1e4, high=1e4)
     like, stray = number(shade, "shade", low=0.0, high=1.0), number(vary, "vary", low=0.0, high=10.0)
@@ -301,12 +367,18 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
 
     # Where they grow.
     chosen = None if drawn is None else _within(work, skin, drawn, 0.0 if outline is not None else number(width, "width", low=1.0, high=4000.0))
-    triangles, places, surface = _candidates(skin, min(_TRIED * many + 200, 60_000 + many), rng, chosen)
+    long = 0.5 * (low + high) * float(np.mean([thing.places[:, 1].max() for thing in copied]))
+    if side == "LIP":  # only what is about level has a brink
+        level = skin.normals[skin.loops].mean(axis=1)[:, 2] > _LEVEL
+        chosen = level if chosen is None else chosen & level
+    tried = _TRIED * (_RARE if side in {"LIP", "CAVITY"} else 1)
+    triangles, places, surface = _candidates(skin, min(tried * many + 200, 60_000 + many), rng, chosen)
     normals = skin.normals_at(triangles, places)
     good = np.ones(len(places), dtype=np.bool_)
     if side is not None:
         height = normals[:, 2]
-        good &= height > 0.35 if side == "UP" else height > 0.8 if side == "FLAT" else height < -0.35 if side == "DOWN" else np.abs(height) < 0.65
+        good &= (height > 0.35 if side == "UP" else height > 0.8 if side == "FLAT" else height < -0.35 if side == "DOWN" else np.abs(height) < 0.65 if side == "SIDE"
+                 else height > _LEVEL if side == "LIP" else height > -0.35)
     if drawn is not None:
         spots, depths = work.view.project(places)
         if outline is not None:
@@ -324,8 +396,16 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
             good &= shows_at(work, form, spots, depths, 0.01 * float(np.ptp(skin.world, axis=0).max()))
     kept = np.flatnonzero(good)
     kept = kept[skin.is_outside(places[kept], normals[kept], 1e-4 * float(np.ptp(skin.world, axis=0).max()))]
+    inner, over = places.copy(), np.zeros((len(places), 3))  # where on the ledge each was, and the way out over the brink
+    if side == "CAVITY" and len(kept):
+        kept = kept[skin.is_hollow(places[kept], normals[kept], long)]
+    elif side == "LIP" and len(kept):
+        some, brinks, outs_ = skin.brinks(places[kept], long)
+        kept = kept[some]
+        places[kept], over[kept] = brinks, outs_
     if not len(kept):
-        raise ValueError(f"there is nothing of {form.name!r} there to cover")
+        lacks = {"LIP": f" with a drop of {long:.3g} m beside it, as long as they are", "CAVITY": f" with a crack about {long:.3g} m wide, as they are long"}
+        raise ValueError(f"there is nothing of {form.name!r} there to cover{lacks.get(side or '', '')}")
     room = surface * len(kept) / len(places)
     # As far from each other as so many can be, or bare patches stay between them.
     gap = 0.85 * math.sqrt(room / many) if apart is None else number(apart, "apart", low=0.0, high=1e5)
@@ -341,6 +421,9 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
 
     # How each lies: its tip along the form, then raised off it.
     ways = rng.normal(size=(count_, 3)) if way is None else np.tile(way, (count_, 1))
+    grown_on = normals  # what they are shaded as at their roots
+    if side == "LIP":  # they hang down the wall under the brink
+        normals = over[taken]
     along = _tangent(ways, normals, rng)
     angle = rng.uniform(-swing, swing, count_)[:, None]
     along = along * np.cos(angle) + np.cross(normals, along) * np.sin(angle)
@@ -356,12 +439,12 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     roots = places + normals * (out * pixel)
 
     if from_form and stray > 0.0 and count_ > 1:  # the colour of a place near by, so that neighbours differ
-        near = places + rng.normal(size=(count_, 3)) * stray * max(gap, math.sqrt(room / many))
+        near = inner[taken] + rng.normal(size=(count_, 3)) * stray * max(gap, math.sqrt(room / many))
         hits = [skin.tree.find_nearest(Vector(place)) for place in near.tolist()]
         colour_tris = np.array([was if hit[2] is None else hit[2] for hit, was in zip(hits, triangles.tolist(), strict=True)], dtype=np.int64)
         colour_at = np.array([place if hit[0] is None else hit[0][:] for hit, place in zip(hits, places.tolist(), strict=True)])
     else:
-        colour_tris, colour_at = triangles, places
+        colour_tris, colour_at = triangles, inner[taken]
     shares = _shares(skin.world[skin.tris[colour_tris]], colour_at)
 
     # One mesh of them all.
@@ -383,6 +466,9 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
         if not len(mine):
             continue
         spots = roots[mine][:, None] + np.einsum("nij,vj->nvi", frames[mine], thing.places) * scales[mine][:, None, None]
+        if side == "LIP":
+            length = float(thing.places[:, 1].max())
+            spots = skin.over_it(spots, normals[mine], scales[mine] * length, np.clip(thing.places[:, 1] / max(length, 1e-12), 0.0, 1.0))
         verts.append(spots.reshape(-1, 3))
         heights.append(np.tile(np.clip(thing.places[:, 1] / max(float(thing.places[:, 1].max()), 1e-12), 0.0, 1.0), len(mine)))
         owners.append(np.repeat(mine, len(thing.places)))
@@ -392,7 +478,7 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
         smooth.append(np.tile(thing.smooth, len(mine)))
         order = size_of
         own = np.einsum("nij,cj->nci", frames[mine], thing.normals[order])
-        shading.append(_shaded(skin, thing, roots[mine], normals[mine], frames[mine], scales[mine], own, table, like).reshape(-1, 3))
+        shading.append(_shaded(skin, thing, roots[mine], grown_on[mine], frames[mine], scales[mine], own, table, like).reshape(-1, 3))
         if end is not None:
             slots.append(np.zeros(len(begin) * len(mine), dtype=np.int64))
         elif from_form:
