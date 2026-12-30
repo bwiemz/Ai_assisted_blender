@@ -637,6 +637,60 @@ class UvSeamsTest(unittest.TestCase):
         self.assertFalse(agent._seams.squeezed(agent._seams.graph(obj), uvs, islands).any())
         self.assertTrue(agent._seams.squeezed(agent._seams.graph(obj), np.zeros_like(uvs), islands).any())
 
+    def test_a_deep_pocket_unwraps_the_same_each_time(self) -> None:
+        """A glove's finger: the faces at its end start out almost collapsed, and the solver's system is singular to rounding."""
+        for sides, rings, seed, step, rough in ((5, 41, 537219, 0.4, 0.0), (8, 46, 660050, 0.2, 0.15), (8, 28, 180323, 1.5, 0.4)):
+            around = np.arange(sides) * 2.0 * np.pi / sides
+            spots = np.array([(np.cos(turn), np.sin(turn), step * ring) for ring in range(rings) for turn in around] + [(0.0, 0.0, step * rings)])
+            spots += rough * np.random.default_rng(seed).normal(size=spots.shape)
+            faces: list[tuple[int, ...]] = [(ring * sides + k, ring * sides + (k + 1) % sides, (ring + 1) * sides + (k + 1) % sides, (ring + 1) * sides + k)
+                                            for ring in range(rings - 1) for k in range(sides)]
+            faces += [((rings - 1) * sides + k, (rings - 1) * sides + (k + 1) % sides, rings * sides) for k in range(sides)]
+            mesh = bpy.data.meshes.new("Pocket")
+            mesh.from_pydata((0.01 * spots).tolist(), [], faces)
+            _ = mesh.uv_layers.new(name="UVMap")
+            obj = bpy.data.objects.new("Pocket", mesh)
+            bpy.context.collection.objects.link(obj)
+            with self.subTest(sides=sides, rings=rings):
+                uncut = np.zeros(len(mesh.edges), dtype=np.bool_)
+                with agent._seams.Unwrapper(obj, "UVMap", "MINIMUM_STRETCH") as unwrapper:
+                    maps = [np.array(unwrapper.unwrap(uncut)[0]) for _ in range(8)]
+                self.assertTrue(np.isfinite(maps[0]).all())
+                for other in maps[1:]:
+                    np.testing.assert_array_equal(other, maps[0])
+                # Few faces are folded over, and those at the very end.
+                corners = np.array([triangle.loops[:] for triangle in mesh.loop_triangles])
+                a, b = maps[0][corners[:, 1]] - maps[0][corners[:, 0]], maps[0][corners[:, 2]] - maps[0][corners[:, 0]]
+                turned = a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]
+                self.assertLess(min(np.mean(turned < 0.0), np.mean(turned > 0.0)), 0.2)
+
+    def test_many_large_pieces_unwrap_the_same_each_time(self) -> None:
+        """They are solved at the same time, and none may work with what another one has written."""
+        size = 60
+        across, along = np.meshgrid(np.arange(size + 1.0), np.arange(size + 1.0))
+        index = np.arange(across.size).reshape(across.shape)
+        quads = np.stack([index[:-1, :-1], index[:-1, 1:], index[1:, 1:], index[1:, :-1]], axis=-1).reshape(-1, 4)
+        spots = [np.stack([across + 1.2 * size * k, along, 3.0 * (4 + k % 5) * np.exp(-((across - 25.0) ** 2 + (along - 20.0) ** 2) / 40.0)], axis=-1).reshape(-1, 3)
+                 for k in range(24)]
+        mesh = bpy.data.meshes.new("Hills")
+        mesh.from_pydata((0.01 * np.concatenate(spots)).tolist(), [], np.concatenate([quads + k * across.size for k in range(24)]).tolist())
+        _ = mesh.uv_layers.new(name="UVMap")
+        obj = bpy.data.objects.new("Hills", mesh)
+        bpy.context.collection.objects.link(obj)
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        maps: list[np.ndarray] = []
+        for _ in range(2):
+            _ = bpy.ops.object.mode_set(mode='EDIT')
+            _ = bpy.ops.mesh.select_all(action='SELECT')
+            _ = bpy.ops.uv.reset()
+            _ = bpy.ops.uv.unwrap(method='MINIMUM_STRETCH', iterations=16, margin=0.0)
+            _ = bpy.ops.object.mode_set(mode='OBJECT')
+            uvs = np.zeros(len(mesh.loops) * 2, dtype=np.float32)
+            mesh.uv_layers[0].uv.foreach_get("vector", uvs)
+            maps.append(uvs)
+        np.testing.assert_array_equal(maps[1], maps[0])
+
     def test_lay_flat_gives_every_face_a_place(self) -> None:
         """The search for seams stops with islands that still lie over themselves: they are parted."""
         _ = bpy.ops.mesh.primitive_monkey_add()

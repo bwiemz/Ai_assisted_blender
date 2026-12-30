@@ -7,6 +7,7 @@
  */
 
 #include "uv_initializer.h"
+#include "slim.h"
 
 #include <Eigen/SparseLU>
 #include <cassert>
@@ -192,6 +193,10 @@ void convex_border_parameterization(const Eigen::MatrixXi &f,
 
   Eigen::SparseLU<Eigen::SparseMatrix<double>> solver;
   solver.compute(aint);
+  if (solver.info() != Eigen::Success) {
+    /* The matrix is singular, and the rest of its factors was never written. */
+    throw SlimFailedException();
+  }
 
   for (int i = 0; i < 2; i++) {
 
