@@ -80,6 +80,7 @@ _WORKED_THROUGH = 0.13  # of the sun: what reaches the shade of leaves through t
 _MASSED = 0.3  # of how deep it shines: how wide the brush is their shade is drawn with. Leaf by leaf it would be a speckle
 _ROUNDED = 0.007  # of the picture's height: how wide the brush is that shadows are drawn with
 _BAND = 0.012  # of how far a thing reaches from end to end: how wide a band of light at its edge may be
+_WORN_BAND = 0.0027  # of a whole figure, for each 1 of the width told: wider, and in a landscape the light swallows its arm, its hand and all their form
 _UNEVEN = 0.05  # of the same: how long it is broad, before it gets thin again
 _BOUND_HUE = 0.4  # of the hue of a scene's shade, how much a figure takes on with it: all of it, and white cloth is blue
 _BOUND_DEEP = 0.66  # and what is left of its light there besides
@@ -384,19 +385,26 @@ def _is_worn(owner: Any) -> bool:
     return owner.get(FINISHED, "ROCK") != "ROCK"
 
 
-def _underfoot(sight: Sight, stands: Bools, part: Ints, places: Floats) -> Floats32:
-    """How much each place lies under what a figure is or wears, 0 to 1: the ground is darkest where a foot meets it, whatever the sun
-    does. ``stands``: of each part, whether it is of a figure. How far it reaches is a share of the whole figure, not of its boot."""
-    out = np.zeros(len(places), dtype=np.float32)
-    left = np.flatnonzero(stands[:-1]).tolist()
+def _figures(sight: Sight, stands: Bools) -> list[list[int]]:
+    """The parts of each figure, by all that touches: a figure is a hundred things. ``stands``: of each part, whether it is of one."""
+    found: list[list[int]] = []
+    left = np.flatnonzero(stands[:len(sight.parts)]).tolist()
     while left:
-        # All that touches: a figure is a hundred things.
         whole, at = [left.pop()], 0
         while at < len(whole):
             one, at = sight.parts[whole[at]], at + 1
             touch = [k for k in left if float(np.linalg.norm(sight.parts[k].middle - one.middle)) < sight.parts[k].radius + one.radius]
             whole += touch
             left = [k for k in left if k not in touch]
+        found.append(whole)
+    return found
+
+
+def _underfoot(sight: Sight, stands: Bools, part: Ints, places: Floats) -> Floats32:
+    """How much each place lies under what a figure is or wears, 0 to 1: the ground is darkest where a foot meets it, whatever the sun
+    does. ``stands``: of each part, whether it is of a figure. How far it reaches is a share of the whole figure, not of its boot."""
+    out = np.zeros(len(places), dtype=np.float32)
+    for whole in _figures(sight, stands):
         its = places[np.isin(part, whole)]
         if len(its) < 20:
             continue
@@ -437,13 +445,18 @@ def _edged(sight: Sight, light: Light, toward: Floats, covered: Bools) -> Floats
     much = np.zeros_like(far)
     wide = view.height / 1080.0
 
-    worn = np.array([_is_worn(part.owner) for part in sight.parts] + [False], dtype=np.bool_)[np.where(covered, sight.part, -1)]
+    stands = np.array([_is_worn(part.owner) for part in sight.parts] + [False], dtype=np.bool_)
+    worn = stands[np.where(covered, sight.part, -1)]
     widest: Any = np.inf
     if light.rim_width > 1.0:
         # A band as wide as that is an outline round what stands far off: there it is a share of the thing.
-        long_ = np.array([2.0 * part.radius for part in sight.parts] + [0.0], dtype=np.float32)[np.where(covered, sight.part, -1)]
+        reaches = np.array([2.0 * part.radius for part in sight.parts] + [0.0], dtype=np.float32)
+        for whole in _figures(sight, stands):  # of a figure all of it: its hand has the line its coat has
+            middles, radii = np.array([sight.parts[k].middle for k in whole]), np.array([sight.parts[k].radius for k in whole])[:, None]
+            reaches[whole] = float(((middles + radii).max(axis=0) - (middles - radii).min(axis=0)).max())
+        long_ = reaches[np.where(covered, sight.part, -1)]
         each = sight.depth * view.pixel_size(1.0) if view.perspective else np.full_like(far, view.pixel_size(1.0))
-        widest = np.where(worn, np.inf, np.maximum(_BAND * long_ / np.maximum(each, 1e-9), 4.5 * wide)).astype(np.float32)
+        widest = np.maximum(np.where(worn, _WORN_BAND * light.rim_width, _BAND) * long_ / np.maximum(each, 1e-9), np.where(worn, 2.0, 4.5) * wide).astype(np.float32)
         # As wide all along it is a line drawn round the thing: light runs broad over what bulges towards it, and thin in between.
         down_, across_ = np.nonzero(covered & ~worn)
         places = place_at(view, np.column_stack([across_, down_]).astype(np.float64) + 0.5, sight.depth[down_, across_])

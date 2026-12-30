@@ -47,7 +47,7 @@ the side from which it is out soonest, all of it one way. What a suit has under 
 Let cloth fall as it would: a skirt, a petticoat, coat tails, a cape or a hanging panel, drawn with its folds, comes down by its own weight, in the pose the figure is in. `on` the cloths, the innermost first; `onto` what they
 come to lie on: the body, the leg, the skirt below. Its lining, its trims and what is sewn on it go along by themselves (`with` names them instead, `[]` none; a sash that lies on the crests of its folds alone goes along when named there). Held where it is sewn on: its top, or all of it within `held`, an outline of pixels (what a belt lies on).
 `keep` 0 to 1, how much shape of its own it has: 0 a thin cape, 0.35 a skirt, 0.4 a stiff panel, 0.6 the tails of a coat that swings out, 0.85 a petticoat, which must hold the skirt out; `stiff` 0.8 against bending: 1 makes few wide folds, 0.3 many small ones; `wind` [across, down] or
-[across, down, toward you] as shares of its weight: 0.1 to 0.3 brings the tails to life; `lift` 3 pixels off what is under it; `time` 2 seconds. How far it moved is told as `moved_px`; `stretched` above 0.1 means it was drawn too small for what it lies on.
+[across, down, toward you] as shares of its weight: 0.1 to 0.3 brings the tails to life; `swept` likewise, in pixels: how far a wind has carried its lowest end before it comes to rest, a third of its length for a coat that streams (its top stays, and it lies along the leg on the windward side; `wind` alone moves a coat with a shape of its own little and curls its corners); `lift` 3 pixels off what is under it; `time` 2 seconds. How far it moved is told as `moved_px`; `stretched` above 0.1 means it was drawn too small for what it lies on.
 
 ## draw
 A form swept along a line: limbs, locks of hair, horns, ribbons, branches, cables. `path` pixels `[x, y]` or `[x, y, nearer]`;
@@ -215,7 +215,7 @@ stands; `colour`; `strength` 1; `shade` what is left of a colour in the shade; `
 `shadowless` names of things that cast no shadow (`Table*` for several, `[]` for none): a landmark before a low sun lays half a valley in the dark. Such a thing has no shadow on itself either;
 `vivid` 0 to 1, stronger colours in the end; `clouds` 0 to 1, how much of the land lies in the shadow of clouds (0.35 parts a wide green; in LIT pictures only), `cloud_size` 60 metres, `cloud_dark` 0.8, how much of the sun one takes, `cloud_seed` where; `sunlit` and `shaded`, lists of `[x, y]`, `[x, y, wide]` or `[x, y, wide, long]` in
 pixels: there the clouds part, or one stands before the sun, whatever the seed (`[]` for none); `long` is how many times farther it reaches along the way the sun shines (1 to 50; 9 for a streak of low sun on the ground near by);
-for a sun in the picture, in LIT pictures only: `beams` 0 to 1, light that streams past what stands before it (0 at first; 0.5 is plain to see), and `rim` 0 to 2, the bright edge it gives to what stands against it, on the side towards it (0 at first; try 0.8), `rim_width` 1, a line, to 6 (3 is a band; far things keep a narrower one, and on what is not worn it is broad in some places and thin in others);
+for a sun in the picture, in LIT pictures only: `beams` 0 to 1, light that streams past what stands before it (0 at first; 0.5 is plain to see), and `rim` 0 to 2, the bright edge it gives to what stands against it, on the side towards it (0 at first; try 0.8), `rim_width` 1, a line, to 6 (3 is a band; far things keep a narrower one: on a figure it is a share of the whole figure, 0.8 % of it at 3, so that it never swallows a hand; on what is not worn it is broad in some places and thin in others);
 `bind` 0 to 1, how much of the scene's `shade` lies on what has a toon look, which knows its own shade alone (that is then a third deeper as well, and what a figure is or wears by another third), how golden the `rim` is on white cloth, and how dark the ground round a figure's feet (0 at first; 0.85 before a low sun, or a figure looks cut out and laid upon the picture); `off` true. What is left out stays as it was.
 
 ## gradient
@@ -257,7 +257,8 @@ Once, after the last `pose`: the shape is written into the mesh as it is bent no
 
 ## hang
 Let what a pose has swung out hang down again: long hair, a ribbon, a tassel, which go with the bone that carries them like a board, stand in the air and fill the gap beside an arm. `on` names, all that hang together in one step, so that a ribbon stays on the
-hair; `at` the pixel from which on they fall (default the joint of that bone, for hair the nape); `keep` 0.15, how much of the swing stays, 0 plumb to 1. No part of it gets longer or shorter. After the last `pose`; then `clear` it of the shoulders. It tells how many degrees it had `swung`.
+hair; `at` the pixel from which on they fall (default the joint of that bone, for hair the nape); `keep` 0.15, how much of the swing stays, 0 plumb to 1. No part of it gets longer or shorter. `wind` [0, 0], `[across, down]` or
+`[across, down, toward you]` as shares of the weight, as in `settle`: it streams instead, its ends more than what is near the head, in waves ([0.35, 0, 0] a fresh breeze, 0.8 a storm); the same one for the coat and the hair. After the last `pose`; then `clear` it of the shoulders. It tells how many degrees it had `swung`.
 
 ## place
 Move, turn and size things. `on` one name or several; `to` a pixel its middle goes to (or what is at `from` does), staying as far off as it was; `rest` true

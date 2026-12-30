@@ -325,9 +325,9 @@ class Lit(Case):
         self.assertGreater(shares[1], 0.7, shares)
 
     def test_an_edge_of_light_can_be_a_band(self) -> None:
-        """As wide as told on what is worn; on what is far off and is not, no wider than suits its size, or it is an outline."""
+        """As wide as told on what is worn; on what is far off no wider than suits its size, or it is an outline."""
         wide = {}
-        for made, far in (("CLOTH", 8.0), ("ROCK", 8.0), ("ROCK", 80.0)):
+        for made, far in (("CLOTH", 8.0), ("CLOTH", 80.0), ("ROCK", 8.0), ("ROCK", 80.0)):
             empty()
             bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.0))
             bpy.context.object.name, bpy.context.object.scale = "Slab", (6.0, 0.5, 6.0)
@@ -346,9 +346,27 @@ class Lit(Case):
         np.testing.assert_array_equal(lines[0], lines[1])
         self.assertGreater(wide["CLOTH", 8.0, 6], 2 * wide["CLOTH", 8.0, 1], wide)
         self.assertGreater(wide["ROCK", 8.0, 6], wide["ROCK", 8.0, 1], wide)
-        self.assertLessEqual(wide["ROCK", 80.0, 6], wide["ROCK", 80.0, 1] + 1, wide)
+        for made in ("ROCK", "CLOTH"):
+            self.assertLessEqual(wide[made, 80.0, 6], wide[made, 80.0, 1] + 1, wide)
         with self.assertRaisesRegex(ValueError, "rim_width"):
             _ = self.do({"do": "light", "rim_width": 9})
+
+    def test_a_figures_small_things_have_the_band_of_the_whole_figure(self) -> None:
+        """A glove has the same line of light as the coat it touches; the same glove on its own has one of its own size."""
+        wide = {}
+        for coat in (True, False):
+            empty()
+            for name, size, height in (("Coat", 3.0, 0.0), ("Glove", 0.5, 1.75))[0 if coat else 1:]:
+                bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, height))
+                bpy.context.object.name, bpy.context.object.scale = name, (size, 0.3, size)
+            bpy.context.view_layer.update()
+            view = hand.look(stand=(0, -8, 1.75), toward=(0, 0, 1.75), lens=70, size=(SIZE, SIZE), grid=False)["view"]
+            given = [{"do": "finish", "on": name, "kind": "CLOTH"} for name in (("Coat", "Glove") if coat else ("Glove",))]
+            _ = self.do(*given, {"do": "light", "side": 180, "height": 25, "rim": 0}, view=view)
+            dull = self.seen(view)
+            _ = self.do({"do": "light", "rim": 1, "rim_width": 6}, view=view)
+            wide[coat] = int(((self.seen(view) - dull)[SIZE // 2 - 60:SIZE // 2 + 20, SIZE // 2 - 4:SIZE // 2 + 4].mean(axis=(1, 2)) > 0.02).sum())
+        self.assertGreater(wide[True], 1.5 * wide[False], wide)
 
     def test_a_band_of_light_is_not_as_wide_all_along(self) -> None:
         """Broad where it bulges, thin between: a band of one width round a cliff is an outline."""

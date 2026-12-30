@@ -11,11 +11,13 @@
 #include "doublearea.h"
 #include "flip_avoiding_line_search.h"
 
+#include "BLI_array.hh"
 #include "BLI_assert.hh"
 #include "BLI_task.hh"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include <Eigen/Geometry>
@@ -288,9 +290,8 @@ static void build_newton_system(SLIMData &s, Eigen::MatrixXd &rhs)
     double edges[3][2][2];
     double rhs[3][2];
   };
-  static thread_local std::vector<FaceSystem> systems;
-  std::vector<FaceSystem> &face_systems = systems;
-  face_systems.resize(s.f_num);
+  /* Not kept for the next call: while it waits below, this thread may solve another chart. */
+  blender::Array<FaceSystem, 0> face_systems(s.f_num, blender::NoInitialization());
   blender::threading::parallel_for(IndexRange(s.f_num), FACES_GRAIN, [&](const IndexRange range) {
     for (const int64_t face : range) {
       const FaceHessian hessian(face_jacobian(s, s.V_o, int(face)));
@@ -344,8 +345,11 @@ static void build_newton_system(SLIMData &s, Eigen::MatrixXd &rhs)
   add_soft_constraints(s, pins_offset, rhs);
 }
 
-/** Solve the linear system when rounding errors made it indefinite, on nearly collapsed faces. */
-static void solve_indefinite(const SLIMData &s, Eigen::MatrixXd &rhs)
+/**
+ * Solve the linear system when rounding errors made it indefinite, on nearly collapsed faces.
+ * \return False if it is singular, and `rhs` is as it was.
+ */
+static bool solve_indefinite(const SLIMData &s, Eigen::MatrixXd &rhs)
 {
   const int size = s.v_num;
   std::vector<Eigen::Triplet<double>> triplets;
@@ -379,21 +383,45 @@ static void solve_indefinite(const SLIMData &s, Eigen::MatrixXd &rhs)
   Eigen::SparseMatrix<double> matrix(2 * size, 2 * size);
   matrix.setFromTriplets(triplets.begin(), triplets.end());
   Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver(matrix);
+  if (solver.info() != Eigen::Success) {
+    /* It stopped at a pivot of zero. The rest of the factor was never written. */
+    return false;
+  }
   Eigen::Map<Eigen::VectorXd> values(rhs.data(), 2 * size);
   values = solver.solve(Eigen::VectorXd(values)).eval();
+  return true;
 }
 
-static void solve_linear_system(SLIMData &s, Eigen::MatrixXd &rhs)
+/** \return False if there is no solution. */
+static bool solve_linear_system(SLIMData &s, Eigen::MatrixXd &rhs)
 {
   if (s.cholesky.factorize(s.vert_blocks, s.edge_blocks)) {
     s.cholesky.solve(rhs.data(), rhs.data() + s.v_num);
   }
-  else {
-    solve_indefinite(s, rhs);
+  else if (!solve_indefinite(s, rhs)) {
+    return false;
   }
-  if (!rhs.allFinite()) {
-    throw SlimFailedException();
+  return rhs.allFinite();
+}
+
+/**
+ * The proximal term, as a share of the largest entry of the linear system, when that is singular
+ * without: on a map with nearly collapsed faces, as a deep pocket has them at its end.
+ */
+static constexpr double SMALLEST_PROXIMAL_SHARE = 1e-16;
+static constexpr double LARGEST_PROXIMAL_SHARE = 1e-8;
+
+/** The largest entry on the diagonal of the linear system; infinite if one is not a number. */
+static double largest_diagonal(const SLIMData &s)
+{
+  double largest = 0.0;
+  for (const SymmetricBlock &block : s.vert_blocks) {
+    if (!std::isfinite(block.uu + block.vv)) {
+      return std::numeric_limits<double>::infinity();
+    }
+    largest = std::max({largest, block.uu, block.vv});
   }
+  return largest;
 }
 
 /**
@@ -407,14 +435,35 @@ static Eigen::MatrixXd next_map(SLIMData &s, const bool use_newton)
     analyze_linear_system(s);
   }
   Eigen::MatrixXd uv;
-  if (use_newton) {
-    build_newton_system(s, uv);
-    solve_linear_system(s, uv);
-    uv += s.V_o;
+  const auto solve = [&]() {
+    if (use_newton) {
+      build_newton_system(s, uv);
+    }
+    else {
+      build_linear_system(s, uv);
+    }
+    return solve_linear_system(s, uv);
+  };
+  bool is_solved = solve();
+  if (!is_solved) {
+    /* Hold the vertices nearer to where they are, by a term that is not lost in the rounding
+     * errors of the largest one. */
+    const double proximal_p = s.proximal_p;
+    const double largest = largest_diagonal(s);
+    for (double share = SMALLEST_PROXIMAL_SHARE;
+         !is_solved && share <= LARGEST_PROXIMAL_SHARE && std::isfinite(largest);
+         share *= 100.0)
+    {
+      s.proximal_p = std::max(share * largest, proximal_p);
+      is_solved = solve();
+    }
+    s.proximal_p = proximal_p;
   }
-  else {
-    build_linear_system(s, uv);
-    solve_linear_system(s, uv);
+  if (!is_solved) {
+    throw SlimFailedException();
+  }
+  if (use_newton) {
+    uv += s.V_o;
   }
   /* The penalty makes up for any distance to the pins but the rounding errors. It is so large that
    * these would outweigh every improvement of the map, so that no step is taken anymore. */
