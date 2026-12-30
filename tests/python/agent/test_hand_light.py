@@ -35,6 +35,31 @@ class Lit(Case):
                 darker = slice(400 - brighter.stop, 400 - brighter.start)
                 self.assertGreater(seen[195:205, brighter].mean(), seen[195:205, darker].mean() + 0.1)
 
+    def test_what_shines_lights_what_is_beside_it(self) -> None:
+        """With ``throws`` a lamp's colour lies on the wall round it, less the farther off, and none beyond its reach; without, nowhere."""
+        bpy.ops.mesh.primitive_cube_add(size=1.0)
+        wall = bpy.context.object
+        wall.name, wall.scale = "Wall", (4.0, 0.2, 4.0)
+        view = self.canvas()
+        turns = np.linspace(0.0, 2.0 * math.pi, 24, endpoint=False)
+        _ = self.do({"do": "form", "outline": [[200 + 25 * math.cos(t), 200 + 25 * math.sin(t)] for t in turns], "profile": "FLAT", "thick": 6, "nearer": 3, "name": "Lamp", "colour": "#40f0e0"},
+                    {"do": "finish", "on": "Wall", "kind": "ROCK", "corners": 0, "edges": 0}, {"do": "finish", "on": "Lamp", "kind": "GLOW"}, {"do": "light", "side": 180, "height": 10}, view=view)
+        dark = self.seen(view)
+        _ = self.do({"do": "finish", "on": "Lamp", "kind": "GLOW", "throws": 1.0}, view=view)
+        lit = self.seen(view)
+        more = (lit - dark)[200, 240:, 2]  # the lamp has no red
+        self.assertGreater(float(more[:5].min()), 0.1)
+        self.assertTrue((np.diff(more[:80]) < 0.004).all())
+        np.testing.assert_allclose(lit[200, 345:395], dark[200, 345:395], atol=0.004)
+        self.assertGreater(float(lit[200, 235, 2] - lit[200, 235, 0]), float(dark[200, 235, 2] - dark[200, 235, 0]) + 0.05)  # in its own colour
+        np.testing.assert_allclose(lit[195:205, 195:205], dark[195:205, 195:205], atol=0.004)  # and not on itself
+        _ = self.do({"do": "finish", "on": "Lamp", "kind": "GLOW", "throws": 0}, view=view)
+        np.testing.assert_allclose(self.seen(view), dark, atol=1e-6)
+        _ = hand.undo()
+        np.testing.assert_allclose(self.seen(view), lit, atol=1e-6)
+        with self.assertRaisesRegex(ValueError, "throws: only GLOW"):
+            _ = self.do({"do": "finish", "on": "Wall", "kind": "ROCK", "throws": 2}, view=view)
+
     def test_a_glowing_sky_parts_the_walls_in_the_shade(self) -> None:
         """With ``fill_colour`` a wall in the shade that faces the glow takes its colour, and one turned from it does not."""
         view = self.canvas(at=(0.0, 0.0, 0.0))

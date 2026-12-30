@@ -56,6 +56,8 @@ CALM = "agent_hand_calm"
 SHEER = "agent_hand_sheer"
 #: The property of a thing with how many metres deep the sun shines into it, in LIT pictures: hair, a thin cloth.
 THROUGH = "agent_hand_through"
+#: The property of a thing that shines with how many metres its light reaches, in LIT pictures.
+THROWS = "agent_hand_throws"
 #: The property of a mesh on which such a thing grows.
 GROWN = "agent_hand_grown"
 _REACH = 14  # pixels: a point this near a thing's edge is meant to be on it

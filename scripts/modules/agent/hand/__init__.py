@@ -591,7 +591,9 @@ def do(steps: Sequence[Mapping[str, Any]] | Mapping[str, Any], view: str | None 
             history.remove(journal)
             _ = journal.put_back()
             held.only = only
-            where = f"step {index + 1} of {len(steps)} ({verb})" if len(steps) > 1 else str(verb)
+            called = step.get("name") if isinstance(cast(object, step), Mapping) else None
+            what = f"{verb} {called!r}" if isinstance(called, str) else str(verb)  # of eighty forms, which
+            where = f"step {index + 1} of {len(steps)} ({what})" if len(steps) > 1 else str(verb)
             kind = ex if isinstance(ex, (ValueError, TypeError, RuntimeError)) else None
             if kind is None:
                 raise

@@ -29,6 +29,7 @@ from mathutils.kdtree import KDTree
 from .._eye import Ints, Sight, View, by_part, see, shadow_maps
 from .._surface import world_matrix
 from ._eyes import place_at, visible
+from ._lamp import thrown
 from ._mist import layers_of, misty, shafts
 from ._paint import in_pieces, noise_at
 from ._picture import (
@@ -909,6 +910,8 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
             corner = np.maximum(corner, given.bind * _underfoot(sight, stands, part, places)[:, None])
         corner[wet[part]] = 0.0  # a shore is no fold of the water
         colours *= 1.0 + (_CORNER - 1.0) * corner * (0.75 - 0.4 * bright)
+        if (lamplight := thrown(sight, part, places, normals, only)) is not None:
+            colours += np.where(wet[part], 0.0, 1.0)[:, None] * lamplight * base
         _through_hair(sight, looks, rows, columns, part, places, colours)
         if (rim := _edged(sight, given, toward, covered)) is not None:
             caught = np.where(wet[part], 0.0, rim[rows, columns])[:, None]

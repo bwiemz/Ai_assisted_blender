@@ -49,6 +49,7 @@ from ._work import (
     FLOW,
     HEWN,
     THROUGH,
+    THROWS,
     Work,
     box_of,
     check_colour,
@@ -605,7 +606,8 @@ def _at_rest() -> Generator[None]:
 @_at_rest()
 def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None = None, edges: float | None = None, shine: float | None = None,
            part: object = None, under: object = None, ring: float | None = None, line: object = None, width: float | None = None,
-           shadow: object = None, even: float | None = None, cast_on: float | None = None, sheer: float | None = None) -> dict[str, Any]:
+           shadow: object = None, even: float | None = None, cast_on: float | None = None, sheer: float | None = None,
+           throws: float | None = None) -> dict[str, Any]:
     """What things are made of, painted and set."""
     from .. import toon
 
@@ -624,6 +626,9 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
     calm = None if even is None else number(even, "even", low=0.0, high=1.0)
     shaded = None if cast_on is None else number(cast_on, "cast_on", low=0.0, high=1.0)
     deep = None if sheer is None else number(sheer, "sheer", low=0.0, high=100.0)
+    far = None if throws is None else number(throws, "throws", low=0.0, high=10_000.0)
+    if far and name != "GLOW":
+        raise ValueError(f"throws: only GLOW throws light on what is round it, not {name}")
     if height is None and name == "HAIR":
         height = 0.62
     for obj in found:
@@ -688,12 +693,14 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
             settings["outline_width"] = look.line * min(LINE, 0.004 * max(obj.dimensions[:]))
         settings["uv_map"] = uv_map if len(mesh.uv_layers) > 1 else None
         _ = toon.setup(obj, settings)
-        kept = {key: obj.get(key) for key in (FINISHED, CAST_ON, THROUGH)}
+        kept = {key: obj.get(key) for key in (FINISHED, CAST_ON, THROUGH, THROWS)}
         obj[FINISHED] = name
         if shaded is not None or not (again or only is not None):
             obj[CAST_ON] = look.cast_on if shaded is None else shaded
         if deep is not None:
             obj[THROUGH] = deep
+        if far is not None:
+            obj[THROWS] = far
         work.journal.ways.append(look_again(obj, before))
         work.journal.ways.append(partial(_put_back, obj, kept))
         work.touch(obj, moved=False)
