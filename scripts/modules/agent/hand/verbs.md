@@ -148,8 +148,8 @@ and at its upper edge it goes over into the ground's own colour and light. `wate
 `area` an outline that keeps it to a part; `name`; `seed`. Lay it in the view of the picture, after the `water` and the `land`: only what shows gets one. To change it, delete it and lay it again.
 
 ## fall
-Water that falls over a cliff. `path` from its lip down to where it lands (drawn from above the rock's edge, it begins at the edge; `lip` in the answer says where: set stones and grass on both sides of it, as where a stream comes out); `width` 40 pixels, or several along it; `on` the cliff: it follows the rock, and springs off what stands out;
-`colour`, `deep`; `strands` 26, how many threads it is made of: one sees the rock between them and through them, so 8 is a trickle and 60 nearly whole; `foam` 1, the spray that flies up where it lands, and `mist` 1, the fine water that drifts over that, both in LIT pictures (0 to 3; on a ledge half way down 0.2 to 0.3, or a cloud hides the ledge); `name`; `seed`. It casts no shade, is mirrored, and is dull where the sun does not reach it. After the `water` it lands in, which it then churns up.
+Water that falls over a cliff. `path` from its lip down to where it lands (drawn from above the rock's edge, it begins at the edge; `lip` in the answer says where: set stones and grass on both sides of it, as where a stream comes out); `width` 40 pixels, or several along it; `on` the cliff: it begins along the rock's edge where that is in sight, follows the rock, breaks white over each step of a stair, and springs off what stands out;
+`colour`, `deep`: each one colour or a list from the lip down, warm in the sun and cool in the shade below; `strands` 26, how many threads it is made of: one sees the rock between them and through them, so 8 is a trickle and 60 nearly whole; `foam` 1, the spray that flies up where it lands (0: it lands nowhere and ends in threads, as before a next piece), and `mist` 1, the fine water that drifts over that, both in LIT pictures (0 to 3; on a ledge half way down 0.2 to 0.3, or a cloud hides the ledge); `name`; `seed`. It casts no shade, is mirrored, and is dull where the sun does not reach it. After the `water` it lands in, which it then churns up.
 
 ## faces
 Work on faces. Choose them with `at` pixels, `area` an outline, `path` a stroke of `width` 20, or `all` true; then `grow` rings more
@@ -178,7 +178,7 @@ bends) or QUADS (to about so many four-sided faces in even rows, for what will b
 
 ## merge
 Put forms together. `op` JOIN (one object; pieces keep their outlines in TOON), FUSE (one skin, faces of `cell` pixels, `smooth` rounds), CUT (take the others out of it), INTERSECT; `on`; `with` names;
-`keep` true leaves the others standing.
+`keep` true leaves the others standing. CUT and INTERSECT want closed solids, but these may be of many pieces that stand in one another, such as a wall of stones: each is cut by itself. What a cut lays open has the thing's own material.
 
 ## paint
 Colour on a surface, into its texture (made and unwrapped if there is none) or its vertices. One of `path` (a stroke), `area` (an outline to

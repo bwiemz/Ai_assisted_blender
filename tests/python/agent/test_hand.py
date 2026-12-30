@@ -26,7 +26,7 @@ from agent import hand, image, toon, uv
 from agent._links import components
 from agent.hand import _eyes, _layout
 from agent.hand._work import history
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 SIZE = 400
 
@@ -1105,6 +1105,75 @@ class Faces(Case):
         told = self.do({"do": "surface", "op": "SUBSURF", "on": "A", "levels": 1}, {"do": "surface", "op": "APPLY", "on": "A"}, view=view)
         self.assertGreater(told["steps"][1]["faces"], told["steps"][0]["faces"])
         self.assertEqual(len(obj.modifiers), 0)
+
+    def built(self, name: str, *blocks: tuple[tuple[float, float, float], tuple[float, float, float], float], hollow: float = 0.0) -> bpy.types.Object:
+        """One object of blocks that stand in each other: where, how large and how far turned; ``hollow``: with room for a cube of this size in it."""
+        graph = bmesh.new()
+        for at, size, turned in blocks:
+            _ = bmesh.ops.create_cube(graph, size=1.0, matrix=Matrix.Translation(at) @ Matrix.Rotation(turned, 4, 'Z') @ Matrix.Diagonal((*size, 1.0)))
+        if hollow:
+            inner = bmesh.ops.create_cube(graph, size=hollow)["verts"]
+            bmesh.ops.reverse_faces(graph, faces=list({face for vertex in inner for face in vertex.link_faces}))
+        mesh = bpy.data.meshes.new(name)
+        graph.to_mesh(mesh)
+        graph.free()
+        obj = bpy.data.objects.new(name, mesh)
+        bpy.context.collection.objects.link(obj)
+        bpy.context.view_layer.update()
+        return obj
+
+    def room(self, name: str) -> float:
+        """How much a closed mesh holds, each of its pieces by itself."""
+        graph = bmesh.new()
+        try:
+            graph.from_mesh(bpy.data.objects[name].data)
+            self.assertEqual(sum(len(edge.link_faces) != 2 for edge in graph.edges), 0)
+            return float(graph.calc_volume(signed=True))
+        finally:
+            graph.free()
+
+    def test_a_cut_goes_through_things_of_many_pieces(self) -> None:
+        """A wall is stones that stand in each other: Blender's cut takes such a thing for one solid, and leaves it whole or empties it."""
+        wall, stone, tool = ((0, 0, 0), (2, 2, 2), 0.0), ((0, -1, 0), (1.5, 0.5, 1.5), 0.05), ((0, 0, 0), (0.5, 8, 0.5), 0.0)
+        aslant = 0.25 * 0.5 / math.cos(0.05)  # what a stone turned a little loses to the tool
+        for what, blocks, tools, hollow, taken in (
+                ("one", (wall,), (tool,), 0.0, 0.5),
+                ("a stone in it", (wall, stone), (tool,), 0.0, 0.5 + aslant),
+                ("and one beside", (wall, stone, ((3, 0, 0), (1, 1, 1), 0.0)), (tool,), 0.0, 0.5 + aslant),
+                ("two tools in one", (wall,), (tool, ((0, 0.2, 0), (0.7, 7, 0.4), 0.0)), 0.0, 2.0 * (0.25 + 0.2 * 0.4)),
+                ("hollow", (wall,), (tool,), 1.6, 0.5 - 1.6 * 0.25)):
+            with self.subTest(what):
+                empty()
+                obj = self.built("Wall", *blocks, hollow=hollow)
+                _ = self.built("Tool", *tools)
+                view = self.canvas()
+                whole = self.room("Wall")
+                _ = self.do({"do": "merge", "op": "CUT", "on": "Wall", "with": ["Tool"]}, view=view)
+                self.assertAlmostEqual(self.room("Wall"), whole - taken, delta=0.003)
+                there, *_rest = bpy.context.scene.ray_cast(bpy.context.evaluated_depsgraph_get(), (0.013, -9.0, 0.017), (0.0, 1.0, 0.0))
+                self.assertFalse(there)
+                _ = hand.undo()
+                self.assertAlmostEqual(self.room("Wall"), whole, delta=1e-4)
+                if len(tools) == 1:
+                    _ = self.do({"do": "merge", "op": "INTERSECT", "on": "Wall", "with": ["Tool"]}, view=view)
+                    self.assertAlmostEqual(self.room("Wall"), taken, delta=0.003)
+                self.assertEqual(obj.name, "Wall")
+
+    def test_a_cut_leaves_no_face_without_a_material(self) -> None:
+        red, blue, green = (bpy.data.materials.new(name) for name in ("Red", "Blue", "Green"))
+        for own, tools, wanted in (((red, red, red), (), {"Red"}), ((red, blue, red), (), {"Red", "Blue"}), ((red, blue), (green,), {"Red", "Blue"})):
+            with self.subTest(own=[entry.name for entry in own], tools=len(tools)):
+                for obj in list(bpy.data.objects):
+                    bpy.data.objects.remove(obj)
+                wall = self.built("Wall", ((0, 0, 0), (2, 2, 2), 0.0))
+                tool = self.built("Tool", ((0, 0, 0), (0.5, 8, 0.5), 0.0))
+                for entry in own:
+                    wall.data.materials.append(entry)
+                for entry in tools:
+                    tool.data.materials.append(entry)
+                wall.data.polygons.foreach_set("material_index", np.arange(6) % len(own))
+                _ = self.do({"do": "merge", "op": "CUT", "on": "Wall", "with": ["Tool"]}, view=self.canvas())
+                self.assertEqual({getattr(wall.data.materials[face.material_index], "name", None) for face in wall.data.polygons}, wanted)
 
 
 class Painting(Case):

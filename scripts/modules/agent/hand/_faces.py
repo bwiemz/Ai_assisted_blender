@@ -13,18 +13,19 @@ __all__ = ("edges", "faces", "fewer", "merge", "slice_", "surface")
 
 import math
 from collections.abc import Callable, Sequence
-from itertools import pairwise
+from itertools import pairwise, product
 from typing import Any, cast
 
 import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import Vector
+from mathutils import Matrix, Vector
 from mathutils.kdtree import KDTree
 
 from .. import sculpt as _sculpt
 from .. import uv
+from .._links import components
 from .._numbers import number, shown, whole
 from .._outline import OUTLINE_MODIFIER
 from .._strokes import inside
@@ -1175,32 +1176,219 @@ def merge(work: Work, *, op: str, on: str, with_: object, cell: float | None = N
                 if before is not None:
                     bpy.data.meshes.remove(before)
     else:
-        for other in others:
-            added = cast(bpy.types.BooleanModifier, obj.modifiers.new("Hand Cut", 'BOOLEAN'))
-            added.operation = 'DIFFERENCE' if kind == "CUT" else 'INTERSECT'
-            added.object = other
-            added.solver = 'EXACT'
-        live = [modifier for modifier in obj.modifiers if not modifier.name.startswith("Hand Cut")]
-        shown_ = [modifier.show_viewport for modifier in live]
-        try:
-            for modifier in live:
-                modifier.show_viewport = False
-            depsgraph = bpy.context.evaluated_depsgraph_get()
-            made = bpy.data.meshes.new_from_object(obj.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph)
-        finally:
-            for modifier, was in zip(live, shown_, strict=True):
-                modifier.show_viewport = was
-            for modifier in [entry for entry in obj.modifiers if entry.name.startswith("Hand Cut")]:
-                obj.modifiers.remove(modifier)
+        _each_material_once(obj, mesh)
+        made = _cut_by(obj, mesh, others, 'DIFFERENCE' if kind == "CUT" else 'INTERSECT')
         if not len(made.polygons):
             bpy.data.meshes.remove(made)
             raise ValueError(f"nothing of {obj.name!r} would be left")
+        _walls_as_the_rest(mesh, made)
         take_over(work, mesh, made)
     if not keep:
         for other in others:
             taken_out(work, other)
     work.touch(obj)
     return {"on": obj.name, "faces": len(cast(bpy.types.Mesh, obj.data).polygons), "with": [] if keep else names}
+
+
+def _spots(mesh: bpy.types.Mesh, into: Matrix | None = None) -> Floats:
+    """Where the vertices are, in another thing's own space with ``into``."""
+    places = np.zeros(3 * len(mesh.vertices), dtype=np.float32)
+    mesh.vertices.foreach_get("co", places)
+    turn = np.array(Matrix() if into is None else into)
+    return places.reshape(-1, 3).astype(np.float64) @ turn[:3, :3].T + turn[:3, 3]
+
+
+def _reach(spots: Floats, label: npt.NDArray[np.int32], count: int) -> tuple[Floats, Floats]:
+    """The lowest and the highest corner of each piece."""
+    lows, highs = np.full((count, 3), np.inf), np.full((count, 3), -np.inf)
+    np.minimum.at(lows, label, spots)
+    np.maximum.at(highs, label, spots)
+    return lows, highs
+
+
+def _pieces(mesh: bpy.types.Mesh) -> tuple[npt.NDArray[np.int32], int]:
+    """Which piece each vertex is part of, and how many pieces there are. The inner skin of a hollow body, which faces inwards, goes with the outer one."""
+    ends = np.zeros(2 * len(mesh.edges), dtype=np.int32)
+    mesh.edges.foreach_get("vertices", ends)
+    names, inverse = np.unique(components(len(mesh.vertices), ends.reshape(-1, 2)), return_inverse=True)
+    label = inverse.astype(np.int32)
+    if len(names) < 2:
+        return label, len(names)
+    spots = _spots(mesh)
+    lows, highs = _reach(spots, label, len(names))
+    corners = np.zeros(3 * len(mesh.loop_triangles), dtype=np.int32)
+    mesh.loop_triangles.foreach_get("vertices", corners)
+    corners = corners.reshape(-1, 3)
+    own = label[corners[:, 0]]
+    sides = [spots[corners[:, k]] - lows[own] for k in range(3)]
+    room = np.bincount(own, weights=np.einsum("ij,ij->i", sides[0], np.cross(sides[1], sides[2])), minlength=len(names))
+    size = np.prod(highs - lows, axis=1)
+    home = np.arange(len(names))
+    for piece in np.flatnonzero(room < 0.0).tolist():
+        around = np.flatnonzero((room > 0.0) & (lows <= lows[piece]).all(axis=1) & (highs >= highs[piece]).all(axis=1))
+        if len(around):
+            home[piece] = around[np.argmin(size[around])]
+    names, home = np.unique(home, return_inverse=True)
+    return home[label].astype(np.int32), len(names)
+
+
+def _only(mesh: bpy.types.Mesh, wanted: Bools) -> bpy.types.Mesh:
+    """A copy of a mesh with these vertices alone, and all that is stored on them and their faces."""
+    out = cast(bpy.types.Mesh, mesh.copy())
+    graph = bmesh.new()
+    try:
+        graph.from_mesh(out)
+        graph.verts.ensure_lookup_table()
+        bmesh.ops.delete(graph, geom=[graph.verts[k] for k in np.flatnonzero(~wanted).tolist()], context='VERTS')
+        graph.to_mesh(out)
+    finally:
+        graph.free()
+    return out
+
+
+def _piece_by_piece(other: bpy.types.Object, depsgraph: bpy.types.Depsgraph) -> list[bpy.types.Object]:
+    """An object as it is seen, as one object for each of its pieces: itself, when it is of one piece."""
+    seen = bpy.data.meshes.new_from_object(other.evaluated_get(depsgraph), depsgraph=depsgraph)
+    try:
+        label, count = _pieces(seen)
+        if count < 2:
+            return [other]
+        out: list[bpy.types.Object] = []
+        for piece in range(count):
+            out.append(bpy.data.objects.new(".hand_part", _only(seen, label == piece)))
+            out[-1].matrix_world = other.matrix_world.copy()
+        return out
+    finally:
+        bpy.data.meshes.remove(seen)
+
+
+def _cut_by(obj: bpy.types.Object, mesh: bpy.types.Mesh, others: Sequence[bpy.types.Object], operation: Any) -> bpy.types.Mesh:
+    """What is left of a mesh once others are cut out of it, or of what it shares with them, as a mesh of its own.
+
+    Blender's exact cut takes a thing for one solid. One of many pieces pushed into each other, as a wall of stones is, it leaves whole or empties: so
+    each piece that the others reach is cut by itself, by each of theirs, and the rest stays as it is.
+    """
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    label, count = _pieces(mesh)
+    lows, highs = _reach(_spots(mesh), label, count)
+    tools = [_piece_by_piece(other, depsgraph) for other in others]
+    if count == 1 and all(len(entry) == 1 for entry in tools):
+        return _cut_whole(obj, others, operation)
+    kept: list[bpy.types.Mesh] = []
+    try:
+        near: dict[bpy.types.Object, Bools] = {}
+        for other, entry in zip(others, tools, strict=True):
+            for tool in entry:
+                seen = bpy.data.meshes.new_from_object((other if tool == other else tool).evaluated_get(depsgraph), depsgraph=depsgraph)
+                at = _reach(_spots(seen, obj.matrix_world.inverted() @ other.matrix_world), np.zeros(len(seen.vertices), dtype=np.int32), 1)
+                bpy.data.meshes.remove(seen)
+                near[tool] = (lows <= at[1]).all(axis=1) & (highs >= at[0]).all(axis=1)
+        cuts = [tuple(tool for entry in tools for tool in entry)] if operation == 'DIFFERENCE' else list(product(*tools))
+        met = np.logical_or.reduce([near[tool] for cut in cuts for tool in cut])
+        if operation == 'DIFFERENCE' and not met.all():
+            kept.append(_only(mesh, ~met[label]))
+        reached = _only(mesh, met[label])
+        kept.append(reached)
+        inner = label[met[label]]
+        for piece in np.flatnonzero(met).tolist():
+            part = _only(reached, inner == piece)
+            try:
+                obj.data = part
+                for cut in cuts:
+                    using = [tool for tool in cut if near[tool][piece]]
+                    if operation == 'DIFFERENCE' or len(using) == len(cut):
+                        kept.append(_cut_whole(obj, using, operation))
+            finally:
+                obj.data = mesh
+                bpy.data.meshes.remove(part)
+        made = _only(mesh, np.zeros(len(mesh.vertices), dtype=bool))
+        for key in list(made.keys()):
+            del made[key]
+        _with_slots(made, *_one_after_another(made, [part for part in kept if part != reached]))
+        return made
+    finally:
+        for part in kept:
+            bpy.data.meshes.remove(part)
+        for tool in [tool for other, entry in zip(others, tools, strict=True) for tool in entry if tool != other]:
+            bpy.data.meshes.remove(cast(bpy.types.Mesh, tool.data))
+
+
+def _one_after_another(made: bpy.types.Mesh, parts: Sequence[bpy.types.Mesh]) -> tuple[list[bpy.types.Material | None], npt.NDArray[np.int32]]:
+    """Fill a mesh with others; the materials it then needs, each once, and the slot of each face."""
+    materials: list[bpy.types.Material | None] = []
+    slots: list[npt.NDArray[np.int32]] = []
+    graph = bmesh.new()
+    try:
+        for part in parts:
+            table: list[int] = []
+            for material in list(part.materials) or [None]:
+                if material not in materials:
+                    materials.append(material)
+                table.append(materials.index(material))
+            slots.append(np.array(table, dtype=np.int32)[_slots_of(part)])
+            graph.from_mesh(part)
+        graph.to_mesh(made)
+    finally:
+        graph.free()
+    return materials, np.concatenate(slots) if slots else np.zeros(0, dtype=np.int32)
+
+
+def _cut_whole(obj: bpy.types.Object, others: Sequence[bpy.types.Object], operation: Any) -> bpy.types.Mesh:
+    for other in others:
+        added = cast(bpy.types.BooleanModifier, obj.modifiers.new("Hand Cut", 'BOOLEAN'))
+        added.operation = operation
+        added.object = other
+        added.solver = 'EXACT'
+    live = [modifier for modifier in obj.modifiers if not modifier.name.startswith("Hand Cut")]
+    shown_ = [modifier.show_viewport for modifier in live]
+    try:
+        for modifier in live:
+            modifier.show_viewport = False
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        return bpy.data.meshes.new_from_object(obj.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph)
+    finally:
+        for modifier, was in zip(live, shown_, strict=True):
+            modifier.show_viewport = was
+        for modifier in [entry for entry in obj.modifiers if entry.name.startswith("Hand Cut")]:
+            obj.modifiers.remove(modifier)
+
+
+def _slots_of(mesh: bpy.types.Mesh) -> npt.NDArray[np.int32]:
+    slots = np.zeros(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("material_index", slots)
+    return np.clip(slots, 0, max(len(mesh.materials) - 1, 0))
+
+
+def _with_slots(mesh: bpy.types.Mesh, materials: Sequence[bpy.types.Material | None], slots: npt.NDArray[np.int32]) -> None:
+    mesh.materials.clear()
+    for material in materials:
+        mesh.materials.append(material)
+    mesh.polygons.foreach_set("material_index", slots.astype(np.int32))
+    mesh.update()
+
+
+def _each_material_once(obj: bpy.types.Object, mesh: bpy.types.Mesh) -> None:
+    """Before a cut: Blender's keeps one slot for each material and leaves the faces where they were, so that those of a second slot with the same one
+    would get whatever comes after it."""
+    materials = list(mesh.materials)
+    known = [materials.index(material) for material in materials]
+    if known == list(range(len(materials))) or any(slot.link == 'OBJECT' for slot in obj.material_slots):
+        return
+    kept = sorted(set(known))
+    slots = np.array([kept.index(first) for first in known], dtype=np.int32)[_slots_of(mesh)]
+    _with_slots(mesh, [materials[k] for k in kept], slots)
+
+
+def _walls_as_the_rest(mesh: bpy.types.Mesh, made: bpy.types.Mesh) -> None:
+    """After a cut with a thing that has no material: the new walls get the one that most of the thing has."""
+    materials, slots = list(made.materials), _slots_of(made)
+    if not len(mesh.materials) or None in list(mesh.materials) or None not in materials:
+        return
+    most = mesh.materials[int(np.bincount(_slots_of(mesh)).argmax())]
+    if most is None:
+        return
+    kept = [material for material in materials if material is not None]
+    _with_slots(made, kept, np.array([kept.index(most if material is None else material) for material in materials], dtype=np.int32)[slots])
 
 
 def _plain_look(material: bpy.types.Material | None) -> tuple[object, ...] | None:
