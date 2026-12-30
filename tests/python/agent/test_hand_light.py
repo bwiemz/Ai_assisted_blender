@@ -183,6 +183,32 @@ class Lit(Case):
         self.assertGreater(float((after - before).min()), -1e-6)
         self.assertLess(float(np.abs(after - 1.0).mean()), 0.4 * float(np.abs(before - 1.0).mean()))
 
+    def test_the_sun_skims_a_hewn_wall_without_tearing(self) -> None:
+        """The sun grazes a wall with low ribs, whose shadows would be long enough to cover most of it. On a rock hewn with the step ``rock`` they
+        do not; what stands well out of it throws a shadow all the same."""
+        mesh: Any = plane("Wall", size=8.0, cuts=240).data
+        corners = np.empty(3 * len(mesh.vertices), dtype=np.float32)
+        mesh.vertices.foreach_get("co", corners)
+        x, y, z = (corners[k::3] for k in range(3))
+        z += 0.1 * np.exp(-(((x + 0.1 * np.sin(2.0 * y)) % 0.8 - 0.4) / 0.06) ** 2)
+        mesh.vertices.foreach_set("co", corners)
+        bpy.ops.object.shade_smooth()
+        view = self.canvas(view="top", across=6.0)
+
+        def torn() -> float:
+            return float((self.seen(view)[100:300, 60:340].mean(axis=-1) < 0.65).mean())
+
+        _ = self.do({"do": "light", "side": -90, "height": 9}, view=view)
+        before = torn()
+        mesh[_work.HEWN] = 1.0
+        self.assertGreater(before, 0.5)
+        self.assertLess(torn(), 0.4 * before)
+        # And what stands well out of it still throws one.
+        _ = ball(at=(0.0, 0.0, 1.5), radius=0.5)
+        _ = self.do({"do": "light", "side": -90, "height": 45}, view=view)
+        row = self.seen(view)[200].mean(axis=-1)
+        self.assertLess(row[290], row[370] - 0.15)
+
     def test_the_border_of_a_shadow_is_drawn_in_one_line(self) -> None:
         """Teeth finer than the brush are not in it, and it stays where it is."""
         from agent.hand._lit import _drawn

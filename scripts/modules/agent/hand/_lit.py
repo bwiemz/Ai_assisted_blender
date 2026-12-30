@@ -79,6 +79,8 @@ _INNER_EDGE = 0.15  # of the line of light at an edge: what is left of it where 
 _WORKED_THROUGH = 0.13  # of the sun: what reaches the shade of leaves through them
 _MASSED = 0.3  # of how deep it shines: how wide the brush is their shade is drawn with. Leaf by leaf it would be a speckle
 _ROUNDED = 0.007  # of the picture's height: how wide the brush is that shadows are drawn with
+_SKIMS = 0.5  # of the size of a hewn rock's blocks: how deep the sun shines into what stands out of a wall it only just grazes
+_GRAZED = (0.2, 0.45)  # how far a wall is turned to the sun, at which it does so wholly, and no more
 _BAND = 0.012  # of how far a thing reaches from end to end: how wide a band of light at its edge may be
 _WORN_BAND = 0.0027  # of a whole figure, for each 1 of the width told: wider, and in a landscape the light swallows its arm, its hand and all their form
 _UNEVEN = 0.05  # of the same: how long it is broad, before it gets thin again
@@ -105,9 +107,10 @@ def _basis(toward: Floats) -> Floats:
 
 
 def _shadowed(sight: Sight, places: Floats, normals: Floats, away: Floats, toward: Floats, only: Any,
-              sheer: Floats | None = None) -> tuple[Floats32, Floats32]:
+              sheer: Floats | None = None, skims: Floats | None = None) -> tuple[Floats32, Floats32]:
     """How much of the sun each place gets, 0 to 1, and how much of it what is no leaf leaves to what grows. The nearer, the finer: what is
-    seen is parted by how far off it is, and each part has a picture from the sun of its own. ``sheer``: how deep the sun shines into each."""
+    seen is parted by how far off it is, and each part has a picture from the sun of its own. ``sheer``: how deep the sun shines into each;
+    ``skims``: and into the walls it grazes, where each low swell would throw a shadow five times as long as it is high, and all of them tear the light to rags."""
     out, open_ = np.ones(len(places), dtype=np.float32), np.ones(len(places), dtype=np.float32)
     basis = _basis(toward)
     slope = np.clip(normals @ toward, 0.0, 1.0)
@@ -141,6 +144,10 @@ def _shadowed(sight: Sight, places: Floats, normals: Floats, away: Floats, towar
         y = (lifted[:, 1] - centre[1]) / texel + 0.5 * _MAP - 0.5
         height = (lifted[:, 2] + 0.6 * texel).astype(np.float32)
         reach = _ROUNDED * sight.view.height * sight.view.pixel_size(1.0) * (away[here] if sight.view.perspective else np.ones(len(here))) / texel
+        if skims is not None:
+            grazed = np.clip((_GRAZED[1] - slope[here]) / (_GRAZED[1] - _GRAZED[0]), 0.0, 1.0) * (skims[here] > 0.0)
+            height += (grazed * skims[here]).astype(np.float32)
+            reach *= 1.0 + 2.0 * grazed  # and a blade of grass at its rim draws a line down all of it
         falls = np.clip(-ways[:, :2] / np.maximum(ways[:, [2]], 0.2), -3.0, 3.0) * texel  # how much higher the surface is, a texel on
         spots = (x.astype(np.float32), y.astype(np.float32))
         out[here] = _drawn(depth, *spots, height, reach.astype(np.float32), falls.astype(np.float32), texel)
@@ -788,7 +795,8 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
         grown = np.zeros(0, dtype=np.int64) if sheer is None else np.flatnonzero(sheer > 0.0)
         facing = normals.copy() if len(grown) else normals
         facing[grown] = toward  # what lets light through is lit on its far side too
-        sunlit, free = _shadowed(sight, _on_the_curve(sight, rows, columns, part, places, backs), facing, away, toward, only, sheer)
+        hewn = np.array([_SKIMS * float(cast(Any, entry.owner).data.get(HEWN, 0.0)) for entry in sight.parts])
+        sunlit, free = _shadowed(sight, _on_the_curve(sight, rows, columns, part, places, backs), facing, away, toward, only, sheer, hewn[part] if hewn.any() else None)
         if (given.clouds > 0.0 or given.shaded) and toward[2] > 0.0:
             clouded = _clouded(places, toward, given)
             sunlit, free = np.minimum(sunlit, clouded), np.minimum(free, clouded)
