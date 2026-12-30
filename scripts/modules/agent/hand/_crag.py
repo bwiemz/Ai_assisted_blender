@@ -17,9 +17,10 @@ more than there.
 
 from __future__ import annotations
 
-__all__ = ("Crags", "split")
+__all__ = ("Crags", "Floats", "Ints", "Solid", "gridded", "solids", "split")
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -66,7 +67,7 @@ class _Block:
 
 
 @dataclass(frozen=True)
-class _Solid:
+class Solid:
     """One of the solids a thing was drawn as."""
 
     form: Surface
@@ -76,7 +77,7 @@ class _Solid:
     high: Floats
 
     @classmethod
-    def of(cls, form: Surface) -> _Solid:
+    def of(cls, form: Surface) -> Solid:
         low, high = form.positions.min(axis=0), form.positions.max(axis=0)
         normals = form.normals(np.arange(len(form.triangles)))
         good = np.linalg.norm(normals, axis=1) > 0.5
@@ -129,7 +130,7 @@ class _Solid:
 class Crags:
     """A cliff of drawn solids, each parted along joints of its own."""
 
-    parts: list[tuple[_Solid, _Joint | _Block]]
+    parts: Sequence[tuple[Solid, _Joint | _Block | None]]
     slab: float
     step: float
 
@@ -162,19 +163,25 @@ class Crags:
                 out[here[more]], best[here[more]] = index, depth[more]
         return out
 
-    def of_one(self, solid: _Solid, first: _Joint | _Block, places: Floats, near: float | None = None) -> tuple[Floats, Floats]:
-        """The same, of one of its solids alone. What is farther than ``near`` out of all blocks is only known to be that."""
+    def off_one(self, solid: Solid, first: _Joint | _Block | None, places: Floats, near: float) -> Floats:
+        """How far within one of its solids alone places are. What is farther than ``near`` out of it is only known to be that."""
+        return self._of_one(solid, first, places, near)[0]
+
+    def of_one(self, solid: Solid, first: _Joint | _Block | None, places: Floats) -> tuple[Floats, Floats]:
+        """The same, and which way that grows."""
+        return self._of_one(solid, first, places, 2.0 * self.step)
+
+    def _of_one(self, solid: Solid, first: _Joint | _Block | None, places: Floats, near: float) -> tuple[Floats, Floats]:
         depth, next_, looks, others = solid.depths(places)
         out, way = np.full(len(places), -1e3), -looks
-        near = 2.0 * self.step if near is None else near
         whole = depth > _WHOLE * self.slab
         out[whole] = depth[whole]
         begin = np.flatnonzero((depth > -near) & ~whole)
-        stack: list[tuple[_Joint | _Block, Ints, Floats, Floats, Floats]] = [
+        stack: list[tuple[_Joint | _Block | None, Ints, Floats, Floats, Floats]] = [
             (first, begin, np.full(len(begin), 1e3), np.zeros((len(begin), 3)), np.full(len(begin), 0.8))]
         while stack:
             node, here, least, side, turn = stack.pop()
-            if not len(here):
+            if node is None or not len(here):
                 continue
             if isinstance(node, _Joint):
                 off = places[here] @ node.way - node.far
@@ -223,7 +230,7 @@ class Crags:
         return out, way / np.maximum(np.linalg.norm(way, axis=1), 1e-9)[:, None]
 
 
-def _broken(solid: _Solid, middle: Floats, half: Floats, back: float, slab: float, much: float, noise: np.random.Generator) -> tuple[Floats, Floats]:
+def _broken(solid: Solid, middle: Floats, half: Floats, back: float, slab: float, much: float, noise: np.random.Generator) -> tuple[Floats, Floats]:
     """The planes that break a block where it shows: one or two wide and flat ones over its face, steep ones that take corners off, and one
     along the edge where it is at two walls. Which way each looks, and how far off it is."""
     # A block that goes through from wall to wall is as far from one as from the other: a little beside its middle one is plainly nearer.
@@ -264,7 +271,7 @@ def _broken(solid: _Solid, middle: Floats, half: Floats, back: float, slab: floa
     return np.array(ways, dtype=np.float64).reshape(-1, 3), np.array(fars, dtype=np.float64)
 
 
-def _parted(solid: _Solid, slab: float, much: float, steps: float, step: float, seed: int, dip: Floats, noise: np.random.Generator) -> _Joint | _Block:
+def _parted(solid: Solid, slab: float, much: float, steps: float, step: float, seed: int, dip: Floats, noise: np.random.Generator) -> _Joint | _Block:
     """The joints of a solid: along its greatest wall, and beds across, which ``dip`` one way in all of a cliff."""
     about = solid.about()
     bed = dip + (*(0.02 * noise.normal(size=2)), 1.0)
@@ -322,22 +329,31 @@ def _parted(solid: _Solid, slab: float, much: float, steps: float, step: float, 
     return part(corners.min(axis=0) - 0.1 * step, corners.max(axis=0) + 0.1 * step, 0)
 
 
-def split(positions: Floats, triangles: Ints, slab: float, step: float, much: float, steps: float,
-          noise: np.random.Generator) -> tuple[npt.NDArray[np.float32], Floats, Crags]:
-    """What was drawn, broken along joints: a grid of how far within the rock places are, where the grid begins, and the rock."""
+def solids(positions: Floats, triangles: Ints) -> list[Solid]:
+    """The solids that a thing was drawn as."""
     label = np.asarray(components(len(positions), np.concatenate([triangles[:, :2], triangles[:, 1:]])), dtype=np.int64)
-    seed = int(noise.integers(1 << 16))
-    turned = noise.random() * 2.0 * math.pi
-    dip = float(noise.uniform(0.05, 0.13)) * np.array((math.cos(turned), math.sin(turned), 0.0))
-    parts: list[tuple[_Solid, _Joint | _Block]] = []
+    out: list[Solid] = []
     for one in np.unique(label[triangles[:, 0]]):
         own = triangles[label[triangles[:, 0]] == one]
         used, index = np.unique(own, return_inverse=True)
-        if len(used) < 4:
-            continue
-        solid = _Solid.of(Surface(positions[used], index.reshape(-1, 3)))
-        parts.append((solid, _parted(solid, slab, much, steps, step, seed, dip, noise)))
-    rock = Crags(parts, slab, step)
+        if len(used) >= 4:
+            out.append(Solid.of(Surface(positions[used], index.reshape(-1, 3))))
+    return out
+
+
+def split(positions: Floats, triangles: Ints, slab: float, step: float, much: float, steps: float,
+          noise: np.random.Generator) -> tuple[npt.NDArray[np.float32], Floats, Crags]:
+    """What was drawn, broken along joints: a grid of how far within the rock places are, where the grid begins, and the rock."""
+    seed = int(noise.integers(1 << 16))
+    turned = noise.random() * 2.0 * math.pi
+    dip = float(noise.uniform(0.05, 0.13)) * np.array((math.cos(turned), math.sin(turned), 0.0))
+    rock = Crags([(solid, _parted(solid, slab, much, steps, step, seed, dip, noise)) for solid in solids(positions, triangles)], slab, step)
+    return *gridded(rock, positions), rock
+
+
+def gridded(rock: Crags, positions: Floats) -> tuple[npt.NDArray[np.float32], Floats]:
+    """A grid of how far within a rock places are, and where the grid begins."""
+    step, parts = rock.step, rock.parts
     low, high = positions.min(axis=0) - 2.37 * step, positions.max(axis=0) + 2.37 * step
     dims = np.ceil((high - low) / step).astype(np.int64) + 1
     grid = np.full(tuple(dims), -1.0, dtype=np.float32)
@@ -345,11 +361,11 @@ def split(positions: Floats, triangles: Ints, slab: float, step: float, much: fl
     begins = [np.maximum(np.floor((solid.low - low) / step).astype(np.int64) - 2, 0) // 4 for solid, _first in parts]
     ends = [-(-np.minimum(np.ceil((solid.high - low) / step).astype(np.int64) + 3, dims) // 4) for solid, _first in parts]
 
-    def sorted_out(solid: _Solid, first: _Joint | _Block, cells: Ints, wide: int) -> tuple[Ints, Ints]:
+    def sorted_out(solid: Solid, first: _Joint | _Block | None, cells: Ints, wide: int) -> tuple[Ints, Ints]:
         """Which cells of so many places across are all within the rock, and which may be at its skin."""
         middles = low + step * (wide * cells + 0.5 * (wide - 1))
         reach = 1.35 * 0.87 * wide * step  # half across a cell, and it grows no faster than that
-        about = np.concatenate(in_pieces(len(cells), lambda here: rock.of_one(solid, first, middles[here], 1.05 * reach)[0], _AT_ONCE)) if len(cells) else np.empty(0)
+        about = np.concatenate(in_pieces(len(cells), lambda here: rock.off_one(solid, first, middles[here], 1.05 * reach), _AT_ONCE)) if len(cells) else np.empty(0)
         return cells[about >= reach], cells[np.abs(about) < reach]
 
     def parts_of(cells: Ints, wide: int) -> Ints:
@@ -376,7 +392,7 @@ def split(positions: Floats, triangles: Ints, slab: float, step: float, much: fl
         spots = spots[grid[tuple(spots.T)] < 4.0 * step]
         if len(spots):
             found = np.concatenate(in_pieces(len(spots), lambda here, solid=solid, first=first, spots=spots:
-                                             rock.of_one(solid, first, low + step * spots[here])[0].astype(np.float32), _AT_ONCE))
+                                             rock.off_one(solid, first, low + step * spots[here], 2.0 * step).astype(np.float32), _AT_ONCE))
             grid[tuple(spots.T)] = np.maximum(grid[tuple(spots.T)], found)
     grid[[0, -1]] = grid[:, [0, -1]] = grid[:, :, [0, -1]] = -1.0
-    return grid, low, rock
+    return grid, low

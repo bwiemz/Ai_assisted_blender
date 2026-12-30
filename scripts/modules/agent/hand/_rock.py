@@ -27,6 +27,7 @@ __all__ = ("rock",)
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, cast
 
 import bpy
@@ -37,18 +38,19 @@ from .. import sculpt as _sculpt
 from .._links import components
 from .._nearest import Surface
 from .._numbers import number, shown, whole
+from ._bluff import worn
 from ._carry import carried, is_pictured
 from ._crag import Crags, split
 from ._eyes import things
 from ._faces import fewer
 from ._form import take_over
 from ._paint import in_pieces, noise_at
-from ._work import HEWN, LAID_OUT, Work
+from ._work import CALM, HEWN, LAID_OUT, Work
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
 
-KINDS = ("BEDS", "MASSES", "CRAGS")
+KINDS = ("BEDS", "MASSES", "CRAGS", "BLUFF")
 _GREAT, _SMALL = np.array((3.2, 3.0, 3.3)), np.array((0.5, 0.5, 0.45))  # how large the greatest and the least blocks are, in blocks
 _HOLD = 0.45  # of what is under a block has to carry it
 _BESIDE = 0.25  # as much as that, what is beside it holds
@@ -62,7 +64,7 @@ def rock(work: Work, *, on: object, size: float = 60, rough: float = 0.5, ledges
     """Hew things into rock: slabs about ``size`` pixels across, with ledges, or great masses that lie in one another."""
     if not isinstance(cast(object, kind), str) or kind.upper() not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(KINDS)}, not {shown(kind)}")
-    massive, drawn = kind.upper() == "MASSES", kind.upper() == "CRAGS"
+    massive, calm, drawn = kind.upper() == "MASSES", kind.upper() == "BLUFF", kind.upper() in {"CRAGS", "BLUFF"}
     wide = number(size, "size", low=2.0, high=4000.0)
     much, steps = number(rough, "rough", low=0.0, high=1.0), number(ledges, "ledges", low=0.0, high=1.0)
     chance, common = whole(seed, "seed", low=0, high=10**6), number(strata, "strata", low=0.0, high=1.0)
@@ -94,7 +96,7 @@ def rock(work: Work, *, on: object, size: float = 60, rough: float = 0.5, ledges
             mesh.loop_triangles.foreach_get("vertices", cast(Any, own))
             form = Surface(work.world(obj, mesh), own)
             noise = np.random.default_rng(chance + 31 * index)
-            hewn = (_cragged(form, slab, fine, much, steps, noise) if drawn else _boulder(form, fine, much, steps, noise) if one else _massed(form, slab, fine, much, steps, common, noise) if massive
+            hewn = (_cragged(form, slab, fine, much, steps, noise, partial(worn, strata=common) if calm else split) if drawn else _boulder(form, fine, much, steps, noise) if one else _massed(form, slab, fine, much, steps, common, noise) if massive
                     else _hewn(form, slab, fine, much, steps, common, noise))
             places, quads = hewn if drawn else _without_crumbs(*hewn, 0.02 * slab ** 3)  # small stones drawn beside large ones are no crumbs
             take_over(work, mesh, _meshed(obj, places, quads))
@@ -104,6 +106,10 @@ def rock(work: Work, *, on: object, size: float = 60, rough: float = 0.5, ledges
             mesh = cast(bpy.types.Mesh, obj.data)
             mesh[LAID_OUT] = 0
             mesh[HEWN] = slab
+            if calm:
+                mesh[CALM] = 1
+            elif CALM in mesh:
+                del mesh[CALM]
             if before is not None:
                 carried(work, obj, before)
                 mesh = cast(bpy.types.Mesh, obj.data)
@@ -426,9 +432,9 @@ def _weathered(piled: list[tuple[_Blocks, float]], low: Floats, high: Floats, ma
     return _Broken(piles, flakes, pieces if gone.any() else None, 0.3 * slab, level, feet)
 
 
-def _cragged(form: Surface, slab: float, step: float, much: float, steps: float, noise: np.random.Generator) -> tuple[Floats, Ints]:
-    """The solids of a form, each parted along joints, with the walls it was drawn with."""
-    grid, low, rock_ = split(form.positions, form.triangles, slab, step, much, steps, noise)
+def _cragged(form: Surface, slab: float, step: float, much: float, steps: float, noise: np.random.Generator, way: Callable[..., tuple[npt.NDArray[np.float32], Floats, Crags]]) -> tuple[Floats, Ints]:
+    """The solids of a form, with the walls they were drawn with: each parted along joints, or one worn mass."""
+    grid, low, rock_ = way(form.positions, form.triangles, slab, step, much, steps, noise)
     places, quads = _skin(grid, low, step, rock_)
     # Nothing hangs in the air: of what is in one of the solids only the greatest piece is left.
     label, volume = _pieces(places, quads)

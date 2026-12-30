@@ -20,10 +20,12 @@ Floats = npt.NDArray[np.float64]
 
 #: The sizes of chips, as shares of a rock's blocks, and how steep their sides are.
 _CHIPS = ((0.5, 0.42), (0.2, 0.42), (0.08, 0.34), (0.03, 0.22))
+#: And how steep each size is on a wall that is one mass: its broad planes are to be seen, and no mosaic over them.
+_CALM = (0.3, 0.35, 0.25, 0.5)
 
 
-def _facets(places: Floats, heights: npt.NDArray[np.float32]) -> Floats:
-    """Which way a height grows, and how fast, that is given at the corners of a grid 1 wide and runs in planes between them: every cube
+def facets(places: Floats, heights: npt.NDArray[np.float32]) -> tuple[Floats, Floats]:
+    """A height, which way it grows and how fast, that is given at the corners of a grid 1 wide and runs in planes between them: every cube
     of it is cut into six tetrahedra, so all of it hangs together, in facets that meet in creases."""
     first = np.floor(places).astype(np.int64)
     order = np.argsort(first - places, axis=1)  # the longest way first
@@ -36,19 +38,19 @@ def _facets(places: Floats, heights: npt.NDArray[np.float32]) -> Floats:
         return heights[(corner[:, 0] ^ corner[:, 1] ^ corner[:, 2]) & many]
 
     out = np.empty((len(places), 3))
-    here = at(of)
+    here = low = at(of)
     for k in range(3):
         axis = order[:, k]
         of[lines, axis] = (first[lines, axis] + 1) * prime[axis]
         there = at(of)
         out[lines, axis] = there - here
         here = there
-    return out
+    return low + np.einsum("nk,nk->n", places - first, out), out
 
 
-def chipped(places: Floats, normals: Floats, slab: float, pixel: Floats, much: float = 1.0) -> Floats:
+def chipped(places: Floats, normals: Floats, slab: float, pixel: Floats, calm: bool = False) -> Floats:
     """The normals of stone at places, turned the way its chips lie. ``slab`` is how large its blocks are and ``pixel`` how wide one
-    pixel is at each place, all in metres."""
+    pixel is at each place, all in metres; ``calm`` stone has much less of the larger ones."""
     out = normals.copy()
     dice = np.random.default_rng(211)
     heights = (np.maximum(dice.random((len(_CHIPS), 4096)) - 0.35, 0.0) / 0.65).astype(np.float32)
@@ -67,8 +69,8 @@ def chipped(places: Floats, normals: Floats, slab: float, pixel: Floats, much: f
                 continue
             spots = here[some]
             bent = np.stack([noise_at(spots / (0.9 * size), 101 + 7 * k + j) - 0.5 for j in range(3)], axis=1)
-            grows = _facets((spots + 0.8 * size * bent) @ turns[k].T / size, heights[k]) @ turns[k]
-            slope[some] += (much * steep * seen[some] * worked[some])[:, None] * grows
+            grows = facets((spots + 0.8 * size * bent) @ turns[k].T / size, heights[k])[1] @ turns[k]
+            slope[some] += (steep * (_CALM[k] if calm else 1.0) * seen[some] * worked[some])[:, None] * grows
         slope -= np.einsum("nk,nk->n", slope, own)[:, None] * own
         faced = own - slope
         out[piece] = faced / np.linalg.norm(faced, axis=1)[:, None]

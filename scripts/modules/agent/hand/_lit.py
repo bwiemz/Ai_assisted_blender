@@ -55,7 +55,7 @@ from ._water import (
     under_water,
     washed,
 )
-from ._work import CAST_ON, FINISHED, GROWN, HEWN, LOCK, SHEER, linear
+from ._work import CALM, CAST_ON, FINISHED, GROWN, HEWN, LOCK, SHEER, linear
 
 if TYPE_CHECKING:
     from ..toon import ToonSettings
@@ -356,7 +356,7 @@ def _broken(sight: Sight, part: Any, places: Floats, normals: Floats, depth: Any
         if out is normals:
             out = normals.copy()
         pixel = np.asarray(depth, dtype=np.float64)[here] * view.pixel_size(1.0) if view.perspective else np.full(len(here), view.pixel_size(1.0))
-        out[here] = chipped(places[here], normals[here], float(owner.data[HEWN]), pixel)
+        out[here] = chipped(places[here], normals[here], float(owner.data[HEWN]), pixel, CALM in owner.data)
     return out
 
 

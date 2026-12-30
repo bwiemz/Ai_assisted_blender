@@ -22,11 +22,11 @@ import bpy
 import numpy as np
 from agent import _eye, face_sdf, hand, hero, image, toon
 from agent._links import components
-from agent.hand import _crag, _eyes, _finish, _lit, _rock, _water, _work
+from agent.hand import _bluff, _crag, _eyes, _finish, _lit, _rock, _water, _work
 from agent.hand._picture import blurred
 from agent.hand._relief import chipped
 from agent.hand._sun import light_of
-from agent.hand._work import CAST_ON, LAID_OUT, history
+from agent.hand._work import CALM, CAST_ON, LAID_OUT, history
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
@@ -1025,6 +1025,8 @@ class Ground(Case):
         self.assertGreater(turned[0], turned[1])
         self.assertTrue(5.0 < turned[1] < 30.0, turned)
         self.assertAlmostEqual(turned[2], 0.0, delta=1e-5)
+        calm = chipped(spots, ways, 6.0, np.full(4000, 0.1), calm=True)
+        self.assertLess(float(np.degrees(np.arccos(np.clip((calm * ways).sum(axis=1), -1.0, 1.0))).mean()), 0.7 * turned[1])
 
     def closed(self, mesh: bpy.types.Mesh) -> bool:
         edges = np.empty(len(mesh.loops), dtype=np.int32)
@@ -1062,6 +1064,66 @@ class Ground(Case):
         for other in rocks[1:]:
             self.assertEqual(other.shape, rocks[0].shape)
             self.assertLess(float((other != rocks[0]).mean()), 0.0005)
+
+    def test_a_bluff_stays_one_mass(self) -> None:
+        """The calm kind of rock: closed, in one piece, never before the walls that were drawn, with no gaps in them, and the same again."""
+        obj = self.hewn(kind="BLUFF", seed=3, rough=0.7)
+        here = places(obj)
+        self.assertTrue(self.closed(obj.data))
+        self.assertEqual(len(np.unique(components(len(here), np.array([edge.vertices[:] for edge in obj.data.edges])))), 1)
+        for axis, wanted in ((0, (-10.0, 11.0)), (2, (-10.0, 11.0))):
+            self.assertAlmostEqual(here[:, axis].min(), wanted[0], delta=1.5)
+            self.assertAlmostEqual(here[:, axis].max(), wanted[1], delta=1.5)
+        self.assertGreater(here[:, 1].min(), -6.4)
+        heights = np.linspace(-8.0, 5.0, 120)
+        back = self.front(obj, heights) + 6.0
+        self.assertGreater(float(np.nanstd(back)), 0.12)  # no flat wall either
+        self.assertLess(float(np.nanpercentile(back, 98)), 3.2)  # half of a plane
+        foot = here[here[:, 2] < -9.0]  # what it stands on is as wide as it was drawn
+        self.assertGreater(float(np.ptp(foot[:, 0])), 0.85 * float(np.ptp(here[here[:, 2] < 0.0][:, 0])))
+        self.assertIn(CALM, obj.data)
+        empty()
+        np.testing.assert_allclose(places(self.hewn(kind="bluff", seed=3, rough=0.7)), here, atol=1e-5)
+        empty()
+        gaps = self.front(self.hewn(kind="CRAGS", seed=3, rough=0.7), heights) + 6.0
+        self.assertNotIn(CALM, bpy.data.objects["Cliff"].data)
+        steep = [float(np.nanmean(np.abs(np.diff(rows, axis=0)) > 0.5)) for rows in (back, gaps)]
+        self.assertLess(steep[0], 0.6 * steep[1])  # much calmer than blocks
+
+    def test_what_is_drawn_on_leaves_a_bluff_as_it_was(self) -> None:
+        """How a stone breaks does not depend on what is drawn onto the same thing after it, wherever that is."""
+        corners = np.array([[x, y, z] for x in (-10.0, 11.0) for y in (-6.0, 6.0) for z in (-10.0, 11.0)])
+        sides = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+        ways = np.random.default_rng(5).normal(size=(4000, 3))
+        spots = np.array((0.5, 0.0, 0.5)) + ways / np.abs(ways / (10.5, 6.0, 10.5)).max(axis=1)[:, None] * 0.97
+        one = _bluff.worn(corners, sides, 6.0, 0.4, 0.7, 0.3, np.random.default_rng(3), strata=0.6)[2]
+        both = _bluff.worn(np.concatenate([corners, corners + (40.0, 3.0, -25.0)]), np.concatenate([sides, sides + 8]), 6.0, 0.4, 0.7, 0.3, np.random.default_rng(3), strata=0.6)[2]
+        (off, way), (off_both, way_both) = one.inside(spots), both.inside(spots)
+        self.assertGreater(float(np.std(off)), 0.1)
+        np.testing.assert_allclose(off_both, off, atol=1e-5)
+        np.testing.assert_allclose(way_both, way, atol=1e-5)
+        # And the way in is the way it says: a step along it gains as much.
+        near = np.abs(off) < 0.5
+        gained = one.inside(spots[near] + 0.1 * way[near])[0] - off[near]
+        self.assertAlmostEqual(float(np.median(gained)), 0.1, delta=0.03)
+
+    def test_beds_run_on_through_all_masses_of_a_bluff(self) -> None:
+        """Two that stand apart step out and back at the same heights, along beds that lean a little: they are one rock."""
+        corners = np.array([[x, y, z] for x in (-9.0, -2.0) for y in (-4.0, 4.0) for z in (-10.0, 12.0)])
+        sides = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+        alike = []
+        for strata in (0.0, 1.0):
+            rock = _bluff.worn(np.concatenate([corners, corners + (11.0, 0.0, 0.0)]), np.concatenate([sides, sides + 8]), 5.0, 0.3, 0.2, 0.0, np.random.default_rng(4), strata=strata)[2]
+            up = rock.grain.up
+            self.assertTrue(0.98 < up[2] < 0.999, up)
+            depth = []
+            for middle in (-5.5, 5.5):
+                across, level = np.meshgrid(middle + np.linspace(-1.5, 1.5, 9), np.linspace(-7.0, 9.0, 160), indexing="ij")
+                spots = np.stack([across, np.full(across.shape, -3.8), (level - across * up[0] + 3.8 * up[1]) / up[2]], axis=-1).reshape(-1, 3)
+                depth.append(np.median(rock.inside(spots)[0].reshape(across.shape), axis=0))
+            alike.append(float(np.corrcoef(*(np.diff(one[::4]) for one in depth))[0, 1]))
+        self.assertLess(alike[0], 0.35)
+        self.assertGreater(alike[1], 0.6)
 
     def test_each_solid_of_a_crag_is_a_buttress(self) -> None:
         """Two that stand in one another are hewn as one thing, and each keeps its top as a shelf."""
@@ -1133,7 +1195,7 @@ class Ground(Case):
         self.assertLessEqual(max(next(node.image for node in bpy.data.objects["Stone"].data.materials[0].node_tree.nodes if node.type == "TEX_IMAGE").size), 512)
 
     def test_what_kind_of_rock_is_checked(self) -> None:
-        with self.assertRaisesRegex(ValueError, "BEDS, MASSES, CRAGS"):
+        with self.assertRaisesRegex(ValueError, "BEDS, MASSES, CRAGS, BLUFF"):
             _ = self.hewn(kind="GRANITE")
 
     def test_rock_is_not_hewn_from_a_sheet(self) -> None:
