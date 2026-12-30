@@ -15,7 +15,7 @@ trims go with it.
 
 from __future__ import annotations
 
-__all__ = ("settle",)
+__all__ = ("blown", "settle")
 
 from collections.abc import Sequence
 from typing import Any, cast
@@ -156,18 +156,23 @@ def _within(places: Floats, walls: Sequence[tuple[Any, Any]]) -> int:
     return int(out.sum())
 
 
-def _pull(work: Work, wind: object) -> Floats:
-    """Which way cloth falls: its weight, and the wind as a share of that, across the picture, down it and toward the viewer."""
+def blown(work: Work, wind: object) -> Floats:
+    """Which way a wind blows and how strongly, as a share of the weight of what it blows at; told across the picture, down it and toward
+    the viewer."""
     if not isinstance(wind, (list, tuple)) or len(cast("Sequence[object]", wind)) not in (2, 3):
-        raise TypeError(f"wind must be [across, down] or [across, down, toward the viewer], as shares of the cloth's weight, not {shown(wind)}")
+        raise TypeError(f"wind must be [across, down] or [across, down, toward the viewer], as shares of the weight, not {shown(wind)}")
     blows = [number(entry, "wind", low=-5.0, high=5.0) for entry in cast("Sequence[object]", wind)] + [0.0]
     view = work.view
     middle = np.array([[0.5 * view.width, 0.5 * view.height]])
     spots = np.concatenate([middle, middle + (1.0, 0.0), middle + (0.0, 1.0)])
     at = work.on_plane(spots, 1.0)
     across, down = ((at[k] - at[0]) / max(float(np.linalg.norm(at[k] - at[0])), 1e-12) for k in (1, 2))
-    way = np.array((0.0, 0.0, -1.0)) + blows[0] * across + blows[1] * down - blows[2] * np.asarray(view.direction)
-    return 9.81 * way
+    return blows[0] * across + blows[1] * down - blows[2] * np.asarray(view.direction)
+
+
+def _pull(work: Work, wind: object) -> Floats:
+    """Which way cloth falls: its weight, and the wind."""
+    return 9.81 * (np.array((0.0, 0.0, -1.0)) + blown(work, wind))
 
 
 def _held(work: Work, obj: bpy.types.Object, places: Floats, triangles: Ints, area: Floats | None) -> Bools:

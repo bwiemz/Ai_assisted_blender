@@ -524,6 +524,57 @@ class Posed(unittest.TestCase):
                 _ = hand.undo(force=True)
             bpy.data.objects.remove(lock)
 
+    def test_long_hair_streams_in_a_wind(self) -> None:
+        """Its ends go with the wind more than what is near the head, as long as it was, and a ribbon stays on it."""
+        name, tall = self.figure.name, self.tall
+        across, down = np.meshgrid(np.linspace(-0.05, 0.05, 6), np.linspace(0.93, 0.5, 40))
+        index = np.arange(across.size).reshape(across.shape)
+        quads = np.stack([index[:-1, :-1], index[1:, :-1], index[1:, 1:], index[:-1, 1:]], axis=-1).reshape(-1, 4).tolist()
+        made = []
+        for what, behind in (("Lock", 0.14), ("Ribbon", 0.146)):
+            mesh = bpy.data.meshes.new(what)
+            mesh.from_pydata((tall * np.stack([across, np.full(across.shape, behind), down], axis=-1)).reshape(-1, 3).tolist(), [], quads)
+            made.append(bpy.data.objects.new(what, mesh))
+            bpy.context.collection.objects.link(made[-1])
+
+        def rows(obj: bpy.types.Object) -> Any:
+            bpy.context.view_layer.update()
+            shown_ = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+            return np.array([tuple(obj.matrix_world @ vertex.co) for vertex in shown_.vertices]).reshape(40, 6, 3)
+
+        def long(line: Any) -> float:
+            return float(np.linalg.norm(np.diff(line, axis=0), axis=1).sum())
+
+        both = ["Lock", "Ribbon"]
+        try:
+            _ = self.do({"do": "pose", "turn": {"head": ["tilt", 10]}, "on": name, "wear": both})
+            swung = rows(made[0])
+            _ = self.do({"do": "hang", "on": both, "keep": 0.0})
+            plumb = rows(made[0]).mean(axis=1)
+            _ = hand.undo()
+            for wind, way in (([0.4, 0.0], 1.0), ([-0.4, -0.1], -1.0)):
+                with self.subTest(wind=wind):
+                    _ = self.do({"do": "hang", "on": both, "keep": 0.0, "wind": wind})
+                    lock, ribbon = rows(made[0]), rows(made[1])
+                    _ = hand.undo()
+                    aside = way * (lock.mean(axis=1) - plumb)[:, 0] / tall  # seen from the front, x runs to the right
+                    self.assertGreater(aside[-1], 0.08)
+                    self.assertGreater(aside[-1], 3.0 * aside[13])
+                    self.assertGreater(aside[13], 0.0)
+                    was = long(swung.mean(axis=1))
+                    self.assertAlmostEqual(long(lock.mean(axis=1)), was, delta=0.04 * was)
+                    apart = np.linalg.norm(ribbon - lock, axis=2) / tall
+                    np.testing.assert_allclose(apart, 0.006, atol=0.002)
+                    np.testing.assert_allclose(lock[0], swung[0], atol=1e-5)
+            for wind in ([0.4], "left", [9.0, 0.0]):
+                with self.subTest(wind=wind), self.assertRaisesRegex((TypeError, ValueError), "wind"):
+                    _ = self.do({"do": "hang", "on": both, "wind": wind})
+        finally:
+            while history:
+                _ = hand.undo(force=True)
+            for obj in made:
+                bpy.data.objects.remove(obj)
+
     def test_a_hand_goes_to_the_pixel(self) -> None:
         told = self.do({"do": "pose", "stance": "STAND", "on": self.figure.name})["steps"][0]
         x, y = told["joints"]["hand_l"]
