@@ -44,7 +44,8 @@ from ._crag import Crags, split
 from ._eyes import things
 from ._faces import fewer
 from ._form import take_over
-from ._paint import in_pieces, noise_at
+from ._paint import in_pieces, noise_at, shows_at
+from ._sun import KEY, light_of
 from ._work import CALM, HEWN, LAID_OUT, Work
 
 Floats = npt.NDArray[np.float64]
@@ -56,6 +57,7 @@ _HOLD = 0.45  # of what is under a block has to carry it
 _BESIDE = 0.25  # as much as that, what is beside it holds
 _MOST = 260_000  # faces, before it is given fewer
 _AT_ONCE = 15_000  # places, on each processor
+_GRAZED = 6.0  # degrees between a wall and the light along it: on nearer ones each swell of the stone is a streak of sun
 _ROUND = np.array([(x, y, z) for x in (-2, -1, 0, 1) for y in (-2, -1, 0, 1) for z in (-1, 0, 1)])  # the cells whose blocks may reach a place
 
 
@@ -95,6 +97,8 @@ def rock(work: Work, *, on: object, size: float = 60, rough: float = 0.5, ledges
             own = np.empty(3 * len(mesh.loop_triangles), dtype=np.int32)
             mesh.loop_triangles.foreach_get("vertices", cast(Any, own))
             form = Surface(work.world(obj, mesh), own)
+            if drawn:
+                _warn_of_grazing(work, obj, form, wide)
             noise = np.random.default_rng(chance + 31 * index)
             hewn = (_cragged(form, slab, fine, much, steps, noise, partial(worn, strata=common) if calm else split) if drawn else _boulder(form, fine, much, steps, noise) if one else _massed(form, slab, fine, much, steps, common, noise) if massive
                     else _hewn(form, slab, fine, much, steps, common, noise))
@@ -129,6 +133,35 @@ def _pixel_at(work: Work, obj: bpy.types.Object) -> float:
     far = float(np.median(work.sight.depth[shown_])) if shown_.any() else float(
         work.view.project(np.array(obj.matrix_world.translation[:], dtype=np.float64)[None])[1][0])
     return work.view.pixel_size(max(far, 1e-3))
+
+
+def _warn_of_grazing(work: Work, obj: bpy.types.Object, form: Surface, wide: float) -> None:
+    """Say so when the sun shines along walls that were drawn: hewn stone is never quite flat, and there every swell of it is lit by itself."""
+    scene = bpy.context.scene
+    if scene is None or KEY not in scene:
+        return
+    corners = form.positions[form.triangles]
+    across = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    ways = across / np.maximum(np.linalg.norm(across, axis=1), 1e-12)[:, None]
+    off = np.degrees(np.arcsin(np.clip(ways @ np.array(light_of(scene).toward, dtype=np.float64), -1.0, 1.0)))
+    near = np.flatnonzero((np.abs(off) < _GRAZED) & (np.abs(ways[:, 2]) < 0.6))
+    shares = np.array([(a + 0.5, b + 0.5, 9.0 - a - b) for a in range(10) for b in range(10 - a)]) / 10.0  # places spread over a wall
+    seen: list[tuple[float, float, Floats]] = []
+    for one in near.tolist():
+        spots = shares @ corners[one]
+        at, depths = work.view.project(spots)
+        turned = (work.view.eye - spots if work.view.perspective else -work.view.direction[None]) @ ways[one] > 0.0
+        good = np.flatnonzero(turned & np.isfinite(at).all(axis=1))
+        good = good[shows_at(work, obj, at[good], depths[good], work.view.pixel_size(max(float(np.median(depths)), 1e-3)) * 2.5, None)] if len(good) else good
+        if len(good):
+            flat, _depths = work.view.project(corners[one])
+            (ax, ay), (bx, by) = flat[1] - flat[0], flat[2] - flat[0]
+            seen.append((0.5 * abs(float(ax * by - ay * bx)) * len(good) / len(shares), float(off[one]), at[good].mean(axis=0)))
+    if sum(size for size, _off, _at in seen) < 0.5 * wide ** 2:
+        return
+    _size, by, middle = max(seen, key=lambda wall: wall[0])
+    work.note(f"the sun shines along a wall of {obj.name!r}, at [{middle[0]:.0f}, {middle[1]:.0f}] {abs(by):.0f} degrees from edge-on: its light will lie there in streaks, like wax that ran. "
+              "Turn that wall 10 degrees and more to the sun or from it (its far corners sideways), and hew it then")
 
 
 def _open(mesh: bpy.types.Mesh) -> bool:

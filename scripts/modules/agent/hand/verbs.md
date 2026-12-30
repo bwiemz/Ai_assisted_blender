@@ -132,6 +132,7 @@ MASSES: great rounded masses that lie in one another, each a few broad planes wi
 `strata` 0 to 1 lays beds through all of them, which step out and back at one height and fade in places; `rough` also leaves small stones on the ledges and in the joints.
 CRAGS: keeps the walls that were drawn, for the cliff the eye rests on. Each solid of the thing (`poly` with `faces` HULL and `on`, or `block`s and `form`s after JOIN) is a buttress of its own, parted along its own walls by slanting joints: calm blocks beside broken ones, corners gone, narrow dark gaps, tops that stay level to plant on.
 `size` the middle block, a quarter to a third of a buttress across; `rough` how much is broken (0.75), `ledges` 0 upright blocks to 1 low ones. Several stones drawn as solids of one thing are hewn and painted at once.
+With CRAGS and BLUFF, whose walls stay as they are drawn, the answer names a wall that the scene's sun (step `light`) only grazes: turn it there and then, no paint takes the streaks away.
 BLUFF: the calmest, for rock that stands near or frames a picture. Each solid of the thing stays one mass and keeps its walls and its foot; nothing is parted. Broad flat cuts, turned the same way in all of them, take its corners and leave a few great planes with crisp edges, and only here and there is a small piece gone or a crack worn in. Their faces are chipped less in LIT, too.
 `size` how wide a plane is, a third to all of a solid's width; `rough` 0.5 to 0.85 how much is cut, cracked and gone; `ledges` 0 to 0.3 shelves; `strata` 0.3 to 0.5 beds that dip one way and run on through all solids, as grooves and steps at uneven distances: they make one rock of many solids. What you draw is what you get, so draw great masses that lie over one another.
 BEDS: blocks that lie in layers, with flat sides that thin flakes came off, level tops to plant on, ledges, worn beds and broken corners; what could not stand is left out. A cliff four to six blocks high also gets gullies from its top to its foot, blocks three times as large on the buttresses between them and small ones in them, and keeps the outline you drew;
@@ -189,7 +190,7 @@ Colour on a surface, into its texture (made and unwrapped if there is none) or i
 fill) or `all` true; `colour`; `width` 30, or several spread along the path; `hardness` 0.7; `opacity` 1; `pressure`; `taper` true thins both ends; `softness` pixels an area's edge fades over;
 `blend` MIX, MULTIPLY, SCREEN, OVERLAY, ADD, BLUR; `grain` 0 to 1 breaks it up like a dry brush (`grain_size`); `where` UP, FLAT (level places only), DOWN, SIDE, CAVITY or EDGE only;
 `dabs` makes a stroke of separate round dabs of many sizes, thrown that share of the width to its sides (0.2 to 0.6: leaves, moss, pebbles, freckles; `dab` pixels, how large, where the stroke is wide; `seed`);
-`facing` degrees, such as 60: only what is turned no further away from you, so that nothing smears round the side; `spill` true lets a stroke's width
+`facing` degrees, such as 60: only what is turned no further away from you, so that nothing smears round the side (with `all`: every wall turned to you, hidden ones too, such as the shaded sides of rock before the sun); `spill` true lets a stroke's width
 run on over parts in front of or behind the one its line is on; `through` paints what is hidden too, straight through to the back;
 `rim` true paints a border along the open edge of a cloth, `width` pixels into it and as wide everywhere on its folds: all of the edge nearest to one pixel, `path` `[[x, y]]`, or the stretch that a longer `path` runs beside; `inset` pixels, how far in from the edge it begins (a fine line inside a band);
 `into` AUTO, TEXTURE, VERTICES; `texture` pixels wide (by itself as fine as this view and the thing's size need); `own` true first gives it a copy of a picture that other things are painted in as well, such as two eyes; `smooth` false keeps corners; `on`; `mirror`; `seed`.
@@ -224,7 +225,7 @@ for a sun in the picture, in LIT pictures only: `beams` 0 to 1, light that strea
 
 ## gradient
 A run of colours over all of a thing, or an `area` of it. `from`, `to` pixels; `colours` two or more, or `[share, colour]` pairs; `round` true runs
-outwards from `from`; and `opacity`, `blend`, `grain`, `grain_size`, `where`, `facing` (with `area`), `through` (true here, unless there is an `area`), `smooth`, `softness`, `into`, `texture`, `own`, `on`, `mirror`, `seed` as for paint.
+outwards from `from`; and `opacity`, `blend`, `grain`, `grain_size`, `where`, `facing`, `through` (true here, unless there is an `area` or `facing`), `smooth`, `softness`, `into`, `texture`, `own`, `on`, `mirror`, `seed` as for paint.
 
 ## toon
 The toon look as part of the things themselves: a material with two bands of light and a drawn outline, in the file, in a render and for a game engine. Until then, TOON is only a way

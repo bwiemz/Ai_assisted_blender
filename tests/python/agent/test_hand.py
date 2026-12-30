@@ -1307,9 +1307,25 @@ class Painting(Case):
         self.assertGreater(float(row[200 + 82]), 0.7)  # 55 degrees
         with self.assertRaisesRegex(ValueError, "turned away from you further than 'facing'"):
             _ = self.do({"do": "paint", "path": [[293, 190], [293, 210]], "width": 5, "colour": "#ff0000", "facing": 50}, view=view)
-        for wrong in ({"all": True}, {"path": [[200, 200]], "through": True}):
+        for wrong in ({"all": True, "through": True}, {"path": [[200, 200]], "through": True}):
             with self.assertRaisesRegex(ValueError, "facing"):
                 _ = self.do({"do": "paint", "colour": "#ff0000", "facing": 60, **wrong}, view=view)
+
+    def test_all_that_is_turned_to_the_viewer(self) -> None:
+        """'all' with 'facing' tones the walls that face the viewer, behind what stands before them too, and leaves the others."""
+        for into in ("TEXTURE", "VERTICES"):
+            for step in ({"do": "paint", "all": True, "colour": "#ff0000"}, {"do": "gradient", "start": [150, 200], "to": [250, 200], "colours": ["#ff0000", "#ff0000"]}):
+                with self.subTest(into=into, step=step["do"]):
+                    empty()
+                    _ = ball("Post", at=(0.0, -3.0, 0.0), radius=0.4)
+                    obj = ball()
+                    _ = self.do({**step, "on": obj.name, "facing": 50, "into": into}, view=self.canvas())
+                    bpy.data.objects.remove(bpy.data.objects["Post"])
+                    green = {view: shown(hand.look(view=self.canvas(view=view), mode="FLAT", grid=False))[200, :, 1] for view in ("front", "back")}
+                    self.assertLess(float(green["front"][200]), 0.05)  # behind the post
+                    self.assertLess(float(green["front"][200 + 50]), 0.05)  # 30 degrees round
+                    self.assertGreater(float(green["front"][200 + 82]), 0.7)  # 55 degrees
+                    self.assertGreater(float(green["back"][120:280].min()), 0.7)
 
     def test_the_ink_line_is_no_part_of_the_surface(self) -> None:
         """An outline is a copy of a thing turned inside out: paint does not land on it, nothing grows on it, and copies come without it."""

@@ -34,6 +34,10 @@ _WAVE = 0.008  # of how wide a plane is: how far a wall is off a plane, in long 
 _SHALLOW = 0.008  # of the same: how far an edge is worn where it is sharp
 _ROUND = 0.015  # and how much farther where it is round
 _FARTHEST = 0.7  # and how much what stands back, cracks and worn edges can take off a wall
+_TIPPED = 0.2  # of a plane's width: how much a broad plane that leans takes off a wall at its head, or its foot, at the most
+_TAKEN = 0.18  # of how thick the solid is behind the wall: how much it takes off a corner at the most, or a slab is cut to a blade
+_ALIKE = 0.985  # walls that look the same way but for this are one: four corners drawn by hand lie in no one plane
+_KINKED = 0.6  # of the same: how far a break in a wall runs one way
 #: The flat cuts a wall is made of: how wide they are, as shares of a plane, and how deep the deepest goes.
 _CUTS = ((0.7, 0.22), (0.25, 0.06))
 
@@ -197,12 +201,12 @@ class Bluffs(Crags):
         most = depth.min(axis=0) + _FARTHEST * slab
         for (begin, end), lines in wear.lines.items():
             here = np.flatnonzero(depth[begin:end].min(axis=0) < most)  # elsewhere another wall is so much nearer that this one is not seen
-            some, bends = places[here], bent[here]
+            some = places[here]
+            bends = facets(some / (_KINKED * slab), self.grain.heights[1])[0] - 0.33  # a break runs straight, and then another way
             loss = np.zeros(len(here))
             for line in lines:
                 off = some @ line.across - line.far + line.winds * bends
-                past = np.clip(0.5 + off / line.wide, 0.0, 1.0)
-                loss += line.back * past * past * (3.0 - 2.0 * past)
+                loss += line.back * np.clip(0.5 + off / line.wide, 0.0, 1.0)
                 if line.crack > 0.0:
                     lasts = np.clip((line.end - some @ line.down) / (0.8 * slab), 0.0, 1.0)
                     loss += line.crack * lasts * np.clip(1.0 - np.abs(off) / (0.4 * line.crack * lasts + 0.004 * slab), 0.0, 1.0)
@@ -246,13 +250,14 @@ def _broken(solid: Solid, slab: float, much: float, steps: float, seed: int, noi
     lines: dict[tuple[int, int], list[_Line]] = {}
     top = (ways[:, 2] < -0.5) | (ways[:, 2] > _LEVEL)
     more, offs, tops = list(ways[top]), list(far[top]), int(top.sum())
+    cut: list[Floats] = []  # the walls that have their planes
     for look, out_ in zip(ways[~top], far[~top].tolist(), strict=True):
         begin = len(more)
         more.append(look)
         offs.append(out_)
         own = corners[(normals @ look > 0.999)].reshape(-1, 3)
         dice = noise.random((8, 6)).tolist()
-        if len(own) < 3:
+        if len(own) < 3 or any(float(look @ other) > _ALIKE for other in cut):
             continue
         across = _unit(np.cross((0.0, 0.0, 1.0), look))
         up = np.cross(look, across)
@@ -261,19 +266,24 @@ def _broken(solid: Solid, slab: float, much: float, steps: float, seed: int, noi
         middle = middle + (out_ - middle @ look) * look
         if wide < 0.5 * slab:
             continue
+        cut.append(look)
+        along: Floats = solid.form.positions @ look
+        room = _TAKEN * float(along.max() - along.min())
         # Broad planes, aslant by little: most turn about an upright line, and so a wall has ridges that run down it.
         for turned, begins, side, lean, *_ in dice[:min(3, 1 + int(wide / (1.2 * slab)))]:
             to = across if side < 0.5 else -across
-            steep = math.radians(7.0 + 15.0 * turned)
-            way = math.cos(steep) * look + math.sin(steep) * _unit(to + (0.8 * lean - 0.1) * up)
+            begin_at = 0.5 * wide * (0.1 + 0.5 * begins)
+            steep = min(math.radians(7.0 + 15.0 * turned), math.atan(room / (0.5 * wide - begin_at)))
+            most = min(_TIPPED * slab, room) / max(0.5 * tall * math.tan(steep), 1e-9)  # or the head of a tall wall is cut to a point
+            way = math.cos(steep) * look + math.sin(steep) * _unit(to + min(max(0.8 * lean - 0.1, -most), most) * up)
             more.append(way)
-            offs.append(float(way @ (middle + (0.1 + 0.5 * begins) * 0.5 * wide * to)))
+            offs.append(float(way @ (middle + begin_at * to)))
         own_lines = lines[begin, len(more)] = []
         # Stretches that stand back, and a crack beside some of them.
         for at, back, deep, end, lean, wind in dice[3:3 + min(3, round(wide / slab * (0.35 + 0.5 * much)))]:
             line = _unit(across + 0.9 * (lean - 0.5) * up) * (1.0 if back < 0.5 else -1.0)
             stands = slab * (0.02 + 0.13 * abs(2.0 * back - 1.0)) * (0.4 + 0.6 * much)
-            own_lines.append(_Line(line, float(line @ (middle + (at - 0.5) * 0.85 * wide * across)), stands, 1.3 * stands, -up, 0.3 * slab * (0.4 + wind),
+            own_lines.append(_Line(line, float(line @ (middle + (at - 0.5) * 0.85 * wide * across)), stands, 0.5 * stands, -up, 0.3 * slab * (0.4 + wind),
                                slab * (0.04 + 0.14 * much * deep) if deep > 0.45 else 0.0, (0.5 + 1.8 * end) * slab - high))
         # And shelves: what is over a line stands back.
         for at, back, lean, _a, _b, wind in dice[6:6 + round(1.6 * steps * min(tall / slab, 1.25))]:
