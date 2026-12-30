@@ -91,6 +91,31 @@ class Settle(Case):
                 self.assertGreater(float(way * places(cloth)[-21:, axis].mean()), least)  # held all along its top it hardly gives sideways
                 bpy.data.objects.remove(cloth)
 
+    def test_cloth_that_was_swept_leans_with_the_wind_and_lies_on_the_leg_there(self) -> None:
+        """The lower it hangs the farther it goes, its top not at all; and it goes round a leg in its way, not through it."""
+        ways = {}
+        for swept in ([0, 0], [90, 0], [0, -20, 40]):
+            empty()
+            leg = np.array((-0.25, 0.0))
+            bpy.ops.mesh.primitive_cylinder_add(radius=0.12, depth=2.0, location=(leg[0], leg[1], -0.6))  # below the waist
+            bpy.context.object.name = "Leg"
+            cloth = self.skirt(sides=60, pleats=5)
+            before = places(cloth)
+            _ = self.do({"do": "settle", "on": "Skirt", "onto": "Leg", "swept": swept, "keep": 0.8, "lift": 1, "time": 0.5}, view=self.canvas())
+            after = places(cloth)
+            top, low = before[:, 2] > before[:, 2].max() - 0.01, before[:, 2] < before[:, 2].min() + 0.05
+            np.testing.assert_allclose(after[top], before[top], atol=1e-4)
+            self.assertGreater(float(np.linalg.norm(after[after[:, 2] < 0.38, :2] - leg, axis=1).min()), 0.11, swept)
+            half = np.abs(before[:, 2] - 0.5 * (before[:, 2].max() + before[:, 2].min())) < 0.05
+            ways[str(swept)] = [(after - before)[some].mean(axis=0) for some in (low, half)]
+        still, across, nearer = ways.values()
+        self.assertGreater(across[0][0] - still[0][0], 0.6, ways)  # 90 pixels are 0.9, but for where the leg holds it back
+        self.assertLess(across[1][0] - still[1][0], 0.55 * (across[0][0] - still[0][0]), ways)
+        self.assertLess(nearer[0][1] - still[0][1], -0.2, ways)
+        self.assertGreater(nearer[0][2] - still[0][2], 0.05, ways)
+        with self.assertRaisesRegex(TypeError, "swept must be .*pixels"):
+            _ = self.do({"do": "settle", "on": "Skirt", "swept": 40}, view=self.canvas())
+
     def test_it_comes_to_lie_on_what_is_under_it(self) -> None:
         _ = ball("Body", at=(0.0, 0.0, 0.3), radius=0.55)
         _ = ball("Thigh", at=(0.0, -0.35, -0.5), radius=0.5)

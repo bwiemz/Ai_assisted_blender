@@ -17,6 +17,7 @@ from __future__ import annotations
 
 __all__ = ("blown", "settle")
 
+import math
 from collections.abc import Sequence
 from typing import Any, cast
 
@@ -46,13 +47,16 @@ _WEIGHT = 0.2  # kilograms a square metre
 _RATE, _SUBSTEPS = 60, 10
 _SAG = 0.3  # metres that a cloth with next to no shape of its own hangs below where it was drawn, were nothing else holding it
 _REACH = 4.0  # times as far as something lies off a cloth: what of the cloth is farther tells next to nothing of where it goes
+_BIT = 0.012  # of a cloth's size: how far a wind carries it at once
+_LEANS = 1.35  # 1: cloth in a wind leans over like a board; more, and it hangs down first and then swings out
 _CELL = 0.5  # of how far something lies off a cloth: finer than that the cloth need not be known
 _CRUMPLE, _STIFF = 0.02, 0.8  # of a cloth's size: folds smaller than that are none; twice as large, if it is as stiff as can be
 
 
-def settle(work: Work, *, on: object, onto: object = None, held: object = None, wind: object = (0.0, 0.0), stiff: float = 0.8,
-           keep: float = 0.0, time: float = 2.0, lift: float = 3, with_: object = None) -> dict[str, Any]:
-    """Let the cloths ``on`` fall, the innermost first, ``onto`` what is under them; what is sewn on them goes along."""
+def settle(work: Work, *, on: object, onto: object = None, held: object = None, wind: object = (0.0, 0.0), swept: object = (0.0, 0.0),
+           stiff: float = 0.8, keep: float = 0.0, time: float = 2.0, lift: float = 3, with_: object = None) -> dict[str, Any]:
+    """Let the cloths ``on`` fall, the innermost first, ``onto`` what is under them; what is sewn on them goes along. ``swept``: how far
+    a wind has carried their lowest end before they do."""
     falling, solid = things(on, "on"), [] if onto is None else things(onto, "onto")
     named = None if with_ is None else [] if with_ in ([], ()) else things(with_, "with")
     for arg, found in (("on", falling), ("onto", solid), ("with", named or [])):
@@ -68,6 +72,7 @@ def settle(work: Work, *, on: object, onto: object = None, held: object = None, 
     off = number(lift, "lift", low=0.0, high=1000.0)
     area = None if held is None else path_arg(held, "held", least=3)
     pull = _pull(work, wind)
+    goes = _of_picture(work, swept, "swept", "in pixels", most=10000.0)
 
     walls = [(world.astype(np.float32), triangles.astype(np.int32)) for world, triangles, _normals in map(outer, solid)]
     fell, stretched, stuck, kept, count = 0.0, 0.0, 0, 0, 0
@@ -80,7 +85,7 @@ def settle(work: Work, *, on: object, onto: object = None, held: object = None, 
             raise ValueError(f"on: {obj.name!r} has no faces")
         size = work.view.pixel_size(max(float(np.median(work.view.project(places)[1])), 1e-3))
         still = _held(work, obj, places, sheet.triangles, area)
-        after, drawn = _fallen(places, sheet.triangles, still, walls, pull, (firm, shape), seconds, off * size)
+        after, drawn = _fallen(places, sheet.triangles, still, walls, pull, (firm, shape), seconds, off * size, _carried(places, still, goes * size))
         if not np.isfinite(after).all() or float(np.abs(after - places).max()) > 4.0 * float(np.ptp(places, axis=0).max()):
             raise ValueError(f"{obj.name!r} did not come to rest; is it one cloth, with no two sheets of it in each other?")
         riders = [entry for entry in _sewn_on(work, sheet, still, None if named is None else {entry.session_uid for entry in named})
@@ -159,15 +164,29 @@ def _within(places: Floats, walls: Sequence[tuple[Any, Any]]) -> int:
 def blown(work: Work, wind: object) -> Floats:
     """Which way a wind blows and how strongly, as a share of the weight of what it blows at; told across the picture, down it and toward
     the viewer."""
-    if not isinstance(wind, (list, tuple)) or len(cast("Sequence[object]", wind)) not in (2, 3):
-        raise TypeError(f"wind must be [across, down] or [across, down, toward the viewer], as shares of the weight, not {shown(wind)}")
-    blows = [number(entry, "wind", low=-5.0, high=5.0) for entry in cast("Sequence[object]", wind)] + [0.0]
+    return _of_picture(work, wind, "wind", "as shares of the weight", most=5.0)
+
+
+def _of_picture(work: Work, told: object, arg: str, meant: str, *, most: float) -> Floats:
+    """A step in the world, told across the picture, down it and toward the viewer."""
+    if not isinstance(told, (list, tuple)) or len(cast("Sequence[object]", told)) not in (2, 3):
+        raise TypeError(f"{arg} must be [across, down] or [across, down, toward the viewer], {meant}, not {shown(told)}")
+    blows = [number(entry, arg, low=-most, high=most) for entry in cast("Sequence[object]", told)] + [0.0]
     view = work.view
     middle = np.array([[0.5 * view.width, 0.5 * view.height]])
     spots = np.concatenate([middle, middle + (1.0, 0.0), middle + (0.0, 1.0)])
     at = work.on_plane(spots, 1.0)
     across, down = ((at[k] - at[0]) / max(float(np.linalg.norm(at[k] - at[0])), 1e-12) for k in (1, 2))
     return blows[0] * across + blows[1] * down - blows[2] * np.asarray(view.direction)
+
+
+def _carried(places: Floats, still: Bools, step: Floats) -> Floats | None:
+    """How far a wind carries each place of a cloth: the farther the lower it hangs below what is held, the lowest the whole ``step``."""
+    if not step.any() or not still.any():
+        return None
+    high = float(places[still, 2].min())
+    share = np.clip((high - places[:, 2]) / max(high - float(places[:, 2].min()), 1e-9), 0.0, 1.0) ** _LEANS
+    return share[:, None] * step
 
 
 def _pull(work: Work, wind: object) -> Floats:
@@ -194,8 +213,8 @@ def _held(work: Work, obj: bpy.types.Object, places: Floats, triangles: Ints, ar
 
 
 def _fallen(places: Floats, triangles: Ints, still: Bools, walls: Sequence[tuple[Any, Any]], pull: Floats, body: tuple[float, float],
-            seconds: float, gap: float) -> tuple[Floats, float]:
-    """Where a cloth comes to rest, and by what share it is stretched there."""
+            seconds: float, gap: float, swept: Floats | None = None) -> tuple[Floats, float]:
+    """Where a cloth comes to rest, and by what share it is stretched there. ``swept``: how far each place of it was carried before."""
     sides = np.sort(np.concatenate([triangles[:, (0, 1)], triangles[:, (1, 2)], triangles[:, (2, 0)]]), axis=1)
     across = np.concatenate([triangles[:, 2], triangles[:, 0], triangles[:, 1]])
     order = np.lexsort((sides[:, 1], sides[:, 0]))
@@ -216,15 +235,27 @@ def _fallen(places: Floats, triangles: Ints, still: Bools, walls: Sequence[tuple
     now = np.concatenate([places, places[ghosts[:, 0]]]).astype(np.float32).ravel()
     light = np.concatenate([light, np.zeros(len(ghosts), dtype=np.float32)])
     speed = np.zeros(len(now), dtype=np.float32)
+    taut = np.concatenate([edges, springs]), np.concatenate([rest, np.zeros(len(springs))]).astype(np.float32), np.concatenate([np.full(len(edges), 5e-4), slack]).astype(np.float32)
+    folds = (np.maximum(bent, 1e-5) ** 2 / 10.0 ** (4.0 * firm - 5.5)).astype(np.float32)
+
+    def run(count: int, weight: float) -> None:
+        _ = _agent.xpbd_solve(
+            now, light, edges=taut[0], edge_rest=taut[1], edge_compliance=taut[2], bends=wings, bend_rest=bent.astype(np.float32), bend_compliance=folds,
+            colliders=list(walls), thickness=gap, friction=0.15, self_radius=0.3 * float(np.median(rest)),
+            gravity=tuple((pull * weight).tolist()), dt=1.0 / _RATE, substeps=_SUBSTEPS, steps=count, damping=1.5, velocities=speed)
+
+    if swept is not None:
+        # Bit by bit: put there at once, it would be in the leg that stands in its way, or on the wrong side of it.
+        far, across_all = float(np.linalg.norm(swept, axis=1).max()), float(np.ptp(places, axis=0).max())
+        bits = min(max(math.ceil(far / (_BIT * across_all)), 1), 60)
+        bit = (np.concatenate([swept, swept[ghosts[:, 0]]]) / bits).astype(np.float32).ravel()
+        for _k in range(bits):
+            now += bit
+            run(2, 0.25)
     steps = max(round(seconds * _RATE), 6)
     parts = [steps // 6] * 3 + [steps - 3 * (steps // 6)]
     for k, count in enumerate(parts):  # its weight comes on bit by bit: dropped, it would stretch and swing
-        _ = _agent.xpbd_solve(
-            now, light, edges=np.concatenate([edges, springs]), edge_rest=np.concatenate([rest, np.zeros(len(springs))]).astype(np.float32),
-            edge_compliance=np.concatenate([np.full(len(edges), 5e-4), slack]).astype(np.float32),
-            bends=wings, bend_rest=bent.astype(np.float32), bend_compliance=(np.maximum(bent, 1e-5) ** 2 / 10.0 ** (4.0 * firm - 5.5)).astype(np.float32),
-            colliders=list(walls), thickness=gap, friction=0.15, self_radius=0.3 * float(np.median(rest)),
-            gravity=tuple((pull * (k + 1) / len(parts)).tolist()), dt=1.0 / _RATE, substeps=_SUBSTEPS, steps=count, damping=1.5, velocities=speed)
+        run(count, (k + 1) / len(parts))
     small = _CRUMPLE * (1.0 + max(firm - _STIFF, 0.0) / (1.0 - _STIFF)) * float(np.ptp(places, axis=0).max())
     after = places + _evened(now[:3 * len(places)].reshape(-1, 3).astype(np.float64) - places, edges.astype(np.int64), rest, small, still)
     long = np.linalg.norm(after[edges[:, 0]] - after[edges[:, 1]], axis=1)
