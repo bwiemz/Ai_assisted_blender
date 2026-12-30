@@ -24,6 +24,13 @@ from agent.hand._work import CALM
 from hand_cases import Case, empty, places, plane
 from mathutils import Vector
 
+#: The sides of eight corners, as ``corners_of`` puts them.
+BOX = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+
+
+def corners_of(across: tuple[float, float], deep: tuple[float, float], high: tuple[float, float]) -> Any:
+    return np.array([[x, y, z] for x in across for y in deep for z in high])
+
 
 class Rock(Case):
     """Land and rock."""
@@ -392,8 +399,7 @@ class Rock(Case):
     def test_a_hairs_breadth_changes_no_crag(self) -> None:
         """Opposite walls are as large as each other, and the middle of a plate is as far from one as from the other: such ties are settled
         the same way on every machine, whatever its last digits are."""
-        corners = np.array([[x, y, z] for x in (-10.0, 11.0) for y in (-6.0, 6.0) for z in (-10.0, 11.0)])
-        sides = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+        corners, sides = corners_of((-10.0, 11.0), (-6.0, 6.0), (-10.0, 11.0)), BOX
         dice = np.random.default_rng(6)
         rocks = [_crag.split(corners + off, sides, 6.0, 0.4, 0.5, 0.3, np.random.default_rng(3))[0] > 0.0
                  for off in (0.0, *dice.normal(scale=1e-5, size=(6, 8, 3)))]
@@ -427,10 +433,69 @@ class Rock(Case):
         steep = [float(np.nanmean(np.abs(np.diff(rows, axis=0)) > 0.5)) for rows in (back, gaps)]
         self.assertLess(steep[0], 0.6 * steep[1])  # much calmer than blocks
 
+    def bluff(self, corners: Any, seed: int, slab: float = 12.0) -> Any:
+        """One drawn solid with eight corners, worn as a BLUFF is."""
+        return _bluff.worn(corners, BOX, slab, 0.4, 0.7, 0.0, np.random.default_rng(seed))[2]
+
+    def test_a_tall_bluff_keeps_its_head(self) -> None:
+        """The broad planes that break a wall lean by little: on a tall one that adds up, and must not cut its head to a spike."""
+        dice = np.random.default_rng(1)
+        for wide, deep, tall, slab in ((9.0, 7.0, 90.0, 10.0), (12.0, 8.0, 120.0, 12.0)):
+            left = []
+            for seed in range(1, 7):
+                rock = self.bluff(corners_of((-wide, wide), (-deep, deep), (0.0, tall)), seed, slab)
+                level = np.column_stack([dice.uniform(-wide, wide, 4000), dice.uniform(-deep, deep, 4000)])
+                head, middle = (float((rock.inside(np.column_stack([level, np.full(4000, z)]))[0] > 0.0).mean()) for z in (tall - 4.0, 0.5 * tall))
+                left.append(head / middle)
+            self.assertGreater(min(left), 0.45, left)
+
+    def test_a_wall_drawn_a_little_askew_is_one_wall(self) -> None:
+        """Four corners drawn by hand lie in no one plane: the two triangles between them are broken as one wall, not each for itself."""
+        flat = corners_of((-9.0, 9.0), (-7.0, 7.0), (0.0, 50.0))
+        askew = flat.copy()
+        askew[1, 1] += 1.6
+        for seed in range(1, 5):
+            planes = [len(next(iter(rock.kept.values())).ways) for rock in (self.bluff(flat, seed), self.bluff(askew, seed))]
+            self.assertLessEqual(planes[1], planes[0] + 1)  # the second triangle, and no planes of its own
+
+    def test_the_breaks_in_a_bluff_are_crisp(self) -> None:
+        """Where a stretch of a wall stands back it does so at once: a way there as wide as it is deep is a fold in a cloth."""
+        spots = np.linspace(-20.0, 20.0, 1601)
+        steep, soft = 0, 0
+        for seed in range(1, 5):
+            rock = self.bluff(corners_of((-25.0, 25.0), (-8.0, 8.0), (-20.0, 20.0)), seed, 9.0)
+            for z in (-12.0, -4.0, 4.0, 12.0):
+                before, behind = np.full(len(spots), -9.0), np.full(len(spots), -3.0)
+                for _ in range(20):
+                    middle = 0.5 * (before + behind)
+                    within = rock.inside(np.column_stack([spots, middle, np.full(len(spots), z)]))[0] > 0.0
+                    before, behind = np.where(within, before, middle), np.where(within, middle, behind)
+                slope = np.abs(np.diff(behind)) / (spots[1] - spots[0])
+                steep += int((slope > 1.3).sum())
+                soft += int(((slope > 0.5) & (slope < 1.3)).sum())
+        self.assertGreater(steep, 0.6 * soft, (steep, soft))
+
+    def test_a_wall_the_sun_shines_along_is_told_of(self) -> None:
+        """Light that only grazes hewn stone lies on it in streaks, which looks like wax: a drawn wall in that light is named, with its place."""
+        def said(turned: float, **options: Any) -> list[str]:
+            empty()
+            view = self.canvas(across=40.0)
+            _ = self.do({"do": "form", "profile": "FLAT", "outline": [[120, 300], [120, 100], [280, 100], [280, 300]], "thick": 120, "smooth": False, "name": "Cliff"}, view=view)
+            if turned:
+                _ = self.do({"do": "light", "side": turned, "height": 0}, view=view)
+            return [note for note in self.do({"do": "rock", "on": "Cliff", "size": 100, "faces": 500, **options}, view=view)["notes"] if "streaks" in note]
+
+        told = said(87.0, kind="BLUFF")
+        self.assertEqual(len(told), 1)
+        self.assertRegex(told[0], r"'Cliff', at \[2\d\d, 2\d\d\] 3 degrees")
+        self.assertEqual(len(said(-93.0, kind="CRAGS")), 1)
+        for turned, kind in ((70.0, "BLUFF"), (110.0, "CRAGS"), (0.0, "BLUFF"), (87.0, "BEDS")):  # to it, from it, no light, and walls that are not kept
+            with self.subTest(turned=turned, kind=kind):
+                self.assertEqual(said(turned, kind=kind), [])
+
     def test_what_is_drawn_on_leaves_a_bluff_as_it_was(self) -> None:
         """How a stone breaks does not depend on what is drawn onto the same thing after it, wherever that is."""
-        corners = np.array([[x, y, z] for x in (-10.0, 11.0) for y in (-6.0, 6.0) for z in (-10.0, 11.0)])
-        sides = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+        corners, sides = corners_of((-10.0, 11.0), (-6.0, 6.0), (-10.0, 11.0)), BOX
         ways = np.random.default_rng(5).normal(size=(4000, 3))
         spots = np.array((0.5, 0.0, 0.5)) + ways / np.abs(ways / (10.5, 6.0, 10.5)).max(axis=1)[:, None] * 0.97
         one = _bluff.worn(corners, sides, 6.0, 0.4, 0.7, 0.3, np.random.default_rng(3), strata=0.6)[2]

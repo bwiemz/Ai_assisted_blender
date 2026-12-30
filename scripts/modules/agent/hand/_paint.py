@@ -446,9 +446,13 @@ class Cover:
     backs: bool = False
     #: Paint along an open edge instead, by how far places are from that on the cloth.
     hem: Hem | None = None
+    #: Paint all of a thing, in the picture and hidden or not, as far as ``facing`` lets it.
+    whole: bool = False
 
     def at(self, spots: Floats) -> Floats:
         """Between the values, 0 beyond them."""
+        if self.whole:
+            return np.ones(len(spots))
         tall, wide = self.values.shape
         x, y = (spots[:, 0] - self.left) * self.scale - 0.5, (spots[:, 1] - self.top) * self.scale - 0.5
         within = (x > -1.0) & (y > -1.0) & (x < wide) & (y < tall)
@@ -821,7 +825,7 @@ def _parts_run_over(work: Work, obj: bpy.types.Object, cover: Cover, line: Float
 def _lay_on(work: Work, obj: bpy.types.Object, cover: Cover | None, ink: Ink, slots: list[_Slot], *, through: bool,
             radius: float, axes: str) -> int:
     """Paint what a cover (None: all of it) lies on; how many texels or vertices changed."""
-    sides = _sides(obj, axes if cover is not None else "")
+    sides = _sides(obj, axes if cover is not None and not cover.whole else "")
     if cover is not None and not through:
         cover = replace(cover, backs=_shows_its_back(work, obj, cover))
     if slots[0].attribute is not None:
@@ -833,6 +837,9 @@ def _lay_on(work: Work, obj: bpy.types.Object, cover: Cover | None, ink: Ink, sl
         seen = side.seen(surface.world)
         if cover.hem is not None:
             chosen |= cover.hem.reaches(seen[surface.tris])
+            continue
+        if cover.whole:
+            chosen[:] = True
             continue
         corners = work.view.project(seen)[0][surface.tris]
         left, top, right, bottom = cover.box
@@ -924,9 +931,10 @@ def _covered(work: Work, obj: bpy.types.Object, sides: list[_Side], cover: Cover
         if not through:
             if facing is not None:
                 here = np.where(facing(side, seen), here, 0.0)
-            near = np.flatnonzero(here > 1.0 / 512.0)
-            behind = slack * side.slack * pixel_sizes(work.view, depths[near]) + 1.2 * thick
-            here[near[~shows_at(work, obj, at[near], depths[near], behind, cover.keep)]] = 0.0
+            if not cover.whole:
+                near = np.flatnonzero(here > 1.0 / 512.0)
+                behind = slack * side.slack * pixel_sizes(work.view, depths[near]) + 1.2 * thick
+                here[near[~shows_at(work, obj, at[near], depths[near], behind, cover.keep)]] = 0.0
             if cover.facing is not None:
                 assert normals is not None
                 near = np.flatnonzero(here > 1.0 / 512.0)
@@ -967,7 +975,7 @@ def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_
     inside = np.flatnonzero(triangle >= 0)
     inside = inside[chosen[triangle[inside]]]
     everywhere = cover is None and ink.line is None  # one colour over all: where it shows does not matter
-    if cover is not None and not through and len(inside):
+    if cover is not None and not cover.whole and not through and len(inside):
         _ = _reaches(work, obj, cover.keep)  # looked up by every piece
 
     def reached(piece: slice) -> tuple[Ints, Floats, Floats]:
@@ -1297,15 +1305,15 @@ def _inked(*, shares: Floats, colours: Floats, line: tuple[Floats, Floats] | Non
 
 
 def _facing(cover: Cover | None, value: float | None, *, through: bool, sky: bool) -> Cover | None:
-    """A cover that goes only on what is turned at most so many degrees away from the viewer."""
+    """A cover that goes only on what is turned at most so many degrees away from the viewer; None is all of a thing."""
     if value is None:
         return cover
     degrees = number(value, "facing", low=5.0, high=90.0)
-    if cover is None or through:
-        raise ValueError("facing: only a stroke or an 'area' is painted from this side alone; 'all' and 'through' take every side")
     if sky:
         raise ValueError("facing: the sky has no sides; leave it out")
-    return replace(cover, facing=(math.cos(math.radians(degrees)), math.cos(math.radians(max(degrees - 15.0, 0.0)))))
+    if through:
+        raise ValueError("facing: 'through' takes every side; give one of the two")
+    return replace(cover or Cover(np.ones((1, 1), dtype=np.float32), 0.0, 0.0, 1.0, whole=True), facing=(math.cos(math.radians(degrees)), math.cos(math.radians(max(degrees - 15.0, 0.0)))))
 
 
 def _along_a_rim(work: Work, path: object, on: str | None, wide: float, inset: float, hard: float, others: dict[str, object]) -> tuple[Floats, bpy.types.Object, Cover]:
@@ -1430,6 +1438,7 @@ def gradient(work: Work, *, start: object, to: object, colours: object, area: ob
     if ink.blend == "BLUR":
         raise ValueError("blend: a gradient cannot BLUR; paint with it")
     work.marks.append(np.array([first, last]))
-    deep = area is None if through is None else bool(through)  # over all of a thing, but only on what shows of an area
+    # Over all of a thing, but only on what shows of an area; and with 'facing' on one side.
+    deep = area is None and facing is None if through is None else bool(through)
     cover = _facing(cover, facing, through=deep, sky=obj is None)
     return _paint(work, obj, cover, ink, axes=work.mirror if mirror is None else symmetry(mirror), through=deep, into=into, texture=texture, own=bool(own), radius=1.0)
