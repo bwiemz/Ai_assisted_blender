@@ -6,7 +6,7 @@
 # pyright: reportPrivateUsage=false, reportAttributeAccessIssue=false, reportOptionalMemberAccess=false
 # pyright: reportArgumentType=false
 
-"""``agent.hand`` where it makes land and rock: cliffs, crags, bluffs, boulders."""
+"""``agent.hand`` where it makes land and rock: cliffs, crags, bluffs, boulders; and grass that something stands in."""
 
 import math
 import unittest
@@ -539,6 +539,77 @@ class Rock(Case):
         _ = plane()
         with self.assertRaisesRegex(ValueError, "sheet"):
             _ = self.do({"do": "rock", "on": "Ground"}, view=self.canvas(across=20.0, view="top"))
+
+
+class Trodden(Case):
+    """Grass, and what stands in it."""
+
+    def meadow(self, *, slope: float = 0.0, shoe: tuple[float, float, float] = (0.0, 0.0, 0.1)) -> str:
+        """Upright blades on a hillside, 0.3 high and 0.1 apart, and a flat box in the middle of them. In the picture a pixel is 0.01."""
+        lean = math.tan(math.radians(slope))
+        verts, faces = [], []
+        for x in np.arange(-1.45, 1.5, 0.1).tolist():
+            for y in np.arange(-1.45, 1.5, 0.1).tolist():
+                n = len(verts)
+                verts += [(x - 0.01, y, lean * (x - 0.01)), (x + 0.01, y, lean * (x + 0.01)), (x + 0.008, y, lean * x + 0.15), (x - 0.008, y, lean * x + 0.15), (x, y, lean * x + 0.3)]
+                faces += [(n, n + 1, n + 2, n + 3), (n + 3, n + 2, n + 4)]
+        mesh = bpy.data.meshes.new("Grass")
+        mesh.from_pydata(verts, [], faces)
+        mesh.normals_split_custom_set([(0.0, 0.0, 1.0)] * len(mesh.loops))
+        bpy.context.collection.objects.link(bpy.data.objects.new("Grass", mesh))
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=shoe)
+        bpy.context.object.name, bpy.context.object.scale = "Shoe", (0.3, 0.6, 0.1)
+        bpy.context.object.rotation_euler.y = -math.radians(slope)
+        bpy.context.view_layer.update()
+        return self.canvas(view="top")
+
+    def blades(self) -> tuple[Any, Any]:
+        """The foot and the tip of each."""
+        here = places(bpy.data.objects["Grass"]).reshape(-1, 5, 3)
+        return 0.5 * (here[:, 0] + here[:, 1]), here[:, 4]
+
+    def test_grass_leans_away_from_what_stands_in_it(self) -> None:
+        """Flat under it, less and less beside it, not at all where nothing touches it, and always outwards."""
+        view = self.meadow()
+        feet, tips = self.blades()
+        told = self.do({"do": "tread", "on": "Grass", "by": "Shoe", "reach": 40}, view=view)["steps"][0]
+        roots, ends = self.blades()
+        np.testing.assert_allclose(roots, feet, atol=0.012)  # they are rooted
+        apart = np.linalg.norm(np.maximum(np.abs(feet[:, :2]) - (0.15, 0.3), 0.0), axis=1)
+        under, close, far = apart == 0.0, (apart > 0.0) & (apart < 0.1), apart > 0.41
+        self.assertLess(ends[under, 2].max(), 0.13)
+        self.assertLess(ends[close, 2].mean(), 0.2)
+        middle = (apart > 0.15) & (apart < 0.25)
+        self.assertTrue(ends[close, 2].mean() + 0.05 < ends[middle, 2].mean() < 0.295, ends[middle, 2].mean())
+        np.testing.assert_array_equal(ends[far], tips[far])
+        self.assertGreater(ends[:, 2].min(), 0.0)  # none in the ground
+        lean = (ends - roots)[close, :2]
+        out = feet[close, :2] - np.clip(feet[close, :2], (-0.15, -0.3), (0.15, 0.3))
+        self.assertGreater(float((np.einsum("ij,ij->i", lean, out) > 0.0).mean()), 0.9)
+        np.testing.assert_allclose(np.linalg.norm(ends - roots, axis=1), 0.3, atol=0.012)  # as long as they were
+        self.assertEqual(told["blades"], int((np.linalg.norm(ends - tips, axis=1) > 1e-6).sum()))
+        normals = np.array([entry.vector for entry in bpy.data.objects["Grass"].data.corner_normals])
+        self.assertGreater(float(normals[:, 2].min()), 0.99)  # shaded as the hill still
+
+    def test_grass_is_pressed_along_the_hill(self) -> None:
+        view = self.meadow(slope=25.0)
+        _ = self.do({"do": "tread", "on": "Grass", "by": "Shoe", "reach": 40}, view=view)
+        roots, ends = self.blades()
+        up = np.array((-math.sin(math.radians(25.0)), 0.0, math.cos(math.radians(25.0))))
+        under = np.abs(roots[:, 0]) < 0.12
+        under &= np.abs(roots[:, 1]) < 0.28
+        high = (ends - roots)[under] @ up
+        self.assertGreater(float(high.min()), 0.0)
+        self.assertLess(float(high.max()), 0.15)
+
+    def test_what_is_over_the_grass_does_not_press_it(self) -> None:
+        view = self.meadow(shoe=(0.0, 0.0, 0.6))
+        told = self.do({"do": "tread", "on": "Grass", "by": "Shoe"}, view=view)
+        self.assertEqual(told["steps"][0]["blades"], 0)
+        self.assertIn("nothing of Grass grows within 40 pixels of Shoe", str(told["notes"]) + str(told["steps"]))
+        for step, words in (({"on": "Grass", "by": "Grass"}, "by"), ({"on": "Grass", "by": "Shoe", "flat": 2}, "flat"), ({"on": "Grass", "by": "Sho"}, "Shoe")):
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, words):
+                _ = self.do({"do": "tread", **step}, view=view)
 
 
 if __name__ == "__main__":

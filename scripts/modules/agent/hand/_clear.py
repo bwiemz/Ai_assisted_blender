@@ -15,7 +15,7 @@ is beside goes along, less and less, so that a lock stays a lock.
 
 from __future__ import annotations
 
-__all__ = ("clear",)
+__all__ = ("Wall", "clear", "links_of", "wall_of")
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -52,7 +52,7 @@ def clear(work: Work, *, on: object, of: object, lift: float = 3, soft: float = 
     both = {obj.name for obj in giving} & {obj.name for obj in staying}
     if both:
         raise ValueError(f"of: {min(both)!r} is in 'on' too; one of the two has to stay where it is")
-    wall = _wall(work, staying)
+    wall = wall_of(work, staying)
     counts = [0] * len(giving)
     most, pieces = 0.0, 0
     stands = [posed(work, obj, work.editable(obj)) for obj in giving]
@@ -71,7 +71,7 @@ def clear(work: Work, *, on: object, of: object, lift: float = 3, soft: float = 
             near = cloth.nearest(places)
             corners, shares = cloth.weights(near)
             along, gap = np.einsum("nk,nkd->nd", shares, gone[under[k]][corners]), -float(np.quantile(near.distance, 0.9))
-        steps, many = _out(places + along, _links(cast(bpy.types.Mesh, obj.data)), wall, gap, reach * size, far * size)
+        steps, many = _out(places + along, links_of(cast(bpy.types.Mesh, obj.data)), wall, gap, reach * size, far * size)
         steps = gone[k] = steps + along
         most, pieces = max(most, float(np.linalg.norm(steps, axis=1).max(initial=0.0)) / size), pieces + many
         counts[k] = offset(work, obj, unposed(steps, carries))
@@ -81,21 +81,23 @@ def clear(work: Work, *, on: object, of: object, lift: float = 3, soft: float = 
     return {"on": names, "pieces": pieces, "vertices": counts, "moved_px": round(most, 1)}
 
 
-def _links(mesh: bpy.types.Mesh) -> Ints:
+def links_of(mesh: bpy.types.Mesh) -> Ints:
+    """The ends of each edge."""
     ends = np.empty(2 * len(mesh.edges), dtype=np.int32)
     mesh.edges.foreach_get("vertices", cast(Any, ends))
     return ends.reshape(-1, 2).astype(np.int64)
 
 
 @dataclass(frozen=True)
-class _Wall:
+class Wall:
     """What stays: its faces as they were modelled, in the pose they are in, and how far a live shell stands out from each."""
 
     surface: Surface
     shell: Floats
 
 
-def _wall(work: Work, staying: Sequence[bpy.types.Object]) -> _Wall:
+def wall_of(work: Work, staying: Sequence[bpy.types.Object], arg: str = "of") -> Wall:
+    """The surface of what stays, in the pose it is in."""
     places, corners, shells = [], [], []
     count = 0
     for obj in staying:
@@ -110,11 +112,11 @@ def _wall(work: Work, staying: Sequence[bpy.types.Object]) -> _Wall:
         shells.append(np.full(len(mesh.loop_triangles), out))
         count += len(places[-1])
     if not sum(len(entry) for entry in corners):
-        raise ValueError(f"of: {', '.join(obj.name for obj in staying)} has no faces")
-    return _Wall(Surface(np.concatenate(places), np.concatenate(corners)), np.concatenate(shells))
+        raise ValueError(f"{arg}: {', '.join(obj.name for obj in staying)} has no faces")
+    return Wall(Surface(np.concatenate(places), np.concatenate(corners)), np.concatenate(shells))
 
 
-def _out(places: Floats, links: Ints, wall: _Wall, off: float, soft: float, far: float) -> tuple[Floats, int]:
+def _out(places: Floats, links: Ints, wall: Wall, off: float, soft: float, far: float) -> tuple[Floats, int]:
     """How far each vertex has to go, and how many separate pieces go."""
     total = np.zeros_like(places)
     low, high = wall.surface.positions.min(axis=0) - far, wall.surface.positions.max(axis=0) + far
@@ -154,7 +156,7 @@ def _out(places: Floats, links: Ints, wall: _Wall, off: float, soft: float, far:
     return total, moved
 
 
-def _outward(places: Floats, gates: Floats, faces_to: Floats, wall: _Wall, soft: float, off: float, far: float) -> tuple[Floats, bool]:
+def _outward(places: Floats, gates: Floats, faces_to: Floats, wall: Wall, soft: float, off: float, far: float) -> tuple[Floats, bool]:
     """Which way is out for each place of a piece, and whether it is a long one. Such a one, a lock, goes all one way, across itself: of the ways the
     wall faces where it goes through, the one that takes it out soonest. A wide one, such as a skirt, goes at each place as the
     wall faces nearest by."""
@@ -184,7 +186,7 @@ def _outward(places: Floats, gates: Floats, faces_to: Floats, wall: _Wall, soft:
     return out, False
 
 
-def _needed(places: Floats, out: Floats, wall: _Wall, off: float, far: float) -> Floats:
+def _needed(places: Floats, out: Floats, wall: Wall, off: float, far: float) -> Floats:
     """How far places have to go out to lie on the wall: the last of it on their way."""
     hit, along = wall.surface.cast(places + far * out, -out, reach=far + off + float(wall.shell.max()))
     there = hit >= 0
@@ -193,7 +195,7 @@ def _needed(places: Floats, out: Floats, wall: _Wall, off: float, far: float) ->
     return np.where(there & faces_it, np.maximum(need, 0.0), 0.0)
 
 
-def _inside(places: Floats, out: Floats, wall: _Wall, off: float, far: float) -> Floats:
+def _inside(places: Floats, out: Floats, wall: Wall, off: float, far: float) -> Floats:
     """How far places that are in the wall have to go to be out of it, the first time: what is wide goes round things and between
     them, a skirt round the hips and over the thighs, and must not come out past the next of them. A place that is clear of the wall
     stays, even if its way out leads through it: the far rim of a cuff does not go through the arm."""

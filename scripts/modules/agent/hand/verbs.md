@@ -43,6 +43,10 @@ Bring one thing out of another that it passes through, in the pose the figure is
 a name or several each: a lining, a hem or a trim goes with the cloth it lies on, so name them together; `lift` 3 pixels off it; `soft` 80, how far what is beside goes along; `deep` 60, how deep in it may lie: what is deeper is left alone. A long piece, such as a lock, goes to
 the side from which it is out soonest, all of it one way. What a suit has under a skirt comes through it at the hips: do not clear the skirt of it, which pushes its waist out over the belt; `faces` DELETE that strip of the suit, as nobody sees it. Look afterwards from the front and the back.
 
+## tread
+Press grass down around what stands in it: `on` what grows (any mesh of loose blades, as `coat` makes them; name all the kinds that grow there), `by` what stands there: the shoes (not the whole figure), a wheel, a stone, the foot of a staff; `reach` 40 pixels, how far
+from it blades still lean, a shoe's width or a little more; `flat` 0.9, how far those next to it lie down; `seed`. They bend away from it on all sides and lie flat under it, each a little otherwise, and keep the shade of the hill. What grows there again later stands straight: tread last, once the pose is final.
+
 ## settle
 Let cloth fall as it would: a skirt, a petticoat, coat tails, a cape or a hanging panel, drawn with its folds, comes down by its own weight, in the pose the figure is in. `on` the cloths, the innermost first; `onto` what they
 come to lie on: the body, the leg, the skirt below. Its lining, its trims and what is sewn on it go along by themselves (`with` names them instead, `[]` none; a sash that lies on the crests of its folds alone goes along when named there). Held where it is sewn on: its top, or all of it within `held`, an outline of pixels (what a belt lies on).
@@ -233,7 +237,7 @@ What a thing is made of: its toon look, set and painted as studios do it. Darker
 SILK, LEATHER, METAL, GEM, HAIR (with a ring of light), ROCK, GLOW (shines of itself: runes, falling water), SHEER (thin over skin, `under` its colour); `corners`, `edges`, `shine` 0 to 1; `part` a colour: only what is
 painted so, for a dress with gold on it; `ring` -1 to 1, how high the light on hair lies, a band with teeth; `line` a colour and `width` pixels of the outline; `shadow` a colour;
 `even` 0 to 1, how much of the small folds the border of the shade leaves out (cloth 0.7); `cast_on` 0 to 1, how much the shadows of other things show on it in LIT (cloth 0.3, hair 0.25, skin and
-stone 1): a costume is shaded by its own form, or it is all blots. The folds of CLOTH, SILK and LEATHER, such as the `pleats` of a skirt, are painted dark in their depth, so give them real depth. SKIN on a face with a shadow map (from `agent_create`) draws that anew, for the form it has now: do it after every `reshape` of a face. After the flat colours, instead of `toon`. JOIN many small things of one kind first.
+stone 1): a costume is shaded by its own form, or it is all blots; `sheer` metres that the sun shines through it in LIT (a figure's hair 0.05, a thin sash or hem 0.03; 0 none): with the sun behind her, thin locks, tips and hems glow in their own colour, and the head does not. The folds of CLOTH, SILK and LEATHER, such as the `pleats` of a skirt, are painted dark in their depth, so give them real depth. SKIN on a face with a shadow map (from `agent_create`) draws that anew, for the form it has now: do it after every `reshape` of a face. After the flat colours, instead of `toon`. JOIN many small things of one kind first.
 
 ## pose
 Pose a figure that has a skeleton; what it wears is tied to the skin under it and comes along, so dress it first (the skin under tight clothes is then left out, so it cannot come through; a skirt hangs from the hips and goes with a leg only as far as that swings). `stance` STAND, POISE, READY, WALK, CAST, LEAP, SIT or KNEEL; then `at` a pixel on a hand, a foot, the head or the

@@ -84,6 +84,7 @@ from ._reshape import reshape
 from ._rock import rock
 from ._settle import settle
 from ._sky import behind, sky
+from ._tread import tread
 from ._trim import trim
 from ._water import water
 from ._work import (
@@ -107,6 +108,7 @@ _GROUPED = 4  # copies of a thing named together in ``shows``
 #: Each step ``do`` takes, by the name to give as "do".
 VERBS: dict[str, Callable[..., dict[str, Any]]] = {
     "sculpt": _form.sculpt, "move": _form.move, "bend": _form.bend, "outline": _form.outline, "reshape": reshape, "detail": _form.detail, "clear": clear,
+    "tread": tread,
     "draw": _make.draw, "hair": hair, "form": _make.form, "block": _make.block, "revolve": _make.revolve, "add": _make.add,
     "poly": _make.poly, "band": band, "cloth": cloth, "pleat": pleat, "settle": settle, "trim": trim, "ridge": _make.ridge, "land": land, "rock": rock, "water": water, "bank": bank, "fall": fall,
     "faces": _faces.faces, "edges": _faces.edges, "slice": _faces.slice_, "surface": _faces.surface, "merge": _faces.merge,

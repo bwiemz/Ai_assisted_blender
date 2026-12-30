@@ -1858,6 +1858,7 @@ EVERY: dict[str, dict[str, Any]] = {
     "reshape": {"lines": [{"to": [[200, 90], [250, 100], [290, 140]]}, {"from": [200, 200], "nearer": 10}], "on": "Ball"},
     "detail": {"how": "REMESH", "size": 10, "on": "Ball"},
     "clear": {"on": "Ball", "of": "Box"},
+    "tread": {"on": "Ball", "by": "Box", "reach": 250},
     "draw": {"path": [[50, 50], [100, 90]], "width": 12},
     "form": {"outline": [[40, 40], [120, 40], [80, 110]]},
     "block": {"outline": [[40, 40], [120, 40], [110, 160], [50, 160]], "side": [[180, 40], [220, 40], [220, 160], [180, 160]],
