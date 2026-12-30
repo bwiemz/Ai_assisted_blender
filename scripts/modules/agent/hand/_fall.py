@@ -7,9 +7,10 @@
 """
 The step of ``agent.hand.do`` that lets water fall over a cliff, as painters of backgrounds draw it.
 
-The water follows the rock from its lip, springs off what stands out and never goes back in under it. Over it lie strands, each
-with a pointed end, which make its edges uneven; it is white where it bends over and where it strikes, and has foam at its foot,
-over which fine mist stands.
+The water follows the rock from its lip, springs off what stands out and never goes back in under it. It is no sheet but many
+streams beside and over each other, thin enough that the rock shows between them and through them; they spread as they fall and tear
+into clots. It is white where it bends over and where it strikes. Spray flies up where it lands, and fine mist stands over that and
+drifts off over the water; both are no things but places at which a lit picture draws them (``MIST``).
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from .._numbers import number, shown, whole
 from ._eyes import visible
 from ._finish import finish
 from ._paint import new_image, new_material, noise_at, paint, with_image
+from ._picture import encoded
 from ._pixels import write_part
 from ._water import FALLING, MIST, WATER
 from ._work import (
@@ -42,12 +44,13 @@ from ._work import (
 )
 
 Floats = npt.NDArray[np.float64]
+Floats32 = npt.NDArray[np.float32]
 Ints = npt.NDArray[np.int64]
 
 _ACROSS = 14  # faces of the sheet, from side to side
 _SIZE = 1024
-_WHITE = 0.8  # of the picture's width, the sheet's part; beside it are the colours of strands and foam
-_TONES = (0.28, 0.62, 1.0)  # of those, from left to right: how white each is
+_BESIDE = 1.25  # of the width it was given, how wide the sheet is: its outermost streams are single threads
+_PER_STREAM = 8.0  # threads: about so many make one of the streams that a fall parts into
 
 
 def fall(work: Work, *, path: object, width: object = 40, on: str | None = None, colour: object = "#ffffff", deep: object = "#7cc8e6",
@@ -79,45 +82,43 @@ def fall(work: Work, *, path: object, width: object = 40, on: str | None = None,
         raise ValueError("path: water falls at least 10 pixels")
     share = np.linspace(0.0, 1.0, rows)
     half = 0.5 * np.interp(share, np.linspace(0.0, 1.0, max(len(widths), 2)), widths if len(widths) > 1 else np.repeat(widths, 2))
-    places, struck, lift = _sheet(work, cliff, line, half)
-    # One mesh: the sheet, the strands over it, and foam at its foot. Each has its own part of one picture.
+    places, struck = _sheet(work, cliff, line, half)
     down = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(places[:, _ACROSS // 2], axis=0), axis=1))])
-    wide = float(np.median(np.linalg.norm(places[:, -1] - places[:, 0], axis=1)))
-    u, v = np.meshgrid(np.linspace(0.004, _WHITE - 0.012, _ACROSS + 1), 1.0 - share)
+    wide = float(np.median(np.linalg.norm(places[:, -1] - places[:, 0], axis=1))) / _BESIDE
+    u, v = np.meshgrid(np.linspace(0.0, 1.0, _ACROSS + 1), 1.0 - down / max(float(down[-1]), 1e-9))
     index = np.arange(rows * (_ACROSS + 1)).reshape(rows, -1)
-    parts = [(places.reshape(-1, 3), np.stack([index[:-1, :-1], index[1:, :-1], index[1:, 1:], index[:-1, 1:]], axis=-1).reshape(-1, 4),
-              np.column_stack([u.ravel(), v.ravel()]))]
-    parts += [_strand(places, lift, noise) for _ in range(many)]
-    if spray > 0.0:
-        parts += _foam(places[-1], work.view.eye if work.view.perspective else None, wide, spray, noise)
-    obj = _joined(work, name, parts)
-    image = new_image(work, obj, _SIZE, np.ones(3))
-    pixels = np.full((_SIZE, _SIZE, 4), 255, dtype=np.uint8)
-    pixels[..., :3] = np.round(255.0 * _picture(light, dark, np.interp(np.linspace(1.0, 0.0, _SIZE), share, struck), float(down[-1]) / wide, int(noise.integers(1 << 16))))
-    write_part(image, 0, 0, pixels)
-    cast(bpy.types.Mesh, obj.data).materials.append(new_material(work, name, np.ones(3)))
+    faces = np.stack([index[:-1, :-1], index[1:, :-1], index[1:, 1:], index[:-1, 1:]], axis=-1).reshape(-1, 4)
+    obj = _made(work, name, places.reshape(-1, 3), faces, np.column_stack([u.ravel(), v.ravel()]))
+    image = new_image(work, obj, _SIZE, np.ones(3), alpha=True)
+    white = np.interp(np.linspace(0.0, down[-1], _SIZE), down, struck)
+    write_part(image, 0, 0, np.round(255.0 * _picture(light, dark, white, float(down[-1]) / (_BESIDE * wide), many, noise)).astype(np.uint8))
+    material = new_material(work, name, np.ones(3))
+    cast(bpy.types.Mesh, obj.data).materials.append(material)
     with_image(work, obj, 0, image, "UVMap")
     _ = finish(work, on=obj.name, kind="GLOW")
+    _see_through(obj, image)
     obj[FALLING] = True
+    obj.visible_shadow = False  # the sun shines through it
     if spray > 0.0:
-        _churned(work, places[-1], wide, noise)
-    if hazy > 0.0:
-        obj[MIST] = _mist(places[-1], wide, hazy, noise, obj).ravel().tolist()
+        _churned(work, _middle(places[-1]), wide, noise)
+    if hazy > 0.0 or spray > 0.0:
+        obj[MIST] = _mist(_middle(places[-1]), wide, float(down[-1]), hazy, spray, -work.view.direction, noise, obj).ravel().tolist()
     work.marks.append(line)
     return {"made": obj.name, "on": cliff.name, "lip": [round(float(value), 1) for value in line[0]], "metres": [round(wide, 2), round(float(down[-1]), 2)]}
 
 
-def _sheet(work: Work, cliff: bpy.types.Object, line: Floats, half: Floats) -> tuple[Floats, Floats, float]:
-    """Where water flows: rows x across x 3; how hard it strikes something in each row; and how thick it lies."""
+def _sheet(work: Work, cliff: bpy.types.Object, line: Floats, half: Floats) -> tuple[Floats, Floats]:
+    """Where water flows: rows x across x 3; and how hard it strikes something in each row."""
     along = np.gradient(line, axis=0)
     along /= np.maximum(np.linalg.norm(along, axis=1), 1e-9)[:, None]
     across = np.column_stack([along[:, 1], -along[:, 0]])
     if across[0, 0] < 0.0:
         across = -across
     side = np.linspace(-1.0, 1.0, _ACROSS + 1)
-    # Its sides are ragged, each in its own way.
-    ragged = noise_at(np.column_stack([np.tile(np.arange(len(line)) / 6.0, 2), np.repeat((0.0, 40.0), len(line)), np.zeros(2 * len(line))]), 5).reshape(2, -1) - 0.5
-    sides = 1.0 + 0.55 * np.linspace(0.4, 1.0, len(line))[:, None] * np.where(side[None] < 0.0, ragged[0][:, None], ragged[1][:, None]) * np.abs(side)
+    half = _BESIDE * half
+    # Its sides are uneven, each in its own way, but water does not wind down a cliff: what is ragged about them is its threads.
+    ragged = noise_at(np.column_stack([np.tile(np.arange(len(line)) / 14.0, 2), np.repeat((0.0, 40.0), len(line)), np.zeros(2 * len(line))]), 5).reshape(2, -1) - 0.5
+    sides = 1.0 + 0.16 * np.linspace(0.4, 1.0, len(line))[:, None] * np.where(side[None] < 0.0, ragged[0][:, None], ragged[1][:, None]) * np.abs(side)
     pixels = line[:, None] + (side * half[:, None] * sides)[..., None] * across[:, None]
     # It comes over its lip where the rock is lowest first: in two or three tongues, not in a round whole.
     bent = 0.16 + 0.13 * np.sin(4.0 * side + 0.7) + 0.09 * np.sin(9.0 * side + 2.0) + 0.1 * side ** 2
@@ -144,6 +145,9 @@ def _sheet(work: Work, cliff: bpy.types.Object, line: Floats, half: Floats) -> t
     lift = 0.05 * float(np.median(half)) * pixel + 1.5 * pixel
     out = np.where(np.isfinite(out), out, level[:, None])
     out = np.clip(out, level[:, None] - 0.9 * half[:, None] * pixel, level[:, None] + 0.9 * half[:, None] * pixel)
+    for axis in (0, 1):  # over what stands out, not round it: else rock pokes through between two of its corners
+        padded = np.pad(out, [(1, 1) if k == axis else (0, 0) for k in (0, 1)], mode="edge")
+        out = np.maximum(np.maximum(np.take(padded, np.arange(out.shape[axis]), axis), np.take(padded, np.arange(out.shape[axis]) + 2, axis)), out)
     for _ in range(3):  # water is no wider awake to a rock's edges than this
         out[:, 1:-1] = 0.25 * out[:, :-2] + 0.5 * out[:, 1:-1] + 0.25 * out[:, 2:]
     held = np.maximum.accumulate(out, axis=0)
@@ -157,114 +161,43 @@ def _sheet(work: Work, cliff: bpy.types.Object, line: Floats, half: Floats) -> t
     places = (start + depth[:, None] * ray).reshape(len(line), -1, 3)
     # At its lip it comes from behind the edge.
     places[0] -= 3.0 * lift * outward
-    return places, np.clip(struck, 0.0, 1.0), lift
+    return places, np.clip(struck, 0.0, 1.0)
 
 
-def _tone(which: int) -> float:
-    """Where in the picture's width one of the plain tones lies."""
-    return _WHITE + (1.0 - _WHITE) * (which + 0.5) / len(_TONES)
+def _middle(foot: Floats) -> Floats:
+    """The part of a fall's foot that it was drawn as wide as: beside it land single threads."""
+    centre = foot.mean(axis=0)
+    return centre + (foot - centre) / _BESIDE
 
 
-def _strand(places: Floats, lift: float, noise: np.random.Generator) -> tuple[Floats, Ints, Floats]:
-    """A stream over the sheet, pointed at both ends, or a little beside it: places, faces and where in the picture."""
-    rows, across = places.shape[0], places.shape[1] - 1
-    first = 0.04 + noise.random() ** 1.5 * 0.7 if noise.random() < 0.7 else 0.04
-    last = min(1.0, first + 0.2 + 0.7 * noise.random())
-    steps = 12
-    t = np.linspace(first, last, steps + 1) * (rows - 1)
-    edge = noise.random() < 0.45
-    at = (1.0 + 0.06 * noise.random()) * (1.0 if noise.random() < 0.5 else -1.0) if edge else 1.8 * (noise.random() - 0.5)
-    sway = at + 0.05 * np.sin(np.linspace(0.0, 2.0 + 3.0 * noise.random(), steps + 1) + 6.3 * noise.random())
-    thin = (0.02 + 0.055 * noise.random()) * (1.3 if edge else 1.0) * np.sin(np.linspace(0.06, math.pi * 0.98, steps + 1)) ** 0.7
-    row = np.clip(np.floor(t).astype(np.int64), 0, rows - 2)
-    part = (t - row)[:, None]
-
-    def spot(side: Floats) -> Floats:
-        column = np.clip((side + 1.0) * 0.5, 0.0, 1.0) * across
-        low = np.clip(np.floor(column).astype(np.int64), 0, across - 1)
-        f = (column - low)[:, None]
-        upper = places[row, low] * (1.0 - f) + places[row, low + 1] * f
-        lower = places[row + 1, low] * (1.0 - f) + places[row + 1, low + 1] * f
-        here = upper * (1.0 - part) + lower * part
-        beyond = np.clip(np.abs(side) - 1.0, 0.0, None) * np.sign(side)
-        return here + beyond[:, None] * 0.5 * (places[row, -1] - places[row, 0])
-
-    left, right = spot(sway - thin), spot(sway + thin)
-    toward = np.cross(places[-1].mean(axis=0) - places[0].mean(axis=0), places[:, -1].mean(axis=0) - places[:, 0].mean(axis=0))
-    toward /= np.linalg.norm(toward)
-    toward *= 1.0 if toward @ (places[-1].mean(axis=0) - places[0].mean(axis=0)) >= 0.0 else -1.0
-    raised = lift * (0.5 + 1.2 * noise.random()) * toward
-    k = np.arange(steps)
-    faces = np.column_stack([2 * k, 2 * k + 2, 2 * k + 3, 2 * k + 1])
-    tone = _tone(int(noise.choice(3, p=(0.3, 0.36, 0.34))))  # white is for the crests alone, or it is one blank strip
-    spots = np.stack([left, right], axis=1).reshape(-1, 3) + raised
-    return spots, faces, np.column_stack([np.full(len(spots), tone), np.repeat(1.0 - t / (rows - 1), 2) * 0.98 + 0.01])
-
-
-def _foam(foot: Floats, eye: Floats | None, wide: float, spray: float, noise: np.random.Generator) -> list[tuple[Floats, Ints, Floats]]:
-    """Foam at the foot of a fall: heaped up where it strikes, drops thrown out of it, and rafts that drift away from it."""
-    middle, along = foot.mean(axis=0), foot[-1] - foot[0]
-    along = along / max(float(np.linalg.norm(along)), 1e-9)
-    toward = np.cross(along, (0.0, 0.0, 1.0))
-    toward /= max(float(np.linalg.norm(toward)), 1e-9)
-    if eye is not None and toward @ (eye - middle) < 0.0:
-        toward = -toward
-    floor = float(foot[:, 2].min())
-    ball, faces = _ball()
-    out: list[tuple[Floats, Ints, Floats]] = []
-    grown = min(spray, 2.0) ** 0.5
-
-    def puff(beside: float, away: float, up: float, size: float, flat: float, long: float) -> None:
-        at = middle + wide * (along * beside + toward * away)
-        at[2] = floor + wide * up
-        spots = ball * (1.0, 1.0, flat)
-        spots = spots[:, [0]] * long * along + spots[:, [1]] * toward + spots[:, [2]] * (0.0, 0.0, 1.0)
-        # White, with a little blue below: a heap of many small ones shows where each begins, and none has a broad blue side.
-        slant = 0.9 * (noise.random() - 0.5)
-        tone = np.where(ball @ (slant, 0.0, 1.0) > (-0.45 if flat > 0.2 else -2.0), _tone(2), _tone(1))
-        out.append((at + wide * size * spots, faces, np.column_stack([tone, np.full(len(ball), 0.5)])))
-
-    def spout(beside: float, away: float, out_: float, up: float, thick: float) -> None:
-        """Water thrown up and outward, which ends in a point."""
-        t = np.linspace(0.0, 1.0, 7)
-        way = np.column_stack([beside + out_ * t, np.full(7, away), up * (1.6 * t - 0.75 * t ** 2.0)])
-        course = np.gradient(way[:, [0, 2]], axis=0)
-        course /= np.maximum(np.linalg.norm(course, axis=1), 1e-9)[:, None]
-        half = thick * (1.0 - t) ** 0.7
-        spots = np.stack([way + sign * half[:, None] * np.column_stack([-course[:, 1], np.zeros(7), course[:, 0]]) for sign in (-1.0, 1.0)], axis=1).reshape(-1, 3)
-        placed = middle + wide * (spots[:, [0]] * along + spots[:, [1]] * toward)
-        placed[:, 2] = floor + wide * spots[:, 2]
-        k = 2 * np.arange(6)
-        out.append((placed, np.column_stack([k, k + 2, k + 3, k + 1]), np.column_stack([np.full(14, _tone(2)), np.full(14, 0.5)])))
-
-    # The heap: billows, large ones behind and small ones before them, high in the middle and in two or three places beside it.
-    first, second = 6.3 * noise.random(2)
-    for _ in range(round(75 * spray)):
-        beside = float(np.clip(0.34 * noise.normal(), -0.85, 0.85))
-        away = abs(noise.normal()) * 0.16
-        crest = max(1.0 - (abs(beside) / 0.9) ** 1.6, 0.0) * (0.75 + 0.25 * math.sin(7.0 * beside + first) + 0.2 * math.sin(15.0 * beside + second))
-        size = (0.035 + 0.07 * noise.random() ** 1.4) * (1.0 - 0.45 * abs(beside)) * grown
-        puff(beside, away, max(0.27 * crest * grown * noise.random() ** 0.8 * (1.0 - 1.4 * min(away, 0.5)), 0.0), size, 0.8 + 0.25 * noise.random(), 1.0 + 0.35 * noise.random())
-    for _ in range(round(13 * spray)):
-        beside = float(np.clip(0.3 * noise.normal(), -0.6, 0.6))
-        spout(beside, 0.03 + 0.12 * noise.random(), (0.4 * beside + 0.07 * noise.normal()) * grown, (0.16 + 0.26 * noise.random()) * (1.0 - abs(beside)) * grown, 0.018 + 0.022 * noise.random())
-    for _ in range(round(26 * spray)):
-        puff(1.6 * (noise.random() - 0.5), 0.05 + 0.3 * noise.random(), (0.08 + 0.5 * noise.random() ** 1.7) * grown, 0.006 + 0.014 * noise.random() ** 2, 1.0, 1.0)
-    for _ in range(round(22 * spray)):
-        away = 0.15 + 1.5 * noise.random() ** 1.4
-        puff((1.1 + 1.1 * away) * (noise.random() - 0.5) * 1.6, away, 0.006, (0.05 + 0.16 * noise.random()) / (0.7 + away), 0.05, 1.6 + 1.6 * noise.random())
-    return out
-
-
-def _mist(foot: Floats, wide: float, much: float, noise: np.random.Generator, obj: bpy.types.Object) -> Floats:
-    """Puffs of fine water over the foot of a fall: place in the object's own space, size and thickness of each."""
-    many = 22
-    beside, up = 2.0 * noise.random(many) - 1.0, noise.random(many) ** 1.6
-    size = wide * (0.24 + 0.34 * noise.random(many))
-    places = foot.mean(axis=0) + 0.9 * beside[:, None] * (foot[-1] - foot[0])
-    places[:, 2] = foot[:, 2].min() + 0.35 * size + wide * 1.1 * up * (1.0 - 0.6 * np.abs(beside))
-    places -= np.array(obj.matrix_world, dtype=np.float64)[:3, 3]  # it is new: neither turned nor scaled
-    return np.column_stack([places, size, much * (0.3 - 0.18 * up)])
+def _mist(foot: Floats, wide: float, high: float, much: float, spray: float, toward: Floats, noise: np.random.Generator,
+          obj: bpy.types.Object) -> Floats:
+    """Puffs of fine water over the foot of a fall: place in the object's own space, size and thickness of each. They stand up highest in
+    the middle, drift to one side, and lie low on the water far beyond where it lands. Under them is spray: small and dense ones, all along
+    where the water strikes."""
+    many = 56
+    along = foot[-1] - foot[0]
+    outward = np.cross(along, (0.0, 0.0, 1.0))
+    outward *= math.copysign(1.0, float(outward @ toward)) / max(float(np.linalg.norm(outward)), 1e-9)
+    low = noise.random(many) < 0.55
+    beside = np.where(low, 0.95, 0.5) * noise.normal(size=many)
+    up = np.where(low, 0.05, 1.0) * noise.random(many) ** 1.4
+    drift = 0.35 * math.copysign(1.0, noise.random() - 0.5) * up
+    size = wide * np.where(low, 0.2, 0.17) * (0.7 + 0.8 * noise.random(many))
+    stands = min(1.15 * wide, 0.5 * high)
+    places = foot.mean(axis=0) + 0.5 * (beside + drift)[:, None] * along
+    places[:, 2] = foot[:, 2].min() + 0.45 * size + stands * up * np.exp(-0.7 * beside ** 2)
+    puffs = np.column_stack([places, size, much * np.where(low, 0.3, 0.34 - 0.22 * up)])
+    few = round(46 * min(spray, 3.0)) if spray > 0.0 else 0
+    beside, up = np.clip(0.55 * noise.normal(size=few), -1.25, 1.25), noise.random(few) ** 1.7
+    crest = np.maximum(1.0 - (np.abs(beside) / 1.3) ** 2, 0.0) * (0.7 + 0.3 * np.sin(7.0 * beside + 6.3 * noise.random()))
+    size = wide * (0.03 + 0.045 * noise.random(few)) * (1.0 - 0.3 * up)
+    places = foot.mean(axis=0) + 0.5 * beside[:, None] * along
+    places += 0.8 * size[:, None] * outward  # it flies out from there
+    places[:, 2] = foot[:, 2].min() + 0.4 * size + min(0.34 * wide, 0.2 * high) * min(spray, 2.0) ** 0.5 * up * crest
+    puffs = np.concatenate([puffs[puffs[:, 4] > 0.0], np.column_stack([places, size, 0.95 - 0.5 * up])])
+    puffs[:, :3] -= np.array(obj.matrix_world, dtype=np.float64)[:3, 3]  # it is new: neither turned nor scaled
+    return puffs
 
 
 def _churned(work: Work, foot: Floats, wide: float, noise: np.random.Generator) -> None:
@@ -306,22 +239,7 @@ def _churned(work: Work, foot: Floats, wide: float, noise: np.random.Generator) 
                           opacity=1.0 - 0.35 * reach, hardness=0.8)
 
 
-def _ball() -> tuple[Floats, Ints]:
-    """A ball of quads."""
-    round_, high = 10, 6
-    turn, up = np.meshgrid(np.arange(round_) / round_ * 2.0 * math.pi, np.linspace(-0.48, 0.48, high) * math.pi)
-    places = np.column_stack([(np.cos(up) * np.cos(turn)).ravel(), (np.cos(up) * np.sin(turn)).ravel(), np.sin(up).ravel()])
-    i, j = np.meshgrid(np.arange(round_), np.arange(high - 1))
-    i, j = i.ravel(), j.ravel()
-    after = (i + 1) % round_
-    return places, np.column_stack([j * round_ + i, j * round_ + after, (j + 1) * round_ + after, (j + 1) * round_ + i])
-
-
-def _joined(work: Work, name: str, parts: list[tuple[Floats, Ints, Floats]]) -> bpy.types.Object:
-    offsets = np.cumsum([0, *(len(places) for places, _faces, _uv in parts)])
-    places = np.concatenate([entry[0] for entry in parts])
-    faces = np.concatenate([entry[1] + offset for entry, offset in zip(parts, offsets, strict=False)])
-    uv = np.concatenate([entry[2] for entry in parts])
+def _made(work: Work, name: str, places: Floats, faces: Ints, uv: Floats) -> bpy.types.Object:
     middle = 0.5 * (places.min(axis=0) + places.max(axis=0))
     mesh = bpy.data.meshes.new(name)
     mesh.from_pydata((places - middle).tolist(), [], faces.tolist(), shade_flat=False)
@@ -343,22 +261,78 @@ def _eased(low: float, high: float, x: Any) -> Any:
     return t * t * (3.0 - 2.0 * t)
 
 
-def _picture(light: Floats, dark: Floats, struck: Floats, slender: float, seed: int) -> Floats:
-    """The colours of falling water, as displayed; ``struck``: how white each row is, from the foot up."""
+def _threads(slender: float, many: int, noise: np.random.Generator) -> tuple[Floats32, Floats32]:
+    """How thick water lies at each texel of a fall's picture, row 0 its lip, and how much of that is white. ``slender``: how many times
+    as high as wide it is. It falls in a few streams with rock between them, each of many threads: broad thin ones, and fine ones over
+    and beside these that tear into clots, round in front and thin behind."""
+    across, down = (np.arange(_SIZE, dtype=np.float32) + 0.5) / _SIZE, (np.arange(_SIZE, dtype=np.float32) + 0.5) / _SIZE
+    fallen = np.sqrt(down * slender)  # it falls faster and faster: what it is drawn out to grows with the time it takes
+    streams = max(round(many / _PER_STREAM / max(slender / 1.8, 1.0)), 1)
+    apart = np.cumsum(noise.uniform(0.45, 1.6, streams + 1))
+    middles = 0.17 + 0.66 * (apart[:-1] - apart[0]) / max(float(apart[-2] - apart[0]), 1e-9) if streams > 1 else np.array([0.5])
+    share = noise.uniform(0.25, 1.0, streams) ** 1.5
+    reach = (0.34 if streams > 1 else 0.24) / streams * (0.35 + 0.65 * share)
+    thick, white = np.zeros((_SIZE, _SIZE), dtype=np.float32), np.zeros((_SIZE, _SIZE), dtype=np.float32)
+
+    def thread(out: float, first: float, last: float, half: float, much: float, lean: float, spreads: float) -> tuple[Floats32, Floats32]:
+        one = int(noise.choice(streams, p=share / share.sum()))
+        at = float(np.clip(middles[one] + noise.normal() * out * reach[one], 0.07, 0.93))
+        sway = 0.009 * np.sin(6.3 * (noise.uniform(1.2, 3.0) * down + noise.random())) * np.minimum(4.0 * down, 1.0)
+        way = 0.5 + (at - 0.5) * (1.0 + 0.16 * down) + lean * (down - first) + sway
+        wide = half * (0.8 + spreads * np.sqrt(np.maximum(down - first, 0.0)))
+        clot = np.mod(fallen * noise.uniform(1.3, 2.6) + noise.random(), 1.0)
+        front = 1.0 - _eased(0.86, 1.0, clot)
+        lies = much * np.sqrt(half / wide) * _eased(first - 0.01, first + 0.06, down) * (1.0 - _eased(last - 0.4, last, down))
+        if spreads > 1.3:
+            wide = wide * (0.45 + 0.55 * _eased(0.0, 0.3, clot) * front)
+        form = np.exp(-0.5 * ((across[None] - way[:, None]) / wide[:, None]) ** 2)
+        return (lies[:, None] * form).astype(np.float32), ((lies * _eased(0.0, 0.8, clot) * front)[:, None] * form * form).astype(np.float32)
+
+    for _ in range(max(many // 2, 4)):
+        last = 1.6 if noise.random() < 0.75 else noise.uniform(0.6, 1.0)
+        body, crest = thread(0.45, 0.0, last, 0.022 + 0.02 * noise.random(), noise.uniform(0.35, 0.7), 0.02 * noise.normal(), 1.1)
+        thick += body
+        white += 0.35 * crest
+    for _ in range(max(2 * many, 8)):
+        first = 0.0 if noise.random() < 0.55 else noise.uniform(0.05, 0.7)
+        last = 1.5 if noise.random() < 0.5 else first + noise.uniform(0.3, 0.8)
+        body, crest = thread(0.95, first, last, 0.0035 + 0.01 * noise.random() ** 1.5, noise.uniform(0.4, 1.0), 0.045 * noise.normal(), 1.6)
+        thick += 0.8 * body
+        white += crest
+    return thick, white
+
+
+def _picture(light: Floats, dark: Floats, struck: Floats, slender: float, many: int, noise: np.random.Generator) -> Floats:
+    """The colours of falling water, as displayed, row 0 its foot, and how much each texel hides of what is behind it; ``struck``: how white
+    each row is, from the lip down."""
+    thick, crest = _threads(slender, many, noise)
     x, y = np.meshgrid((np.arange(_SIZE) + 0.5) / _SIZE, (np.arange(_SIZE) + 0.5) / _SIZE)
-    across, down = np.clip(x / _WHITE, 0.0, 1.0), 1.0 - y
-    spots = np.column_stack([(across * 13.0).ravel(), (down * 1.1 * slender).ravel(), np.zeros(x.size)])
-    broad = noise_at(spots * (0.4, 1.0, 1.0), seed).reshape(x.shape)
-    fine = noise_at(spots, seed + 1).reshape(x.shape)
-    # Streams with clear edges in three tones, white where it bends over, strikes and lands.
-    white = np.clip(struck[:, None] + _eased(0.07, 0.0, down) + _eased(0.8, 1.0, down + 0.12 * (fine - 0.5)), 0.0, 1.0)
-    # It falls in sheets over each other: each white where it begins, in scallops, and blue where it thins out above the next.
-    begins = noise_at(np.column_stack([(across * 5.0).ravel(), (down * 0.4 * slender).ravel(), np.ones(x.size)]), seed + 2).reshape(x.shape)
-    sheet = np.mod(down * max(0.55 * slender, 1.6) + 1.5 * begins, 1.0)
-    thin = _eased(0.12, 0.0, np.minimum(across, 1.0 - across))
-    value = 0.58 * fine + 0.42 * broad + 0.34 * white + 0.24 * (0.45 - sheet) - 0.1 * thin
-    tone = 0.25 * _eased(0.38, 0.4, value) + 0.33 * _eased(0.5, 0.53, value) + 0.42 * _eased(0.595, 0.625, value)
-    tone = np.where(x > _WHITE, np.array(_TONES)[np.clip((x - _WHITE) / (1.0 - _WHITE) * len(_TONES), 0, len(_TONES) - 1).astype(np.int64)], tone)
-    shade = dark * (0.75 + 0.25 * (1.0 - down))[..., None]
-    rgb = shade + tone[..., None] * (light - shade)
-    return np.where(rgb <= 0.0031308, 12.92 * rgb, 1.055 * np.power(np.maximum(rgb, 1e-9), 1.0 / 2.4) - 0.055).clip(0.0, 1.0)
+    fallen, seed = np.sqrt(y * slender), int(noise.integers(1 << 16))
+
+    def grain(over: float, along: float, layer: int, bent: Any = 0.0) -> Floats:
+        return noise_at(np.column_stack([((x + bent) * over).ravel(), (fallen * along).ravel(), np.full(x.size, float(layer))]), seed + layer).reshape(x.shape)
+
+    bent = 0.02 * (grain(9.0, 2.2, 3) - 0.5)
+    fine = grain(64.0, 2.6, 2, bent)
+    thick = thick * (0.45 + 1.1 * _eased(0.3, 0.7, grain(42.0, 1.5, 1, bent))) * (0.6 + 0.8 * fine)
+    hides = (1.0 - np.exp(-1.35 * thick)) * _eased(0.0, 0.03, x) * _eased(0.0, 0.03, 1.0 - x)
+    white = np.clip(struck[:, None] + _eased(0.05, 0.0, y), 0.0, 1.0)
+    tone = np.clip(0.12 + 0.3 * (1.0 - np.exp(-1.2 * thick)) + 0.75 * (1.0 - np.exp(-1.1 * crest * (0.5 + fine))) + 0.3 * white * (0.4 + fine), 0.0, 1.0)
+    colours = dark + tone[..., None] * (light - dark)
+    return np.concatenate([encoded(colours), np.clip(hides, 0.0, 1.0)[..., None]], axis=-1)[::-1]
+
+
+def _see_through(obj: bpy.types.Object, image: bpy.types.Image) -> None:
+    """Let what is behind a fall show in a render too, where its picture says so."""
+    for slot in obj.material_slots:
+        tree = None if slot.material is None else slot.material.node_tree
+        output = None if tree is None else next((node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL' and cast(Any, node).is_active_output), None)
+        if tree is None or output is None or not output.inputs[0].is_linked:
+            continue
+        links = cast(Any, output.inputs[0]).links
+        before = links[0].from_socket
+        picture = tree.nodes.new("ShaderNodeTexImage")
+        cast(Any, picture).image = image
+        mix, clear = tree.nodes.new("ShaderNodeMixShader"), tree.nodes.new("ShaderNodeBsdfTransparent")
+        for start, end in ((picture.outputs["Alpha"], mix.inputs[0]), (clear.outputs[0], mix.inputs[1]), (before, mix.inputs[2]), (mix.outputs[0], output.inputs[0])):
+            _ = tree.links.new(start, end)

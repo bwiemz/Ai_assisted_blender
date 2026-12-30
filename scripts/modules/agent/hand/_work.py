@@ -14,7 +14,7 @@ changes, so keeping a mesh costs only what a step then alters. Of a picture the 
 
 from __future__ import annotations
 
-__all__ = ("CAST_ON", "FINISHED", "FLOW", "GROWN", "HEWN", "LAID_OUT", "LOCK", "SHEER", "Journal", "Missed", "Work", "box_of", "check_colour", "flips", "history", "linear", "off_line", "path_arg", "point_arg", "replaced", "resampled",
+__all__ = ("CALM", "CAST_ON", "FINISHED", "FLOW", "GROWN", "HEWN", "LAID_OUT", "LOCK", "SHEER", "Journal", "Missed", "Work", "box_of", "check_colour", "flips", "history", "linear", "off_line", "path_arg", "point_arg", "replaced", "resampled",
            "smoothed", "symmetry", "through")
 
 import math
@@ -50,6 +50,8 @@ LAID_OUT = "agent_hand_faces"
 FINISHED = "agent_hand_finish"
 #: The mesh property with the size of the blocks that a rock was hewn into, in metres.
 HEWN = "agent_hand_hewn"
+#: The mesh property of a rock with few and great planes, which pictures chip less.
+CALM = "agent_hand_calm"
 #: The vertices' value with how many metres deep the sun shines into what grows there, in LIT pictures.
 SHEER = "agent_hand_sheer"
 #: The property of a mesh on which such a thing grows.

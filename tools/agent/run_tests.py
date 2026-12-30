@@ -61,11 +61,20 @@ TOOLS = (
     "tools/agent/unreal/test_gym.py",
     "tools/agent/unreal/test_ue_ticks.py",
 )
-#: Seconds the slow ones take, to give each shard as much to do. The rest take about USUAL.
+#: Seconds the slow ones take on GitHub's machines, three at once (the middle one of Linux, Windows and macOS), to give each shard as
+#: much to do. The rest take about USUAL. One that comes near ``--timeout`` is to be parted, as test_hand_scene was.
 SLOW = {
-    "test_landscape_ownership": 144, "test_landscape": 80, "test_generate": 74, "test_animal": 54, "test_toon": 50,
-    "test_city": 42, "test_hero_outfit": 37, "test_ingest_pipeline": 37, "test_defects": 34, "test_loop": 32,
-    "test_create": 31, "test_building": 26, "test_interior": 26, "test_pdg": 26, "test_terrain_kernels": 26}
+    "test_landscape_regions": 203, "test_hand_posed": 200, "test_play": 199, "test_hand": 187, "test_hand_rock": 180,
+    "test_hand_water": 170, "test_hand_light": 150, "test_landscape_paths": 141, "test_animal": 132,
+    "test_landscape_ownership": 125, "test_together": 125, "test_hero_outfit": 123, "test_landscape_layers": 118,
+    "test_hand_looks": 100, "test_landscape_tiles": 96, "test_landmarks": 87, "test_landscape": 84, "test_loop": 78,
+    "test_weather": 76, "test_hero_anime": 66, "test_hero_proportions": 63, "test_checkup": 62,
+    "test_landscape_ecology": 57, "test_create": 54, "test_hairstyle": 53, "test_geology": 51,
+    "test_hero_character": 43, "test_sync_drawn": 42, "test_breaking": 41, "test_composition": 40,
+    "test_sync_project": 34, "test_toon": 34, "test_rig_builder": 33, "test_districts": 32, "test_hero_fit": 32,
+    "test_cloud": 31, "test_hero_marks": 31, "test_garment_layers": 30, "test_quad_remesh": 30, "test_shots": 28,
+    "test_hero_sliders": 27, "test_defects": 26, "test_garment_drape": 26, "test_hero_looks": 26,
+    "test_ingest_pipeline": 25, "test_city": 23, "test_themes": 23, "test_gate": 21, "test_interior": 21}
 USUAL = 7
 #: What of a log says why a test failed.
 TELLING = re.compile(r"^(FAIL|ERROR)|Error|assert|Traceback|Segmentation|Sanitizer")

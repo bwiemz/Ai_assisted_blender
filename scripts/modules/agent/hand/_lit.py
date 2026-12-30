@@ -17,7 +17,8 @@ from __future__ import annotations
 __all__ = ("Light", "light_of", "lit")
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import bpy
@@ -26,7 +27,8 @@ import numpy.typing as npt
 from mathutils.kdtree import KDTree
 
 from .._eye import Ints, Sight, View, by_part, see, shadow_maps
-from ._eyes import place_at
+from .._surface import world_matrix
+from ._eyes import place_at, visible
 from ._mist import layers_of, misty, shafts
 from ._paint import in_pieces, noise_at
 from ._picture import (
@@ -36,6 +38,7 @@ from ._picture import (
     edge_lines,
     encoded,
     hollows,
+    paints_of,
     seen_base,
     seen_values,
     skin,
@@ -55,7 +58,7 @@ from ._water import (
     under_water,
     washed,
 )
-from ._work import CAST_ON, FINISHED, GROWN, HEWN, LOCK, SHEER, linear
+from ._work import CALM, CAST_ON, FINISHED, GROWN, HEWN, LOCK, SHEER, linear
 
 if TYPE_CHECKING:
     from ..toon import ToonSettings
@@ -84,6 +87,8 @@ _BOUND_WORN = 0.68  # and of that on a figure: its back to the sun is the first 
 _BOUND_GREY = 0.3  # how much of its colours' strength it loses there
 _UNDERFOOT = 0.05  # of a figure's height: how far round its feet the ground is darker
 _GREY = np.array((0.2126, 0.7152, 0.0722))
+_POKES = 0.5  # of a fall's soft edge, how far rock may stand out of its sheet and still lie under it
+_FOAM_SHADE = 0.42  # of white water in the sun, how light it is in the shade
 _CORNER = np.array((0.42, 0.34, 0.5))  # what is left of the light in a deep corner: a warm violet, never grey
 
 
@@ -356,7 +361,7 @@ def _broken(sight: Sight, part: Any, places: Floats, normals: Floats, depth: Any
         if out is normals:
             out = normals.copy()
         pixel = np.asarray(depth, dtype=np.float64)[here] * view.pixel_size(1.0) if view.perspective else np.full(len(here), view.pixel_size(1.0))
-        out[here] = chipped(places[here], normals[here], float(owner.data[HEWN]), pixel)
+        out[here] = chipped(places[here], normals[here], float(owner.data[HEWN]), pixel, CALM in owner.data)
     return out
 
 
@@ -500,44 +505,178 @@ def _air(view: View, places: Floats, colours: Floats, light: Light, toward: Floa
     return colours + taken[:, None] * (_air_colour(way, light, toward, light.haze_colour) - colours)
 
 
-def _foamy(light: Light) -> Floats:
-    """The colour of white water, and of its mist: so fine, it is whiter than its light."""
-    white = 0.7 * linear(np.array(light.sun)) + 0.42 * linear(np.array(light.shade))
-    return 0.12 + 0.5 * white + 0.5 * float(white.mean()) * np.array((0.94, 1.0, 1.06))
+def _foamy(light: Light, sunlit: Any = 1.0) -> Floats:
+    """The colours of white water and of its mist, for how much of the sun each gets: so fine, they are whiter than their light. In the
+    shade they are paler than all round them, but no lamps."""
+    sun, shade = linear(np.array(light.sun)), linear(np.array(light.shade))
+    white = 0.7 * sun + 0.42 * shade
+    bright = 0.12 + 0.5 * white + 0.5 * float(white.mean()) * np.array((0.94, 1.0, 1.06))
+    hue = shade / max(float(shade @ _GREY), 1e-6)
+    dim = _FOAM_SHADE * float(bright.mean()) * (0.6 + 0.4 * np.minimum(hue, 2.0))
+    return dim + np.asarray(sunlit, dtype=np.float64)[..., None] * (bright - dim)
 
 
-def _misted(sight: Sight, top: Floats32, light: Light) -> None:
-    """Let the mist of falling water stand before what lies behind it."""
+def _in_sun(places: Floats, toward: Floats, only: Any, wide: float) -> Floats:
+    """How much of the sun gets to places in the air, 0 to 1, with a soft edge ``wide`` metres broad: what is solid keeps it off."""
+    if toward[2] <= 0.0 or not len(places):
+        return np.ones(len(places))
+    basis = _basis(toward)
+    flat = places @ basis.T
+    low, high = flat.min(axis=0) - wide, flat.max(axis=0) + wide
+    centre, half = 0.5 * (low + high), 0.5 * float((high - low)[:2].max()) + 1e-4
+    depth = shadow_maps([(basis, centre, half)], 512, only)[0]
+    out = np.zeros(len(places))
+    for k in range(_LOOKS):
+        off = wide * math.sqrt((k + 0.5) / _LOOKS) * np.array((math.cos(2.4 * k), math.sin(2.4 * k)))
+        spots = np.clip(((flat[:, :2] + off - centre[:2]) / half * 0.5 + 0.5) * 512.0, 0, 511).astype(np.int64)
+        # The rock that water runs down is no shade on it.
+        out += depth[spots[:, 1], spots[:, 0]] < flat[:, 2] + 0.6 * wide
+    return out / _LOOKS
+
+
+@dataclass(eq=False)
+class _Veil:
+    """The falling water in a view, which one sees through: its pixels, their colours (linear), how much of what is behind they hide."""
+
+    rows: Any
+    columns: Any
+    colours: Floats
+    hides: Floats
+    depth: Any
+
+    def over(self, top: Floats32) -> None:
+        """Draw it over a picture (linear)."""
+        seen = top[self.rows, self.columns, :3]
+        top[self.rows, self.columns, :3] = seen + self.hides[:, None] * (self.colours - seen)
+
+
+def falling(only: Any) -> set[int]:
+    """The falls in sight (``session_uid``). They are drawn by themselves, over all the rest."""
+    return {obj.session_uid for obj in visible() if FALLING in obj and (only is None or obj.session_uid in only)}
+
+
+def beside_falls(only: Any) -> Any:
+    """What to see for a picture that is lit, as ``see`` wants it: everything but the falls."""
+    falls, scene = falling(only), bpy.context.scene
+    if not falls or scene is None:
+        return only
+    return ({obj.session_uid for obj in scene.objects} if only is None else set(only)) - falls
+
+
+def _veiled(sight: Sight, only: Any, light: Light, toward: Floats) -> _Veil | None:
+    if not (falls := falling(only)):
+        return None
     view = sight.view
-    puffs: list[Floats] = []
-    for entry in sight.parts:
-        if (kept := entry.owner.get(MIST)) is None:
+    veil = see(view, only=falls, extra=whole_skin)
+    rows, columns = np.nonzero(veil.part >= 0)
+    if not len(rows):
+        return None
+    part, _face, places, _normals = veil.at(rows, columns)
+    wide = 0.04 * float(np.ptp(places, axis=0).max())
+    # Rock that only just comes through a sheet of water is wet rock, and none of it shows.
+    before = veil.depth[rows, columns] < sight.depth[rows, columns] + _POKES * wide
+    rows, columns, part, places = rows[before], columns[before], part[before], places[before]
+    if not len(rows):
+        return None
+    base, hides = linear(seen_base(veil, rows, columns, smooth=True)), np.ones(len(rows))
+    base = base * _foamy(light, _in_sun(places, toward, beside_falls(only), wide))
+    for k, here in by_part(part):
+        materials = cast(bpy.types.Mesh, veil.parts[k].owner.data).materials
+        image = paints_of(materials[0]).image if len(materials) else None
+        if image is not None and (seen := seen_values(veil, k, image.name, None, rows[here], columns[here], veil.triangle[rows[here], columns[here]])) is not None:
+            hides[here] = seen[:, 3]
+    if view.perspective and (light.haze is not None or light.mist):
+        base = _air(view, places, base, light, toward)
+    return _Veil(rows, columns, base, hides, veil.depth)
+
+
+def _misted(sight: Sight, only: Any, top: Floats32, light: Light, toward: Floats, veil: _Veil | None) -> None:
+    """Let the mist of falling water stand before what lies behind it: it billows, and is light towards the sun and above, dull beneath."""
+    view = sight.view
+    kept: list[Floats] = []
+    for obj in visible():
+        if (row := obj.get(MIST)) is None or (only is not None and obj.session_uid not in only):
             continue
-        own = np.array(kept, dtype=np.float64).reshape(-1, 5)
-        placed = np.array(entry.matrix, dtype=np.float64)
+        own = np.array(row, dtype=np.float64).reshape(-1, 5)
+        placed = world_matrix(obj)
         own[:, :3] = own[:, :3] @ placed[:3, :3].T + placed[:3, 3]
         own[:, 3] *= float(np.cbrt(abs(np.linalg.det(placed[:3, :3]))))
-        puffs.append(own)
-    if not puffs:
+        kept.append(own)
+    if not kept:
         return
-    every = np.concatenate(puffs)
-    spots, depths = view.project(every[:, :3])
-    behind_ = sight.depth
-    white = _foamy(light)
-    for (x, y), depth, size, much in zip(spots, depths, every[:, 3], every[:, 4], strict=True):
-        if not np.isfinite(x) or depth <= 0.0:
+    hides = np.zeros(sight.depth.shape, dtype=np.float32)
+    if veil is not None:
+        hides[veil.rows, veil.columns] = veil.hides
+
+    def before(spot: Any, deep: float, size: float) -> Any:
+        """How much of what is seen at pixels lies behind mist of a depth: what a veil lets through lies farther back than the veil."""
+        share = np.clip(0.5 + 0.5 * (sight.depth[spot] - deep) / size, 0.0, 1.0)
+        return share if veil is None else share + hides[spot] * (np.clip(0.5 + 0.5 * (veil.depth[spot] - deep) / size, 0.0, 1.0) - share)
+
+    turned = view.view_to_world[:3, :3].T @ toward
+    high = np.array((turned[0], turned[1] + 0.6))  # to where it is light, in the picture: towards the sun, and up
+    high /= max(float(np.linalg.norm(high)), 1e-6)
+    for own in kept:
+        spots, depths = view.project(own[:, :3])
+        good = np.isfinite(spots).all(axis=1) & (depths > 0.0)
+        if not good.any():
             continue
-        wide = max(float(size) / view.pixel_size(float(depth)), 0.5)
-        first, last = max(int(y - 3.0 * wide), 0), min(int(y + 3.0 * wide) + 2, view.height)
-        left, right = max(int(x - 3.0 * wide), 0), min(int(x + 3.0 * wide) + 2, view.width)
-        if first >= last or left >= right:
-            continue
-        down, across = np.ogrid[first:last, left:right]
-        near = np.exp(-0.5 * ((across + 0.5 - x) ** 2 + (down + 0.5 - y) ** 2) / wide ** 2)
-        before = np.clip(0.5 + 0.5 * (behind_[first:last, left:right] - depth) / float(size), 0.0, 1.0)
-        share = (float(much) * near * before)[..., None]
-        spot = top[first:last, left:right, :3]
-        spot += (share * (white - spot)).astype(np.float32)
+        own, spots, depths = own[good], spots[good], depths[good]
+        lit_ = _in_sun(own[:, :3], toward, beside_falls(only), float(own[:, 3].mean()))
+        # Those behind first, in slices of like depth, each before what lies behind it; the small dense ones after the wide thin ones.
+        small = own[:, 3] < 0.45 * own[:, 3].max()
+        for these in (np.flatnonzero(small), np.flatnonzero(~small)):
+            for some in np.array_split(these[np.argsort(-depths[these])], min(max(len(these) // 12, 1), 5)):
+                if len(some):
+                    _puffs(view, top, before, own[some], spots[some], depths[some], lit_[some], light, toward, high)
+
+
+def _puffs(view: View, top: Floats32, before: Callable[[Any, float, float], Any], own: Floats, spots: Floats, depths: Floats, sunlit: Floats,
+           light: Light, toward: Floats, high: Floats) -> None:
+    """Draw a few puffs of mist of about one depth."""
+    deep, size = float(depths.mean()), float(own[:, 3].mean())
+    pixel = view.pixel_size(deep)
+    wide = np.maximum(own[:, 3] / pixel, 0.5)
+    first, last = np.maximum(np.floor((spots - 3.0 * wide[:, None]).min(axis=0)), 0), np.minimum(np.ceil((spots + 3.0 * wide[:, None]).max(axis=0)), (view.width, view.height))
+    if (last - first < 2).any():
+        return
+    # Mist has no fine edges: it is worked out in cells, and drawn between them.
+    each = max(float(wide.min()) / 9.0, 1.0)
+    across, down = np.arange(first[0], last[0] + each, each), np.arange(first[1], last[1] + each, each)
+    flat, steep = np.meshgrid(across, down)
+    place = np.column_stack([(flat.ravel() - spots[0, 0]) * pixel / size, (steep.ravel() - spots[0, 1]) * pixel / size, np.full(flat.size, 0.37 * deep / size)])
+    billow = 0.6 * noise_at(place / 1.5, 51) + 0.4 * noise_at(place / 0.55 + 7.0, 52)
+    billow = _step(0.28, 0.72, billow).reshape(flat.shape)
+
+    def thick(shift: float) -> tuple[Floats, Floats]:
+        total, bright = np.zeros(flat.shape), np.zeros(flat.shape)
+        for (x, y), reach, much, sun in zip(spots, wide, own[:, 4], sunlit, strict=True):
+            near = much * np.exp(-0.5 * (((flat + shift * reach * high[0] - x) / reach) ** 2 + ((steep - shift * reach * high[1] - y) / reach) ** 2))
+            total += near
+            bright += sun * near
+        return total, bright
+
+    here, bright = thick(0.0)
+    share = 1.0 - np.exp(-here * (0.35 + 1.3 * billow))
+    # What lies between it and the light takes some of it.
+    left = (0.4 + 0.6 * np.exp(-0.7 * thick(1.1)[0])) * (0.85 + 0.25 * billow)
+    colours = _foamy(light, np.clip(bright / np.maximum(here, 1e-9), 0.0, 1.0) * left) * (0.8 + 0.3 * left)[..., None]
+    if view.perspective and (light.haze is not None or light.mist):
+        middle = np.average(own[:, :3], axis=0, weights=own[:, 4])
+        colours = _air(view, np.broadcast_to(middle, (flat.size, 3)).copy(), colours.reshape(-1, 3), light, toward).reshape(colours.shape)
+    values = np.concatenate([share[..., None], share[..., None] * colours], axis=-1).astype(np.float32)
+    rows, columns = np.arange(int(first[1]), int(last[1])), np.arange(int(first[0]), int(last[0]))
+    values = _between(_between(values, (rows + 0.5 - first[1]) / each, 0), (columns + 0.5 - first[0]) / each, 1)
+    spot = (slice(rows[0], rows[-1] + 1), slice(columns[0], columns[-1] + 1))
+    seen = top[spot][..., :3]
+    seen += (before(spot, deep, size)[..., None] * (values[..., 1:] - values[..., :1] * seen)).astype(np.float32)
+
+
+def _between(values: Any, at: Any, axis: int) -> Any:
+    """Values between the rows (or columns) of cells."""
+    low = np.clip(np.floor(at).astype(np.int64), 0, values.shape[axis] - 2)
+    share = np.clip(at - low, 0.0, 1.0).astype(np.float32).reshape((-1, 1, 1) if axis == 0 else (1, -1, 1))
+    return np.take(values, low, axis=axis) * (1.0 - share) + np.take(values, low + 1, axis=axis) * share
 
 
 def _glow(picture: Floats32, much: float) -> Floats32:
@@ -609,7 +748,7 @@ def _over_its_bed(sight: Sight, only: Any, light: Light, toward: Floats, rows: A
 
 
 def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Picture:
-    """What a view shows, in the light of its scene, top row first."""
+    """What a view shows, in the light of its scene, top row first. ``sight``: of all but the falls (``beside_falls``)."""
     from .. import toon
 
     view = sight.view
@@ -622,6 +761,7 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
     if view.perspective:
         behind(top, view, covered)
     top[..., :3] = linear(top[..., :3].astype(np.float64))
+    veil = _veiled(sight, only, given, toward)
     if covered.any():
         rows, columns = np.nonzero(covered)
         part, _face, places, normals = sight.at(rows, columns)
@@ -681,7 +821,7 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
             found, is_lit, face = _toon_part(sight, k, own, (rows[here], columns[here], triangles[here]), base[here], normals[here], viewer[here],
                                              toward, sunlit[here])
             if min(own.shadow_tint[:3]) > 0.999:  # it shines of itself: neither sun nor corners change it
-                colours[here] = found * _foamy(given) if FALLING in cast(Any, sight.parts[k].owner) else found
+                colours[here] = found
                 corner[here] = 0.0
                 continue
             if shaped[k]:
@@ -714,10 +854,13 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
             # Laid over white cloth, gold is white: in the scene's shade it takes the place of what is there.
             colours += caught * edge - given.bind * np.minimum(caught, 1.0) * stands[part][:, None] * colours
         # The air lies over what water mirrors too, so water comes last.
-        on_water = wet[part]
+        on_water, under = wet[part], None
         for here in (np.flatnonzero(~on_water), np.flatnonzero(on_water)):
             if not len(here):
                 continue
+            if veil is not None and on_water[here[0]]:  # it is mirrored too
+                under = top[veil.rows, veil.columns, :3].copy()
+                veil.over(top)
             seen = colours[here]
             if on_water[here[0]]:
                 seen, clear = _over_its_bed(sight, only, given, toward, rows[here], columns[here], part[here], places[here], seen, foam[here], shone[here])
@@ -726,8 +869,13 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
                 seen = _air(view, places[here], seen, given, toward)
             top[rows[here], columns[here], :3] = seen
         ink = np.array([(0.0, 0.0, 0.0) if own is None else own.outline_color[:3] for own in looks])
+        if veil is not None and under is not None:  # and drawn last, over lines and all
+            dry = ~np.append(wet, False)[sight.part[veil.rows, veil.columns]]
+            top[veil.rows[dry], veil.columns[dry], :3] = under[dry]
         edge_lines(sight, top, covered, places, flat, ink, [0.0 if own is None else own.outline_width for own in looks])
-        _misted(sight, top, given)
+    if veil is not None:
+        veil.over(top)
+    _misted(sight, only, top, given, toward, veil)
     out = top[..., :3]
     if given.beams > 0.0 and view.perspective:
         spots, deep = view.project((view.eye + toward * FAR)[None])
