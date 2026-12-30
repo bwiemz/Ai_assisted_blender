@@ -80,6 +80,7 @@ _BAND = 0.012  # of how far a thing reaches from end to end: how wide a band of 
 _UNEVEN = 0.05  # of the same: how long it is broad, before it gets thin again
 _BOUND_HUE = 0.4  # of the hue of a scene's shade, how much a figure takes on with it: all of it, and white cloth is blue
 _BOUND_DEEP = 0.66  # and what is left of its light there besides
+_BOUND_WORN = 0.68  # and of that on a figure: its back to the sun is the first thing one looks at, and may not glow of itself
 _BOUND_GREY = 0.3  # how much of its colours' strength it loses there
 _UNDERFOOT = 0.05  # of a figure's height: how far round its feet the ground is darker
 _GREY = np.array((0.2126, 0.7152, 0.0722))
@@ -165,17 +166,21 @@ def _clouded(places: Floats, toward: Floats, light: Light) -> Floats32:
     """How much of the sun the clouds leave each place, 0 to 1: large soft shapes on the land, that part a wide green."""
     slant = toward[:2] / max(float(toward[2]), 0.15)
     ground = places[:, :2] - places[:, [2]] * slant
+    way = slant / max(float(np.linalg.norm(slant)), 1e-9)
     flat = np.column_stack([ground, np.zeros(len(ground))]) / light.cloud_size
     form = 0.7 * noise_at(flat, 7000 + light.cloud_seed) + 0.3 * noise_at(2.7 * flat, 7100 + light.cloud_seed)
     edge = 0.5 + 0.42 * (0.5 - light.clouds)
     if light.clouds <= 0.0:
         form = np.full(len(ground), edge - 0.3)
     for spots, level in ((light.shaded, edge + 0.3), (light.sunlit, edge - 0.3)):
-        for k, (x, y, z, wide) in enumerate(spots):
-            off = np.linalg.norm(ground - (np.array((x, y)) - z * slant), axis=1) / wide
+        for k, (x, y, z, wide, *rest) in enumerate(spots):
+            # A low sun draws them out, away from itself.
+            long, along = rest[0] if rest else 1.0, np.outer(way, way)
+            off = np.linalg.norm((ground - (np.array((x, y)) - z * slant)) @ (np.eye(2) + (1.0 / long - 1.0) * along), axis=1) / wide
             near = np.flatnonzero(off < 4.0)
             # No lamp's round spot: here and there its border runs out to more than twice as far.
-            here = np.column_stack([ground[near], np.zeros(len(near))]) / wide
+            # Its border is drawn out less than itself, or a long one has the sides of a ruler.
+            here = np.column_stack([ground[near] @ (np.eye(2) + (long ** -0.4 - 1.0) * along), np.zeros(len(near))]) / wide
             torn = 0.7 * noise_at(1.3 * here, 7200 + light.cloud_seed + k) + 0.3 * noise_at(4.0 * here, 7300 + light.cloud_seed + k)
             form[near] += (level - form[near]) * _step(1.45, 0.85, off[near] * (1.0 - 0.62 * np.clip((torn - 0.36) / 0.28, 0.0, 1.0)))
     return (1.0 - light.cloud_dark * _step(edge - 0.035, edge + 0.035, form)).astype(np.float32)
@@ -685,6 +690,8 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
                 # Its own shade was mixed for no scene: in a dark valley a figure stands there as if cut out and laid upon it.
                 tone = np.minimum(shade / linear(np.array(Light().shade)), 1.5) ** given.bind
                 tone = _BOUND_DEEP ** given.bind * (float(tone.mean()) + _BOUND_HUE * (tone - float(tone.mean())))
+                if _is_worn(sight.parts[k].owner):
+                    tone *= _BOUND_WORN ** given.bind
                 dull = found + _BOUND_GREY * given.bind * ((found @ _GREY)[:, None] - found)
                 found += (dull * tone * (0.82 + 0.36 * up[here]) - found) * (1.0 - is_lit[:, None])
             colours[here] = found * (1.0 + (sun - 1.0) * is_lit[:, None])

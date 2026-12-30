@@ -25,6 +25,7 @@ from agent._links import components
 from agent.hand import _crag, _eyes, _finish, _lit, _rock, _water, _work
 from agent.hand._picture import blurred
 from agent.hand._relief import chipped
+from agent.hand._sun import light_of
 from agent.hand._work import CAST_ON, LAID_OUT, history
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -221,6 +222,25 @@ class Lit(Case):
         self.assertFalse(shadow().any())
         with self.assertRaisesRegex(ValueError, "sunlit must be a list of places"):
             _ = self.do({"do": "light", "sunlit": [100, 100]}, view=view)
+
+    def test_the_shadows_of_clouds_can_be_drawn_out_from_the_sun(self) -> None:
+        _ = plane(size=10.0)
+        view = self.canvas(view="top", across=8.0)
+        _ = self.do({"do": "light", "side": 160, "height": 45}, view=view)
+        clear = self.seen(view).mean(axis=-1)
+        long: list[float] = []
+        for much in (1, 5):
+            _ = self.do({"do": "light", "shaded": [[200, 200, 60, much]]}, view=view)
+            rows, columns = np.nonzero(self.seen(view).mean(axis=-1) < clear - 0.05)
+            self.assertGreater(len(rows), 300)
+            spread, axes = np.linalg.eigh(np.cov(np.stack([columns, -rows])))
+            long.append(float(math.sqrt(spread[1] / spread[0])))
+        toward = np.array(light_of(bpy.context.scene).toward)[:2]
+        self.assertLess(long[0], 1.6, long)
+        self.assertGreater(long[1], 2.5, long)
+        self.assertGreater(abs(float(axes[:, 1] @ toward)) / float(np.linalg.norm(toward)), 0.97)  # away from the sun, not across
+        with self.assertRaisesRegex(ValueError, r"shaded\[0\], how long"):
+            _ = self.do({"do": "light", "shaded": [[200, 200, 60, 0.5]]}, view=view)
 
     def test_a_coarse_form_is_not_torn_by_its_own_shadow(self) -> None:
         """Its flat faces lie in the shadow of one another; the round form they stand for does not."""
@@ -446,6 +466,20 @@ class Lit(Case):
         self.assertGreater(float(deeper.min()), 0.7)
         with self.assertRaisesRegex(ValueError, "bind"):
             _ = self.do({"do": "light", "bind": 2}, view=view)
+
+    def test_a_figure_stands_deeper_in_the_shade_than_a_rock(self) -> None:
+        """A back turned to us before a low sun that is as light as the stone round it glows of itself."""
+        obj = ball()
+        _ = toon.setup(obj, base_color=(0.6, 0.6, 0.6, 1.0))
+        view = self.canvas()
+        left: dict[str, float] = {}
+        for kind in ("CLOTH", "ROCK"):
+            _ = self.do({"do": "finish", "on": obj.name, "kind": kind}, {"do": "light", "side": 180, "height": 10, "glow": 0, "bind": 0}, view=view)
+            before = float(self.seen(view)[190:211, 190:211].mean())
+            _ = self.do({"do": "light", "bind": 1}, view=view)
+            left[kind] = float(self.seen(view)[190:211, 190:211].mean()) / before
+        self.assertLess(left["CLOTH"], 0.92 * left["ROCK"], left)
+        self.assertGreater(left["CLOTH"], 0.5, left)
 
     def test_white_cloth_has_an_edge_of_gold(self) -> None:
         """Light laid over a white sleeve is white: bound into its scene, the sun's colour takes the place of what is there."""
@@ -1148,7 +1182,7 @@ class Ground(Case):
         def told(sight: Any, top: Any, rows: Any, columns: Any, spots: Any, colours: Any, toward: Any, sun: Any, *_seen: Any) -> Any:
             for level in (0.1, 0.2, 0.5):
                 def plain(_sight: Any, _top: Any, own: Any, *_rest: Any, level: float = level) -> Any:
-                    return np.full((len(own), 3), level)
+                    return np.full((len(own), 3), level), np.ones(len(own))
 
                 with unittest.mock.patch.object(_water, "_mirror", side_effect=plain):
                     out = _water.mirrored(sight, top, rows, columns, spots, np.full_like(colours, 0.05), toward, 0.0 * sun)
@@ -1257,6 +1291,83 @@ class Ground(Case):
                 runs.append(np.nonzero(edges == -1)[1] - np.nonzero(edges == 1)[1])
             self.assertGreater(float(runs[0].mean()), 1.6 * float(runs[1].mean()), (back, runs[0].mean(), runs[1].mean()))
             self.assertLess(int(runs[1].max()), 16)
+
+    def test_the_top_of_a_tree_is_mirrored_softer_than_its_foot(self) -> None:
+        """A ripple turns the look by an angle: what stands far from the water is a smear in it, or its outline lies there like a patch of paint."""
+        _ = self.lake()
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 8.0, 3.5))
+        bpy.context.object.name, bpy.context.object.scale = "Trunk", (1.6, 0.4, 7.0)
+        bpy.context.view_layer.update()
+        view = str(hand.look(stand=(0, -9, 3.0), toward=(0, 6, 0.0), lens=35, size=1000)["view"])
+        _ = self.do({"do": "sky", "colours": ["#e0f0ff", "#c0d8f0"], "texture": 512}, {"do": "paint", "all": True, "on": "Trunk", "colour": "#200000"},
+                    {"do": "light", "side": 170, "height": 30, "glow": 0, "haze": 0}, view=view)
+        eye = _eyes.held(view).view
+        water = bpy.data.objects["Water"]
+        level = water.location.z + float(water.data.vertices[0].co.z)
+
+        def spread(seen: Any, above: float) -> float:
+            """How many pixels of dark lie on the wrong side of a clean border there, on what is mirrored from so high up."""
+            x, y = (int(v) for v in eye.project(np.array([[-0.8, 7.8, 2.0 * level - above]]))[0][0])
+            rows = seen[y - 8:y + 9, x - 30:x + 45].mean(axis=2)
+            high, low = float(rows[:, :15].mean()), float(rows[:, -15:].mean())
+            self.assertGreater(high, low + 0.05, (above, low, high))
+            dark = np.sort(np.clip((high - rows) / (high - low), 0.0, 1.0), axis=1)
+            clean = np.arange(dark.shape[1])[None] >= dark.shape[1] - np.round(dark.sum(axis=1))[:, None]
+            return float(np.abs(dark - clean).sum(axis=1).mean())
+
+        def added(*heights: tuple[float, ...]) -> list[float]:
+            with unittest.mock.patch.multiple(_water, _SMEARED=(0.0, 0.0), _FINGERS=0.0):
+                without = self.seen(view)
+            seen = self.seen(view)
+            return [float(np.mean([spread(seen, above) - spread(without, above) for above in some])) for some in heights]
+
+        water["agent_hand_ripples"] = 1.0
+        foot, top = added((0.4, 0.5), (2.6, 3.0))
+        self.assertGreater(top, 1.0, (foot, top))
+        self.assertGreater(top, 2.0 * foot, (foot, top))
+        water["agent_hand_ripples"] = 0.0
+        self.assertAlmostEqual(added((2.6,))[0], 0.0, delta=0.01)  # glass
+
+    def test_a_low_sun_lays_a_lane_of_its_glow_on_the_water(self) -> None:
+        """It comes on towards the viewer under the sun alone, in bands; and with no more than the water's ``sheen``."""
+        _ = self.lake()
+        view = str(hand.look(stand=(0, -9, 4.0), toward=(0, 2, 0.0), lens=28, size=SIZE)["view"])
+        _ = self.do({"do": "sky", "colours": [[0, "#ffb060"], [0.1, "#ffb060"], [0.14, "#404a60"], [1, "#404a60"]], "texture": 512},
+                    {"do": "light", "side": 180, "height": 12, "glow": 0, "haze": 0}, view=view)
+        water = bpy.data.objects["Water"]
+        x, y = (int(v) for v in _eyes.held(view).view.project(np.array([[0.0, 1.0, water.location.z]]))[0][0])
+
+        def warm(sheen: float, lane: float) -> tuple[Any, Any]:
+            water["agent_hand_sheen"] = sheen
+            with unittest.mock.patch.object(_water, "_LANE", (*_water._LANE[:2], lane)):
+                seen = self.seen(view)
+            return tuple(seen[y - 25:y + 26, x + off - 12:x + off + 13, 0] - seen[y - 25:y + 26, x + off - 12:x + off + 13, 2] for off in (0, 110))
+
+        for sheen, much in ((1.0, 0.1), (0.0, 0.0)):
+            (under, beside), (under_was, beside_was) = warm(sheen, 1.0), warm(sheen, 0.0)
+            gain = (under - under_was).mean(axis=1)
+            if much:
+                self.assertGreater(float(gain.max()), much)
+                self.assertGreater(float(np.ptp(gain)), 0.5 * float(gain.max()))  # bands
+                self.assertLess(float((beside - beside_was).mean()), 0.25 * float(gain.mean()))
+            else:
+                self.assertEqual(float(np.abs(under - under_was).max()), 0.0)
+
+    def test_what_is_seen_in_water_steeply_has_the_hue_of_the_high_sky(self) -> None:
+        """An evening's gold does not end in one step at blue green water: it goes there by way of the blue above it."""
+        _ = self.lake()
+        low, steep = (str(hand.look(stand=stand, toward=(0, 2, 0.0), lens=35, size=SIZE)["view"]) for stand in ((0, -12, 1.4), (0, -7, 5.0)))
+        _ = self.do({"do": "sky", "colours": [[0, "#ff9040"], [0.48, "#ff9040"], [0.52, "#5060b0"], [1, "#5060b0"]], "texture": 512},
+                    {"do": "light", "side": 20, "height": 60, "glow": 0, "haze": 0}, view=low)
+        warm: dict[str, list[float]] = {}
+        for view in (low, steep):
+            x, y = (int(v) for v in _eyes.held(view).view.project(np.array([[0.0, 2.0, bpy.data.objects["Water"].location.z]]))[0][0])
+            for much in (0.0, _water._COOLED):
+                with unittest.mock.patch.object(_water, "_COOLED", much):
+                    spot = self.seen(view)[y - 4:y + 5, x - 30:x + 31]
+                warm.setdefault(view, []).append(float(np.mean(spot[..., 0] - spot[..., 2])))
+        self.assertAlmostEqual(warm[low][1], warm[low][0], delta=0.01)
+        self.assertLess(warm[steep][1], warm[steep][0] - 0.05, warm)
 
     def test_what_far_water_mirrors_can_be_told(self) -> None:
         """Two posts on the far shore stand in the water as two, with a gap between them."""

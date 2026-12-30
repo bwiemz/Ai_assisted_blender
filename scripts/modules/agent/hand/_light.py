@@ -53,23 +53,25 @@ def _from_side(work: Work, side: float, height: float) -> Floats:
     return math.cos(h) * (math.cos(a) * back + math.sin(a) * right) + math.sin(h) * np.array((0.0, 0.0, 1.0))
 
 
-def _spots(work: Work, value: object, arg: str, size: float) -> tuple[tuple[float, float, float, float], ...]:
-    """Places in the picture that are to lie in the sun or in the shade, as places in the world and how far round each."""
+def _spots(work: Work, value: object, arg: str, size: float) -> tuple[tuple[float, ...], ...]:
+    """Places in the picture that are to lie in the sun or in the shade, as places in the world, how far round each, and how many times
+    farther along the way the sun shines."""
     entries = cast("list[object]", list(cast(Any, value))) if isinstance(value, (list, tuple)) else None
     if entries is None or not all(isinstance(entry, (list, tuple)) for entry in entries):
-        raise ValueError(f"{arg} must be a list of places in the picture, each [x, y] or [x, y, how wide in pixels], not {shown(value)}")
-    out: list[tuple[float, float, float, float]] = []
+        raise ValueError(f"{arg} must be a list of places in the picture, each [x, y], [x, y, how wide in pixels] or [x, y, wide, how many times longer than wide], not {shown(value)}")
+    out: list[tuple[float, ...]] = []
     for k, entry in enumerate(cast("list[list[object]]", entries)):
         name = f"{arg}[{k}]"
-        pixel = point_arg(entry[:2] if len(entry) == 3 else entry, name)
+        pixel = point_arg(entry[:2] if len(entry) in {3, 4} else entry, name)
         place = work.places(pixel[None], None)[0][0]
         if not np.isfinite(place).all():
             raise ValueError(f"{name}: nothing but sky is at [{pixel[0]:g}, {pixel[1]:g}]; give a pixel on the land or on what stands there")
         wide = size
-        if len(entry) == 3:
+        if len(entry) > 2:
             wide = number(entry[2], name, low=1.0) * work.view.pixel_size(float(work.view.project(place[None])[1][0]))
         x, y, z = (round(float(v), 4) for v in place)
-        out.append((x, y, z, max(round(0.5 * wide, 4), 1e-4)))
+        long = () if len(entry) < 4 else (number(entry[3], f"{name}, how long", low=1.0, high=50.0),)
+        out.append((x, y, z, max(round(0.5 * wide, 4), 1e-4), *long))
     return tuple(out)
 
 

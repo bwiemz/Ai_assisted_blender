@@ -44,16 +44,18 @@ class Light:
     #: How much of the sun a cloud takes from the land under it, 0 to 1.
     cloud_dark: float = 0.8
     cloud_seed: int = 0
-    #: Places in the world, each with how far round it: there the clouds let the sun through, or there one stands before it.
-    sunlit: tuple[tuple[float, float, float, float], ...] = ()
-    shaded: tuple[tuple[float, float, float, float], ...] = ()
+    #: Places in the world, each with how far round it, and some with how many times farther along the way the sun shines: there the
+    #: clouds let the sun through, or there one stands before it.
+    sunlit: tuple[tuple[float, ...], ...] = ()
+    shaded: tuple[tuple[float, ...], ...] = ()
     #: How strongly light streams from a sun in the picture past what stands before it.
     beams: float = 0.0
     #: How bright the edges are that a sun in front of the viewer catches.
     rim: float = 0.0
     #: How wide they are: 1 is a line, 3 a band.
     rim_width: float = 1.0
-    #: How much of this shade lies on what has a toon look, which otherwise knows its own alone, 0 to 1. With 1 it is a third deeper too.
+    #: How much of this shade lies on what has a toon look, which otherwise knows its own alone, 0 to 1. With 1 it is a third deeper too, and
+    #: a figure by another third.
     bind: float = 0.0
     #: Which way the brighter side of the sky lies for what stands in the shade, and how much brighter it is; None for the sun's side,
     #: and then for hewn stone only.
