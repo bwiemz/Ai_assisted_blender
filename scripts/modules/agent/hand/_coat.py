@@ -20,6 +20,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
+import _agent
 import bpy
 import numpy as np
 import numpy.typing as npt
@@ -27,6 +28,7 @@ from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
 
+from .._eye import see
 from .._numbers import number, shown, whole
 from .._strokes import inside
 from .._surface import world_matrix
@@ -317,9 +319,10 @@ def filled(name: str, places: Floats, faces: npt.NDArray[np.int64], starts: npt.
 def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2), apart: float | None = None, tilt: float = 0.4,
          toward: object = None, turn: float | None = None, lift: float = 0.0, shade: float = 1.0, colours: str = "FORM",
          vary: float = 0.3, tips: object = None, tipped: float = 0.5, sheer: float = 0.0, under: bool = False, drifts: float = 0.0, area: object = None, path: object = None, width: float = 60, through: bool = False,
-         where: str | None = None, name: str = "Coat", on: str | None = None, seed: int = 0) -> dict[str, Any]:
+         where: str | None = None, spare: object = None, name: str = "Coat", on: str | None = None, seed: int = 0) -> dict[str, Any]:
     """Lay copies of a small thing all over a form, as one mesh that is shaded and coloured as the form is."""
     sources = things(what, "what")
+    spared = [] if spare is None else things(spare, "spare")
     outline = None if area is None else path_arg(area, "area", least=3)
     stroke = None if path is None else path_arg(path, "path")
     if outline is not None and stroke is not None:
@@ -406,6 +409,10 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
     if not len(kept):
         lacks = {"LIP": f" with a drop of {long:.3g} m beside it, as long as they are", "CAVITY": f" with a crack about {long:.3g} m wide, as they are long"}
         raise ValueError(f"there is nothing of {form.name!r} there to cover{lacks.get(side or '', '')}")
+    if spared:
+        kept = kept[~_before(work, form, spared, places[kept], over[kept], long, max(float(np.ptp(thing.places[:, 0])) for thing in copied) * high)]
+        if not len(kept):
+            raise ValueError(f"spare: all that grew on {form.name!r} there would hide {', '.join(repr(obj.name) for obj in spared)}: give smaller copies or another area")
     room = surface * len(kept) / len(places)
     # As far from each other as so many can be, or bare patches stay between them.
     gap = 0.85 * math.sqrt(room / many) if apart is None else number(apart, "apart", low=0.0, high=1e5)
@@ -528,6 +535,30 @@ def coat(work: Work, *, what: object, count: int = 300, size: object = (0.8, 1.2
         grown = colours_on(paint_skin(evaluated), skin.slots[colour_tris], colour_tris, skin.tris[colour_tris], shares)
         _tip(work, obj, grown[np.concatenate(owners)], np.concatenate(heights)[:, None], end, turned)
     return {"made": obj.name, "copies": count_, "faces": len(mesh.polygons), "metres_apart": round(gap, 4)}
+
+
+def _before(work: Work, form: bpy.types.Object, spared: list[bpy.types.Object], places: Floats, outs: Floats, long: float, wide: float) -> Bools:
+    """Which places are so near to things in the picture that a copy which grows there may hide some of them. ``outs``: the way out over a
+    brink, for what hangs down from it; what does not may lie any way round."""
+    view = work.view
+    sight = see(view, only={obj.session_uid for obj in (form, *spared)})
+    theirs = np.array([*(entry.owner in spared for entry in sight.parts), False])[sight.part]
+    if not theirs.any():
+        work.note(f"spare: nothing of {', '.join(repr(obj.name) for obj in spared)} shows in this view")
+        return np.zeros(len(places), dtype=np.bool_)
+    tall, across = theirs.shape
+    away = np.frombuffer(_agent.distance_transform(np.ascontiguousarray(theirs, dtype=np.uint8), across, tall), dtype=np.float32).reshape(tall, across)
+    hangs = np.linalg.norm(outs, axis=1) > 0.0
+    hides = np.zeros(len(places), dtype=np.bool_)
+    for share in np.linspace(0.0, 1.0, 9) if hangs.any() else (0.0,):  # down along each
+        spots, depths = view.project(places - np.where(hangs, share * long, 0.0)[:, None] * (0.0, 0.0, 1.0))
+        good = np.flatnonzero(np.isfinite(spots).all(axis=1) & (depths > 0.0))
+        spots, metres = spots[good], view.pixel_size(1.0) * (depths[good] if view.perspective else 1.0)
+        inner = np.clip(spots, 0.0, (across - 1, tall - 1))
+        columns, rows = inner.astype(np.int64).T
+        beyond = np.linalg.norm(spots - inner, axis=1)  # for what grows outside the picture and hangs into it
+        hides[good] |= away[rows, columns] + beyond < np.where(hangs[good], 0.5 * wide, long) / metres + 1.0
+    return hides
 
 
 def let_through(mesh: Any, deep: float | npt.NDArray[np.float64], only: Bools | None = None) -> None:

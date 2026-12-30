@@ -661,6 +661,32 @@ class Hanging(Case):
         self.assertLess(float(np.abs(beside).max()), 0.16)
         self.assertLess(float(np.abs(roots[:, 2]).max()), 0.16)
 
+    def test_it_spares_what_has_to_stay_in_sight(self) -> None:
+        """Nothing hangs before a window under the brink, seen from the front, and on both sides of it as much as ever."""
+        bpy.ops.mesh.primitive_cube_add(size=0.4, location=(0.3, -1.0, 0.7))
+        bpy.context.object.name = "Window"
+        window = bpy.data.objects["Window"]
+        view = self.canvas()
+        bpy.ops.mesh.primitive_cube_add(size=2.0)
+        bpy.context.object.name = "Wall"
+        steps = {"do": "poly", "points": [[195, 50], [205, 50], [195, 20], [205, 20]], "faces": [[0, 1, 3, 2]], "name": "Strand"}
+        _ = self.do(steps, view=view)
+        for where in ({"where": "LIP", "size": [1, 1], "count": 150}, {"where": "SIDE", "size": [0.3, 0.3], "count": 500}):
+            for spare in (None, "Window"):
+                with self.subTest(where=where["where"], spare=spare):
+                    _ = self.do({"do": "coat", "what": "Strand", "on": "Wall", "tilt": 0, "turn": 0, "vary": 0, "colours": "OWN", "name": "Grown", "toward": "DOWN", **where,
+                                 **({} if spare is None else {"spare": spare})}, view=view)
+                    grown = places(bpy.data.objects["Grown"]).reshape(-1, 4, 3)
+                    before = (grown[..., 1] < -0.98).all(axis=1)
+                    beside = np.abs(grown[..., 0] - 0.3).min(axis=1)
+                    hides = before & (beside < 0.2) & (grown[..., 2].min(axis=1) < 0.9) & (grown[..., 2].max(axis=1) > 0.5)
+                    self.assertEqual(bool(hides.any()), spare is None)
+                    self.assertGreater(int((before & (beside > 0.35)).sum()), 8)
+                    _ = hand.undo()
+        window.hide_set(True)
+        told = self.do({"do": "coat", "what": "Strand", "on": "Wall", "where": "LIP", "size": [1, 1], "count": 20, "spare": "Window", "colours": "OWN"}, view=view)
+        self.assertIn("nothing of 'Window' shows in this view", " ".join(told["notes"]))
+
     def test_it_says_when_there_is_no_such_place(self) -> None:
         for where, words in (("LIP", "with a drop of 0.3 m beside it"), ("CAVITY", "with a crack about 0.3 m wide")):
             empty()

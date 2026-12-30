@@ -223,6 +223,8 @@ def section_of(kind: str, sides: int) -> tuple[Floats, bool]:
     return np.column_stack([x, y]), True
 
 
+_FINEST = 0.05  # pixels: what is narrower is no outline of a form
+_ACROSS = 6.0  # as many pixels wide as a form is worked out at least
 _STEEP = 2.0  # pixels away from the viewer for each along the line: a lock no longer lies on what falls off faster
 
 
@@ -677,6 +679,15 @@ def _beside(border: Floats, rows: Floats) -> Floats:
     return np.concatenate(out)
 
 
+def _width_of(outline: Floats) -> float:
+    """How wide a closed line is where it is narrow, about: that of its box, or less for a strip that lies aslant in it."""
+    x, y = outline.T
+    ahead = np.roll(outline, -1, axis=0)
+    area = 0.5 * abs(float((x * ahead[:, 1] - ahead[:, 0] * y).sum()))
+    long = float(np.linalg.norm(ahead - outline, axis=1).sum())
+    return min(float(min(np.ptp(outline, axis=0))), 4.0 * area / max(long, 1e-9))
+
+
 def form(work: Work, *, outline: object, thick: float | None = None, back: float = 1.0, profile: str = "ROUND", rim: float = 6,
          name: str = "Form", cell: float | None = None, depth: object = None, nearer: float = 0.0, smooth: bool = True,
          colour: object = None, mirror: object = None) -> dict[str, Any]:
@@ -684,16 +695,20 @@ def form(work: Work, *, outline: object, thick: float | None = None, back: float
     kind = _one_of(profile, "profile", ("ROUND", "FLAT"))
     points = path_arg(outline, "outline", least=3)
     edge = smoothed(points, closed=True) if smooth and len(points) > 3 else points
+    if min(np.ptp(edge, axis=0)) < _FINEST:
+        raise ValueError(f"outline is under {_FINEST:g} pixels across: look closer, draw it larger, or use draw for a line")
+    # What is small in the picture is worked out enlarged: a rib or a stone of a ruin far off has a form too.
+    narrow = max(_width_of(edge), _FINEST)
+    fine = max(_ACROSS / narrow, 1.0)
+    edge = edge * fine
     span = np.ptp(edge, axis=0)
-    if min(span) < 2.0:
-        raise ValueError("outline is under 2 pixels across: look closer, or draw it larger")
-    grid = max(float(max(span)) / 48.0, 2.0) if cell is None else number(cell, "cell", low=1.0, high=1000.0)
+    grid = max(float(max(span)) / 48.0, 2.0) if cell is None else fine * number(cell, "cell", low=0.05, high=1000.0)
     if float(np.prod(span)) / grid ** 2 > 250_000:
-        raise ValueError(f"cell: {grid:g} pixels would make over half a million faces; use a larger one")
+        raise ValueError(f"cell: {grid / fine:g} pixels would make over half a million faces; use a larger one")
     closed = np.concatenate([edge, edge[:1]])
     border = resampled(closed, grid)[0][:-1]
     cover = filled(edge, 0.0, _Wide())
-    scale = min(cover.scale, 160.0 / float(max(span)))
+    scale = min(cover.scale, max(160.0, min(3.0 * float(max(span)) / (fine * narrow), 480.0)) / float(max(span)))
     shape = np.maximum(np.ceil(span * scale).astype(np.int64) + 4, 8)
     y, x = np.mgrid[0:shape[1], 0:shape[0]]
     low = edge.min(axis=0) - 2.0 / scale
@@ -702,12 +717,12 @@ def form(work: Work, *, outline: object, thick: float | None = None, back: float
     peak = float(bulge.max())
     if peak <= 0.0:
         raise ValueError("outline is too narrow to fill: use draw for a line")
-    thickest = 2.0 * peak / scale  # that of a ball, for a round outline
+    thickest = 2.0 * peak / (scale * fine)  # that of a ball, for a round outline
     half = 0.5 * (thickest if thick is None and kind == "ROUND" else number(12 if thick is None else thick, "thick", low=0.0, high=1e5))
 
     # Along the border, rows that run beside it, closer to each other where the form turns faster; inside a square grid. A rim
     # that is cut out of the grid alone is ragged.
-    soft = max(number(rim, "rim", low=0.0, high=1e4), 0.0) if kind == "FLAT" else 0.0
+    soft = fine * number(rim, "rim", low=0.0, high=1e4) if kind == "FLAT" else 0.0
     many = min(max(round(2.0 * soft / grid), 2), 4)
     rows = soft * (1.0 - np.cos(np.linspace(0.0, 0.5 * math.pi, many + 1)[1:])) if kind == "FLAT" else grid * np.array((0.2, 0.7))
     beside = _beside(border, rows[rows > 0.02 * grid])
@@ -741,7 +756,7 @@ def form(work: Work, *, outline: object, thick: float | None = None, back: float
     far = depth_of(work, points, depth)
     size = work.view.pixel_size(far)
     toward = -work.view.direction
-    middle = work.on_plane(found, far - size * number(nearer, "nearer", low=-1e5, high=1e5))
+    middle = work.on_plane(found / fine, far - size * number(nearer, "nearer", low=-1e5, high=1e5))
     behind = number(back, "back", low=0.0, high=4.0)
     build = Build()
     wall = 0.25 * half if kind == "FLAT" else 0.0  # a plate has a side; a cushion comes to an edge
@@ -774,7 +789,7 @@ def form(work: Work, *, outline: object, thick: float | None = None, back: float
     _quads(obj)
     if kind == "FLAT":
         soften(obj, 40.0)
-    work.marks.append(closed)
+    work.marks.append(closed / fine)
     return told_of(work, obj)
 
 

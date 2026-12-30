@@ -497,6 +497,39 @@ class Making(Case):
                 self.assertLess(float(np.std(tilts)), 5.0)
                 _ = hand.undo()
 
+    def test_a_form_that_is_small_in_the_picture_is_whole(self) -> None:
+        """A sill or a stone of a ruin far off is a few pixels wide, or half a pixel: it has the form it has when it is drawn large."""
+        view = self.canvas()  # a pixel is 0.01
+        for profile in ("ROUND", "FLAT"):
+            for wide, high in ((40.0, 20.0), (5.0, 3.0), (30.0, 0.8), (0.5, 0.4)):
+                with self.subTest(profile=profile, wide=wide, high=high):
+                    outline = [[200 + x * wide, 200 + y * high] for x, y in ((-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5))]
+                    _ = self.do({"do": "form", "outline": outline, "smooth": False, "profile": profile, "rim": 0.2 * high, "thick": high, "name": "Stone"}, view=view)
+                    stone = bpy.data.objects["Stone"]
+                    np.testing.assert_allclose(np.array(stone.dimensions[:]), (0.01 * wide, 0.01 * high, 0.01 * high), rtol=0.1)
+                    self.assertTrue(12 <= len(stone.data.polygons) < 12_000, len(stone.data.polygons))
+                    _ = hand.undo()
+        for wide in (3.0, 0.8, 0.3):  # a rib that runs aslant, 60 long
+            with self.subTest(aslant=wide):
+                along, across = np.array((math.cos(0.7), math.sin(0.7))), np.array((-math.sin(0.7), math.cos(0.7)))
+                outline = [(200 + 60 * a * along + wide * b * across).tolist() for a, b in ((-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5))]
+                _ = self.do({"do": "form", "outline": outline, "smooth": False, "profile": "FLAT", "rim": 0.1 * wide, "thick": wide, "name": "Rib"}, view=view)
+                spots = (places(bpy.data.objects["Rib"]) * 100.0)[:, [0, 2]] * (1.0, -1.0)
+                np.testing.assert_allclose([np.ptp(spots @ along), np.ptp(spots @ across)], [60.0, wide], rtol=0.02)
+                shown_ = sum(face.area * max(-face.normal.y, 0.0) for face in bpy.data.objects["Rib"].data.polygons) * 1e4
+                self.assertAlmostEqual(shown_ / (60.0 * wide), 1.0, delta=0.03)  # and no notches in it
+                _ = hand.undo()
+        with self.assertRaisesRegex(ValueError, "under 0.05 pixels across"):
+            _ = self.do({"do": "form", "outline": [[100, 100], [200, 100], [200, 100.01]], "name": "Hair"}, view=view)
+
+    def test_the_step_that_fails_is_named(self) -> None:
+        """Of a hundred forms in one call, which."""
+        good = [[40, 40], [120, 40], [80, 110]]
+        with self.assertRaisesRegex(ValueError, r"step 2 of 3 \(form 'Rib 7'\): .*; nothing was changed"):
+            _ = self.do({"do": "form", "outline": good, "name": "Rib 6"}, {"do": "form", "outline": [[1, 1], [9, 1], [5, 1]], "name": "Rib 7"},
+                        {"do": "form", "outline": good, "name": "Rib 8"}, view=self.canvas())
+        self.assertEqual(len(_eyes.visible()), 0)
+
     def test_draw_follows_the_line(self) -> None:
         """A limb of 40 pixels, 0.4 m, along a vertical line of 200."""
         view = self.canvas()
