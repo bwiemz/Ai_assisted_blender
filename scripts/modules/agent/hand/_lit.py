@@ -58,7 +58,7 @@ from ._water import (
     under_water,
     washed,
 )
-from ._work import CALM, CAST_ON, FINISHED, GROWN, HEWN, LOCK, SHEER, linear
+from ._work import CALM, CAST_ON, FINISHED, GROWN, HEWN, LOCK, SHEER, THROUGH, linear
 
 if TYPE_CHECKING:
     from ..toon import ToonSettings
@@ -90,6 +90,9 @@ _BOUND_WORN = 0.68  # and of that on a figure: its back to the sun is the first 
 _BOUND_GREY = 0.3  # how much of its colours' strength it loses there
 _UNDERFOOT = 0.05  # of a figure's height: how far round its feet the ground is darker
 _GREY = np.array((0.2126, 0.7152, 0.0722))
+_GLEAMS = 0.85  # of the sun, how much comes out of the back of a lock of hair that has next to no thickness
+_FEET = 0.05  # of a figure's height, what of it are its feet
+_SPREAD = 0.4  # of how deep it shines into hair: how far in there it spreads to the sides
 _POKES = 0.5  # of a fall's soft edge, how far rock may stand out of its sheet and still lie under it
 _FOAM_SHADE = 0.42  # of white water in the sun, how light it is in the shade
 _CORNER = np.array((0.42, 0.34, 0.5))  # what is left of the light in a deep corner: a warm violet, never grey
@@ -328,6 +331,40 @@ def _shone_through(base: Floats, normals: Floats, toward: Floats, sunlit: Any, s
     back, through = (faced * lit_)[:, None], ((1.0 - faced) * lit_)[:, None]
     full = np.maximum(base + 0.2 * (base - base.mean(axis=1, keepdims=True)), 0.0) * (1.0, 1.0, 0.62)
     return base * (filled * (1.16, 1.14, 0.72) * (1.0 - 0.5 * through - back) + sun * back) + 0.8 * full * sun * through
+
+
+def _let_through(sight: Sight, part: Any, places: Floats, toward: Floats, only: Any, clouded: npt.NDArray[np.floating] | None) -> Floats | None:
+    """How much of the sun comes through hair and thin cloth to each place, 0 to 1; None where nothing is seen that lets it. The more there
+    is between a place and the sun, whatever it is, the less: so what glows are thin locks, loose tips and hems, and no head. ``clouded``:
+    what the clouds leave each place; a figure has what they leave its feet, all of it, or their borders would run over its back as spots."""
+    deep = np.array([max(float(cast(Any, entry.owner).get(THROUGH, 0.0)), 0.0) for entry in sight.parts])
+    if not (deep[part] > 0.0).any():
+        return None
+    out = np.zeros(len(part))
+    basis = _basis(toward)
+    turn, far = np.arange(_LOOKS) * 2.39996, np.sqrt((np.arange(_LOOKS) + 0.5) / _LOOKS)
+    for whole in _figures(sight, (deep > 0.0) | np.array([_is_worn(entry.owner) for entry in sight.parts])):
+        its = np.isin(part, whole)
+        here = np.flatnonzero(its & (deep[part] > 0.0))
+        if not len(here):
+            continue
+        left = 1.0
+        if clouded is not None:
+            height = places[its, 2]
+            left = float(clouded[its][height <= height.min() + _FEET * np.ptp(height)].mean())
+        flat = places[here] @ basis.T
+        low, high = flat.min(axis=0), flat.max(axis=0)
+        centre, half = 0.5 * (low + high), 0.5 * float((high - low)[:2].max()) * 1.02 + 1e-4
+        seen, texel = shadow_maps([(basis, centre, half)], _MAP, only)[0], 2.0 * half / _MAP
+        into_ = deep[part[here]]
+        x, y = ((flat[:, k] - centre[k]) / texel + 0.5 * _MAP for k in (0, 1))
+        total = np.zeros(len(here))
+        for one, two in zip(np.cos(turn) * far, np.sin(turn) * far, strict=True):
+            across = np.clip((x + one * _SPREAD * into_ / texel).astype(np.int64), 0, _MAP - 1)
+            along = np.clip((y + two * _SPREAD * into_ / texel).astype(np.int64), 0, _MAP - 1)
+            total += np.exp(-np.maximum(seen[along, across] - flat[:, 2], 0.0) / into_)
+        out[here] = left * total / _LOOKS
+    return out
 
 
 def _open_sky(normals: Floats, toward: Floats, light: Light, hard: Any = 1.0) -> Floats:
@@ -797,9 +834,11 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
         facing[grown] = toward  # what lets light through is lit on its far side too
         hewn = np.array([_SKIMS * float(cast(Any, entry.owner).data.get(HEWN, 0.0)) for entry in sight.parts])
         sunlit, free = _shadowed(sight, _on_the_curve(sight, rows, columns, part, places, backs), facing, away, toward, only, sheer, hewn[part] if hewn.any() else None)
+        clouded = None
         if (given.clouds > 0.0 or given.shaded) and toward[2] > 0.0:
             clouded = _clouded(places, toward, given)
             sunlit, free = np.minimum(sunlit, clouded), np.minimum(free, clouded)
+        through = _let_through(sight, part, places, toward, only, clouded)
         # Of a shadow on water little is seen: most of its light is the sky's, thrown back.
         wet = np.array([WATER in entry.owner for entry in sight.parts])
         foam = foam_on(sight, part, rows, columns) if wet.any() else np.zeros(0)
@@ -856,6 +895,9 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
                 dull = found + _BOUND_GREY * given.bind * ((found @ _GREY)[:, None] - found)
                 found += (dull * tone * (0.82 + 0.36 * up[here]) - found) * (1.0 - is_lit[:, None])
             colours[here] = found * (1.0 + (sun - 1.0) * is_lit[:, None])
+            if through is not None:
+                # What comes out on this side took the way through all of it: its colour is fuller than what is thrown back.
+                colours[here] += _GLEAMS * (through[here] * (1.0 - is_lit))[:, None] * sun * base[here] * np.sqrt(base[here])
             if face.any():
                 # A face stays clean: its form is in its own shadow and lines. So does the forehead over it, or a gap in the fringe shows an edge.
                 height = places[here] @ (sight.parts[k].matrix[:3, :3] @ np.array(own.up))

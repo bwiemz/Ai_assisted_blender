@@ -43,7 +43,17 @@ from ._paint import bleed, in_pieces, new_image, noise_at, picture_size, used_el
 from ._picture import encoded, paints_of
 from ._pixels import PAINTED, read_part, write_part
 from ._relief import chipped
-from ._work import CAST_ON, FINISHED, FLOW, HEWN, Work, box_of, check_colour, linear
+from ._work import (
+    CAST_ON,
+    FINISHED,
+    FLOW,
+    HEWN,
+    THROUGH,
+    Work,
+    box_of,
+    check_colour,
+    linear,
+)
 
 Floats = npt.NDArray[np.float64]
 Floats32 = npt.NDArray[np.float32]
@@ -595,7 +605,7 @@ def _at_rest() -> Generator[None]:
 @_at_rest()
 def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None = None, edges: float | None = None, shine: float | None = None,
            part: object = None, under: object = None, ring: float | None = None, line: object = None, width: float | None = None,
-           shadow: object = None, even: float | None = None, cast_on: float | None = None) -> dict[str, Any]:
+           shadow: object = None, even: float | None = None, cast_on: float | None = None, sheer: float | None = None) -> dict[str, Any]:
     """What things are made of, painted and set."""
     from .. import toon
 
@@ -613,6 +623,7 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
     height = None if ring is None else number(ring, "ring", low=-1.0, high=1.0)
     calm = None if even is None else number(even, "even", low=0.0, high=1.0)
     shaded = None if cast_on is None else number(cast_on, "cast_on", low=0.0, high=1.0)
+    deep = None if sheer is None else number(sheer, "sheer", low=0.0, high=100.0)
     if height is None and name == "HAIR":
         height = 0.62
     for obj in found:
@@ -677,10 +688,12 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
             settings["outline_width"] = look.line * min(LINE, 0.004 * max(obj.dimensions[:]))
         settings["uv_map"] = uv_map if len(mesh.uv_layers) > 1 else None
         _ = toon.setup(obj, settings)
-        kept = {key: obj.get(key) for key in (FINISHED, CAST_ON)}
+        kept = {key: obj.get(key) for key in (FINISHED, CAST_ON, THROUGH)}
         obj[FINISHED] = name
         if shaded is not None or not (again or only is not None):
             obj[CAST_ON] = look.cast_on if shaded is None else shaded
+        if deep is not None:
+            obj[THROUGH] = deep
         work.journal.ways.append(look_again(obj, before))
         work.journal.ways.append(partial(_put_back, obj, kept))
         work.touch(obj, moved=False)

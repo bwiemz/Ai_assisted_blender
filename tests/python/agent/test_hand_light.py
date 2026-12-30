@@ -532,6 +532,37 @@ class Lit(Case):
         with self.assertRaisesRegex(ValueError, "sheer"):
             _ = self.do({"do": "poly", "points": [[200, 40], [212, 25], [200, 10], [188, 25]], "name": "Leaf"}, {"do": "coat", "what": "Leaf", "on": "Ball", "sheer": -1})
 
+    def test_the_sun_shines_through_hair(self) -> None:
+        """With the sun behind it what is thin glows in its own colour and what is thick does not, nor anything in the shade of a cloud."""
+        seen = {}
+        for name, sheer in (("dull", None), ("shone", 0.5), ("deeper", 1.0)):
+            empty()
+            obj = ball()
+            view = self.canvas()
+            _ = self.do({"do": "paint", "on": "Ball", "all": True, "colour": "#b98ad0"}, {"do": "finish", "on": "Ball", "kind": "HAIR", "corners": 0, "edges": 0, "shine": 0, "width": 0},
+                        {"do": "light", "side": 180, "height": 4, "rim": 0, "glow": 0, "bind": 0.8}, view=view)
+            self.assertNotIn(_work.THROUGH, obj)
+            if sheer is not None:
+                _ = self.do({"do": "finish", "on": "Ball", "kind": "HAIR", "sheer": sheer}, view=view)
+                self.assertAlmostEqual(obj[_work.THROUGH], sheer)
+            seen[name] = self.seen(view)
+        rim, middle = np.s_[195:205, 103:109], np.s_[195:205, 190:210]
+        self.assertGreater(float(seen["shone"][rim].mean()), 1.15 * float(seen["dull"][rim].mean()))
+        np.testing.assert_allclose(seen["shone"][middle], seen["dull"][middle], atol=0.01)
+        wide = {name: int((picture[200, 100:200].mean(axis=1) > seen["dull"][200, 100:200].mean(axis=1) + 0.03).sum()) for name, picture in seen.items()}
+        self.assertGreater(wide["deeper"], 1.5 * wide["shone"], wide)
+        first = seen["shone"][rim].mean(axis=(0, 1)) - seen["dull"][rim].mean(axis=(0, 1))
+        self.assertGreater(float(first[0]), float(first[1]), first)  # what comes through is of its own colour, and warm as the sun
+        _ = self.do({"do": "light", "shaded": [[200, 296, 300]], "cloud_dark": 1}, view=view)
+        clouded = self.seen(view)[rim]
+        self.assertLess(float(clouded.mean()), 1.05 * float(seen["dull"][rim].mean()))
+        _ = self.do({"do": "light", "sunlit": [[200, 296, 60]]}, view=view)  # its foot is in the sun: so is all of it
+        np.testing.assert_allclose(self.seen(view)[rim].mean(axis=(0, 1)), seen["deeper"][rim].mean(axis=(0, 1)), atol=0.03)
+        _ = hand.undo(3)
+        self.assertNotIn(_work.THROUGH, bpy.data.objects["Ball"])
+        with self.assertRaisesRegex(ValueError, "sheer"):
+            _ = self.do({"do": "finish", "on": "Ball", "kind": "HAIR", "sheer": -1}, view=view)
+
     def test_a_crown_is_leaves_all_through(self) -> None:
         """What shows between the leaves of a crown lets the sun in as they do: left as it is, it is black flecks in what glows."""
         dark = []
