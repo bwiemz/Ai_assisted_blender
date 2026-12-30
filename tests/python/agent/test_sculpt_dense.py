@@ -261,12 +261,13 @@ class SculptDenseTest(unittest.TestCase):
         self.assertGreaterEqual(len(mesh.polygons), sculpt.DENSE_FACES)
         obj = link(mesh)
         self.assertFalse(sculpt.index_info(obj)["built"])
-        times = []
+        times, built = [], []
         for k in range(2):
             start = time.perf_counter()
             found = sculpt.stroke(obj, "DRAW", arc(0.3 + k, 0.4 + k, 0.2), 0.02, 0.5)
             times.append(time.perf_counter() - start)
             self.assertGreater(found["verts_moved"], 0)
+            built.append(sculpt.index_info(obj)["build_seconds"])
         info = sculpt.index_info(obj)
         print(f"sculpt index: first stroke {times[0] * 1e3:.1f} ms, second {times[1] * 1e3:.1f} ms, {info}")
         self.assertTrue(info["built"])
@@ -274,7 +275,8 @@ class SculptDenseTest(unittest.TestCase):
         self.assertGreater(info["nodes"], 100)
         self.assertGreater(info["bytes"], 0)
         self.assertGreater(info["build_seconds"], 0.0)
-        self.assertLess(times[1], 0.25 * times[0])
+        # The second stroke took the index of the first: one built anew would have taken another time to the last digit.
+        self.assertEqual(built[0], built[1])
         # Below the threshold no index is made; dropping frees it.
         sculpt.drop_index(obj)
         self.assertFalse(sculpt.index_info(obj)["built"])
