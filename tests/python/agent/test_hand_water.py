@@ -330,6 +330,82 @@ class Water(Case):
         _ = self.do({"do": "fall", "path": [[200, 108], [200, 200], [200, 296]], "width": 60, "on": "Cliff", "foam": 0, "mist": 0, **options}, view=view)
         return bpy.data.objects["Fall"]
 
+    def alpha(self, fall: bpy.types.Object) -> np.ndarray:
+        """How much a fall hides of what is behind it, its lip first."""
+        return self.colours(fall)[..., 3]
+
+    def colours(self, fall: bpy.types.Object) -> np.ndarray:
+        image = next(node.image for node in fall.material_slots[0].material.node_tree.nodes if node.type == 'TEX_IMAGE' and node.image)
+        pixels = np.empty(len(image.pixels), dtype=np.float32)
+        image.pixels.foreach_get(pixels)
+        return pixels.reshape(image.size[1], image.size[0], 4)[::-1]
+
+    def test_the_lip_of_a_fall_is_the_edge_of_the_rock(self) -> None:
+        """Over a sill it runs from side to side; it has tongues of its own only where one sees no edge."""
+        view = self.canvas()
+        _ = self.do({"do": "add", "kind": "BOX", "at": [200, 200], "metres": [2.0, 1.0, 1.6], "name": "Cliff"}, view=view)
+        cliff = bpy.data.objects["Cliff"]
+        for vertex in cliff.data.vertices:
+            vertex.co.z += 0.12 * vertex.co.x if vertex.co.z > 0.0 else 0.0
+        bpy.context.view_layer.update()
+        eye = hand._eyes.held(view).view
+        middle = eye.project(np.array([[0.0, -0.5, 0.8]]))[0][0]
+        _ = self.do({"do": "fall", "path": [middle.tolist(), [middle[0], middle[1] + 130]], "width": 90, "on": "Cliff", "foam": 0, "mist": 0}, view=view)
+        lip = places(bpy.data.objects["Fall"])[:15]
+        lip = lip[np.abs(lip[:, 0]) < 0.45]
+        off = lip[:, 2] - (0.8 + 0.12 * lip[:, 0])
+        self.assertGreater(len(lip), 6)
+        self.assertLess(float(np.abs(off).max()), 0.05, off)
+
+    def test_water_breaks_over_each_step_of_a_stair(self) -> None:
+        """As white lines, where the steps are, with thin water under each; a wall has none."""
+        steps, high = 24, 1.0 / 12.0
+        spread = []
+        for deep in (high, 0.0):
+            empty()
+            for k in range(steps):
+                bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, deep * k, high * k - 1.0))
+                bpy.context.object.scale = (3.0, 1.0, high)
+                bpy.context.object.name = f"Step{k}"
+            bpy.context.view_layer.update()
+            view = self.canvas()
+            _ = self.do({"do": "merge", "op": "JOIN", "on": "Step0", "with": [f"Step{k}" for k in range(1, steps)]}, view=view)
+            eye = hand._eyes.held(view).view
+            (top, foot), _far = eye.project(np.array([[0.0, -0.5, 0.86], [0.0, -0.5, -1.1]]))
+            _ = self.do({"do": "fall", "path": [top.tolist(), foot.tolist()], "width": 120, "strands": 60, "on": "Step0", "foam": 0.5, "mist": 0}, view=view)
+            shown = self.colours(bpy.data.objects["Fall"])
+            rows = (shown[..., :3].mean(axis=2) * shown[..., 3])[80:900, 200:-200].mean(axis=1)
+            rows -= np.convolve(np.pad(rows, 70, mode="edge"), np.ones(141) / 141, mode="valid")
+            spread.append(float(rows[70:-70].std()))
+        self.assertGreater(spread[0], 5.0 * spread[1], spread)
+
+    def test_a_fall_without_foam_ends_in_threads(self) -> None:
+        """It runs on over an edge there, or into another: cut straight off it is a hem."""
+        _ = self.hewn()
+        view = self.canvas(across=40.0)
+        ends = []
+        for foam in (0.0, 0.5):
+            fall = self.poured(view, strands=60, foam=foam)
+            hides = self.alpha(fall)[:, 150:-150]
+            ends.append((float(hides[500:600].mean()), float(hides[-60:].mean()), hides))
+            bpy.data.objects.remove(fall)
+        self.assertLess(ends[0][1], 0.2 * ends[0][0])
+        self.assertGreater(ends[1][1], 0.5 * ends[1][0])
+        there = ends[0][2][-250:-60].mean(axis=0)
+        self.assertGreater(float(there.std()), 0.05)
+
+    def test_a_fall_can_change_its_colour_on_its_way(self) -> None:
+        """Warm where the sun comes through at its lip, cool in the shade below."""
+        _ = self.hewn()
+        view = self.canvas(across=40.0)
+        shown = self.colours(self.poured(view, colour=["#ffd8a0", "#a0c8ff"], deep=["#c08050", "#5080c0"]))
+        warm = (shown[..., 0] - shown[..., 2]).mean(axis=1)
+        self.assertGreater(float(warm[:100].mean()), 0.15)
+        self.assertLess(float(warm[-100:].mean()), -0.15)
+        self.assertAlmostEqual(float(warm[480:540].mean()), 0.0, delta=0.12)
+        with self.assertRaisesRegex(ValueError, "colour"):
+            _ = self.poured(view, colour=["#ffd8a0", "blueish"])
+
     def test_one_sees_the_rock_between_the_threads_of_a_fall(self) -> None:
         """A sheet that hides all behind it is a strip of cloth."""
         _ = self.hewn()

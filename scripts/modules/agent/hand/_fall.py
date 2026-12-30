@@ -46,10 +46,12 @@ from ._work import (
 Floats = npt.NDArray[np.float64]
 Floats32 = npt.NDArray[np.float32]
 Ints = npt.NDArray[np.int64]
+Bools = npt.NDArray[np.bool_]
 
 _ACROSS = 14  # faces of the sheet, from side to side
 _SIZE = 1024
 _BESIDE = 1.25  # of the width it was given, how wide the sheet is: its outermost streams are single threads
+_ROWS = 160  # of faces, from the lip to the foot of a fall that is large in the picture
 _PER_STREAM = 8.0  # threads: about so many make one of the streams that a fall parts into
 
 
@@ -66,23 +68,23 @@ def fall(work: Work, *, path: object, width: object = 40, on: str | None = None,
     if not isinstance(cast(object, name), str) or not name:
         raise TypeError(f"name must be a name, not {shown(name)}")
     noise = np.random.default_rng(whole(seed, "seed", low=0, high=10**6))
-    light, dark = linear(check_colour(colour, "colour")), linear(check_colour(deep, "deep"))
+    light, dark = _down_the_way(colour, "colour"), _down_the_way(deep, "deep")
     cliff = work.target(points, on, edit=False)
 
     line = smoothed(points) if len(points) > 2 else points
     length = float(np.linalg.norm(np.diff(line, axis=0), axis=1).sum())
-    line = resampled(line, max(length / 60.0, 3.0))[0]
+    line = resampled(line, max(length / _ROWS, 1.2))[0]
     seen, spot = work.parts_of(cliff), np.round(line).astype(np.int64)
     there = seen[np.clip(spot[:, 1], 0, seen.shape[0] - 1), np.clip(spot[:, 0], 0, seen.shape[1] - 1)]
     if not there[0] and there.any() and (over := int(there.argmax())) < 0.4 * len(line):  # drawn from above the edge: it begins at it
         line = line[max(over - 1, 0):]
         work.note(f"fall: the rock's edge is at [{line[0][0]:.0f}, {line[0][1]:.0f}], and it begins there")
     rows = len(line)
-    if rows < 3:
+    if length < 6.0 or rows < 3:
         raise ValueError("path: water falls at least 10 pixels")
     share = np.linspace(0.0, 1.0, rows)
     half = 0.5 * np.interp(share, np.linspace(0.0, 1.0, max(len(widths), 2)), widths if len(widths) > 1 else np.repeat(widths, 2))
-    places, struck = _sheet(work, cliff, line, half)
+    places, struck, breaks = _sheet(work, cliff, line, half)
     down = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(places[:, _ACROSS // 2], axis=0), axis=1))])
     wide = float(np.median(np.linalg.norm(places[:, -1] - places[:, 0], axis=1))) / _BESIDE
     u, v = np.meshgrid(np.linspace(0.0, 1.0, _ACROSS + 1), 1.0 - down / max(float(down[-1]), 1e-9))
@@ -90,8 +92,16 @@ def fall(work: Work, *, path: object, width: object = 40, on: str | None = None,
     faces = np.stack([index[:-1, :-1], index[1:, :-1], index[1:, 1:], index[:-1, 1:]], axis=-1).reshape(-1, 4)
     obj = _made(work, name, places.reshape(-1, 3), faces, np.column_stack([u.ravel(), v.ravel()]))
     image = new_image(work, obj, _SIZE, np.ones(3), alpha=True)
-    white = np.interp(np.linspace(0.0, down[-1], _SIZE), down, struck)
-    write_part(image, 0, 0, np.round(255.0 * _picture(light, dark, white, float(down[-1]) / (_BESIDE * wide), many, noise)).astype(np.uint8))
+    texels = np.linspace(0.0, down[-1], _SIZE)
+    white, over = np.interp(texels, down, struck), np.zeros((_SIZE, _SIZE))
+    if breaks.any():
+        across = np.linspace(0.0, 1.0, _SIZE)
+        rows_ = np.array([np.interp(across, np.linspace(0.0, 1.0, breaks.shape[1]), row) for row in breaks])
+        at = np.interp(texels, down, np.arange(rows, dtype=np.float64))
+        low = np.minimum(at.astype(np.int64), rows - 2)
+        over = rows_[low] + (at - low)[:, None] * (rows_[low + 1] - rows_[low])
+    torn = max(1.0 - spray / 0.3, 0.0)
+    write_part(image, 0, 0, np.round(255.0 * _picture(light, dark, white, over, torn, float(down[-1]) / (_BESIDE * wide), many, noise)).astype(np.uint8))
     material = new_material(work, name, np.ones(3))
     cast(bpy.types.Mesh, obj.data).materials.append(material)
     with_image(work, obj, 0, image, "UVMap")
@@ -107,8 +117,32 @@ def fall(work: Work, *, path: object, width: object = 40, on: str | None = None,
     return {"made": obj.name, "on": cliff.name, "lip": [round(float(value), 1) for value in line[0]], "metres": [round(wide, 2), round(float(down[-1]), 2)]}
 
 
-def _sheet(work: Work, cliff: bpy.types.Object, line: Floats, half: Floats) -> tuple[Floats, Floats]:
-    """Where water flows: rows x across x 3; and how hard it strikes something in each row."""
+def _down_the_way(value: object, name: str) -> Floats:
+    """One colour, or several from the lip down: linear, one for each texel's row, x 1 x 3."""
+    several = isinstance(value, (list, tuple)) and len(value) > 0 and isinstance(value[0], (str, list, tuple))
+    colours = np.array([linear(check_colour(entry, name)) for entry in (cast("Sequence[object]", value) if several else [value])])
+    share = np.linspace(0.0, 1.0, _SIZE)
+    return np.stack([np.interp(share, np.linspace(0.0, 1.0, max(len(colours), 2)), np.resize(colours[:, k], max(len(colours), 2))) for k in range(3)], axis=1)[:, None]
+
+
+def _edge(seen: Bools, start: Floats, back: Floats, far: int) -> Floats | None:
+    """How far each of a row of places is before the edge of the rock, in pixels along ``back``, below 0 when it is over it; None where the rock goes
+    on behind them, so that no edge is there."""
+    reach = np.arange(-far, far + 1)
+    spots = np.round(start[None] + reach[:, None, None] * back[None]).astype(np.int64)
+    inside = (spots >= 0).all(axis=2) & (spots[..., 0] < seen.shape[1]) & (spots[..., 1] < seen.shape[0])
+    on = np.zeros(inside.shape, dtype=bool)
+    on[inside] = seen[spots[inside][:, 1], spots[inside][:, 0]]
+    ends = on & ~np.concatenate([on[1:], on[-1:]])  # rock here and none one pixel farther back
+    if ends.any(axis=0).mean() < 0.7:
+        return None
+    first = np.where(ends.any(axis=0), reach[np.abs(np.where(ends, reach[:, None], 10**6)).argmin(axis=0)], 0)
+    return first.astype(np.float64)
+
+
+def _sheet(work: Work, cliff: bpy.types.Object, line: Floats, half: Floats) -> tuple[Floats, Floats, Floats]:
+    """Where water flows: rows x across x 3; how hard it strikes something about each row; and where in it, rows x across, it breaks over an edge, as
+    over each step of a stair."""
     along = np.gradient(line, axis=0)
     along /= np.maximum(np.linalg.norm(along, axis=1), 1e-9)[:, None]
     across = np.column_stack([along[:, 1], -along[:, 0]])
@@ -117,12 +151,16 @@ def _sheet(work: Work, cliff: bpy.types.Object, line: Floats, half: Floats) -> t
     side = np.linspace(-1.0, 1.0, _ACROSS + 1)
     half = _BESIDE * half
     # Its sides are uneven, each in its own way, but water does not wind down a cliff: what is ragged about them is its threads.
-    ragged = noise_at(np.column_stack([np.tile(np.arange(len(line)) / 14.0, 2), np.repeat((0.0, 40.0), len(line)), np.zeros(2 * len(line))]), 5).reshape(2, -1) - 0.5
+    coarse = len(line) / max(min(len(line), 60), 1)  # rows for one of the sixty that what follows was measured in
+    ragged = noise_at(np.column_stack([np.tile(np.arange(len(line)) / (14.0 * coarse), 2), np.repeat((0.0, 40.0), len(line)), np.zeros(2 * len(line))]), 5).reshape(2, -1) - 0.5
     sides = 1.0 + 0.16 * np.linspace(0.4, 1.0, len(line))[:, None] * np.where(side[None] < 0.0, ragged[0][:, None], ragged[1][:, None]) * np.abs(side)
     pixels = line[:, None] + (side * half[:, None] * sides)[..., None] * across[:, None]
     # It comes over its lip where the rock is lowest first: in two or three tongues, not in a round whole.
     bent = 0.16 + 0.13 * np.sin(4.0 * side + 0.7) + 0.09 * np.sin(9.0 * side + 2.0) + 0.1 * side ** 2
-    pixels += (half[:, None] * np.maximum(bent, 0.0) * np.linspace(1.0, 0.0, len(line))[:, None] ** 3)[..., None] * along[:, None]
+    later = half[0] * np.maximum(bent, 0.0)
+    if (edge := _edge(work.parts_of(cliff), pixels[0], -along[0], max(round(0.45 * float(half[0])), 3))) is not None:
+        later = 0.2 * later - edge  # and where one sees the rock's own edge, that is its lip
+    pixels += (later[None] * (half / half[0])[:, None] * np.linspace(1.0, 0.0, len(line))[:, None] ** 3)[..., None] * along[:, None]
     found = work.places(pixels.reshape(-1, 2), cliff)[0].reshape(len(line), -1, 3)
     good = np.isfinite(found).all(axis=2)
     if good.mean() < 0.4:
@@ -145,6 +183,7 @@ def _sheet(work: Work, cliff: bpy.types.Object, line: Floats, half: Floats) -> t
     lift = 0.05 * float(np.median(half)) * pixel + 1.5 * pixel
     out = np.where(np.isfinite(out), out, level[:, None])
     out = np.clip(out, level[:, None] - 0.9 * half[:, None] * pixel, level[:, None] + 0.9 * half[:, None] * pixel)
+    raw = out.copy()
     for axis in (0, 1):  # over what stands out, not round it: else rock pokes through between two of its corners
         padded = np.pad(out, [(1, 1) if k == axis else (0, 0) for k in (0, 1)], mode="edge")
         out = np.maximum(np.maximum(np.take(padded, np.arange(out.shape[axis]), axis), np.take(padded, np.arange(out.shape[axis]) + 2, axis)), out)
@@ -152,7 +191,11 @@ def _sheet(work: Work, cliff: bpy.types.Object, line: Floats, half: Floats) -> t
         out[:, 1:-1] = 0.25 * out[:, :-2] + 0.5 * out[:, 1:-1] + 0.25 * out[:, 2:]
     held = np.maximum.accumulate(out, axis=0)
     struck = np.concatenate([[0.0], np.diff(held, axis=0).mean(axis=1)]) / max(lift, 1e-9)
-    for _ in range(4):
+    breaks = np.diff(np.maximum.accumulate(raw, axis=0), axis=0, prepend=raw[:1]) / max(2.0 * pixel, 1e-9)
+    padded = np.pad(breaks, ((1, 1), (0, 0)))
+    breaks = np.clip(0.5 * padded[:-2] + padded[1:-1] + 0.5 * padded[2:], 0.0, 1.0)
+    struck *= coarse
+    for _ in range(max(round(4 * coarse ** 2), 1)):
         held[1:-1] = np.maximum(0.25 * held[:-2] + 0.5 * held[1:-1] + 0.25 * held[2:], out[1:-1])
         struck[1:-1] = 0.25 * struck[:-2] + 0.5 * struck[1:-1] + 0.25 * struck[2:]
     held = held + lift * (1.0 + 0.6 * (1.0 - side ** 2))
@@ -161,7 +204,7 @@ def _sheet(work: Work, cliff: bpy.types.Object, line: Floats, half: Floats) -> t
     places = (start + depth[:, None] * ray).reshape(len(line), -1, 3)
     # At its lip it comes from behind the edge.
     places[0] -= 3.0 * lift * outward
-    return places, np.clip(struck, 0.0, 1.0)
+    return places, np.clip(struck, 0.0, 1.0), breaks
 
 
 def _middle(foot: Floats) -> Floats:
@@ -302,9 +345,9 @@ def _threads(slender: float, many: int, noise: np.random.Generator) -> tuple[Flo
     return thick, white
 
 
-def _picture(light: Floats, dark: Floats, struck: Floats, slender: float, many: int, noise: np.random.Generator) -> Floats:
+def _picture(light: Floats, dark: Floats, struck: Floats, breaks: Floats, torn: float, slender: float, many: int, noise: np.random.Generator) -> Floats:
     """The colours of falling water, as displayed, row 0 its foot, and how much each texel hides of what is behind it; ``struck``: how white
-    each row is, from the lip down."""
+    each row is, from the lip down; ``breaks``: where it goes over an edge; ``torn``: how much its end is a fringe of threads."""
     thick, crest = _threads(slender, many, noise)
     x, y = np.meshgrid((np.arange(_SIZE) + 0.5) / _SIZE, (np.arange(_SIZE) + 0.5) / _SIZE)
     fallen, seed = np.sqrt(y * slender), int(noise.integers(1 << 16))
@@ -317,8 +360,19 @@ def _picture(light: Floats, dark: Floats, struck: Floats, slender: float, many: 
     thick = thick * (0.45 + 1.1 * _eased(0.3, 0.7, grain(42.0, 1.5, 1, bent))) * (0.6 + 0.8 * fine)
     hides = (1.0 - np.exp(-1.35 * thick)) * _eased(0.0, 0.03, x) * _eased(0.0, 0.03, 1.0 - x)
     white = np.clip(struck[:, None] + _eased(0.05, 0.0, y), 0.0, 1.0)
+    if breaks.any():  # white along each edge, a little to and fro, and under it thin water through which one sees the riser
+        kernel = np.hanning(161)
+        stepped = _eased(0.1, 0.3, np.convolve(breaks.mean(axis=1), kernel / kernel.sum(), mode="same"))[:, None]
+        row = np.clip((y + 0.006 * (grain(14.0, 0.0, 5) - 0.5)) * _SIZE, 0, _SIZE - 1).astype(np.int64)
+        edge = breaks[row, np.arange(_SIZE)] * _eased(0.35, 0.65, grain(22.0, 7.0, 6))
+        white = np.clip(white * (1.0 - 0.7 * stepped) + 1.3 * edge * stepped, 0.0, 1.0)
+        thick = thick * (1.0 + stepped * (1.5 * edge - 0.3))
+        hides = (1.0 - np.exp(-1.35 * thick)) * _eased(0.0, 0.03, x) * _eased(0.0, 0.03, 1.0 - x)
+    if torn > 0.0:
+        ends = 1.0 - 0.3 * torn * _eased(0.25, 0.75, grain(26.0, 0.0, 7))
+        hides = hides * (1.0 - torn * _eased(0.0, 1.0, (y - ends + 0.14) / 0.14))
     tone = np.clip(0.12 + 0.3 * (1.0 - np.exp(-1.2 * thick)) + 0.75 * (1.0 - np.exp(-1.1 * crest * (0.5 + fine))) + 0.3 * white * (0.4 + fine), 0.0, 1.0)
-    colours = dark + tone[..., None] * (light - dark)
+    colours = dark + tone[..., None] * (light - dark)  # row 0 is the lip here
     return np.concatenate([encoded(colours), np.clip(hides, 0.0, 1.0)[..., None]], axis=-1)[::-1]
 
 
