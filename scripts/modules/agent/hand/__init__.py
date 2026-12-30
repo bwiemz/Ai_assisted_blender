@@ -66,7 +66,7 @@ from ._joint import joint
 from ._land import land
 from ._light import light, mist
 from ._limb import limb
-from ._lit import halved, lit
+from ._lit import beside_falls, halved, lit
 from ._paint import BLENDS, keep_painted
 from ._picture import (
     MODES,
@@ -351,7 +351,7 @@ def _lit_picture(held: Held) -> Any:
     view = held.view
     times = 2 if max(view.width, view.height) <= _SMOOTH else 1
     large = dataclasses.replace(view, width=times * view.width, height=times * view.height)
-    top = lit(see(large, only=held.only, extra=whole_skin), held.only, light=held.drawn.get("light"))
+    top = lit(see(large, only=beside_falls(held.only), extra=whole_skin), held.only, light=held.drawn.get("light"))
     return halved(top) if times == 2 else top
 
 

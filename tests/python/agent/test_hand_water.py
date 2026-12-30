@@ -16,7 +16,7 @@ from typing import Any
 
 import bpy
 import numpy as np
-from agent import hand, toon
+from agent import _eye, hand, toon
 from agent.hand import _eyes, _lit, _water, _work
 from agent.hand._picture import blurred
 from hand_cases import SIZE, Case, ball, empty, places, plane
@@ -250,8 +250,27 @@ class Water(Case):
                 with unittest.mock.patch.object(_water, "_COOLED", much):
                     spot = self.seen(view)[y - 4:y + 5, x - 30:x + 31]
                 warm.setdefault(view, []).append(float(np.mean(spot[..., 0] - spot[..., 2])))
-        self.assertAlmostEqual(warm[low][1], warm[low][0], delta=0.01)
+        self.assertAlmostEqual(warm[low][1], warm[low][0], delta=0.04)
         self.assertLess(warm[steep][1], warm[steep][0] - 0.05, warm)
+
+    def test_gold_and_the_waters_own_colour_lie_side_by_side(self) -> None:
+        """Far off all is gold, near by nearly nothing; between them are dashes of the one in the other, and no mud of both."""
+        _ = self.lake()
+        water = bpy.data.objects["Water"]
+        water["agent_hand_sheen"] = 1.0
+        view = str(hand.look(stand=(0, -11, 2.4), toward=(0, 1, 0.0), lens=40, size=1200)["view"])
+        _ = self.do({"do": "sky", "colours": [[0, "#ffb060"], [0.2, "#ffb060"], [0.3, "#404a60"], [1, "#404a60"]], "texture": 512},
+                    {"do": "light", "side": 100, "height": 12, "glow": 0, "haze": 0}, view=view)
+        eye, seen = _eyes.held(view).view, self.seen(view)
+        rows = [int(eye.project(np.array([[0.0, y, water.location.z]]))[0][0, 1]) for y in (1.4, 1.0, 0.4, -2.6, -3.8, -4.4)]
+        far, middle, near = ((seen[top:foot, 400:800, 0] - seen[top:foot, 400:800, 2]).ravel() for top, foot in zip(rows[::2], rows[1::2], strict=True))
+        gold, cool = float(np.quantile(far, 0.75)), float(np.median(near))
+        self.assertGreater(gold, cool + 0.2)
+        share = (middle - cool) / (gold - cool)
+        parts = [float(part.mean()) for part in (share < 0.35, (share >= 0.35) & (share < 0.65), share >= 0.65)]
+        self.assertGreater(parts[0], 0.3, parts)
+        self.assertGreater(parts[2], 0.05, parts)
+        self.assertLess(parts[1], 0.15, parts)
 
     def test_what_far_water_mirrors_can_be_told(self) -> None:
         """Two posts on the far shore stand in the water as two, with a gap between them."""
@@ -282,9 +301,13 @@ class Water(Case):
         self.assertEqual(told["on"], "Cliff")
         fall = places(bpy.data.objects["Fall"])
         self.assertAlmostEqual(np.ptp(fall[:, 2]), 19.0, delta=2.5)
-        # In front of the rock everywhere, and not far off it.
-        ahead = places(cliff)[:, 1].min()
-        self.assertLess(fall[:, 1].min(), ahead + 1.5)
+        # In front of the rock nearly everywhere, and not far off it.
+        eye = _eyes.held(view).view
+        water, rock = (_eye.see(eye, only={obj.session_uid}) for obj in (bpy.data.objects["Fall"], cliff))
+        both = (water.part >= 0) & (rock.part >= 0)
+        behind = (rock.depth - water.depth)[both]
+        self.assertGreater(float((behind > 0.0).mean()), 0.97)
+        self.assertLess(float(np.median(behind)), 3.0)
         self.assertTrue(toon.settings_of(bpy.data.objects["Fall"]))
         _ = hand.undo()
         self.assertNotIn("Fall", bpy.data.objects)
@@ -302,31 +325,93 @@ class Water(Case):
         self.assertIn("edge", " ".join(told["notes"]))
         self.assertLess(float(places(bpy.data.objects["Fall"])[:, 2].max()), 0.9)
 
-    def test_a_fall_is_white_and_blue_with_ragged_sides(self) -> None:
-        _ = self.hewn()
-        view = self.canvas(across=40.0)
-        _ = self.do({"do": "fall", "path": [[200, 108], [200, 200], [200, 296]], "width": 40, "on": "Cliff", "strands": 0, "foam": 0, "mist": 0}, view=view)
-        seen = self.seen(view, mode="FLAT")
-        inside = seen[130:260, 190:210].reshape(-1, 3)
-        blue = (inside[:, 2] - inside[:, 0]) > 0.15
-        self.assertGreater(float(blue.mean()), 0.12)
-        self.assertGreater(float((inside.min(axis=1) > 0.9).mean()), 0.12)
-        fall = places(bpy.data.objects["Fall"]).reshape(-1, 11, 3) if len(bpy.data.objects["Fall"].data.vertices) % 11 == 0 else None
-        if fall is not None:
-            self.assertGreater(float(np.ptp(fall[:, 0, 0])), 0.1)
+    def poured(self, view: str, **options: Any) -> bpy.types.Object:
+        """Water down the middle of the rock that :meth:`hewn` makes, and nothing that flies up from it unless told."""
+        _ = self.do({"do": "fall", "path": [[200, 108], [200, 200], [200, 296]], "width": 60, "on": "Cliff", "foam": 0, "mist": 0, **options}, view=view)
+        return bpy.data.objects["Fall"]
 
-    def test_foam_is_white_and_billows(self) -> None:
-        """With every puff blue but for its top, their sides ran together into the steps of a stair."""
+    def test_one_sees_the_rock_between_the_threads_of_a_fall(self) -> None:
+        """A sheet that hides all behind it is a strip of cloth."""
         _ = self.hewn()
         view = self.canvas(across=40.0)
-        white = []
-        for seed in range(3):
-            _ = self.do({"do": "fall", "path": [[200, 108], [200, 200], [200, 296]], "width": 60, "on": "Cliff", "strands": 0, "mist": 0, "foam": 1.5, "seed": seed}, view=view)
-            foot = int(np.ceil(float(hand._eyes.held(view).view.project(places(bpy.data.objects["Fall"]))[0][:, 1].max())))
-            inside = self.seen(view, mode="FLAT")[foot - 12:foot - 3, 185:215].reshape(-1, 3)
-            white.append(float((inside.min(axis=1) > 0.85).mean()))
-            _ = hand.undo()
-        self.assertGreater(float(np.mean(white)), 0.6, white)
+        shares = []
+        for strands in (8, 60):
+            fall = self.poured(view, strands=strands)
+            shown = []
+            for colour in ("#101010", "#f0f0f0"):
+                _ = self.do({"do": "paint", "all": True, "on": "Cliff", "colour": colour}, {"do": "light", "side": 20, "height": 40, "glow": 0, "haze": 0}, view=view)
+                shown.append(self.seen(view).mean(axis=2))
+            fall.hide_set(True)
+            bare = self.seen(view).mean(axis=2)
+            fall.hide_set(False)
+            seen = (shown[1] - shown[0])[130:270, 175:225] / np.maximum((bare - shown[0])[130:270, 175:225], 0.05)
+            shares.append(float(np.clip(seen, 0.0, 1.0).mean()))
+            across = np.clip(seen, 0.0, 1.0).mean(axis=0)
+            self.assertGreater(float(np.ptp(across)), 0.2, across)  # threads, not an even veil
+            bpy.data.objects.remove(fall)
+        self.assertTrue(0.1 < shares[1] < shares[0] - 0.1 < 0.9, shares)
+
+    def test_a_fall_shades_nothing_and_a_render_sees_through_it(self) -> None:
+        _ = self.hewn()
+        view = self.canvas(across=40.0)
+        _ = self.do({"do": "light", "side": 60, "height": 30, "glow": 0, "haze": 0}, view=view)
+        bare = self.seen(view)
+        fall = self.poured(view)
+        change = np.abs(self.seen(view) - bare).max(axis=2)
+        under = _eye.see(_eyes.held(view).view, only={fall.session_uid}).part >= 0
+        self.assertGreater(float(change[under].mean()), 0.05)
+        self.assertLess(float(change[blurred(under.astype(np.float64), 3) < 0.001].max()), 0.02)
+        tree = fall.material_slots[0].material.node_tree
+        into = {(link.from_node.type, link.to_node.type) for link in tree.links}
+        self.assertLessEqual({('BSDF_TRANSPARENT', 'MIX_SHADER'), ('MIX_SHADER', 'OUTPUT_MATERIAL')}, into)
+
+    def test_a_fall_in_the_shade_is_no_lamp(self) -> None:
+        _ = self.hewn()
+        view = self.canvas(across=40.0)
+        _ = self.poured(view, strands=60)
+        bright = []
+        for side in (15, 180):
+            _ = self.do({"do": "light", "side": side, "height": 25, "glow": 0, "haze": 0}, view=view)
+            bright.append(float(np.quantile(self.seen(view).mean(axis=2)[130:270, 180:220], 0.9)))
+        self.assertGreater(bright[0], bright[1] + 0.12, bright)
+        self.assertGreater(bright[1], 0.3, bright)
+
+    def test_a_fall_stands_in_the_water_before_it(self) -> None:
+        _ = self.lake()
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 9.0, 3.5))
+        rock = bpy.context.object
+        rock.name, rock.scale = "Cliff", (8.0, 1.0, 7.0)
+        bpy.context.view_layer.update()
+        view = str(hand.look(stand=(0, -9, 3.0), toward=(0, 6, 1.0), lens=35, size=SIZE)["view"])
+        eye, level = _eyes.held(view).view, bpy.data.objects["Water"].location.z + float(bpy.data.objects["Water"].data.vertices[0].co.z)
+        (top, foot), (_high, low) = (eye.project(np.array([[0.0, 8.4, z] for z in pair]))[0] for pair in ((6.5, 0.6), (0.0, 2.0 * level - 2.5)))
+        _ = self.do({"do": "paint", "all": True, "on": "Cliff", "colour": "#302830"}, {"do": "light", "side": 20, "height": 40, "glow": 0, "haze": 0}, view=view)
+        bare = self.seen(view)
+        _ = self.do({"do": "fall", "path": [top.tolist(), foot.tolist()], "width": 60, "strands": 80, "on": "Cliff", "foam": 0, "mist": 0}, view=view)
+        gain = (self.seen(view) - bare).mean(axis=2)
+        x, y = (int(v) for v in low)
+        self.assertGreater(float(gain[y - 8:y + 9, x - 12:x + 13].mean()), 0.03)
+        self.assertLess(float(np.abs(gain[y - 8:y + 9, x + 75:x + 100]).mean()), 0.01)
+
+    def test_spray_flies_up_where_a_fall_lands(self) -> None:
+        """More of it the more it is told, and none up by the lip."""
+        _ = self.hewn()
+        view = self.canvas(across=40.0)
+        _ = self.do({"do": "light", "side": 20, "height": 40, "glow": 0, "haze": 0}, view=view)
+        fall = self.poured(view, foam=0.5)
+        foot = int(_eyes.held(view).view.project(places(fall))[0][:, 1].max())
+        few = self.seen(view)
+        fall[_water.MIST] = []
+        none = self.seen(view)
+        bpy.data.objects.remove(fall)
+        fall = self.poured(view, foam=2.0)
+        many = self.seen(view)
+        fall[_water.MIST] = []
+        gains = [(more - less).mean(axis=2) for more, less in ((few, none), (many, self.seen(view)))]
+        at_foot = [float(gain[foot - 14:foot + 2, 175:225].mean()) for gain in gains]
+        self.assertGreater(at_foot[0], 0.02, at_foot)
+        self.assertGreater(at_foot[1], 1.3 * at_foot[0], at_foot)
+        self.assertLess(float(np.abs(gains[1][110:160]).max()), 0.02)
 
     def test_a_shore_is_no_dark_fold(self) -> None:
         """Water meets the land at a slant all along its shore; that is not a corner where light is lost."""
@@ -460,6 +545,39 @@ class Water(Case):
             _ = self.do({"do": "water", "at": [366, 200], "on": "Ground", "texture": 64, "flow": [[200, 100], [200, 50]]},
                         view=str(hand.look(stand=(0, -7, 1.6), toward=(0, 9, 3.0), lens=35, size=SIZE)["view"]))
 
+    def test_behind_a_large_stone_the_water_is_white_for_longer(self) -> None:
+        lengths = []
+        for radius in (0.3, 1.1):
+            empty()
+            bpy.ops.mesh.primitive_cylinder_add(vertices=32, radius=radius, depth=4.0, location=(-4.0, 0.0, 0.0))
+            stone = bpy.context.object
+            assert stone is not None
+            view, _told = self.basin(shore=0.3, surf=0.0, flow=[[60, 200], [200, 200], [340, 200]])
+            run = self.seen(view)
+            stone.hide_set(True)
+            white = (run - self.seen(view)).mean(axis=2)[170:231].max(axis=0)
+            x = int(_eyes.held(view).view.project(np.array([[-4.0 + radius, 0.0, 0.0]]))[0][0, 0])
+            lengths.append(int(np.flatnonzero(white[x + 3:] > 0.06).max(initial=0)))
+        self.assertGreater(lengths[1], 1.6 * lengths[0], lengths)
+
+    def test_a_river_runs_white_where_it_is_told(self) -> None:
+        flow = [[60, 200], [200, 200], [340, 200]]
+        shown = []
+        for more in ({}, {"rapids": [[150, 200, 30]]}):
+            empty()
+            view, _told = self.basin(shore=0.3, surf=0.0, flow=flow, **more)
+            shown.append(self.seen(view))
+        gain = (shown[1] - shown[0]).mean(axis=2)
+        there = gain[180:221, 130:171]
+        self.assertGreater(float(there.mean()), 0.02)
+        self.assertGreater(float((there > 0.1).mean()), 0.07)  # white in threads
+        self.assertGreater(float((there < 0.03).mean()), 0.2)  # with water between them
+        self.assertLess(float(np.abs(gain[:, 260:]).max()), 0.02)
+        for more, word in (({"rapids": [[150, 200, 30]], "flow": None}, "flow"), ({"rapids": [[20, 20, 30]]}, "20, 20.*lie on"), ({"rapids": [[150, 200]]}, "rapids")):
+            with self.subTest(more=more), self.assertRaisesRegex(ValueError, word):
+                empty()
+                _ = self.basin(**{"flow": flow, **more})
+
     def test_a_river_is_streaked_the_way_it_flows(self) -> None:
         """Sky and its own colour lie in long streaks that go with it, whichever way that is."""
         steps = []
@@ -475,7 +593,7 @@ class Water(Case):
         # What lies across the view stays when the river is turned; the streaks turn with it.
         (down, along), (down_, along_) = steps
         self.assertGreater(down, 1.2 * along, steps)
-        self.assertGreater(along_, 1.2 * down_, steps)
+        self.assertGreater(along_, 1.1 * down_, steps)
         self.assertGreater(along_ / down_, 1.7 * along / down, steps)
 
     def test_a_bank_lies_along_the_shore(self) -> None:

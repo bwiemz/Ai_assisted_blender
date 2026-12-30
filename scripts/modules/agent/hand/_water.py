@@ -18,6 +18,7 @@ from __future__ import annotations
 __all__ = ("BANK", "FALLING", "MIST", "WATER", "as_lines", "cut_at", "flooded", "foam_on", "in_world", "into", "mirrored", "under_water", "washed", "water")
 
 import math
+from collections.abc import Sequence
 from typing import Any, cast
 
 import bpy
@@ -70,15 +71,23 @@ _SHEEN = "agent_hand_sheen"
 _RIPPLES = "agent_hand_ripples"
 #: The property of water that flows: places along its way (its own space), from where it comes to where it goes.
 _FLOW = "agent_hand_flow"
-_WAKE = 9.0  # of the width of its shore: how far foam drifts from what it breaks on
+#: The property of water that runs white in places: of each the place (its own space, on the level) and how many metres it reaches.
+_RAPIDS = "agent_hand_rapids"
+_WAKE = 22.0  # of the width of its shore: how far foam drifts from what it breaks on, at least
+_TRAILS = 3.2  # of the width of a stone: how far foam drifts from that
+_COLLAR = 0.05  # of the width of a stone: how wide the foam round it is
 _SHALLOW = 0.62  # how much less is mirrored where one sees all of the bed
-_GLOWS = 2.2  # how much brighter than the sky over the horizon its glow on water is: any darker, and an evening's gold is mud
-_STEEP = (0.12, 0.26)  # between which slants (the sine of the angle) it goes: a veil of peach over blue green is mud, so it is short
-_RUFFLED = 0.9  # how much less of it lies where the wind goes, between its streaks
+_GLOWS = 3.0  # how much brighter than the sky over the horizon its glow on water is: any darker, and an evening's gold is mud
+_TURNS = (0.12, 0.3)  # between which slants (the sine of the angle) water turns from the gold of the low sky to the cool of the high one
+_TORN = 0.2  # how soft the border of a dash is on that way: one half gold over blue green is mud, so each dash is the one or the other
+_FRAYED = (1.6, 1.2, 1.0)  # how much dashes across the view, small waves and patches of wind have to say in which of the two a place is
+_RUFFLED = 0.9  # how much less of the glow lies where the wind goes
+_STREAKED = (0.36, 0.64)  # of the noise that parts a river's smooth streaks from its rough ones, from where to where the one goes over into the other
+_ALONG = 0.45  # how much of what a wind does to its glow the streaks of a river do: hard ones that cross the dashes make a plaid of it
+_DASHED, _BENT = 2.6, 1.2  # how many times as long as a small wave the dashes of gold are, and how much they are bent: long and straight ones are stripes
 _FULLER = 0.8  # how much more of a hue what is mirrored has than the thing itself
-_LANE = (0.1, 0.2, 1.0)  # the lane of that glow under a low sun: how wide in radians, how much wider under a steep look, how strong
-_COOLED = 0.55  # of the hue of the sky high up, what is mirrored has where one looks into the water steeply
-_COOLS = (0.14, 0.36)  # between which slants it takes that on: gold that ends at blue green in one step is a patch of paint
+_LANE = (0.13, 0.25, 1.0)  # the lane of that glow under a low sun: how wide in radians, how much wider under a steep look, how strong
+_COOLED = 0.6  # of the hue of the sky high up, what is mirrored has where one looks into the water steeply
 _SMEARED = (0.022, 0.006)  # of the longer side: how far what is mirrored from far off is drawn out, down and across
 _APART = 0.12  # and from how far off, as a share of the way from the eye by that and on: a third is still sharp there
 _FINGERS = 0.007  # of the longer side: how far its borders reach into one another, in dashes that lie across the view
@@ -89,7 +98,7 @@ _FACES = 72
 
 def water(work: Work, *, at: object, rise: float = 0.0, colour: object = "#7fe0d4", deep: object = "#1c78b4", foam: object = "#ffffff",
           clear: float | None = None, shore: float | None = None, on: str | None = None, name: str = "Water", texture: int | None = None,
-          mirror: float = 1.0, sheen: float = 0.0, ripples: float = 1.0, surf: float = 0.3, flow: object = None, seed: int = 0) -> dict[str, Any]:
+          mirror: float = 1.0, sheen: float = 0.0, ripples: float = 1.0, surf: float = 0.3, flow: object = None, rapids: object = None, seed: int = 0) -> dict[str, Any]:
     """Fill the hollow of a ground with water, as high as the ground is at a pixel."""
     point = point_arg(at, "at")
     ground = work.target(point[None], on)
@@ -134,12 +143,29 @@ def water(work: Work, *, at: object, rise: float = 0.0, colour: object = "#7fe0d
         way = course[np.isfinite(course).all(axis=1)]
         if len(way) < 2:
             raise ValueError("flow: that line does not lie on the water; draw it along the river as the view shows it, from where it comes")
+    white_: Floats | None = None
+    if rapids is not None:
+        if way is None:
+            raise ValueError("rapids: only water with a 'flow' runs white")
+        rings = np.array([[number(value, "rapids", low=-1e5, high=1e5) for value in cast("Sequence[object]", entry)] for entry in cast("Sequence[object]", rapids)], dtype=np.float64)
+        if rings.ndim != 2 or rings.shape[1] != 3 or (rings[:, 2] <= 0.0).any():
+            raise ValueError("rapids: give places as [[x, y, how many pixels round it], ...]")
+        middles = _on_level(work.view, rings[:, :2], level)
+        cell = np.floor((np.nan_to_num(middles[:, :2], nan=np.inf) - low) / span * wet.shape[::-1])
+        within = ((cell >= 0) & (cell < wet.shape[::-1])).all(axis=1)
+        column, row = np.where(within[:, None], cell, 0).astype(np.int64).T
+        if len(dry := np.flatnonzero(~within | ~wet[row, column])):
+            raise ValueError(f"rapids: [{rings[dry[0], 0]:g}, {rings[dry[0], 1]:g}] does not lie on the water")
+        reach = rings[:, 2] * np.array([work.view.pixel_size(max(float(d), 1e-3)) for d in work.view.project(middles)[1]])
+        white_ = np.column_stack([middles, reach])
     # As deep as one sees into it, or half as deep as it mostly is.
     clearly = max(0.55 * float(np.quantile(bed[wet], 0.7)), 1e-3) if clear is None else number(clear, "clear", low=1e-3, high=1e4)
     obj[_EDGE], obj[_MIRROR], obj[_CLEAR], obj[_SHEEN], obj[_RIPPLES] = max(edge, 1e-6), thrown, clearly, glowing, ruffled
     if way is not None:
         obj[_FLOW] = (way - np.array(obj.location[:])).astype(np.float64).ravel().tolist()
-    texels, white = _painted(_others(obj, ground, low, high, level), low, high, level, wet, bed, size, chance, max(edge, 1e-6), clearly, lapped,
+    if white_ is not None:
+        obj[_RAPIDS] = (white_ - (*obj.location[:], 0.0)).ravel().tolist()
+    texels, white = _painted(_others(obj, ground, low, high, level)[0], low, high, level, wet, bed, size, chance, max(edge, 1e-6), clearly, lapped,
                              (linear(check_colour(colour, "colour")), linear(check_colour(deep, "deep")), linear(check_colour(foam, "foam"))))
     image = new_image(work, obj, size, encoded(texels[0, 0]), alpha=True)
     out = np.empty((size, size, 4), dtype=np.uint8)
@@ -250,9 +276,11 @@ def _sheet(work: Work, name: str, low: Floats, high: Floats, level: float, wet: 
     return obj
 
 
-def _others(own: bpy.types.Object, ground: bpy.types.Object | None, low: Floats, high: Floats, level: float) -> Surface | None:
-    """What else stands in the water, cut at its level: segments, as triangles without width. Without ``ground``, what the water lies in is none of it."""
+def _others(own: bpy.types.Object, ground: bpy.types.Object | None, low: Floats, high: Floats, level: float) -> tuple[Surface | None, Floats]:
+    """What else stands in the water, cut at its level: segments, as triangles without width; and how wide the thing is that each is of.
+    Without ``ground``, what the water lies in is none of it."""
     found: list[Floats] = []
+    sizes: list[Floats] = []
     for obj in visible():
         if obj.type != 'MESH' or obj in (own, ground) or WATER in obj or BANK in obj:
             continue
@@ -263,8 +291,11 @@ def _others(own: bpy.types.Object, ground: bpy.types.Object | None, low: Floats,
         a, b = corners.min(axis=0), corners.max(axis=0)
         if a[2] > level or b[2] < level or (a[:2] > high).any() or (b[:2] < low).any() or ((a[:2] <= low) & (b[:2] >= high)).all() or len(mesh.polygons) > 400_000:
             continue
-        found.append(cut_at(in_world(obj), level))
-    return as_lines(np.concatenate(found)) if sum(len(entry) for entry in found) else None
+        lines = cut_at(in_world(obj), level)
+        if len(lines):
+            found.append(lines)
+            sizes.append(np.full(len(lines), float(np.ptp(lines.reshape(-1, 3)[:, :2], axis=0).mean())))
+    return (as_lines(np.concatenate(found)), np.concatenate(sizes)) if found else (None, np.zeros(0))
 
 
 def cut_at(surface: Surface, level: float) -> Floats:
@@ -290,7 +321,7 @@ def as_lines(ends: Floats) -> Surface:
     return Surface(ends.reshape(-1, 3), np.column_stack([2 * k, 2 * k + 1, 2 * k + 1]))
 
 
-def _eased(low: float, high: float, x: Any) -> Any:
+def _eased(low: Any, high: Any, x: Any) -> Any:
     t = np.clip((x - low) / (high - low), 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
 
@@ -410,14 +441,24 @@ def washed(sight: Sight, part: Any, places: Floats, base: Floats, foam: Floats) 
         if len(near):
             uneven = noise_at(places[near] * (1.0, 1.0, 0.0) / (3.0 * edge), 17)
             base[near] *= (1.0 - 0.42 * _eased(0.15, 0.0, up[near] - 0.3 - 0.9 * uneven))[:, None] * (1.0, 1.0, 1.03)
-        lines = _others(own, None, low[:2], high[:2], float(high[2]))
         here = np.flatnonzero(part == k)
-        if lines is None or not len(here):
+        if not len(here):
             continue
-        # In water that flows foam drifts far from what it breaks on.
-        met = lines.nearest(places[here], reach=2.6 * edge if own.get(_FLOW) is None else (2.6 + 2.5 * _WAKE) * edge)
+        course = _course(own, places[here])
+        if course is not None and own.get(_RAPIDS) is not None:
+            ran = _white_water(own, places[here], course)
+            base[here] += (0.92 * ran)[:, None] * (0.95 - base[here])
+            foam[here] = np.maximum(foam[here], ran)
+        lines, sizes = _others(own, None, low[:2], high[:2], float(high[2]))
+        if lines is None:
+            continue
+        # In water that flows foam drifts far from what it breaks on, and farther from what is larger.
+        sizes = np.minimum(sizes, 24.0 * edge)
+        trails = np.maximum(_WAKE * edge, _TRAILS * sizes)
+        met = lines.nearest(places[here], reach=2.6 * max(edge, _COLLAR * float(sizes.max())) + (0.0 if course is None else float(trails.max())))
         close = met.triangle >= 0
-        here, away = here[close], met.distance[close] / edge
+        here, each = here[close], np.maximum(edge, _COLLAR * sizes[met.triangle[close]])
+        away = met.distance[close] / each
         if not len(here):
             continue
         flat = places[here] * (1.0, 1.0, 0.0)
@@ -427,9 +468,11 @@ def washed(sight: Sight, part: Any, places: Floats, base: Floats, foam: Floats) 
         # It comes and goes round a thing: a whole ring is drawn with compasses.
         some = 0.25 + 0.75 * _eased(0.38, 0.56, noise_at(flat / (5.0 * edge), 9))
         white = np.maximum(0.85 * full, 0.6 * loose) * some
-        course = _course(own, places[here])
         if course is not None:
-            white = np.maximum(white, _wake(lines, places[here], course, edge))
+            drift, along, across = course
+            # It does not wait round a stone, as in still water: the stream takes it.
+            white = np.maximum(0.85 * full * some, 0.25 * loose * some)
+            white = np.maximum(white, _wake(lines, sizes, trails, places[here], (drift[close], along[close], across[close]), edge))
         base[here] += (0.9 * white)[:, None] * (0.95 - base[here])
         foam[here] = np.maximum(foam[here], white)
 
@@ -452,22 +495,63 @@ def _course(own: Any, places: Floats) -> tuple[Floats, Floats, Floats] | None:
     return drift, along, np.where(off[:, 1] * drift[:, 0] - off[:, 0] * drift[:, 1] < 0.0, -1.0, 1.0) * near.distance
 
 
-def _wake(lines: Surface, places: Floats, course: tuple[Floats, Floats, Floats], edge: float) -> Floats:
-    """How much foam there is at places downstream of what a water breaks on: threads that tear as they go."""
+def _lace(places: Floats, cell: float, seed: int) -> Floats:
+    """Foam as it lies on water: threads round holes, 1 on a thread and 0 in a hole, the holes about ``cell`` metres wide."""
+    flat = places * (1.0, 1.0, 0.0) / cell
+    bent = np.column_stack([noise_at(0.7 * flat, seed), noise_at(0.7 * flat, seed + 1), np.zeros(len(flat))]) - 0.5
+    ridge = np.abs(noise_at(flat + 1.1 * bent, seed + 2) - 0.5)
+    finer = np.abs(noise_at(2.3 * flat + 0.8 * bent, seed + 3) - 0.5)
+    return np.maximum(_eased(0.13, 0.03, ridge), 0.7 * _eased(0.1, 0.02, finer))
+
+
+def _wake(lines: Surface, sizes: Floats, trails: Floats, places: Floats, course: tuple[Floats, Floats, Floats], edge: float) -> Floats:
+    """How much foam there is at places downstream of what a water breaks on, ``sizes`` wide and for ``trails`` metres: threads that tear
+    as they go, along both its sides most."""
     out = np.zeros(len(places))
-    far = 2.5 * _WAKE * edge
     drift, along, across = course
-    # Drawn out along its way, and finer across it.
-    thread = noise_at(np.column_stack([along / (9.0 * edge), across / (0.8 * edge), np.zeros(len(places))]), 31)
+    # Drawn out along its way, and finer across it; no thread of it runs straight.
+    sway = 1.7 * edge * (noise_at(np.column_stack([along / (5.0 * edge), across / (6.0 * edge), np.zeros(len(places))]), 30) - 0.5)
+    thread = noise_at(np.column_stack([along / (7.0 * edge), (across + sway) / (0.9 * edge), np.zeros(len(places))]), 31)
+    lace = _lace(places, 2.4 * edge, 33)
     lump = noise_at(np.column_stack([along / (2.2 * edge), across / (1.1 * edge), np.ones(len(places))]), 32)
-    for share in np.linspace(0.06, 1.0, 12).tolist():
+    for back in (np.linspace(0.05, 1.0, 14) ** 1.3 * float(trails.max())).tolist():
         spots = places.copy()
-        spots[:, :2] -= share * far * drift
-        met = lines.nearest(spots, reach=2.6 * edge)
-        near = np.where(met.triangle >= 0, met.distance, np.inf) / edge
+        spots[:, :2] -= back * drift
+        met = lines.nearest(spots, reach=2.6 * max(edge, 0.12 * float(sizes.max())))
+        size, trail = sizes[np.maximum(met.triangle, 0)], trails[np.maximum(met.triangle, 0)]
+        near = np.where(met.triangle >= 0, met.distance, np.inf) / np.maximum(edge, 0.12 * size)
+        share = np.clip(back / trail, 0.0, 1.0)
         fades = (1.0 - share) ** 0.8
         out = np.maximum(out, fades * _eased(2.4, 0.6, near) * _eased(0.32 + 0.24 * share, 0.46 + 0.24 * share, 0.6 * thread + 0.4 * lump))
-    return 0.9 * out
+    # Whole only close behind the thing; then holes open in it.
+    return 0.9 * out * (0.3 + 0.7 * np.maximum(lace, _eased(0.62, 0.9, out)))
+
+
+def _white_water(own: Any, places: Floats, course: tuple[Floats, Floats, Floats]) -> Floats:
+    """How much foam there is at places where a river runs fast over its bed: short waves that stand across it and break, and between
+    them streaks that go with it, thick in the middle of a rapid and few towards its ends."""
+    matrix = world_matrix(own)
+    rings = np.array(own.get(_RAPIDS), dtype=np.float64).reshape(-1, 4)
+    middles = rings[:, :3] @ matrix[:3, :3].T + matrix[:3, 3]
+    _drift, along, across = course
+    out = np.zeros(len(places))
+    for middle, reach in zip(middles, rings[:, 3], strict=True):
+        away = np.linalg.norm(places[:, :2] - middle[:2], axis=1) / reach
+        near = np.flatnonzero(away < 1.0)
+        if not len(near):
+            continue
+        a, c, flat = along[near] / reach, across[near] / reach, places[near, :2] / reach
+        much = _eased(1.0, 0.25, away[near] + 0.7 * (noise_at(np.column_stack([1.6 * flat, np.zeros(len(near))]), 41) - 0.5))
+        bent = noise_at(np.column_stack([a / 0.5, c / 0.35, np.zeros(len(near))]), 42) - 0.5
+        waves = noise_at(np.column_stack([a / 0.075 + 3.0 * bent, c / 0.24, np.ones(len(near))]), 43)
+        streaks = noise_at(np.column_stack([a / 0.5, c / 0.05 + 2.0 * bent, np.full(len(near), 2.0)]), 44)
+        torn = noise_at(np.column_stack([flat / 0.035, np.full(len(near), 3.0)]), 45)
+        value = 0.42 * waves + 0.38 * streaks + 0.2 * torn
+        level = 0.66 - 0.19 * much
+        lace = _lace(places[near], 0.05 * reach, 46)
+        broken = _eased(level, level + 0.09, value)
+        out[near] = np.maximum(out[near], np.minimum(3.0 * much, 1.0) * broken * (0.35 + 0.65 * np.maximum(lace, _eased(level + 0.08, level + 0.17, value))))
+    return out
 
 
 def under_water(sight: Sight, only: Any) -> set[int]:
@@ -540,9 +624,10 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     turn = np.array(((view.view_to_world[0, 0], view.view_to_world[1, 0]), (-view.view_to_world[1, 0], view.view_to_world[0, 0])))
     lying = there[:, :2] @ turn.T
     # Wind in patches: where it ruffles the water one sees the water, and what is mirrored lies between them.
-    wind = _eased(0.46, 0.64, noise_at(np.column_stack([lying / (0.16 * float(np.median(far)) + 1.0) * (0.45, 1.0), np.full(len(lying), 2.0)]), 13))
+    patches = np.array(noise_at(np.column_stack([lying / (0.16 * float(np.median(far)) + 1.0) * (0.45, 1.0), np.full(len(lying), 2.0)]), 13))
+    wind = _eased(0.46, 0.64, patches)
     # Where it flows, it is smooth and rough in long streaks that go with it: that is how one sees from far off which way.
-    here_ = sight.part[rows[first], columns[first]]
+    here_, flows = sight.part[rows[first], columns[first]], np.zeros(len(there), dtype=bool)
     for k, entry in enumerate(sight.parts):
         if _FLOW in entry.owner and len(these := np.flatnonzero(here_ == k)) and (course := _course(entry.owner, there[these])) is not None:
             wide_ = max(4.0 * float(cast(Any, entry.owner).get(_EDGE, 1.0)), 1e-6)
@@ -552,7 +637,9 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
             streaks = 0.6 * noise_at(np.column_stack([along / (9.0 * wide_), across / wide_, np.full(len(these), 7.0)]), 17)
             streaks += 0.4 * noise_at(np.column_stack([along / (3.5 * wide_), across / (0.4 * wide_), np.full(len(these), 8.0)]), 18)
             # Sky or water, and little between: gold half over blue green is grey.
-            wind[these] = _eased(0.43, 0.55, 0.85 * streaks + 0.15 * wind[these])
+            wind[these] = _eased(*_STREAKED, 0.85 * streaks + 0.15 * wind[these])
+            patches[these] = streaks
+            flows[these] = True
     # Still water has none of this: broad shapes are what makes it water from far off, and lines all over a narrow river are gravel.
     rough = np.array([float(cast(Any, entry.owner).get(_RIPPLES, 1.0)) for entry in sight.parts])[here_]
     wind *= rough
@@ -562,9 +649,9 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
         level = np.exp2(np.floor(octave) + step)
         share = np.abs(1.0 - step - (octave - np.floor(octave)))
         ripple += share * (noise_at(np.column_stack([lying[:, 0] / (5.0 * level), lying[:, 1] / level, np.zeros(len(lying))]), 11) - 0.5)
-        finger += share * (noise_at(np.column_stack([lying[:, 0] / (4.0 * level), lying[:, 1] / (0.55 * level), np.full(len(lying), 4.0)]), 21) - 0.5)
         # Crests are short arcs, not rules: their way is bent before it is cut.
         arc = noise_at(np.column_stack([lying[:, 0] / (1.7 * level), lying[:, 1] / (3.0 * level), np.full(len(lying), 3.0)]), 14) - 0.5
+        finger += share * (noise_at(np.column_stack([lying[:, 0] / (_DASHED * level), lying[:, 1] / (0.55 * level) + _BENT * arc, np.full(len(lying), 4.0)]), 21) - 0.5)
         crest += share * noise_at(np.column_stack([lying[:, 0] / (1.9 * level), lying[:, 1] / (0.8 * level) + 2.6 * arc, np.ones(len(lying))]), 12)
         # The sun's sparks: each a small dash that lies across the view, many of them close together. Few and large they are flakes of paint.
         level = np.exp2(np.floor(finer) + step)
@@ -602,21 +689,25 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     light *= rough
     # As a painter mixes it: what is mirrored has more colour than the thing itself, or an evening sky over green water is grey mud.
     soft = _fuller(soft, _FULLER)
-    # The steeper the look, the higher the sky it shows: from an evening's gold it goes by way of mauve to the water's own blue green.
+    # The steeper the look, the higher the sky it shows. An evening's gold and the water's own blue green lie side by side, in the streaks of
+    # its flow and frayed into dashes across the view, and the gold ones grow few towards the viewer; on glass the one goes over into the other.
+    gone = -0.2 + 1.4 * _eased(*_TURNS, faced)
+    border = _TORN + 0.6 * (1.0 - _eased(0.0, 0.2, rough))
+    golden = _eased(-border, border, 0.5 + (_FRAYED[0] * finger + _FRAYED[1] * ripple + _FRAYED[2] * np.where(flows, _ALONG, 1.0) * (0.5 - patches)) * _eased(0.0, 0.2, rough) - gone)
     if (upper := _high_sky()) is not None:
-        cooled = _COOLED * _eased(*_COOLS, faced)[:, None]
+        cooled = _COOLED * (1.0 - golden)[:, None]
         soft += cooled * ((soft @ _GREY)[:, None] * upper / max(float(upper @ _GREY), 1e-6) - soft)
     # Looked down on, water mirrors the sky high up, grey as the clouds are from below. A painter gives it the glow over the horizon that the
     # eye goes to: all of it far off, and less the more steeply one looks into it. What is dark in it, a cliff, a tree, stays so by half.
     shine = np.array([float(cast(Any, entry.owner).get(_SHEEN, 0.0)) for entry in sight.parts])[here_]
     if (shine > 0.0).any() and (low_sky := sky_towards(ahead)) is not None:
         glow = _GLOWS * _fuller(linear(low_sky), 0.25)
-        dark = _eased(0.12, 0.45, soft.mean(axis=1) / np.maximum(glow.mean(axis=1), 1e-6))
+        dark = _eased(0.26, 0.9, _GLOWS * soft.mean(axis=1) / np.maximum(glow.mean(axis=1), 1e-6))
         # Under a low sun it comes on towards the viewer as a lane, in bands that lie across it and thin out where one looks down steeply.
         near = np.exp(-(beside / (_LANE[0] + _LANE[1] * faced)) ** 2) * low_sun
         bands = _eased(-0.05, 0.12, finger - 0.3 * (1.0 - near) - 0.25 * _eased(0.1, 0.5, faced))
         lane = shine * near * bands * (1.0 - _eased(0.3, 0.6, faced)) * _LANE[2]
-        shine = np.clip(shine * (1.0 - _eased(*_STEEP, faced)) * (0.4 + 0.6 * dark) * (1.0 - _RUFFLED * wind) * (0.85 + 0.9 * ripple), 0.0, 1.0)
+        shine = np.clip(shine * golden * (0.4 + 0.6 * dark) * (1.0 - _RUFFLED * np.where(flows, _ALONG, 1.0) * wind) * (0.85 + 0.9 * ripple), 0.0, 1.0)
         shine = np.maximum(shine, lane)
         soft = soft + shine[:, None] * (glow - soft)
     # Gold, and no brighter than the picture can show: beyond that a spark is white, and a fleck of paint. A crest that is none has the sky's colour.
