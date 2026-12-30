@@ -76,6 +76,13 @@ _GLOWS = 2.2  # how much brighter than the sky over the horizon its glow on wate
 _STEEP = (0.12, 0.26)  # between which slants (the sine of the angle) it goes: a veil of peach over blue green is mud, so it is short
 _RUFFLED = 0.9  # how much less of it lies where the wind goes, between its streaks
 _FULLER = 0.8  # how much more of a hue what is mirrored has than the thing itself
+_LANE = (0.1, 0.2, 1.0)  # the lane of that glow under a low sun: how wide in radians, how much wider under a steep look, how strong
+_COOLED = 0.55  # of the hue of the sky high up, what is mirrored has where one looks into the water steeply
+_COOLS = (0.14, 0.36)  # between which slants it takes that on: gold that ends at blue green in one step is a patch of paint
+_SMEARED = (0.022, 0.006)  # of the longer side: how far what is mirrored from far off is drawn out, down and across
+_APART = 0.12  # and from how far off, as a share of the way from the eye by that and on: a third is still sharp there
+_FINGERS = 0.007  # of the longer side: how far its borders reach into one another, in dashes that lie across the view
+_GREY = np.array((0.2126, 0.7152, 0.0722))
 _CELLS = 360  # along the longer side of what is searched for hollows
 _FACES = 72
 
@@ -513,13 +520,18 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     way = there - view.eye if view.perspective else np.broadcast_to(view.direction, there.shape).copy()
     far = np.linalg.norm(way, axis=1) if view.perspective else np.full(len(there), 10.0)
     way /= np.linalg.norm(way, axis=1)[:, None]
-    found = _mirror(sight, top, rows[first], columns[first], there, way, far)
+    found, off = _mirror(sight, top, rows[first], columns[first], there, way, far)
     # Soft, more so up and down.
     picture, held = np.zeros((tall, wide, 3), dtype=np.float32), np.zeros((tall, wide), dtype=np.float32)
     picture[r, c], held[r, c] = found, 1.0
     high = max(view.height, view.width) // each
     for reach, axis in ((max(1, high // 190), 0), (max(1, high // 260), 0), (max(1, high // 600), 1)):
         picture, held = _drawn_out(picture, reach, axis), _drawn_out(held, reach, axis)
+    # A ripple turns the look by an angle: at its foot a tree is mirrored as it is, its top and the sky by it are one smear.
+    broad, wet, close = picture, held, np.zeros((tall, wide, 2), dtype=np.float32)
+    close[r, c] = np.column_stack([np.exp(-off / _APART), np.ones(len(off))])
+    for reach, axis in ((max(1, round(_SMEARED[0] * high)), 0), (max(1, round(_SMEARED[1] * high)), 1)) * 2:
+        broad, wet, close = _drawn_out(broad, reach, axis), _drawn_out(wet, reach, axis), _drawn_out(close, reach if axis else max(1, reach // 4), axis)
     # Ripples: long across the view, and finer close by, but none finer than a few rows of the picture.
     size = np.clip(0.014 * far, 0.05, 2.5)
     row = far * view.pixel_size(1.0) * each / np.maximum(-way[:, 2], 0.01) if view.perspective else np.zeros(len(far))
@@ -544,12 +556,13 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     # Still water has none of this: broad shapes are what makes it water from far off, and lines all over a narrow river are gravel.
     rough = np.array([float(cast(Any, entry.owner).get(_RIPPLES, 1.0)) for entry in sight.parts])[here_]
     wind *= rough
-    ripple, crest, dash = np.zeros(len(there)), np.zeros(len(there)), np.zeros(len(there))
+    ripple, crest, dash, finger = np.zeros(len(there)), np.zeros(len(there)), np.zeros(len(there)), np.zeros(len(there))
     octave, finer = np.log2(size), np.log2(np.where(row > 0.0, np.clip(0.4 * size, 1.7 * row, 2.6 * row), 0.4 * size))
     for step in (0, 1):  # between two sizes, so that there is no seam where one takes over from the other
         level = np.exp2(np.floor(octave) + step)
         share = np.abs(1.0 - step - (octave - np.floor(octave)))
         ripple += share * (noise_at(np.column_stack([lying[:, 0] / (5.0 * level), lying[:, 1] / level, np.zeros(len(lying))]), 11) - 0.5)
+        finger += share * (noise_at(np.column_stack([lying[:, 0] / (4.0 * level), lying[:, 1] / (0.55 * level), np.full(len(lying), 4.0)]), 21) - 0.5)
         # Crests are short arcs, not rules: their way is bent before it is cut.
         arc = noise_at(np.column_stack([lying[:, 0] / (1.7 * level), lying[:, 1] / (3.0 * level), np.full(len(lying), 3.0)]), 14) - 0.5
         crest += share * noise_at(np.column_stack([lying[:, 0] / (1.9 * level), lying[:, 1] / (0.8 * level) + 2.6 * arc, np.ones(len(lying))]), 12)
@@ -559,11 +572,14 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
         dash += share * noise_at(np.column_stack([lying[:, 0] / (0.75 * level), lying[:, 1] / (0.4 * level) + 1.3 * arc, np.full(len(lying), 5.0)]), 15)
     ripple *= 0.25 + 0.75 * rough
     bent = 2.0 * ripple * (0.35 + 0.65 * calm)
+    # Of a thing and the sky beside it the thing decides, and a little beyond its border: no dark lies round a foot. And glass turns no look.
+    smeared = (1.0 - np.clip(3.0 * close[r, c, 0] / np.maximum(close[r, c, 1], 1e-6), 0.0, 1.0)) * _eased(0.0, 0.4, rough)
     at_r = np.clip(np.round(r + bent * high / 150.0).astype(np.int64), 0, tall - 1)
-    at_c = np.clip(np.round(c + bent * high / 90.0).astype(np.int64), 0, wide - 1)
-    off = held[at_r, at_c] < 0.02  # past the shore: from where it is
-    at_r[off], at_c[off] = r[off], c[off]
+    at_c = np.clip(np.round(c + bent * high / 90.0 + 4.0 * _FINGERS * high * smeared * finger).astype(np.int64), 0, wide - 1)
+    ashore = held[at_r, at_c] < 0.02  # past the shore: from where it is
+    at_r[ashore], at_c[ashore] = r[ashore], c[ashore]
     soft = picture[at_r, at_c] / np.maximum(held[at_r, at_c], 1e-6)[:, None]
+    soft += smeared[:, None] * (broad[at_r, at_c] / np.maximum(wet[at_r, at_c], 1e-6)[:, None] - soft)
     faced = np.clip(-way[:, 2], 0.0, 1.0)
     share = np.clip(0.04 + 0.76 * (1.0 - faced) ** 3.6 + 0.1 * ripple, 0.0, 0.78)
     # One half and half all over is a flat ribbon: where no wind goes it is a mirror, and where one does it shows its own depth.
@@ -577,7 +593,8 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     # Under a low sun in front lies its path: the crests there throw it back, each a spark, and far off all together a sheen.
     level = np.maximum(np.hypot(way[:, 0], way[:, 1]) * math.hypot(float(toward[0]), float(toward[1])), 1e-6)
     beside = np.arccos(np.clip((way[:, 0] * toward[0] + way[:, 1] * toward[1]) / level, -1.0, 1.0))
-    path = np.exp(-(beside / (0.05 + 0.08 * faced)) ** 2) * float(_eased(0.0, 0.03, toward[2])) * (1.0 - float(_eased(0.45, 0.8, toward[2])))
+    low_sun = float(_eased(0.0, 0.03, toward[2])) * (1.0 - float(_eased(0.45, 0.8, toward[2])))
+    path = np.exp(-(beside / (0.05 + 0.08 * faced)) ** 2) * low_sun
     path *= math.hypot(float(toward[0]), float(toward[1]))
     # They lie thick in some places and thin in others: strewn evenly they are noise.
     swarm = 0.45 + 0.55 * _eased(0.42, 0.58, noise_at(np.column_stack([lying / (0.09 * float(np.median(far)) + 0.6) * (0.4, 1.0), np.full(len(lying), 6.0)]), 16))
@@ -585,13 +602,22 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     light *= rough
     # As a painter mixes it: what is mirrored has more colour than the thing itself, or an evening sky over green water is grey mud.
     soft = _fuller(soft, _FULLER)
+    # The steeper the look, the higher the sky it shows: from an evening's gold it goes by way of mauve to the water's own blue green.
+    if (upper := _high_sky()) is not None:
+        cooled = _COOLED * _eased(*_COOLS, faced)[:, None]
+        soft += cooled * ((soft @ _GREY)[:, None] * upper / max(float(upper @ _GREY), 1e-6) - soft)
     # Looked down on, water mirrors the sky high up, grey as the clouds are from below. A painter gives it the glow over the horizon that the
     # eye goes to: all of it far off, and less the more steeply one looks into it. What is dark in it, a cliff, a tree, stays so by half.
     shine = np.array([float(cast(Any, entry.owner).get(_SHEEN, 0.0)) for entry in sight.parts])[here_]
     if (shine > 0.0).any() and (low_sky := sky_towards(ahead)) is not None:
         glow = _GLOWS * _fuller(linear(low_sky), 0.25)
         dark = _eased(0.12, 0.45, soft.mean(axis=1) / np.maximum(glow.mean(axis=1), 1e-6))
+        # Under a low sun it comes on towards the viewer as a lane, in bands that lie across it and thin out where one looks down steeply.
+        near = np.exp(-(beside / (_LANE[0] + _LANE[1] * faced)) ** 2) * low_sun
+        bands = _eased(-0.05, 0.12, finger - 0.3 * (1.0 - near) - 0.25 * _eased(0.1, 0.5, faced))
+        lane = shine * near * bands * (1.0 - _eased(0.3, 0.6, faced)) * _LANE[2]
         shine = np.clip(shine * (1.0 - _eased(*_STEEP, faced)) * (0.4 + 0.6 * dark) * (1.0 - _RUFFLED * wind) * (0.85 + 0.9 * ripple), 0.0, 1.0)
+        shine = np.maximum(shine, lane)
         soft = soft + shine[:, None] * (glow - soft)
     # Gold, and no brighter than the picture can show: beyond that a spark is white, and a fleck of paint. A crest that is none has the sky's colour.
     gold = _fuller(np.asarray(sun, dtype=np.float64)[None], 0.35)[0]
@@ -620,9 +646,17 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     return colours + share * (soft * tint - colours) + light * (sparks - 0.5 * colours)
 
 
+def _high_sky() -> Floats | None:
+    """The sky's mean colour high up, linear; None without a painted sky."""
+    round_ = np.arange(48) / 48.0 * 2.0 * math.pi
+    ways = [np.column_stack([np.sin(round_) * math.cos(up), np.cos(round_) * math.cos(up), np.full(48, math.sin(up))]) for up in np.radians((45.0, 60.0, 75.0))]
+    found = sky_at(np.concatenate(ways))
+    return None if found is None else linear(found).mean(axis=0)
+
+
 def _fuller(colours: Floats, much: float) -> Floats:
     """Colours, as bright as they were, with more of a hue."""
-    grey = colours @ (0.2126, 0.7152, 0.0722)
+    grey = colours @ _GREY
     return np.maximum(grey[:, None] + (1.0 + much) * (colours - grey[:, None]), 0.0)
 
 
@@ -634,8 +668,8 @@ def _drawn_out(picture: Picture, reach: int, axis: int) -> Picture:
     return np.moveaxis(((summed[2 * reach + 1:] - summed[:-2 * reach - 1]) / (2 * reach + 1)).astype(np.float32), 0, axis)
 
 
-def _mirror(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats, way: Floats, far: Floats) -> Floats:
-    """What still water mirrors at pixels."""
+def _mirror(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats, way: Floats, far: Floats) -> tuple[Floats, Floats]:
+    """What still water mirrors at pixels, and how far off that is beside the way from the eye, 0 (at its foot) to 1 (the sky)."""
     view = sight.view
     back = way * (1.0, 1.0, -1.0)
     back[:, 2] = np.maximum(back[:, 2], 0.004)
@@ -644,6 +678,7 @@ def _mirror(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats,
     found = linear(np.broadcast_to((0.62, 0.8, 0.93), (len(places), 3)).copy() if sky is None else sky)
     depth, height, width = sight.depth, view.height, view.width
     open_ = np.arange(len(places))
+    off = np.ones(len(places))
     reach = 0.02 * far + 0.05
     for _step in range(92):
         if not len(open_):
@@ -655,6 +690,7 @@ def _mirror(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats,
         behind_by = deep - depth[r, c]
         met = (behind_by > 0.0) & (behind_by < 0.35 * reach[open_] + 0.02 * deep) & ~((rows[open_] == r) & (columns[open_] == c))
         found[open_[met]] = top[r[met], c[met], :3]
+        off[open_[met]] = reach[open_[met]] / (reach[open_[met]] + far[open_[met]])
         open_ = open_[~met]
         reach[open_] *= 1.1
-    return found
+    return found, off
