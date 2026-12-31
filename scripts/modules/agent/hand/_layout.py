@@ -24,7 +24,7 @@ import numpy.typing as npt
 
 from .. import uv
 from .._links import components
-from ._work import HEWN
+from ._work import FACET, HEWN
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -128,6 +128,9 @@ def overlapping(mesh: bpy.types.Mesh, uv_map: str, charts: Ints) -> Ints:
 def lay_out(obj: bpy.types.Object, size: int) -> int:
     """Give an object's mesh a new UV map for a texture ``size`` pixels wide; how many pieces it has."""
     mesh = cast(bpy.types.Mesh, obj.data)
+    if (planes := cast(Any, mesh.attributes.get(FACET))) is not None and planes.domain == 'FACE':  # each plane lies as it is
+        edges, faces, normals, areas, lengths = _around(obj, mesh)
+        return _pressed(obj, _read(planes.data, "value", np.int32).astype(np.int64), faces, normals * areas[:, None], size, slant=0.2)
     if len(mesh.polygons) <= _FEW and HEWN not in mesh:
         told = uv.unwrap(obj, seams="AUTO", texture_size=size)
         if float(told["utilization"]) >= _FILLED:
