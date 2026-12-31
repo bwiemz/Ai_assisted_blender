@@ -235,7 +235,7 @@ class Rock(Case):
                 flat = np.empty(2 * len(mesh.loops), dtype=np.float32)
                 mesh.uv_layers.active.uv.foreach_get("vector", flat)
                 a, b, c = np.moveaxis(flat.reshape(-1, 2)[loops].reshape(-1, 3, 2), 1, 0)
-                room = 0.5 * np.abs(np.cross(b - a, c - a)).sum()
+                room = 0.5 * np.abs(np.linalg.det(np.stack((b - a, c - a), axis=1))).sum()
                 self.assertGreater(float(room), 0.15)
 
     def test_a_block_that_nothing_holds_is_taken_away(self) -> None:
