@@ -175,6 +175,70 @@ class SteadyBroadphase : public btDbvtBroadphase {
   }
 };
 
+/**
+ * For what is so fast that it would be through a thing within a step, Bullet makes a contact ahead
+ * of time. Which shape of a compound that is with it leaves open: the contact then says whatever
+ * was in memory there, and the blow would go to any piece. Here it is found again and noted.
+ */
+class BreakWorld : public btDiscreteDynamicsWorld {
+ public:
+  using btDiscreteDynamicsWorld::btDiscreteDynamicsWorld;
+
+ protected:
+  void createPredictiveContacts(const btScalar seconds) override
+  {
+    btDiscreteDynamicsWorld::createPredictiveContacts(seconds);
+    for (const int i : IndexRange(m_predictiveManifolds.size())) {
+      btPersistentManifold *manifold = m_predictiveManifolds[i];
+      const int child = child_ahead(
+          *btRigidBody::upcast(manifold->getBody0()), *manifold->getBody1(), seconds);
+      for (const int k : IndexRange(manifold->getNumContacts())) {
+        btManifoldPoint &point = manifold->getContactPoint(k);
+        point.m_partId0 = point.m_partId1 = point.m_index0 = -1;
+        point.m_index1 = child;
+      }
+    }
+  }
+
+ private:
+  /** The shape of \a other that \a fast meets first, on the way Bullet looked along; or -1. */
+  int child_ahead(const btRigidBody &fast, const btCollisionObject &other, const btScalar seconds)
+  {
+    struct First : public ClosestConvexResultCallback {
+      using ClosestConvexResultCallback::ClosestConvexResultCallback;
+      double allowed = 0.0;
+      int child = -1;
+
+      btScalar addSingleResult(LocalConvexResult &result, const bool in_world) override
+      {
+        if (result.m_hitNormalLocal.dot(m_convexToWorld - m_convexFromWorld) >= -allowed) {
+          return 1.0;
+        }
+        child = result.m_localShapeInfo ? result.m_localShapeInfo->m_triangleIndex : -1;
+        return ClosestConvexResultCallback::addSingleResult(result, in_world);
+      }
+    };
+    if (!other.getCollisionShape()->isCompound()) {
+      return -1;
+    }
+    const btTransform from = fast.getWorldTransform();
+    btTransform to = from;
+    to.setOrigin(from.getOrigin() + fast.getLinearVelocity() * seconds);
+    First first(from.getOrigin(), to.getOrigin());
+    first.allowed = getDispatchInfo().m_allowedCcdPenetration;
+    btSphereShape ball(fast.getCcdSweptSphereRadius());
+    objectQuerySingle(&ball,
+                      from,
+                      to,
+                      const_cast<btCollisionObject *>(&other),
+                      other.getCollisionShape(),
+                      other.getWorldTransform(),
+                      first,
+                      first.allowed);
+    return first.child;
+  }
+};
+
 class MoverState : public btMotionState {
  public:
   btTransform transform = btTransform::getIdentity();
@@ -217,7 +281,7 @@ class Breaker {
   BreakDispatcher dispatcher_;
   SteadyBroadphase broadphase_;
   btSequentialImpulseConstraintSolver solver_;
-  btDiscreteDynamicsWorld world_;
+  BreakWorld world_;
 
   Array<std::unique_ptr<btConvexHullShape>> hulls_;
   Array<double> hull_volumes_;

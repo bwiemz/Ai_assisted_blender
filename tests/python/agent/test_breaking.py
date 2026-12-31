@@ -125,6 +125,24 @@ class NativeTests(Clean):
         self.assertGreater(np.abs(moved[-1, 1, :3] - moved[-1, 0, :3] - (0, 0, 1)).max(), 1e-4)
         self.assertGreater(moved[:, :, 2].min(), 0.44)
 
+    def test_a_fast_blow_goes_to_what_it_hits_and_is_not_lost(self) -> None:
+        # Bullet leaves open which piece of a wall it is that something fast is about to hit: it was whatever stood in memory.
+        cube = np.array([(x, y, z) for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (-0.5, 0.5)], dtype=np.float64)
+        wall = [(k * 0.4, 0.0, 0.3) for k in range(7)]
+        for target in range(7):
+            blows = []
+            for speed in (20.0, 60.0):
+                _moved, _freed, breaks = self.fall(
+                    hull_points=np.concatenate([*(cube * (0.4, 0.3, 0.6) for _k in wall), cube * 0.12]),
+                    hull_offsets=np.arange(9, dtype=np.int32) * 8, hull_piece=np.arange(8, dtype=np.int32),
+                    centers=np.array([*wall, (target * 0.4, -1.0, 0.3)]), masses=np.array([100.0] * 7 + [20.0]),
+                    frictions=np.full(8, 0.6), bounces=np.full(8, 0.1), anchors=np.array([50.0] * 7 + [0.0]),
+                    bonds=np.array([(k, k + 1) for k in range(6)], np.int32), bond_values=np.tile((50.0, 1e5), (6, 1)),
+                    events=np.array([(0.0, 7, 0.0, speed, 0.0, 0.0, 0.0, 0.0)]), frames=6, substeps=8)
+                self.assertEqual(breaks[:2, 1].tolist(), [7.0, float(target)])  # the stone sets off, then hits
+                blows.append(breaks[1, 2])
+            self.assertGreater(blows[1], 1.5 * blows[0])
+
     def test_nothing_goes_through_a_thin_floor(self) -> None:
         points = np.array([(-9, -9, 0), (9, -9, 0), (9, 9, 0), (-9, 9, 0)], dtype=np.float64)
         for turn in (1, -1):  # whichever way its faces look
