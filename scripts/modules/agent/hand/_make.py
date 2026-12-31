@@ -1148,6 +1148,13 @@ def add(work: Work, *, kind: str = "BALL", at: object = None, size: object = Non
     else:
         far = depth_of(work, spot[None], depth)
         centre = work.on_plane(spot[None], far)[0]
+        if form_ == "PLANE" and depth is None and work.view.perspective and not np.isfinite(work.places(spot[None], None)[0]).all():
+            # Where nothing is yet, a ground lies at height 0, on which one stands ('stand').
+            way = centre - work.view.eye
+            if centre[2] != work.view.eye[2] and 0.0 < (reach := -float(work.view.eye[2]) / float(way[2])) < 1e4:
+                centre = work.view.eye + way * reach
+                centre[2] = 0.0
+                far = float(work.view.project(centre[None])[1][0])
     pixel = work.view.pixel_size(far)
     if metres is None:
         box = box * pixel

@@ -1561,14 +1561,20 @@ agent.hand.undo()                                                     # the whol
 - A view is kept under its name, so a pixel read off its picture means the same place in the next
   call, whatever has been made since. `box` looks closer at a part, as a view of its own, and
   `also=["right", "back"]` draws other sides small beside the picture.
-- `do` takes 52 kinds of step and answers with the new picture from the same view: draw, block in,
+- `places_at` says which places in the world lie under pixels of a view, and `pixels_at` where places show
+  in it: for what you build with other code and put into the picture.
+- `do` takes 55 kinds of step and answers with the new picture from the same view: draw, block in,
   sculpt, `bend` a joint, cut and join faces, fit a `band` round a waist or a cuff, run a `trim` or a
   row of buttons along an edge, hang `cloth` in folds, paint, place, scatter, and `coat` a form with
   leaves, feathers, scales or grass that take its shading and colours.
-- For landscapes: `land` raises, lowers and levels a ground, `cliff` raises a whole cliff on the line of
-  its foot up to its skyline, `rock` hews a drawn form into sharp blocks, `fir` grows firs, `water`
-  fills a hollow and mirrors what stands round it, `bank` gives it a shore, `fall` lets water down a
-  cliff, `sky`, `cloud` and `light` make the air and the sun.
+- For landscapes, start from `agent.hand.guide("valley")`: a finished river valley as five lists of
+  steps that run as they stand on an empty file, in a minute or two, and are then changed. The tests
+  run it from the guide.
+- One step each makes a `cliff` from its foot and its skyline, a `river` with its bed, its flow and its
+  banks, `fir`s, broad `tree`s and bushes, and a `meadow`. Below those, `land` raises, lowers and
+  levels a ground, `rock` hews a drawn form into sharp blocks, `water` fills a hollow and mirrors what
+  stands round it, `bank` gives it a shore, `fall` lets water down a cliff, `sky`, `cloud` and `light`
+  make the air and the sun.
 - `hair` makes a fringe, a side or the back of a head of hair in one step from its parting and the tips of its
   locks. Neighbours share their border down to where they part, so no scalp shows.
 - `finish` gives a thing the look of what it is made of, as studios for anime-style games do it by
@@ -1590,6 +1596,7 @@ agent.hand.undo()                                                     # the whol
   others), and `focus` blurs what lies behind.
   A picture drawn 2560 pixels wide takes up to 2 GB beside the scene, so see that there is that much for
   each Blender: one that runs out of memory is stopped by the system, and says nothing.
+  A single picture in LIT looks how much there is first, draws rougher edges where it is too little, and says so.
 - `"Hair*"` names a group: paint, move, or remove it as one, or look `without` it.
 - The mode `TOON` only shows how a thing would look; the steps `toon` and `finish` give it that look
   in the file.

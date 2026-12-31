@@ -90,6 +90,8 @@ _GLOWS = 0.45  # how strong the light of a glowing sky is at a ``fill`` of 1
 _ON_WATER = 0.3  # of a shadow, how much shows on water
 #: How deep into leaves the sun is asked for, in shares of how deep it shines: between these it fades.
 _INTO = (0.25, 0.6, 1.0)
+#: Leaves that are so many times farther up than it shines deep are no part of the same plant.
+_OVERHEAD = 8.0
 _ON_TOP = 1.9  # doublings: how much lighter a clump of leaves in the shade is above than at its side
 _INNER_EDGE = 0.15  # of the line of light at an edge: what is left of it where the next thing stands close behind
 _WORKED_THROUGH = 0.13  # of the sun: what reaches the shade of leaves through them
@@ -195,8 +197,11 @@ def _shadowed(sight: Sight, places: Floats, normals: Floats, away: Floats, towar
             # What is no leaf takes all of it, right from where it stands: a foot in the grass, a stone, a trunk.
             alone = next(solid)
             fades = _fading(alone, spots[0][grown], spots[1][grown], height[grown], spread, widest[grown])
-            open_[here[grown]] = whole = _drawn(alone, spots[0][grown], spots[1][grown], height[grown], (_THIN * reach[grown]).astype(np.float32), falls[grown].astype(np.float32), texel,
+            whole = _drawn(alone, spots[0][grown], spots[1][grown], height[grown], (_THIN * reach[grown]).astype(np.float32), falls[grown].astype(np.float32), texel,
                                                 fades=fades)
+            # So does the crown of a tree that is far over it: grass under one is as dark as the ground it stands on.
+            over = _drawn(depth, spots[0][grown], spots[1][grown], (height[grown] + _OVERHEAD * deep).astype(np.float32), wide, np.zeros((len(grown), 2), dtype=np.float32), texel, soft=0.3)
+            open_[here[grown]] = np.minimum(whole, 0.2 + 0.8 * over)
             out[here[grown]] = np.minimum(total / len(_INTO), whole)
     return out, open_
 

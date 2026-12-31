@@ -67,6 +67,7 @@ initial_instructions: |
       and tags; `agent.library` adds, loads (link or append) and finds similar shapes.
   Model by hand when it must look drawn and not generated:
     * `agent_hand_guide` - how to work and in what order; "steps" for every step there is.
+      For a landscape begin with its topic "valley": a finished one as steps that run as they are, then change it.
     * `agent_hand_look` - a picture whose pixels are addresses, with a reference laid over it if
       you like; `agent_hand_do` - sculpt, draw forms, cut, paint and place at those pixels, and
       see it again; `agent_hand_undo` takes a call back.

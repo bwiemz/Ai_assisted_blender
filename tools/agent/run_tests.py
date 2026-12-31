@@ -72,7 +72,7 @@ SLOW = {
     "test_landscape_ecology": 57, "test_create": 54, "test_hairstyle": 53, "test_geology": 51,
     "test_people_panel": 45, "test_hero_character": 43, "test_sync_drawn": 42, "test_breaking": 41, "test_composition": 40,
     "test_sync_project": 34, "test_toon": 34, "test_rig_builder": 33, "test_districts": 32, "test_hero_fit": 32,
-    "test_cloud": 31, "test_hand_grown": 31, "test_hero_marks": 31, "test_garment_layers": 30, "test_quad_remesh": 30, "test_shots": 28,
+    "test_cloud": 31, "test_hand_grown": 31, "test_hand_valley": 100, "test_hero_marks": 31, "test_garment_layers": 30, "test_quad_remesh": 30, "test_shots": 28,
     "test_hand_film": 27, "test_hero_sliders": 27, "test_defects": 26, "test_garment_drape": 26, "test_hero_looks": 26,
     "test_ingest_pipeline": 25, "test_city": 23, "test_themes": 23, "test_gate": 21, "test_interior": 21}
 USUAL = 7
