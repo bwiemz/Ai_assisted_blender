@@ -733,6 +733,34 @@ class Water(Case):
         self.assertTrue(0.25 < shares[1] < 0.75, shares)
         self.assertGreater(shares[2], 0.95, shares)
 
+    def test_a_bank_is_broad_here_and_gone_there(self) -> None:
+        """A strip as wide everywhere is a hem. Where the grass runs down to the water there is none of it above that."""
+        view, told = self.basin(shore=0.0)
+        spread, most = [], []
+        for vary in (0.0, 1.0):
+            _ = self.do({"do": "bank", "width": 1.5, "vary": vary}, view=view)
+            bank = places(bpy.data.objects["Bank"])
+            away, turn = np.hypot(bank[:, 0], bank[:, 1]), np.arctan2(bank[:, 1], bank[:, 0])
+            reach = np.array([away[np.abs(turn - way) < 0.06].max() for way in np.linspace(-3.0, 3.0, 40)]) - 10.0
+            spread.append(float(reach.std()))
+            most.append(float(reach.max()))
+            _ = hand.undo()
+        self.assertGreater(spread[1], 1.4 * spread[0], (spread, most))
+        self.assertGreater(most[1], most[0], (spread, most))
+        # Pebbles lie above the water: under it they are specks.
+        bare, strewn = [], []
+        for stones, found in ((0.0, bare), (1.0, strewn)):
+            _ = self.do({"do": "bank", "width": 1.5, "stones": stones}, view=view)
+            bank = places(bpy.data.objects["Bank"])
+            deep = (np.hypot(bank[:, 0], bank[:, 1]) < 8.5) & (bank[:, 2] < told["level"] - 0.3)
+            found += [float(bank[deep, 2].sum()), int(deep.sum()), float(bank[~deep, 2].sum())]
+            _ = hand.undo()
+        self.assertEqual(bare[1], strewn[1])
+        self.assertAlmostEqual(bare[0], strewn[0], delta=0.1)
+        self.assertGreater(strewn[2], bare[2])
+        with self.assertRaisesRegex(ValueError, "vary"):
+            _ = self.do({"do": "bank", "vary": 2}, view=view)
+
     def test_what_stands_just_above_water_is_wet(self) -> None:
         ground = plane(size=40.0)
         for vertex in ground.data.vertices:

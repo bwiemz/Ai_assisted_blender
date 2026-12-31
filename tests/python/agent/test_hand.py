@@ -1941,6 +1941,8 @@ EVERY: dict[str, dict[str, Any]] = {
     "land": {"area": [[80, 220], [180, 220], [180, 300], [80, 300]], "by": 1.5, "on": "Ground"},
     "rock": {"on": "Box", "size": 12},
     "water": {"at": [200, 330], "rise": 0.4, "on": "Ground", "texture": 256},
+    "cliff": {"foot": [[120, 330], [200, 340], [280, 330]], "top": [[120, 230], [200, 200], [280, 240]], "masses": 4, "breaks": 3, "cracks": 1, "chips": 4, "rubble": 2, "on": "Ground"},
+    "fir": {"at": [[120, 330], [280, 330]], "tall": 90, "tiers": 6, "on": "Ground"},
     "fall": {"path": [[200, 130], [200, 270]], "on": "Ball"},
     "cloud": {"path": [[100, 120], [300, 120]], "high": 60},
 }
@@ -2364,7 +2366,7 @@ class Together(Case):
         if verb == "water":  # a hollow round the ball, for the water to stand in
             for vertex in bpy.data.objects["Ground"].data.vertices:
                 vertex.co.z = 0.02 * (vertex.co.x ** 2 + vertex.co.y ** 2)
-        if verb in {"ridge", "scatter", "land", "water"}:
+        if verb in {"ridge", "scatter", "land", "water", "cliff", "fir"}:
             return str(hand.look(view="az0el30", at=(0, 0, 0), across=10.0, size=SIZE)["view"])
         if verb == "block":
             EVERY["block"]["side_view"] = self.canvas(view="right")

@@ -43,8 +43,10 @@ from ._paint import bleed, in_pieces, new_image, noise_at, picture_size, used_el
 from ._picture import encoded, paints_of
 from ._pixels import PAINTED, read_part, write_part
 from ._relief import chipped
+from ._sun import light_of
 from ._work import (
     CAST_ON,
+    FACET,
     FINISHED,
     FLOW,
     HEWN,
@@ -478,6 +480,68 @@ def _weathered(colours: Floats, normals: Floats, places: Floats, low: Floats, si
     return np.clip(out, 0.0, 1.0)
 
 
+@dataclass(eq=False)
+class _Planes:
+    """Rock whose planes are known: which way the one at each texel looks, and how light and how warm it is, -1 to 1 each."""
+
+    normals: Floats
+    tone: Floats
+    warmth: Floats
+    #: Which way the brighter side of the sky lies.
+    toward: Floats
+
+
+def _planes_of(laid: _Laid) -> _Planes | None:
+    mesh = cast(bpy.types.Mesh, laid.obj.data)
+    kept = cast(Any, mesh.attributes.get(FACET))
+    if kept is None or kept.domain != 'FACE' or kept.data_type != 'INT':
+        return None
+    count = len(mesh.polygons)
+    own, sides, room, totals = np.empty(count, dtype=np.int32), np.empty(3 * count, dtype=np.float32), np.empty(count, dtype=np.float32), np.empty(count, dtype=np.int32)
+    kept.data.foreach_get("value", own)
+    mesh.polygons.foreach_get("normal", cast(Any, sides))
+    mesh.polygons.foreach_get("area", cast(Any, room))
+    mesh.polygons.foreach_get("loop_total", cast(Any, totals))
+    _ids, own = np.unique(own, return_inverse=True)
+    many = int(own.max()) + 1
+    turned = (sides.reshape(-1, 3) * room[:, None]).astype(np.float64) @ np.linalg.pinv(np.array(cast(Any, laid.obj.matrix_world), dtype=np.float64)[:3, :3])
+    ways = np.column_stack([np.bincount(own, turned[:, k], many) for k in range(3)])
+    ways /= np.maximum(np.linalg.norm(ways, axis=1, keepdims=True), 1e-12)
+    raw, _covers = _agent.uv_rasterize(mesh, laid.uv_map, np.repeat(own, totals).astype(np.float32)[:, None], 1, laid.size, laid.size, padding=1)
+    here = np.clip(np.round(np.frombuffer(raw, dtype=np.float32)[laid.texels]).astype(np.int64), 0, many - 1)
+    dice = np.random.default_rng(29).uniform(-1.0, 1.0, (many, 2))
+    large = np.bincount(own, room, many)
+    dice[:, 0] *= np.clip(large / max(float(np.quantile(large, 0.7)), 1e-12), 0.0625, 1.0) ** 0.5  # small ones do not flicker
+    sun = np.array(light_of(bpy.context.scene).toward, dtype=np.float64)
+    ahead = math.atan2(sun[1], sun[0]) + 0.9  # beside the sun: right under it, planes to its left and its right would be alike
+    return _Planes(ways[here], dice[here, 0], dice[here, 1], np.array((0.62 * math.cos(ahead), 0.62 * math.sin(ahead), 0.62)))
+
+
+def _planed(colours: Floats, planes: _Planes, piece: slice, places: Floats, low: Floats, size: float, slab: float) -> Floats:
+    """Rock of flat cuts, as it is painted: one calm tone for each plane, by which way it looks and a little by chance, some warm and some
+    cool; broad and faint what lies over that: runs where water comes down, pale flecks, and darker towards the ground."""
+    ways = planes.normals[piece]
+    broad, middle, fine = (noise_at(places / (scale * slab), seed) - 0.5 for scale, seed in ((1.1, 21), (0.28, 22), (0.068, 23)))
+    warm = np.clip(0.15 + 0.55 * planes.warmth[piece] + 0.5 * broad, 0.0, 1.0)[:, None]
+    faces = np.clip(ways @ planes.toward, -1.0, 1.0)
+    shown_ = encoded(colours) * (np.array((0.955, 0.965, 1.035)) * (1.0 - warm) + np.array((1.10, 1.03, 0.97)) * warm)
+    shown_ = shown_ * (0.92 + 0.26 * faces + 0.1 * planes.tone[piece] + 0.07 * broad + 0.05 * middle)[:, None]
+    runs = noise_at(places / (0.17 * slab, 0.17 * slab, 3.0 * slab), 24)
+    shown_ = shown_ * (1.0 - 0.1 * _eased(np.clip((runs - 0.54) / 0.25, 0.0, 1.0)) * (np.abs(ways[:, 2]) < 0.5))[:, None]
+    fleck = 0.2 * _eased(np.clip((0.75 * noise_at(places / (0.3 * slab), 25) + 0.25 * fine + 0.125 - 0.6) / 0.12, 0.0, 1.0))[:, None]
+    shown_ = shown_ + fleck * (np.minimum(1.18 * shown_ + 0.03, 1.0) - shown_)
+    over = (places[:, 2] - low[2]) / max(0.33 * size, 1e-9) + 0.35 * broad
+    return linear(np.clip(shown_ * (0.86 + 0.14 * _eased(np.clip(over, 0.0, 1.0)))[:, None], 0.0, 1.0))
+
+
+def _mossed(colours: Floats, normals: Floats, places: Floats, slab: float, moss: Floats) -> Floats:
+    """Moss and short grass on what is level, in two greens, with a border that frays."""
+    middle, fine = noise_at(places / (0.28 * slab), 22) - 0.5, noise_at(places / (0.068 * slab), 23) - 0.5
+    there = _eased(np.clip((normals[:, 2] + 0.45 * middle + 0.25 * fine - 0.62) / 0.1, 0.0, 1.0))[:, None]
+    light = _eased(np.clip((0.6 * middle + 0.4 * fine + 0.15) / 0.35, 0.0, 1.0))[:, None]
+    return colours + there * (moss * (0.32 + 0.68 * light) - colours)
+
+
 def _sheer(colours: Floats, normals: Floats, under: Floats) -> Floats:
     """A thin knit over skin: the skin comes through where it is stretched towards you, and not at the sides."""
     faced = np.abs(normals[:, 1:2]) ** 2.2
@@ -607,7 +671,7 @@ def _at_rest() -> Generator[None]:
 def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None = None, edges: float | None = None, shine: float | None = None,
            part: object = None, under: object = None, ring: float | None = None, line: object = None, width: float | None = None,
            shadow: object = None, even: float | None = None, cast_on: float | None = None, sheer: float | None = None,
-           throws: float | None = None) -> dict[str, Any]:
+           throws: float | None = None, moss: object = None) -> dict[str, Any]:
     """What things are made of, painted and set."""
     from .. import toon
 
@@ -629,6 +693,9 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
     far = None if throws is None else number(throws, "throws", low=0.0, high=10_000.0)
     if far and name != "GLOW":
         raise ValueError(f"throws: only GLOW throws light on what is round it, not {name}")
+    green = None if moss is None else linear(check_colour(moss, "moss"))
+    if green is not None and name != "ROCK":
+        raise ValueError(f"moss: it grows on ROCK only, not on {name}")
     if height is None and name == "HAIR":
         height = 0.62
     for obj in found:
@@ -679,7 +746,7 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
         bright = (0.0 if again else look.edge) if edges is None else number(edges, "edges", low=0.0, high=1.0)
         masks = None
         if laid is not None:
-            masks = _painted(work, laid, image, name, look, only, around, reach, much, bright, gloss, skin, (middle, radius, height), front)
+            masks = _painted(work, laid, image, name, look, only, around, reach, much, bright, gloss, skin, (middle, radius, height), front, green)
             texels += len(laid.texels)
         if name == "SKIN" and only is None:
             _face_anew(work, obj, settings)
@@ -881,7 +948,7 @@ def _ink_of(image: bpy.types.Image) -> Floats:
 
 def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _Kind, only: Floats | None, around: Surface | None, reach: float,
              much: float, bright: float, gloss: float, skin: Floats, head: tuple[Floats, float, float | None],
-             front: Floats | None = None) -> tuple[Floats32, Floats32, Floats32, int]:
+             front: Floats | None = None, moss: Floats | None = None) -> tuple[Floats32, Floats32, Floats32, int]:
     """Paint a thing's own light into its picture; the masks of where it shines, how hidden it is and where it is of this kind, and their size."""
     size = laid.size
     small = min(size, 2 ** min(max(math.ceil(math.log2(max(max(laid.obj.dimensions[:]) / (0.035 * reach), 1.0))), 6), 9))
@@ -922,6 +989,7 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
     rise, flatness = _by_piece(laid) if look.metal > 0.0 else (np.zeros(0), np.zeros(0))
     folds = _folds(work, laid) if look.even > 0.0 and much > 0.0 else None
     flow, texel = None if head[2] is None else _flow(laid), _texel(laid)
+    planes = _planes_of(laid) if rock else None
     plain = laid.normals if head[2] is None else _laid(laid.obj, laid.uv_map, size, plain=True).normals
 
     def colour(piece: slice) -> None:
@@ -933,7 +1001,7 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
         elif name == "GEM":
             out = _jewel(out, middle, span, places)
         elif name == "ROCK":
-            out = _weathered(out, normals, places, low, whole, slab, 0.75 * _texel(laid))
+            out = _weathered(out, normals, places, low, whole, slab, 0.75 * _texel(laid)) if planes is None else _planed(out, planes, piece, places, low, whole, slab)
         elif name == "SHEER":
             out = _sheer(out, normals, skin)
         if look.metal <= 0.0:  # light from the sky, and none from below: what faces down is a little deeper
@@ -959,6 +1027,8 @@ def _painted(work: Work, laid: _Laid, image: bpy.types.Image, name: str, look: _
                 near *= np.clip(0.75 + 0.6 * normals[:, [2]], 0.2, 1.0) * np.clip(2.0 * worn, 0.0, 1.0)[:, None]
             pale = out + look.white * (1.0 - out)
             out = out + near * (np.minimum(1.35 * pale, 1.0) - out)
+        if moss is not None:
+            out = _mossed(out, normals if planes is None else planes.normals[piece], places, slab, moss)
         if head[2] is not None:
             runs = None if flow is None else flow[piece]
             streak = _strands(places, head[0], head[1], runs)

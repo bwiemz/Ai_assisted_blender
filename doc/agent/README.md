@@ -1561,12 +1561,13 @@ agent.hand.undo()                                                     # the whol
 - A view is kept under its name, so a pixel read off its picture means the same place in the next
   call, whatever has been made since. `box` looks closer at a part, as a view of its own, and
   `also=["right", "back"]` draws other sides small beside the picture.
-- `do` takes 50 kinds of step and answers with the new picture from the same view: draw, block in,
+- `do` takes 52 kinds of step and answers with the new picture from the same view: draw, block in,
   sculpt, `bend` a joint, cut and join faces, fit a `band` round a waist or a cuff, run a `trim` or a
   row of buttons along an edge, hang `cloth` in folds, paint, place, scatter, and `coat` a form with
   leaves, feathers, scales or grass that take its shading and colours.
-- For landscapes: `land` raises, lowers and levels a ground, `rock` hews a drawn form into a cliff of
-  sharp blocks, `water` fills a hollow and mirrors what stands round it, `fall` lets water down a
+- For landscapes: `land` raises, lowers and levels a ground, `cliff` raises a whole cliff on the line of
+  its foot up to its skyline, `rock` hews a drawn form into sharp blocks, `fir` grows firs, `water`
+  fills a hollow and mirrors what stands round it, `bank` gives it a shore, `fall` lets water down a
   cliff, `sky`, `cloud` and `light` make the air and the sun.
 - `hair` makes a fringe, a side or the back of a head of hair in one step from its parting and the tips of its
   locks. Neighbours share their border down to where they part, so no scalp shows.

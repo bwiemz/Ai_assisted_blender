@@ -42,12 +42,13 @@ _SLOPE = 0.11  # how steep a bar runs into the water
 _PEBBLES = ((0.30, 0.10, 0.34), (0.115, 0.42, 0.42), (0.05, 0.75, 0.5))
 
 
-def bank(work: Work, *, water: str | None = None, on: str | None = None, width: float = 2.5, bars: float = 0.4, stones: float = 0.6,
+def bank(work: Work, *, water: str | None = None, on: str | None = None, width: float = 2.5, bars: float = 0.4, stones: float = 0.6, vary: float = 0.5,
          colour: object = "#bfac92", earth: object = "#86684a", area: object = None, name: str = "Bank", seed: int = 0) -> dict[str, Any]:
     """Lay a bank along the shore of a water, where the view shows it."""
     wet_one = _water_of(work, water)
     wide = number(width, "width", low=1e-3, high=1e3)
     much, strewn = number(bars, "bars", low=0.0, high=1.0), number(stones, "stones", low=0.0, high=1.0)
+    uneven = number(vary, "vary", low=0.0, high=1.0)
     chance = whole(seed, "seed", low=0, high=10**6)
     if not isinstance(cast(object, name), str) or not name:
         raise TypeError(f"name must be a name, not {shown(name)}")
@@ -104,9 +105,14 @@ def bank(work: Work, *, water: str | None = None, on: str | None = None, width: 
     # Where the land is steep, earth has come down in clods.
     height += wide * (0.018 + 0.05 * (1.0 - bar) * _eased(-0.4, 0.3, out) * (0.5 + rough) + 0.02 * fine)
 
-    inner, outer = 1.0 + 0.7 * rough + 0.25 * fine, 4.2 + 0.8 * rough
+    # A strip as wide everywhere is a hem: here it is broad, and there the grass runs down to the water.
+    broad = noise_at(flat / (4.5 * wide), chance + 3) - 0.5
+    inner = np.maximum(1.0 + 0.7 * rough + 0.25 * fine + uneven * (4.2 * broad - 0.15), -0.1)
+    outer = 4.2 + 0.8 * rough
     edge = _eased(inner, inner - 0.45, out) * _eased(outer, outer - 0.5, -out)
-    pebbles, tone, own = _pebbled(spots, wide, chance, strewn * (0.35 + 0.65 * bar) * edge)
+    # Pebbles lie in groups, and those one sees lie dry: under water they are specks.
+    groups = 1.0 - uneven * (1.0 - _eased(0.42, 0.6, noise_at(flat / (1.3 * wide), chance + 4)))
+    pebbles, tone, own = _pebbled(spots, wide, chance, strewn * (0.35 + 0.65 * bar) * edge * groups * _eased(-0.5, -0.1, out))
     height += pebbles
     height = height * edge + (under - 0.05 * wide) * (1.0 - edge)
 
