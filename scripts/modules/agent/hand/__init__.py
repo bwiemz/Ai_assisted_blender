@@ -677,6 +677,7 @@ def film(way: Sequence[Mapping[str, Any]], folder: str, *, size: Sequence[int] =
     :param stop: The lens's f-number: 2 blurs much, 8 little.
     :param until: Only the pictures before this second.
     :param share: [which, of how many]: for several Blenders with the same scene that draw one film into one folder together, [0, 3], [1, 3] and [2, 3].
+        One that is done with its part goes on with what the others have not begun. As many as fit into the memory; each uses a little more than one core.
     :param seconds: Stop after about so long. None: when all is drawn.
     :return: ``pictures``, how many the film has; ``drawn``, how many were drawn now, and ``left``, how many are still missing; ``each``, seconds
         for one; ``film``, the film's path once it is whole, else None; ``picture``, a sheet of a dozen of its pictures, the first at the top left.

@@ -11,8 +11,10 @@
 import itertools
 import json
 import math
+import os
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path as File
 from typing import Any, ClassVar, override
@@ -361,11 +363,21 @@ class Films(Case):
         self.assertFalse([entry.name for entry in File(self.folder).iterdir() if entry.name.startswith(".")])
 
     def test_several_blenders_share_it(self) -> None:
-        self.assertEqual(self.film(share=[1, 2])["drawn"], 2)
+        """Each begins with its own part, leaves alone what another is at, and helps with the rest."""
+        self.assertEqual([_film._order(7, which, 3) for which in range(3)], [[0, 1, 3, 2, 6, 5, 4], [2, 3, 6, 5, 4, 1, 0], [4, 5, 6, 1, 0, 3, 2]])
+        self.assertEqual(self.film(share=[1, 2], seconds=0)["drawn"], 1)
+        self.assertTrue(File(self.folder, "00002.png").exists())
+        other = File(self.folder, ".00000.begun")  # another Blender is at the first one
+        other.touch()
+        told = self.film(share=[1, 2])
+        self.assertEqual((told["drawn"], told["left"]), (2, 1))
+        self.assertTrue(File(self.folder, "00001.png").exists())
         self.assertFalse(File(self.folder, "00000.png").exists())
-        self.assertTrue(File(self.folder, "00003.png").exists())
-        told = self.film(share=[0, 2])
-        self.assertEqual((told["drawn"], told["left"]), (2, 0))
+        ago = time.time() - 3600.0  # it ended without it
+        os.utime(other, (ago, ago))
+        told = self.film(share=[1, 2])
+        self.assertEqual((told["drawn"], told["left"]), (1, 0))
+        self.assertFalse([entry.name for entry in File(self.folder).iterdir() if entry.name.startswith(".")])
 
     def test_grass_that_was_changed_moves_as_it_is_now(self) -> None:
         """Another film of it does not take up how it was."""

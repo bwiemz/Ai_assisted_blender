@@ -52,6 +52,7 @@ _LONGEST = 100_000  # pictures
 _TOLD = "film.json"  # in the folder: what its pictures are of
 _SHEET = (4, 3)  # pictures of the film side by side, and over each other
 _FLIES = ("FLIES", "BLOWN")
+_GIVEN_UP = (60.0, 10.0)  # seconds, and of the time that a picture takes: a Blender that has worked on one for longer has ended without it
 
 
 # -- A film ---------------------------------------------------------------------------------------
@@ -85,8 +86,7 @@ def film(way: Sequence[Mapping[str, Any]], folder: str, *, size: Sequence[int] =
     _same(there, {"way": path.keys, "size": [wide, tall], "fps": rate, "finer": fine, "focus": None if sharp is None else sharp.tolist(), "stop": opened,
                   "wind": bpy.context.scene.get(WIND), "idle": [[obj.name, obj[IDLE]] for obj in bpy.context.scene.objects if IDLE in obj]})
     last = total if until is None else min(total, max(1, round(number(until, "until", low=0.0, high=1e6) * rate)))
-    own = range(last * which // many_of, last * (which + 1) // many_of)
-    missing = [k for k in own if not _file(there, k).exists()]
+    missing = [k for k in _order(last, which, many_of) if not _file(there, k).exists()]
     drawn, each = 0, 0.0
     notes: list[str] = []
     if missing:
@@ -109,12 +109,17 @@ def film(way: Sequence[Mapping[str, Any]], folder: str, *, size: Sequence[int] =
                 for k in missing:
                     if time_left is not None and drawn and time.monotonic() - begun + each > time_left:
                         break
-                    now = path.at(k / rate)
-                    eye[:] = now["stand"]
-                    away = None if sharp is None else float(np.linalg.norm(sharp - eye))
-                    with at(k / rate):
-                        top = _drawn(now, wide, tall, fine, away, opened)
-                    _put(there, k, top)
+                    if many_of > 1 and not _begun(there, k, each):
+                        continue
+                    try:
+                        now = path.at(k / rate)
+                        eye[:] = now["stand"]
+                        away = None if sharp is None else float(np.linalg.norm(sharp - eye))
+                        with at(k / rate):
+                            top = _drawn(now, wide, tall, fine, away, opened)
+                        _put(there, k, top)
+                    finally:
+                        _claim(there, k).unlink(missing_ok=True)
                     drawn += 1
                     each = (time.monotonic() - started) / drawn
         finally:
@@ -185,6 +190,34 @@ def _same(folder: File, asked: dict[str, Any]) -> None:
 
 def _file(folder: File, k: int) -> File:
     return folder / f"{k:05d}.png"
+
+
+def _order(total: int, which: int, many_of: int) -> list[int]:
+    """One Blender's own pictures, from the first on, then those of the others, from their last back: whoever is done helps, and meets them late."""
+    own, *others = (range(total * each // many_of, total * (each + 1) // many_of) for each in ((which + k) % many_of for k in range(many_of)))
+    return [*own, *(k for other in others for k in reversed(other))]
+
+
+def _claim(folder: File, k: int) -> File:
+    return folder / f".{k:05d}.begun"
+
+
+def _begun(folder: File, k: int, each: float) -> bool:
+    """Say that picture ``k`` is worked on here. False: it is there, or another Blender is at it (if both should draw it, only time is lost)."""
+    if _file(folder, k).exists():
+        return False
+    claim = _claim(folder, k)
+    least, times = _GIVEN_UP
+    try:
+        if time.time() - claim.stat().st_mtime > max(least, times * each):
+            claim.unlink(missing_ok=True)
+    except FileNotFoundError:
+        pass
+    try:
+        claim.touch(exist_ok=False)
+    except FileExistsError:
+        return False
+    return True
 
 
 def _put(folder: File, k: int, top: Picture) -> None:
