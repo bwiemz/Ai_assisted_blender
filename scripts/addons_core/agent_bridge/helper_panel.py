@@ -34,9 +34,10 @@ class AGENT_BRIDGE_OT_helper_licence(bpy.types.Operator):  # type: ignore[misc]
         del context
         from agent.play import godot
         from agent_listener.setup import LISTENER
+        from agent_speaker.setup import SPEAKER
         from agent_tracker.setup import TRACKER
 
-        if self.url not in [godot.LICENCE, *(licence["url"] for helper in (TRACKER, LISTENER)
+        if self.url not in [godot.LICENCE, *(licence["url"] for helper in (TRACKER, LISTENER, SPEAKER)
                                              for licence in helper.licences())]:
             return {'CANCELLED'}
         _ = webbrowser.open(self.url)

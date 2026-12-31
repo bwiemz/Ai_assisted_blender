@@ -376,7 +376,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at",
                      "agent_furnish", "agent_light", "agent_weather", "agent_shots", "agent_take_shot", "agent_composition",
                      "agent_walk", "agent_checkup", "agent_material", "agent_styles", "agent_sync", "agent_town_district",
-                     "agent_break", "agent_break_export", "agent_play"):
+                     "agent_break", "agent_break_export", "agent_play", "agent_people", "agent_talk"):
             checks.check(name in tools, f"tool {name} registered")
         # What OpenAI's clients take: Codex shortens larger schemas, and passes structured results on
         # without the pictures beside them.
@@ -624,6 +624,32 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                          f"agent_break_export writes it for Godot (got {json.dumps(sent)[:300]})")
         whole = json_of(await session.call_tool("agent_break", {"objects": ["Smoke Crate"], "way": "MEND"}))
         checks.check(whole.get("restored") == ["Smoke Crate"], f"agent_break mends it (got {json.dumps(whole)[:200]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nfrom agent import create\nfor k in (0, 1):\n"
+            "    made = bpy.data.objects[create.make('CHARACTER', {'style': 'BASE'}, at=(60 + 2 * k, 0, 0))['object']]\n"
+            "    rig = made if made.type == 'ARMATURE' else made.find_armature() or made.parent\n"
+            "    rig.name = ('Smoke Anna', 'Smoke Ben')[k]\nresult = {}")}))
+        folk = json_of(await session.call_tool("agent_people", {}))
+        walk = await session.call_tool("agent_people", {"person": "Smoke Anna", "steps": [
+            {"do": "GO", "at": [60, -3, 0]}, {"do": "PICK_UP", "target": "Smoke Ben"}]})
+        checks.check({"Smoke Anna", "Smoke Ben"} <= {one.get("person") for one in folk.get("people", [])} and "SIT" in folk.get("steps", {}),
+                     f"agent_people lists who is there and what they can do (got {json.dumps(folk)[:300]})")
+        checks.check(walk.isError is True and "is a person" in text_of(walk), f"agent_people says what is wrong (got {text_of(walk)[:300]})")
+        walk = await session.call_tool("agent_people", {"person": "Smoke Anna", "steps": [
+            {"do": "GO", "at": [60, -3, 0]}, {"do": "WAVE", "target": "Smoke Ben"}]})
+        went = described(walk)
+        checks.check([step.get("do") for step in went.get("steps", [])] == ["GO", "WAVE"] and went.get("problems") == 0
+                     and any(isinstance(c, ImageContent) for c in walk.content),
+                     f"agent_people has somebody walk and wave, and shows it (got {text_of(walk)[:300]})")
+        voices = json_of(await session.call_tool("agent_talk", {}))
+        talk = json_of(await session.call_tool("agent_talk", {"picture": False, "lines": [
+            {"person": "Smoke Anna", "text": "Good morning, Ben!"}, {"person": "Smoke Ben", "text": "Hello."}]}))
+        spoken = talk.get("lines", [{}, {}])
+        checks.check(len(voices.get("voices", [])) > 20 and spoken[1].get("to") == "Smoke Anna"
+                     and spoken[0]["frames"][1] <= spoken[1]["frames"][0],
+                     f"agent_talk has two people talk (got {json.dumps(talk)[:300]})")
+        gone = json_of(await session.call_tool("agent_people", {"person": "Smoke Anna", "steps": []}))
+        checks.check(gone.get("steps") == [], f"agent_people takes it away again (got {json.dumps(gone)[:200]})")
         said = json_of(await session.call_tool("agent_play", {"do": "MARK", "objects": ["Smoke Crate"], "does": "BREAKS"}))
         game = json_of(await session.call_tool("agent_play", {}))
         _ = json_of(await session.call_tool("agent_play", {"do": "MARK", "objects": ["Smoke Crate"], "does": "AUTO"}))

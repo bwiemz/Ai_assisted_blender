@@ -318,32 +318,33 @@ def _trunk(mesh: bpy.types.Mesh, materials: list[bpy.types.Material | None]) -> 
             round(-float(middle[1]), 4)]
 
 
-def _door(thing: _Thing, body: Body, *, said: bool) -> Door | None:
-    """How an object hangs if it is a door, by its name and shape or because somebody ``said`` so."""
-    words = _words(thing.obj.name)
-    sides = (body.high - body.low) * np.abs(np.array(thing.obj.matrix_world.to_scale()))
+def hinged(obj: bpy.types.Object, low: Floats, high: Floats, *, said: bool) -> Door | None:
+    """How an object hangs that reaches from ``low`` to ``high`` in its own space, if it is a door: by its name and
+    shape, or because somebody ``said`` so."""
+    words = _words(obj.name)
+    sides = (high - low) * np.abs(np.array(obj.matrix_world.to_scale()))
     across = 0 if sides[0] >= sides[1] else 1
     if not said and not (words and words[-1] in _DOORS and 1.2 < sides[2] < 4.5 and 0.35 < sides[across] < 3.0
                          and sides[1 - across] < 0.35 * sides[across]):
         return None
-    if not said and abs(float((thing.obj.matrix_world.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized().z)) < 0.98:
+    if not said and abs(float((obj.matrix_world.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized().z)) < 0.98:
         return None
-    middle = (body.low + body.high) / 2.0
+    middle = (low + high) / 2.0
     # About its origin when that is at one of its edges, else about the edge nearer to that, or the first.
-    share = (0.0 - body.low[across]) / max(body.high[across] - body.low[across], 1e-9)
+    share = (0.0 - low[across]) / max(high[across] - low[across], 1e-9)
     hinge = np.zeros(3)
-    hinge[2] = body.low[2]
+    hinge[2] = low[2]
     if not -0.12 < share < 0.12 and not 0.88 < share < 1.12:
-        hinge[across] = body.high[across] if share > 0.6 else body.low[across]
+        hinge[across] = high[across] if share > 0.6 else low[across]
         hinge[1 - across] = middle[1 - across]
-    hung = thing.obj.get(SWING)
+    hung = obj.get(SWING)
     if hung is not None and len(hung) == 2:
         # agent.interior keeps the place free that a door swings over.
         return Door(hinge, middle, round(-float(hung[0]) * float(hung[1]), 3), 95.0 * float(hung[1]), both=False)
     # One that hangs in something may stand open: its turn is whole quarters when it is shut.
-    turn = math.degrees(thing.obj.matrix_basis.to_euler().z) if thing.obj.parent is not None else 0.0
+    turn = math.degrees(obj.matrix_basis.to_euler().z) if obj.parent is not None else 0.0
     ajar = (turn + 45.0) % 90.0 - 45.0
-    if thing.obj.parent is not None and abs(ajar) < 1.0 and thing.obj.rotation_mode == 'XYZ':
+    if obj.parent is not None and abs(ajar) < 1.0 and obj.rotation_mode == 'XYZ':
         ajar = 0.0
     return Door(hinge, middle, round(-ajar, 3), 100.0)
 
@@ -439,7 +440,7 @@ def roles_of(sent: Sent, depsgraph: bpy.types.Depsgraph) -> Roles:
             continue
         bodies[k] = body
         out.bodies[thing.obj.name] = body
-        door = _door(thing, body, said=said == "OPENS") if said in ("AUTO", "OPENS") else None
+        door = hinged(thing.obj, body.low, body.high, said=said == "OPENS") if said in ("AUTO", "OPENS") else None
         if door is not None:
             out.doors[thing.obj.name] = door
             continue

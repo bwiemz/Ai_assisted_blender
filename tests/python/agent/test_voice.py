@@ -106,7 +106,7 @@ class ListenerTest(unittest.TestCase):
         self.told: list[dict[str, Any]] = []
         self.given: list[float] = []  # seconds of sound given to the model at a time
         self.came = threading.Condition()
-        for patch in (mock.patch.object(run, "_microphone", self.mouth.open), mock.patch.object(run, "_AFTER", 0.0)):
+        for patch in (mock.patch.object(run, "microphone", self.mouth.open), mock.patch.object(run, "_AFTER", 0.0)):
             _ = patch.start()
             self.addCleanup(patch.stop)
         self.listener = run.Listener(self.tell, lambda: self.write)
@@ -187,7 +187,7 @@ class ListenerTest(unittest.TestCase):
         self.listener.listen()
         self.mouth.failed("it was pulled out")
         self.assertEqual(self.until("PROBLEM")["message"], "it was pulled out")
-        with mock.patch.object(run, "_microphone", side_effect=run.Trouble("there is none")):
+        with mock.patch.object(run, "microphone", side_effect=run.Trouble("there is none")):
             self.listener.listen()
         self.assertEqual(self.until("PROBLEM")["message"], "there is none")
         self.assertEqual(self.heard(spoken("two"))["text"], "two")
@@ -210,13 +210,13 @@ class MicrophoneTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PATH": folder.name}), mock.patch.object(sys, "platform", "linux"):
             os.environ.pop(run.FILE_VARIABLE, None)
             with self.assertRaisesRegex(run.Trouble, "pulseaudio-utils"):
-                _ = run._microphone(lambda _data, _rate: None, fails)
+                _ = run.microphone(lambda _data, _rate: None, fails)
             # An odd number of bytes at a time, then it stops with a complaint.
             _ = program.write_text("#!/bin/sh\nprintf abc\n/bin/sleep 0.1\nprintf def\necho 'No such device' >&2\nexit 1\n")
             program.chmod(0o700)
-            microphone = run._microphone(lambda data, _rate: heard.extend(data), fails)
+            opened = run.microphone(lambda data, _rate: heard.extend(data), fails)
             self.assertTrue(failed.wait(10.0))
-            microphone.close()
+            opened.close()
         self.assertEqual((bytes(heard), said), (b"abcdef", ["The microphone cannot be opened: No such device"]))
 
     def test_a_device_with_a_rate_of_its_own(self) -> None:
@@ -225,10 +225,10 @@ class MicrophoneTest(unittest.TestCase):
             import sounddevice
 
             self.addCleanup(sys.modules.pop, "sounddevice", None)
-            run._microphone(lambda _data, rate: heard.append(rate), self.fail).close()
+            run.microphone(lambda _data, rate: heard.append(rate), self.fail).close()
             self.assertEqual(heard, [44100])
             with mock.patch.object(sounddevice, "RATE", 0), self.assertRaisesRegex(run.Trouble, "Privacy & Security"):
-                _ = run._microphone(lambda _data, rate: heard.append(rate), self.fail)
+                _ = run.microphone(lambda _data, rate: heard.append(rate), self.fail)
 
 
 class Ready(unittest.TestCase):

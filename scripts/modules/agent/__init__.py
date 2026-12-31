@@ -46,6 +46,9 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
                   for a game engine
 - ``play``        walk through the scene as in a game, through Godot: doors open, small things can be pushed and
                   thrown, glass breaks
+- ``people``      characters who do things: walk somewhere round what is in the way, sit on a chair, wave, pick a
+                  cup up and put it down, talk with each other
+- ``speech``      typed lines spoken by a voice on this computer, or recorded, with what the lips do to them
 - ``weather``     rain, storms, snow and fog over any scene, with wet or white ground; each number can be keyframed
 - ``materials``   worn metal, mossy stone, wet wood, bricks, cloth ... with settings to change, or one of a photo
 - ``shots``       good camera angles of whatever the scene is, with pictures to choose from
@@ -202,6 +205,7 @@ if TYPE_CHECKING:
     from . import normals as normals
     from . import parts as parts
     from . import pdg as pdg
+    from . import people as people
     from . import play as play
     from . import pointing as pointing
     from . import polish as polish
@@ -222,6 +226,7 @@ if TYPE_CHECKING:
     from . import sim as sim
     from . import skin as skin
     from . import snapshot as snapshot
+    from . import speech as speech
     from . import style as style
     from . import terrain as terrain
     from . import texgraph as texgraph
@@ -294,6 +299,7 @@ SUBMODULES: tuple[str, ...] = (
     "hand",
     "motion",
     "lipsync",
+    "speech",
     "shapes",
     "toon",
     "style",
@@ -319,6 +325,7 @@ SUBMODULES: tuple[str, ...] = (
     "water",
     "weather",
     "breaking",
+    "people",
     "play",
     "gameplay",
     "geology",

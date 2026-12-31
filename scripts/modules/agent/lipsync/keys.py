@@ -12,6 +12,8 @@ __all__ = (
     "ANIME_VISEMES",
     "ARKIT_VISEMES",
     "key",
+    "reduced",
+    "weights",
 )
 
 import math
@@ -143,8 +145,8 @@ def _envelope(t: np.ndarray, start: float, end: float, ramp: float) -> np.ndarra
     return np.minimum(_smooth((t - (start - ramp)) / ramp), _smooth(((end + ramp) - t) / ramp))
 
 
-def _reduce(values: np.ndarray) -> list[int]:
-    """The keys to keep: every other is within ``_TOLERANCE`` of the line between the kept ones
+def reduced(values: np.ndarray, tolerance: float = _TOLERANCE) -> list[int]:
+    """The keys to keep: every other is within ``tolerance`` of the line between the kept ones
     either side of it (Ramer-Douglas-Peucker, measured in value)."""
     n = len(values)
     if n <= 2:
@@ -159,11 +161,67 @@ def _reduce(values: np.ndarray) -> list[int]:
         line = values[a] + (values[b] - values[a]) * (inside - a) / (b - a)
         off = np.abs(values[a + 1:b] - line)
         worst = int(np.argmax(off))
-        if off[worst] > _TOLERANCE:
+        if off[worst] > tolerance:
             middle = a + 1 + worst
             keep.add(middle)
             spans += [(a, middle), (middle, b)]
     return sorted(keep)
+
+
+def _weights(intervals: Sequence[tuple[float, float, str]], table: Mapping[str, Mapping[str, float]], start_frame: int,
+             rate: float, strength: float, ramp: float, hold: float) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """For each shape ``table`` names its frames and its weight at each of them (see ``key``)."""
+    keyed = list(dict.fromkeys(shape for weights in table.values() for shape in weights))
+    spans: list[tuple[float, float, str]] = []
+    for start, end, viseme in intervals:
+        if end - start < hold:
+            centre = (start + end) / 2.0
+            start, end = centre - hold / 2.0, centre + hold / 2.0
+        spans.append((start, end, viseme))
+    first = start_frame + math.floor((min(s for s, _, _ in spans) - ramp) * rate)
+    # Past the last ease out, frames for the change limit to bring every weight back to 0.
+    last = start_frame + math.ceil((max(e for _, e, _ in spans) + 2.0 * ramp) * rate) + 1
+    frames = np.arange(first, last + 1, dtype=np.float64)
+    t = (frames - start_frame) / rate
+
+    together = np.zeros_like(t)
+    open_mouth = {shape: np.zeros_like(t) for shape in keyed}
+    closed = np.zeros_like(t)
+    for start, end, viseme in spans:
+        envelope = _envelope(t, start, end, ramp)
+        if viseme == "MBP":
+            closed = np.maximum(closed, envelope)
+            continue
+        together += envelope
+        for shape, weight in table.get(viseme, {}).items():
+            open_mouth[shape] += envelope * weight
+    closure = table.get("MBP", {})
+    step = 1.0 / (ramp * rate)  # the most a weight may change in a frame
+    curves: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for shape in keyed:
+        blended = open_mouth[shape] / np.maximum(together, 1.0)
+        value = np.clip((closed * closure.get(shape, 0.0) + (1.0 - closed) * blended) * strength, 0.0, 1.0)
+        for k in range(1, len(value)):
+            value[k] = min(max(value[k], value[k - 1] - step), value[k - 1] + step)
+        curves[shape] = (frames, value)
+    return curves
+
+
+def weights(track: Sequence[Mapping[str, Any]], mapping: Mapping[str, Mapping[str, float]], start_frame: int, fps: float
+            ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """
+    What ``key`` would key, thinned: for each shape ``mapping`` names its frames and its weight at each of them.
+
+    :param track: As ``key`` takes it.
+    :param start_frame: The frame the track's 0 s falls on.
+    :raises ValueError: For an empty track, or one with an unknown viseme.
+    """
+    found = _weights(_track(track, mapping), mapping, start_frame, fps, 1.0, 0.05, 0.05)
+    out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for shape, (frames, values) in found.items():
+        kept = reduced(values)
+        out[shape] = frames[kept], values[kept]
+    return out
 
 
 def _play(owner: bpy.types.Key, action: bpy.types.Action, slot: bpy.types.ActionSlot) -> None:
@@ -309,38 +367,8 @@ def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_fram
         raise ValueError(f"{obj.name!r} lacks the shape keys {', '.join(missing)}: add them with "
                          f"{maker}, or pass a mapping to the ones it has")
 
-    spans: list[tuple[float, float, str]] = []
-    for start, end, viseme in intervals:
-        if end - start < hold:
-            centre = (start + end) / 2.0
-            start, end = centre - hold / 2.0, centre + hold / 2.0
-        spans.append((start, end, viseme))
-    first = start_frame + math.floor((min(s for s, _, _ in spans) - ramp) * rate)
-    # Past the last ease out, frames for the change limit to bring every weight back to 0.
-    last = start_frame + math.ceil((max(e for _, e, _ in spans) + 2.0 * ramp) * rate) + 1
-    frames = np.arange(first, last + 1, dtype=np.float64)
-    t = (frames - start_frame) / rate
-
-    together = np.zeros_like(t)
-    open_mouth = {shape: np.zeros_like(t) for shape in keyed}
-    closed = np.zeros_like(t)
-    for start, end, viseme in spans:
-        envelope = _envelope(t, start, end, ramp)
-        if viseme == "MBP":
-            closed = np.maximum(closed, envelope)
-            continue
-        together += envelope
-        for shape, weight in table.get(viseme, {}).items():
-            open_mouth[shape] += envelope * weight
-    closure = table.get("MBP", {})
-    step = 1.0 / (ramp * rate)  # the most a weight may change in a frame
-    curves: dict[str, np.ndarray] = {}
-    for shape in keyed:
-        blended = open_mouth[shape] / np.maximum(together, 1.0)
-        value = np.clip((closed * closure.get(shape, 0.0) + (1.0 - closed) * blended) * strength, 0.0, 1.0)
-        for k in range(1, len(value)):
-            value[k] = min(max(value[k], value[k - 1] - step), value[k - 1] + step)
-        curves[shape] = value
+    curves = _weights(intervals, table, start_frame, rate, strength, ramp, hold)
+    frames = next(iter(curves.values()))[0]
 
     action = bpy.data.actions.new(f"{obj.name}_lipsync")
     editor_made = scene.sequence_editor is None
@@ -353,12 +381,12 @@ def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_fram
     try:
         slot = action.slots.new(id_type='KEY', name=owner.name)
         bag = _pose.channelbag(action, slot, create=True)
-        for shape, value in curves.items():
-            kept = _reduce(value)
+        for shape, (when, value) in curves.items():
+            kept = reduced(value)
             curve = bag.fcurves.new(f'key_blocks["{bpy.utils.escape_identifier(shape)}"].value')
             points = curve.keyframe_points
             points.add(len(kept))
-            points.foreach_set("co", np.column_stack([frames[kept], value[kept]]).ravel().tolist())
+            points.foreach_set("co", np.column_stack([when[kept], value[kept]]).ravel().tolist())
             points.foreach_set("interpolation", [_LINEAR] * len(kept))
             curve.update()
             written += len(kept)
@@ -383,5 +411,5 @@ def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_fram
         raise
     if replaced is not None and replaced.users == 0 and not replaced.use_fake_user:
         replaced.use_fake_user = True  # only these shape keys used it: keep it through a save
-    return {"frames": [first, last], "shapes": keyed, "visemes": sum(v != "REST" for _, _, v in intervals),
+    return {"frames": [int(frames[0]), int(frames[-1])], "shapes": keyed, "visemes": sum(v != "REST" for _, _, v in intervals),
             "keys": written}

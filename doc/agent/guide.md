@@ -8,6 +8,7 @@ picture. You need no experience with Blender. Everything works by buttons and sl
 - [A building](#a-building)
 - [A landscape](#a-landscape)
 - [A person](#a-person)
+- [What they do](#what-they-do)
 - [Materials](#materials)
 - [Light, camera, picture](#light-camera-picture)
 - [Ask for it](#ask-for-it)
@@ -98,6 +99,18 @@ Dress them while they are selected: choose *Clothes*, open *Clothes Settings*, s
 to *Skirt* or *Pants* and press the button again, then make *Hair*. The clothes are sewn and draped on this body, so each person's
 fit. There is a skeleton inside, and clothes and hair move with it.
 
+### What they do
+
+Click your person, open *People* and press *Go To*: then click where they shall go. They find their way round what is there.
+*Sit On* and a click on a chair has them sit down, *Wave At* and a click on somebody has them wave. Each step comes after the
+one before, and *Play* shows it.
+
+![Two people talking in a living room, with what one of them does listed beside it](img/people.png)
+
+To have them speak, type a line and press *Say It*. The first time, press *Set Up the Voices*: it says how much it downloads,
+and asks first. The microphone beside the text records your own voice instead, and the lips move to that.
+See [what else they can do](README.md#people-who-do-things-and-talk).
+
 ## Materials
 
 Select something, open *Materials*, pick a picture and press *Put on Selected*. Sliders below change its colours, how worn it
@@ -126,6 +139,7 @@ sees your scene:
 - "This roof is too flat, and give the house a balcony." (with the house selected)
 - "Three crates and a barrel in front of the door, standing on the ground."
 - "Make her hair shorter and the coat dark green."
+- "Have the two of them sit down at the table and talk about the weather."
 
 It works in the file you have open, tells you what it changed, and asks before it does anything outside of it. The
 arrow beside your message goes back to how things were before it. To point at a part, select it, or press *Draw on the

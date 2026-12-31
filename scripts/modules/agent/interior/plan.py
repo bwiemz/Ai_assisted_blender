@@ -97,6 +97,13 @@ def _covered(piece: Piece, x: float, y: float, turn: float, before: float = 0.0,
     return min(xs), min(ys), max(xs), max(ys)
 
 
+def _strip(one: Placed, deep: float) -> Rect:
+    """Where those stand who come to sit down on a piece: along the middle of the ``deep`` metres before it."""
+    x0, y0, _, x1, _, _ = one.piece.bounds
+    ends = [one.world(x, y0 - 0.5 * deep) for x in (x0 + 0.2, x1 - 0.2)]
+    return min(x for x, _ in ends), min(y for _, y in ends), max(x for x, _ in ends), max(y for _, y in ends)
+
+
 def _meet(a: Rect, b: Rect, slack: float = 0.004) -> bool:
     return a[0] < b[2] - slack and b[0] < a[2] - slack and a[1] < b[3] - slack and b[1] < a[3] - slack
 
@@ -125,6 +132,7 @@ class Space:
         self.placed: list[Placed] = []
         self._solid: list[tuple[Rect, float, float]] = []
         self._access: list[Rect] = []
+        self._ways: list[Rect] = []
         self._doors: list[Rect] = []
         self._swings: list[Rect] = []
         for door in self.openings:
@@ -244,9 +252,9 @@ class Space:
             count = now_count
         return seen
 
-    def walkable(self, extra: Rect | None = None, need: Rect | None = None) -> bool:
+    def walkable(self, extra: Rect | None = None, need: Rect | None = None, way: Rect | None = None) -> bool:
         """Whether one can walk from a door to the others and to the front of everything, with ``extra`` stood there
-        too."""
+        too, which has ``need`` before it, or at least ``way``."""
         if self._reached is None:
             self._reached = self._reach(self._open)
         seen = self._reached
@@ -258,14 +266,22 @@ class Space:
                 seen = self._reach(open_)
                 if not seen.any():
                     return False
-                if any(not seen[self._span(_grown(rect, 0.05))].any() for rect in self._doors[1:]) or \
+                if any(not seen[self._span(_grown(rect, 0.05))].any() for rect in (*self._doors[1:], *self._ways)) or \
                         any(not seen[self._span(_grown(rect, _BODY))].any() for rect in self._access):
                     return False
+        if way is not None and not seen[self._span(_grown(way, 0.05))].any():
+            return False
         if need is not None:
             return bool(seen[self._span(_grown(need, _BODY))].any())
         return bool(seen.any()) and (extra is not None or all(
             seen[self._span(_grown(rect, by))].any() for rects, by in ((self._doors, 0.05), (self._access, _BODY))
             for rect in rects))
+
+    def keep_way(self, piece: Placed, deep: float) -> None:
+        """Let nothing that comes later close the way to the ``deep`` metres before a piece, if there is one now."""
+        way = _strip(piece, deep)
+        if self.walkable(way=way):
+            self._ways.append(way)
 
     # -- Putting things there ---------------------------------------------------------------------
 
@@ -295,9 +311,9 @@ class Space:
         return max(rect[0], -w), max(rect[1], -d), min(rect[2], w), min(rect[3], d)
 
     def try_put(self, kind: str, piece: Piece, x: float, y: float, turn: float, *, loose: bool = False, wall: str = "",
-                walk: bool = True, access: bool = True, under: Placed | None = None) -> Placed | None:
+                walk: bool = True, access: bool = True, under: Placed | None = None, way: float = 0.0) -> Placed | None:
         """Put a standing piece there if it fits; ``loose`` ones may stand where another piece wants its front free,
-        and partly under ``under``."""
+        and partly under ``under``. One must be able to walk to the ``way`` metres before it."""
         rect = _covered(piece, x, y, turn)
         low, high = piece.bounds[2], piece.bounds[5]
         if not self.free(rect, max(low, 0.0), high, access=not loose, under=under):
@@ -310,8 +326,11 @@ class Space:
                 return None
             if any(_meet(need, other) and bottom < 1.0 for other, bottom, _ in self._solid):
                 return None
-        if walk and high > 0.15 and not self.walkable(rect, need):
+        strip = _strip(Placed(kind, piece, x, y, 0.0, turn), way) if way else None
+        if walk and high > 0.15 and not self.walkable(rect, need, strip):
             return None
+        if strip is not None:
+            self._ways.append(strip)
         return self.put(kind, piece, x, y, turn, wall=wall, access=need is not None)
 
     def spots(self, wall: str, half: float, step: float = 0.1) -> list[float]:

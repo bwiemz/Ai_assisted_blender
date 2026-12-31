@@ -79,6 +79,10 @@ initial_instructions: |
       `frame` it changes over time. Do not build particles for it.
     * `agent_break` - a wall, a window, a crate or a whole building hit, blown up, dropped or brought down,
       in pieces that fit; `agent_break_export` writes that for a game engine. Do not cut or simulate it yourself.
+    * `agent_people` - what a character does in the scene: walk to a place round what is in the way and
+      through doors, sit down on a chair, pick something up and put it down, wave, point, look, say
+      something. Do not key a walk or a reach by hand. `agent_talk` - several of them talking to each
+      other out loud, with voices made on this computer, lips, eyes and gestures.
     * `agent_play` - the scene as a small game in a window of its own: solid walls, doors that open,
       things to push and break. For the person to walk about in, and for you to see a place at eye
       level and check that one can get through it (`WALK`).

@@ -37,6 +37,7 @@ from mathutils import Euler, Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from panel_fixtures import drawn
 from test_sync import box, files, link, put, rig
 from test_sync_project import GODOT, surface
 
@@ -518,22 +519,7 @@ class PanelTest(PlayCase):
 
     def drawn(self) -> list[tuple[str, Any]]:
         """What the panel shows: each call on its layout."""
-        said: list[tuple[str, Any]] = []
-
-        class Layout:
-            def __getattr__(self, name: str) -> Any:
-                def call(*args: Any, **given: Any) -> "Layout":
-                    said.append((name, given.get("text", args[-1] if args else "")))
-                    return self
-
-                return call
-
-            @override
-            def __setattr__(self, name: str, value: object) -> None:
-                pass
-
-        self.panel.AGENT_BRIDGE_PT_play.draw(mock.Mock(layout=Layout()), bpy.context)
-        return said
+        return drawn(self.panel.AGENT_BRIDGE_PT_play)
 
     def test_without_godot(self) -> None:
         with mock.patch.object(godot, "find", return_value=None):

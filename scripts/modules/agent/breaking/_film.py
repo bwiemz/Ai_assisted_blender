@@ -11,19 +11,14 @@ from __future__ import annotations
 __all__ = ("frames_of", "strip")
 
 import math
-import tempfile
-from contextlib import ExitStack
 from pathlib import Path
-from typing import Any, cast
 
 import bpy
 import numpy as np
 from mathutils import Vector
 
-from .. import image as _image
-from .. import render as _render
-from ..render import _aim_studio, _place, _studio, _studio_world  # pyright: ignore[reportPrivateUsage]
-from ..snapshot import view_vectors
+from .. import _strip
+from ..render import _place  # pyright: ignore[reportPrivateUsage]
 from ._out import Broken, rest_of
 
 
@@ -66,37 +61,21 @@ def strip(broken: Broken, path: Path, count: int, size: int, samples: int) -> tu
     scene = bpy.context.scene
     assert scene is not None
     frames = frames_of(broken, count, scene.render.fps / scene.render.fps_base)
+    way = Vector((0.0, 1.0, 0.0)) if not broken.record.get("toward") else Vector(broken.record["toward"])
+    view = f"az{(math.degrees(math.atan2(-way.x, way.y)) + 32.0) % 360.0:.0f}el16"
+    if (camera := scene.camera) is not None:
+        _strip.draw(path, frames, lambda _frame: camera, view=view, size=size, samples=samples)
+        return frames, "SCENE"
     now, sub = scene.frame_current, scene.frame_subframe
-    with ExitStack() as undo:
-        undo.callback(lambda: scene.frame_set(now, subframe=sub))
-        way = Vector((0.0, 1.0, 0.0)) if not broken.record.get("toward") else Vector(broken.record["toward"])
-        view = f"az{(math.degrees(math.atan2(-way.x, way.y)) + 32.0) % 360.0:.0f}el16"
-        camera, whose = scene.camera, "SCENE"
-        if camera is None:
-            data = bpy.data.cameras.new(".agent_break")
-            undo.callback(lambda: bpy.data.cameras.remove(data))
-            camera = bpy.data.objects.new(".agent_break", data)
-            scene.collection.objects.link(camera)
-            middle, radius = _spread(broken, frames)
-            wide = scene.render.resolution_x / max(scene.render.resolution_y, 1)
-            _place(camera, view, middle, radius * max(wide, 1.0), 50.0)
-            whose = "OWN"
-        if not any(obj.type == 'LIGHT' and not obj.hide_render for obj in scene.objects):
-            world, studio = scene.world, _studio_world()
-            scene.world = studio
-            undo.callback(lambda: bpy.data.worlds.remove(studio))
-            undo.callback(lambda: setattr(scene, "world", world))
-            suns = _studio(scene)
-            undo.callback(lambda: bpy.data.batch_remove(cast(Any, [sun.data for sun in suns])))
-            _aim_studio(suns, view_vectors(view)[0])
-        cells: list[Any] = []
-        with tempfile.TemporaryDirectory() as folder:
-            for k, frame in enumerate(frames):
-                scene.frame_set(frame)
-                one = Path(folder, f"{k}.png")
-                _ = _render.still(one, camera=camera, quality="DRAFT", size=size, samples=samples)
-                cells.append(_image.read(one, origin="TOP"))
-    sheet = cells[0] if len(cells) == 1 else _image.grid(
-        cells, columns=2 if len(cells) <= 4 else 3, origin="TOP", labels=[f"frame {frame}" for frame in frames])
-    _ = _image.write(path, sheet[..., :3], origin="TOP")
-    return frames, whose
+    data = bpy.data.cameras.new(".agent_break")
+    try:
+        own = bpy.data.objects.new(".agent_break", data)
+        scene.collection.objects.link(own)
+        middle, radius = _spread(broken, frames)
+        scene.frame_set(now, subframe=sub)
+        wide = scene.render.resolution_x / max(scene.render.resolution_y, 1)
+        _place(own, view, middle, radius * max(wide, 1.0), 50.0)
+        _strip.draw(path, frames, lambda _frame: own, view=view, size=size, samples=samples)
+    finally:
+        bpy.data.cameras.remove(data)
+    return frames, "OWN"
