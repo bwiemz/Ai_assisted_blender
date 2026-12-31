@@ -16,6 +16,7 @@ from __future__ import annotations
 
 __all__ = ("Light", "light_of", "lit")
 
+import dataclasses
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -71,6 +72,7 @@ Bools = npt.NDArray[np.bool_]
 _MAP = 2048  # texels: how wide a picture of what the sun sees is
 _CASCADES = 4
 _LOOKS = 28  # places round each, to see how much of them the sun reaches
+_FINE_LOOKS = 64  # the same where the border of a shadow fades so wide that one would count them
 _GLOWS = 0.45  # how strong the light of a glowing sky is at a ``fill`` of 1
 _ON_WATER = 0.3  # of a shadow, how much shows on water
 #: How deep into leaves the sun is asked for, in shares of how deep it shines: between these it fades.
@@ -80,6 +82,8 @@ _INNER_EDGE = 0.15  # of the line of light at an edge: what is left of it where 
 _WORKED_THROUGH = 0.13  # of the sun: what reaches the shade of leaves through them
 _MASSED = 0.3  # of how deep it shines: how wide the brush is their shade is drawn with. Leaf by leaf it would be a speckle
 _ROUNDED = 0.007  # of the picture's height: how wide the brush is that shadows are drawn with
+_THIN = 0.4  # of that: the brush for the shadow of what is no leaf on what grows, or a staff has none
+_WIDEST = 0.035  # of the picture's height: how far the border of a shadow fades to each side, however far off what casts it is
 _SKIMS = 0.5  # of the size of a hewn rock's blocks: how deep the sun shines into what stands out of a wall it only just grazes
 _GRAZED = (0.2, 0.45)  # how far a wall is turned to the sun, at which it does so wholly, and no more
 _BAND = 0.012  # of how far a thing reaches from end to end: how wide a band of light at its edge may be
@@ -111,10 +115,11 @@ def _basis(toward: Floats) -> Floats:
 
 
 def _shadowed(sight: Sight, places: Floats, normals: Floats, away: Floats, toward: Floats, only: Any,
-              sheer: Floats | None = None, skims: Floats | None = None) -> tuple[Floats32, Floats32]:
+              sheer: Floats | None = None, skims: Floats | None = None, soft: float = 0.0) -> tuple[Floats32, Floats32]:
     """How much of the sun each place gets, 0 to 1, and how much of it what is no leaf leaves to what grows. The nearer, the finer: what is
     seen is parted by how far off it is, and each part has a picture from the sun of its own. ``sheer``: how deep the sun shines into each;
-    ``skims``: and into the walls it grazes, where each low swell would throw a shadow five times as long as it is high, and all of them tear the light to rags."""
+    ``skims``: and into the walls it grazes, where each low swell would throw a shadow five times as long as it is high, and all of them tear the light to rags.
+    ``soft``: how wide the sun is, in degrees."""
     out, open_ = np.ones(len(places), dtype=np.float32), np.ones(len(places), dtype=np.float32)
     basis = _basis(toward)
     slope = np.clip(normals @ toward, 0.0, 1.0)
@@ -152,9 +157,11 @@ def _shadowed(sight: Sight, places: Floats, normals: Floats, away: Floats, towar
             grazed = np.clip((_GRAZED[1] - slope[here]) / (_GRAZED[1] - _GRAZED[0]), 0.0, 1.0) * (skims[here] > 0.0)
             height += (grazed * skims[here]).astype(np.float32)
             reach *= 1.0 + 2.0 * grazed  # and a blade of grass at its rim draws a line down all of it
+        spread, widest = math.tan(0.5 * math.radians(soft)) / texel, (reach * (_WIDEST / _ROUNDED)).astype(np.float32)
         falls = np.clip(-ways[:, :2] / np.maximum(ways[:, [2]], 0.2), -3.0, 3.0) * texel  # how much higher the surface is, a texel on
         spots = (x.astype(np.float32), y.astype(np.float32))
-        out[here] = _drawn(depth, *spots, height, reach.astype(np.float32), falls.astype(np.float32), texel)
+        fades = _fading(depth, *spots, height, spread, widest)
+        out[here] = _drawn(depth, *spots, height, reach.astype(np.float32), falls.astype(np.float32), texel, fades=fades)
         if sheer is not None and any_:
             grown = np.flatnonzero(sheer[here] > 0.0)
             # Leaves over it take of the sun as they lie deeper over it, and no more than that.
@@ -165,7 +172,10 @@ def _shadowed(sight: Sight, places: Floats, normals: Floats, away: Floats, towar
                 total += _drawn(depth, spots[0][grown], spots[1][grown], (height[grown] + share * deep).astype(np.float32), wide, np.zeros((len(grown), 2), dtype=np.float32), texel,
                                 turned=0.8 * k, soft=0.3)
             # What is no leaf takes all of it, right from where it stands: a foot in the grass, a stone, a trunk.
-            open_[here[grown]] = whole = _drawn(next(solid), spots[0][grown], spots[1][grown], height[grown], reach[grown].astype(np.float32), falls[grown].astype(np.float32), texel)
+            alone = next(solid)
+            fades = _fading(alone, spots[0][grown], spots[1][grown], height[grown], spread, widest[grown])
+            open_[here[grown]] = whole = _drawn(alone, spots[0][grown], spots[1][grown], height[grown], (_THIN * reach[grown]).astype(np.float32), falls[grown].astype(np.float32), texel,
+                                                fades=fades)
             out[here[grown]] = np.minimum(total / len(_INTO), whole)
     return out, open_
 
@@ -189,7 +199,8 @@ def _clouded(places: Floats, toward: Floats, light: Light) -> Floats32:
     edge = 0.5 + 0.42 * (0.5 - light.clouds)
     if light.clouds <= 0.0:
         form = np.full(len(ground), edge - 0.3)
-    for spots, level in ((light.shaded, edge + 0.3), (light.sunlit, edge - 0.3)):
+    dark = _step(edge - 0.035, edge + 0.035, form)
+    for spots, level in ((light.shaded, 1.0), (light.sunlit, 0.0)):
         for k, (x, y, z, wide, *rest) in enumerate(spots):
             # A low sun draws them out, away from itself.
             long, along = rest[0] if rest else 1.0, np.outer(way, way)
@@ -199,8 +210,8 @@ def _clouded(places: Floats, toward: Floats, light: Light) -> Floats32:
             # Its border is drawn out less than itself, or a long one has the sides of a ruler.
             here = np.column_stack([ground[near] @ (np.eye(2) + (long ** -0.4 - 1.0) * along), np.zeros(len(near))]) / wide
             torn = 0.7 * noise_at(1.3 * here, 7200 + light.cloud_seed + k) + 0.3 * noise_at(4.0 * here, 7300 + light.cloud_seed + k)
-            form[near] += (level - form[near]) * _step(1.45, 0.85, off[near] * (1.0 - 0.62 * np.clip((torn - 0.36) / 0.28, 0.0, 1.0)))
-    return (1.0 - light.cloud_dark * _step(edge - 0.035, edge + 0.035, form)).astype(np.float32)
+            dark[near] += (level - dark[near]) * _step(1.45, 0.85, off[near] * (1.0 - 0.62 * np.clip((torn - 0.36) / 0.28, 0.0, 1.0)))
+    return (1.0 - light.cloud_dark * dark).astype(np.float32)
 
 
 def _on_the_curve(sight: Sight, rows: Any, columns: Any, part: Any, places: Floats, backs: Bools) -> Floats:
@@ -221,24 +232,76 @@ def _on_the_curve(sight: Sight, rows: Any, columns: Any, part: Any, places: Floa
     return out
 
 
-def _drawn(depth: Floats32, x: Floats32, y: Floats32, height: Floats32, reach: Floats32, falls: Floats32, texel: float, *, turned: float = 0.0, soft: float = 0.12) -> Floats32:
-    """Shadows as they are drawn: their borders are as smooth as a brush of ``reach`` texels leaves them, and what is smaller than
-    that is not there. A place is lit when more than half of what lies round it sees the sun; ``soft`` is how far from half that fades,
-    and ``turned`` how far round, in radians, the looks begin."""
-    size, flat = depth.shape[0], depth.reshape(-1)
+def _fading(depth: Floats32, x: Floats32, y: Floats32, height: Floats32, spread: float, widest: Floats32) -> Floats32 | None:
+    """How far to each side the border of a shadow fades at each place, in texels: the farther off what casts it stands, the farther, for the
+    sun is no point. ``spread``: how many texels for each metre between them; at most ``widest``. None for a sun that is one."""
+    if spread <= 0.0 or not len(x):
+        return None
     out = np.empty(len(x), dtype=np.float32)
-    turn, far = np.arange(_LOOKS) * 2.39996 + turned, np.sqrt((np.arange(_LOOKS) + 0.5) / _LOOKS)
-    ways = np.column_stack([np.cos(turn) * far, np.sin(turn) * far]).astype(np.float32)
+    size, most = depth.shape[0], float(widest.max())
+    # What lies nearest to the sun in squares of texels, each twice as wide as those before it: near things are looked for in small ones, far things in large ones.
+    squares: list[tuple[int, Floats32]] = []
+    wide, high = 8, depth.reshape(size // 8, 8, size // 8, 8).max(axis=(1, 3))
+    while True:
+        squares.append((wide, high))
+        if wide >= most or len(high) <= 8:
+            break
+        wide, high = 2 * wide, high.reshape(len(high) // 2, 2, len(high) // 2, 2).max(axis=(1, 3))
 
     def part(here: slice) -> None:
-        wide = np.maximum(reach[here], 1.5)
+        across, up, high_, most_ = x[here] + np.float32(0.5), y[here] + np.float32(0.5), height[here], widest[here]
+        total, much = np.zeros(len(across), dtype=np.float32), np.full(len(across), 1e-6, dtype=np.float32)
+        for k, (wide_, squares_) in enumerate(squares):
+            many = len(squares_)
+            column, row = np.floor(across / wide_).astype(np.int32), np.floor(up / wide_).astype(np.int32)
+            for down in (-1, 0, 1):
+                for right in (-1, 0, 1):
+                    r, c = row + down, column + right
+                    found = squares_[np.clip(r, 0, many - 1), np.clip(c, 0, many - 1)]
+                    far = np.minimum(np.where(np.isfinite(found), (found - high_) * np.float32(spread), 0.0), most_)
+                    its = (far > (0.0 if k == 0 else 0.5 * wide_)) & ((far <= wide_) | (k == len(squares) - 1))
+                    # How far off that square is, of how far it could be and still take some of the sun.
+                    gap_x = np.maximum(np.maximum(c * wide_ - across, across - (c + 1) * wide_), 0.0)
+                    gap_y = np.maximum(np.maximum(r * wide_ - up, up - (r + 1) * wide_), 0.0)
+                    weight = np.where(its, np.clip(1.0 - np.hypot(gap_x, gap_y) / np.maximum(far, 1e-3), 0.0, 1.0), 0.0).astype(np.float32)
+                    total += weight * far
+                    much += weight
+        out[here] = total / much
+
+    _ = in_pieces(len(x), part, 60_000)
+    return out
+
+
+def _drawn(depth: Floats32, x: Floats32, y: Floats32, height: Floats32, reach: Floats32, falls: Floats32, texel: float, *, turned: float = 0.0, soft: float = 0.12,
+           fades: Floats32 | None = None) -> Floats32:
+    """Shadows as they are drawn: their borders are as smooth as a brush of ``reach`` texels leaves them, and what is smaller than
+    that is not there. A place is lit when more than half of what lies round it sees the sun; ``soft`` is how far from half that fades,
+    and ``turned`` how far round, in radians, the looks begin. ``fades``: how far their borders fade, in texels, where that is more."""
+    size, flat = depth.shape[0], depth.reshape(-1)
+    out = np.empty(len(x), dtype=np.float32)
+
+    def looked(here: Any, wide: Floats32, much: Any, looks: int) -> Floats32:
+        turn, far = np.arange(looks) * 2.39996 + turned, np.sqrt((np.arange(looks) + 0.5) / looks)
         total = np.zeros(len(wide), dtype=np.float32)
         at, up, high, fall = x[here] + np.float32(0.5), y[here] + np.float32(0.5), height[here], falls[here]
-        for one, two in ways:
+        for one, two in np.column_stack([np.cos(turn) * far, np.sin(turn) * far]).astype(np.float32):
             across, along = one * wide, two * wide
             index = np.clip((up + along).astype(np.int32), 0, size - 1) * size + np.clip((at + across).astype(np.int32), 0, size - 1)
             total += flat[index] <= high + fall[:, 0] * across + fall[:, 1] * along + np.float32(0.12 * texel) * wide
-        out[here] = _step(0.5 - soft, 0.5 + soft, total / np.float32(_LOOKS))
+        return _step(0.5 - much, 0.5 + much, total / np.float32(looks))
+
+    def part(here: slice) -> None:
+        wide = np.maximum(reach[here], 1.5)
+        if fades is None:
+            out[here] = looked(here, wide, soft, _LOOKS)
+            return
+        ratio = fades[here] / wide
+        broad = ratio > 0.4
+        some = here.start + np.flatnonzero(~broad)
+        out[some] = looked(some, wide[~broad], soft, _LOOKS)
+        some = here.start + np.flatnonzero(broad)
+        # Where it fades by itself, no brush is needed, and what is thin has a shadow that fades away and does not break off.
+        out[some] = looked(some, np.maximum(wide, fades[here])[broad], soft + (0.5 - soft) * _step(0.4, 1.3, ratio[broad]), _FINE_LOOKS)
 
     _ = in_pieces(len(x), part, 60_000)
     return out
@@ -537,15 +600,15 @@ def _edged(sight: Sight, light: Light, toward: Floats, covered: Bools) -> Floats
     return light.rim * front * much
 
 
-def _air_colour(way: Floats, light: Light, toward: Floats, own: Sequence[float] | None) -> Floats:
+def _air_colour(way: Floats, light: Light, own: Sequence[float] | None) -> Floats:
     """What the air shows of itself each way (unit vectors), in linear light: the sky's colour there, brighter towards the sun."""
     colour = sky_towards(way) if own is None else None
     air = linear(np.array(own or (0.72, 0.82, 0.93))) if colour is None else linear(colour)
-    toward_sun = np.clip(way @ toward, 0.0, 1.0) ** 6
+    toward_sun = np.clip(way @ (np.array(light.toward) / np.linalg.norm(light.toward)), 0.0, 1.0) ** 6
     return air + (0.35 * toward_sun)[:, None] * linear(np.array(light.sun))
 
 
-def _air(view: View, places: Floats, colours: Floats, light: Light, toward: Floats) -> Floats:
+def _air(view: View, places: Floats, colours: Floats, light: Light) -> Floats:
     """What the air between leaves of colours, and puts to them: more of it far off and low down, and most in the mists."""
     way = places - view.eye
     far = np.linalg.norm(way, axis=1)
@@ -554,13 +617,13 @@ def _air(view: View, places: Floats, colours: Floats, light: Light, toward: Floa
         much = misty(view.eye, places, layer)
         here = np.flatnonzero(much > 1e-3)
         if len(here):
-            white = _air_colour(way[here], light, toward, layer.colour or light.haze_colour)
+            white = _air_colour(way[here], light, layer.colour or light.haze_colour)
             colours[here] += much[here, None] * (white - colours[here])
     if light.haze is None:
         return colours
     thick = np.exp(-np.clip(places[:, 2] - view.eye[2], 0.0, None) / (1.2 * light.haze))
     taken = 1.0 - np.exp2(-far / light.haze * thick)
-    return colours + taken[:, None] * (_air_colour(way, light, toward, light.haze_colour) - colours)
+    return colours + taken[:, None] * (_air_colour(way, light, light.haze_colour) - colours)
 
 
 def _foamy(light: Light, sunlit: Any = 1.0) -> Floats:
@@ -644,7 +707,7 @@ def _veiled(sight: Sight, only: Any, light: Light, toward: Floats) -> _Veil | No
         if image is not None and (seen := seen_values(veil, k, image.name, None, rows[here], columns[here], veil.triangle[rows[here], columns[here]])) is not None:
             hides[here] = seen[:, 3]
     if view.perspective and (light.haze is not None or light.mist):
-        base = _air(view, places, base, light, toward)
+        base = _air(view, places, base, light)
     return _Veil(rows, columns, base, hides, veil.depth)
 
 
@@ -686,11 +749,11 @@ def _misted(sight: Sight, only: Any, top: Floats32, light: Light, toward: Floats
         for these in (np.flatnonzero(small), np.flatnonzero(~small)):
             for some in np.array_split(these[np.argsort(-depths[these])], min(max(len(these) // 12, 1), 5)):
                 if len(some):
-                    _puffs(view, top, before, own[some], spots[some], depths[some], lit_[some], light, toward, high)
+                    _puffs(view, top, before, own[some], spots[some], depths[some], lit_[some], light, high)
 
 
 def _puffs(view: View, top: Floats32, before: Callable[[Any, float, float], Any], own: Floats, spots: Floats, depths: Floats, sunlit: Floats,
-           light: Light, toward: Floats, high: Floats) -> None:
+           light: Light, high: Floats) -> None:
     """Draw a few puffs of mist of about one depth."""
     deep, size = float(depths.mean()), float(own[:, 3].mean())
     pixel = view.pixel_size(deep)
@@ -721,7 +784,7 @@ def _puffs(view: View, top: Floats32, before: Callable[[Any, float, float], Any]
     colours = _foamy(light, np.clip(bright / np.maximum(here, 1e-9), 0.0, 1.0) * left) * (0.8 + 0.3 * left)[..., None]
     if view.perspective and (light.haze is not None or light.mist):
         middle = np.average(own[:, :3], axis=0, weights=own[:, 4])
-        colours = _air(view, np.broadcast_to(middle, (flat.size, 3)).copy(), colours.reshape(-1, 3), light, toward).reshape(colours.shape)
+        colours = _air(view, np.broadcast_to(middle, (flat.size, 3)).copy(), colours.reshape(-1, 3), light).reshape(colours.shape)
     values = np.concatenate([share[..., None], share[..., None] * colours], axis=-1).astype(np.float32)
     rows, columns = np.arange(int(first[1]), int(last[1])), np.arange(int(first[0]), int(last[0]))
     values = _between(_between(values, (rows + 0.5 - first[1]) / each, 0), (columns + 0.5 - first[0]) / each, 1)
@@ -811,8 +874,9 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
 
     view = sight.view
     given = light_of(bpy.context.scene)
-    toward = np.array(given.toward if light is None else light, dtype=np.float64)
-    toward /= np.linalg.norm(toward)
+    if light is not None:
+        given = dataclasses.replace(given, toward=cast("tuple[float, float, float]", tuple(light)), cast=None)
+    toward, sunward = (np.array(way, dtype=np.float64) / np.linalg.norm(way) for way in (given.comes, given.toward))
     top = np.empty((view.height, view.width, 4), dtype=np.float32)
     top[...] = (*BACKGROUND, 1.0)
     covered = sight.part >= 0
@@ -834,7 +898,7 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
         facing = normals.copy() if len(grown) else normals
         facing[grown] = toward  # what lets light through is lit on its far side too
         hewn = np.array([_SKIMS * float(cast(Any, entry.owner).data.get(HEWN, 0.0)) for entry in sight.parts])
-        sunlit, free = _shadowed(sight, _on_the_curve(sight, rows, columns, part, places, backs), facing, away, toward, only, sheer, hewn[part] if hewn.any() else None)
+        sunlit, free = _shadowed(sight, _on_the_curve(sight, rows, columns, part, places, backs), facing, away, toward, only, sheer, hewn[part] if hewn.any() else None, given.soft)
         clouded = None
         if (given.clouds > 0.0 or given.shaded) and toward[2] > 0.0:
             clouded = _clouded(places, toward, given)
@@ -913,7 +977,7 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
         if (lamplight := thrown(sight, part, places, normals, only)) is not None:
             colours += np.where(wet[part], 0.0, 1.0)[:, None] * lamplight * base
         _through_hair(sight, looks, rows, columns, part, places, colours)
-        if (rim := _edged(sight, given, toward, covered)) is not None:
+        if (rim := _edged(sight, given, sunward, covered)) is not None:
             caught = np.where(wet[part], 0.0, rim[rows, columns])[:, None]
             caught[grown] *= 0.3  # it glows of itself, and a line round every leaf is a scribble
             edge = sun * (0.55 * base + 0.3)
@@ -930,9 +994,9 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
             seen = colours[here]
             if on_water[here[0]]:
                 seen, clear = _over_its_bed(sight, only, given, toward, rows[here], columns[here], part[here], places[here], seen, foam[here], shone[here])
-                seen = mirrored(sight, top, rows[here], columns[here], places[here], seen, toward, sun, clear, foam[here])
+                seen = mirrored(sight, top, rows[here], columns[here], places[here], seen, sunward, sun, clear, foam[here])
             if view.perspective and (given.haze is not None or given.mist):
-                seen = _air(view, places[here], seen, given, toward)
+                seen = _air(view, places[here], seen, given)
             top[rows[here], columns[here], :3] = seen
         ink = np.array([(0.0, 0.0, 0.0) if own is None else own.outline_color[:3] for own in looks])
         if veil is not None and under is not None:  # and drawn last, over lines and all
@@ -944,7 +1008,7 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
     _misted(sight, only, top, given, toward, veil)
     out = top[..., :3]
     if given.beams > 0.0 and view.perspective:
-        spots, deep = view.project((view.eye + toward * FAR)[None])
+        spots, deep = view.project((view.eye + sunward * FAR)[None])
         if deep[0] > 0.0 and abs(spots[0, 0] / view.width - 0.5) < 1.5 and abs(spots[0, 1] / view.height - 0.5) < 1.5:
             air = np.where(covered, 1.0 - np.exp2(-sight.depth / (0.1 * (given.haze or 1200.0))), 0.45).astype(np.float32)
             out = shafts(out, ~covered, (float(spots[0, 0]), float(spots[0, 1])), 1.15 * linear(np.array(given.sun)), given.beams, air)

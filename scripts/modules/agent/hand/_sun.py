@@ -26,6 +26,8 @@ class Light:
 
     #: Toward the sun, in the world.
     toward: tuple[float, float, float] = (0.4, -0.6, 0.7)
+    #: Where the light comes from, if not from where the sun is seen: before a sun that stands low in the picture, a figure's shadow is all legs.
+    cast: tuple[float, float, float] | None = None
     sun: tuple[float, float, float] = (1.0, 0.97, 0.91)
     #: How bright the sunlit side is.
     strength: float = 1.0
@@ -48,6 +50,8 @@ class Light:
     #: clouds let the sun through, or there one stands before it.
     sunlit: tuple[tuple[float, ...], ...] = ()
     shaded: tuple[tuple[float, ...], ...] = ()
+    #: How wide the sun is, in degrees: the farther off what casts it stands, the softer the border of a shadow gets. The real one is 0.5.
+    soft: float = 1.2
     #: How strongly light streams from a sun in the picture past what stands before it.
     beams: float = 0.0
     #: How bright the edges are that a sun in front of the viewer catches.
@@ -66,6 +70,11 @@ class Light:
     fill_colour: tuple[float, float, float] | None = None
     #: Mists that lie in low places, one row each: see ``_mist``.
     mist: tuple[Any, ...] = ()
+
+    @property
+    def comes(self) -> tuple[float, float, float]:
+        """The way to where the light comes from."""
+        return self.toward if self.cast is None else self.cast
 
     def to_json(self) -> str:
         return json.dumps(dataclasses.asdict(self))

@@ -143,7 +143,7 @@ def _warn_of_grazing(work: Work, obj: bpy.types.Object, form: Surface, wide: flo
     corners = form.positions[form.triangles]
     across = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
     ways = across / np.maximum(np.linalg.norm(across, axis=1), 1e-12)[:, None]
-    off = np.degrees(np.arcsin(np.clip(ways @ np.array(light_of(scene).toward, dtype=np.float64), -1.0, 1.0)))
+    off = np.degrees(np.arcsin(np.clip(ways @ np.array(light_of(scene).comes, dtype=np.float64), -1.0, 1.0)))
     near = np.flatnonzero((np.abs(off) < _GRAZED) & (np.abs(ways[:, 2]) < 0.6))
     shares = np.array([(a + 0.5, b + 0.5, 9.0 - a - b) for a in range(10) for b in range(10 - a)]) / 10.0  # places spread over a wall
     seen: list[tuple[float, float, Floats]] = []
