@@ -19,6 +19,7 @@ from agent import _eye, hand, toon
 from agent.hand import _eyes, _lit, _work
 from agent.hand._sun import light_of
 from hand_cases import SIZE, Case, ball, empty, plane, shown
+from mathutils import Vector
 
 
 class Lit(Case):
@@ -233,6 +234,85 @@ class Lit(Case):
         _ = self.do({"do": "light", "side": -90, "height": 45}, view=view)
         row = self.seen(view)[200].mean(axis=-1)
         self.assertLess(row[290], row[370] - 0.15)
+
+    def test_a_shadow_is_softer_the_farther_it_falls(self) -> None:
+        """It is crisp where a thing stands on the ground, and its border grows wide with the way from what casts it: the sun is no point."""
+        _ = plane(size=14.0)
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(-4.0, 0.0, 2.0))
+        post = bpy.context.object
+        assert post is not None
+        post.name, post.scale = "Post", (0.1, 1.2, 4.0)
+        view = self.canvas(view="top", across=12.0)
+        _ = self.do({"do": "light", "side": -90, "height": 30, "glow": 0}, view=view)  # its shadow runs to the right, seven metres long
+        borders: dict[float, list[float]] = {}
+        for soft in (0.0, 3.0):
+            _ = self.do({"do": "light", "soft": soft}, view=view)
+            seen = self.seen(view).mean(axis=-1)
+            borders[soft] = []
+            for column in (90, 280):  # half a metre and more than six from it
+                line = seen[120:200, column - 2:column + 3].mean(axis=1)
+                line = (line - line.min()) / float(np.ptp(line))
+                borders[soft].append(float(((line > 0.1) & (line < 0.9)).sum()))
+        self.assertLessEqual(max(borders[0.0]), 4.0, borders)
+        self.assertLessEqual(borders[3.0][0], 5.0, borders)
+        self.assertGreater(borders[3.0][1], 2.0 * borders[3.0][0], borders)
+        with self.assertRaisesRegex(ValueError, "soft"):
+            _ = self.do({"do": "light", "soft": -1}, view=view)
+
+    def test_a_staff_has_a_shadow_on_grass(self) -> None:
+        """What is thinner than the brush that shadows are drawn with has one all the same, all along."""
+        ground = plane(size=6.0, cuts=20)
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.8, 0.7))
+        staff = bpy.context.object
+        assert staff is not None
+        staff.name, staff.scale = "Staff", (0.03, 0.03, 1.4)
+        view = str(hand.look(stand=(0, -5, 4.0), toward=(0, 0, 0.0), lens=35, size=(800, 800))["view"])
+        _ = self.do({"do": "paint", "on": "Ground", "all": True, "colour": "#4f8a3c"}, {"do": "light", "side": 180, "height": 35, "glow": 0, "haze": 0}, view=view)
+        sheer = ground.data.attributes.new(_work.SHEER, 'FLOAT', 'POINT')
+        sheer.data.foreach_set("value", np.full(len(ground.data.vertices), 0.05, dtype=np.float32))
+        eye = _eyes.held(view).view
+        picture = self.seen(view)[..., 1]
+        for y in (0.6, 0.2, -0.2, -0.6):
+            across, down = (int(v) for v in eye.project(np.array([[0.0, y, 0.0]]))[0][0])
+            self.assertLess(float(picture[down, across - 4:across + 5].min()), 0.85 * float(picture[down, across + 60:across + 80].mean()), y)
+
+    def test_the_shade_of_one_cloud_has_a_soft_border(self) -> None:
+        """A patch of shade that nothing casts and that has the border of one that something does is a stain on the ground."""
+        _ = plane(size=10.0)
+        view = self.canvas(view="top", across=8.0)
+        _ = self.do({"do": "light", "side": -40, "height": 45, "glow": 0}, view=view)
+        clear = self.seen(view).mean(axis=-1)
+        _ = self.do({"do": "light", "shaded": [[200, 200, 160]], "cloud_dark": 1}, view=view)
+        dark = clear - self.seen(view).mean(axis=-1)
+        dark /= float(dark.max())
+        between = float(((dark > 0.15) & (dark < 0.85)).sum())
+        self.assertGreater(between, 0.3 * float((dark >= 0.85).sum()))
+
+    def test_the_light_can_come_from_elsewhere_than_the_sun_one_sees(self) -> None:
+        """Before a sun that stands low in the picture a figure's shadow is all legs: games let its light come from higher up."""
+        _ = plane(size=60.0)
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 6.0, 0.9))
+        post = bpy.context.object
+        assert post is not None
+        post.name, post.scale = "Post", (0.5, 0.2, 1.8)
+        view = str(hand.look(stand=(0, 0, 4.0), toward=(0, 6, 1.0), lens=24, size=(SIZE, SIZE))["view"])
+        _ = self.do({"do": "light", "side": 180, "height": 12, "glow": 0, "beams": 0.6}, view=view)
+        eye = _eyes.held(view).view
+        across, down = (int(v) for v in eye.project(np.array([[0.0, 3.0, 0.0]]))[0][0])  # three metres before it
+        low = self.seen(view)
+        _ = self.do({"do": "light", "cast_side": 180, "cast_height": 45}, view=view)
+        kept = light_of(bpy.context.scene)
+        high = self.seen(view)
+        self.assertGreater(float(high[down, across].mean()), 1.15 * float(low[down, across].mean()))
+        self.assertAlmostEqual(math.degrees(math.asin(kept.toward[2])), 12.0, delta=0.1)
+        self.assertAlmostEqual(math.degrees(math.asin(kept.comes[2])), 45.0, delta=0.1)
+        sun = next(obj for obj in bpy.data.objects if obj.type == 'LIGHT')
+        self.assertAlmostEqual(float((sun.matrix_world.to_3x3() @ Vector((0, 0, 1))).z), math.sin(math.radians(45)), delta=0.01)
+        _ = self.do({"do": "light", "cast_height": False}, view=view)
+        np.testing.assert_allclose(self.seen(view), low, atol=1e-3)
+        for wrong in ({"cast_height": 30}, {"cast_side": 20}, {"cast_side": 20, "cast_height": False}):
+            with self.assertRaisesRegex(ValueError, "cast_side"):
+                _ = self.do({"do": "light", **wrong}, view=view)
 
     def test_the_border_of_a_shadow_is_drawn_in_one_line(self) -> None:
         """Teeth finer than the brush are not in it, and it stays where it is."""

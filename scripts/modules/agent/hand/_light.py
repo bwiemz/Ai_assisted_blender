@@ -18,7 +18,7 @@ import dataclasses
 import json
 import math
 from functools import partial
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import bpy
 import numpy as np
@@ -75,12 +75,13 @@ def _spots(work: Work, value: object, arg: str, size: float) -> tuple[tuple[floa
     return tuple(out)
 
 
-def light(work: Work, *, side: float | None = None, height: float | None = None, at: object = None, colour: object = None,
+def light(work: Work, *, side: float | None = None, height: float | None = None, at: object = None, cast_side: float | None = None,
+          cast_height: float | Literal[False] | None = None, colour: object = None,
           strength: float | None = None, shade: object = None, haze: float | None = None, haze_colour: object = None,
           glow: float | None = None, vivid: float | None = None, clouds: float | None = None, cloud_size: float | None = None,
           cloud_dark: float | None = None, cloud_seed: int | None = None, sunlit: object = None, shaded: object = None, beams: float | None = None,
           rim: float | None = None, rim_width: float | None = None, bind: float | None = None, fill: float | None = None, fill_side: float | None = None,
-          fill_height: float | None = None, fill_colour: object = None, shadowless: object = None, off: bool = False) -> dict[str, Any]:
+          fill_height: float | None = None, fill_colour: object = None, shadowless: object = None, soft: float | None = None, off: bool = False) -> dict[str, Any]:
     """The light of the scene: what is left out stays as it was."""
     scene = bpy.context.scene
     assert scene is not None
@@ -103,6 +104,15 @@ def light(work: Work, *, side: float | None = None, height: float | None = None,
     elif side is not None or height is not None or kept is None:
         turned = number(35.0 if side is None else side, "side", low=-360.0, high=360.0)
         given["toward"] = _from_side(work, turned, number(45.0 if height is None else height, "height", low=-5.0, high=90.0))
+    if cast_height is False:
+        if cast_side is not None:
+            raise ValueError("cast_side goes with cast_height, how many degrees up the light comes from")
+        given["cast"] = None
+    elif cast_height is not None or cast_side is not None:
+        if cast_height is None or cast_side is None:
+            raise ValueError("cast_side and cast_height go together: from where the light comes, in degrees, when that is not where the sun is seen")
+        given["cast"] = _from_side(work, number(cast_side, "cast_side", low=-360.0, high=360.0), number(cast_height, "cast_height", low=1.0, high=90.0))
+        given["cast"] = tuple(round(float(v), 6) for v in given["cast"])
     if "toward" in given:
         given["toward"] = tuple(round(float(v), 6) for v in given["toward"] / np.linalg.norm(given["toward"]))
     for key, value, arg in (("sun", colour, "colour"), ("shade", shade, "shade"), ("haze_colour", haze_colour, "haze_colour")):
@@ -117,6 +127,8 @@ def light(work: Work, *, side: float | None = None, height: float | None = None,
         given["glow"] = number(glow, "glow", low=0.0, high=2.0)
     if vivid is not None:
         given["vivid"] = number(vivid, "vivid", low=0.0, high=1.0)
+    if soft is not None:
+        given["soft"] = number(soft, "soft", low=0.0, high=10.0)
     if beams is not None:
         given["beams"] = number(beams, "beams", low=0.0, high=1.0)
     if rim is not None:
@@ -257,7 +269,7 @@ def _set(scene: bpy.types.Scene, now: Light | None) -> None:
         _air(scene, None)
         return
     suns = {obj.name for obj in scene.objects}
-    sun = toon.light(now.toward)
+    sun = toon.light(now.comes)
     lamp = cast(bpy.types.SunLight, sun.data)
     lamp.color, lamp.energy, lamp.angle = linear(np.array(now.sun)).tolist(), _POWER * now.strength, math.radians(1.5)
     told: dict[str, Any] = {"view": [settings.view_transform, settings.look], "sun": sun.name, "made": sun.name not in suns, "world": None}
