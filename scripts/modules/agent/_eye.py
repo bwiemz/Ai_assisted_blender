@@ -12,11 +12,14 @@ a window. Rows count from the top and pixels are (column, row), as in a picture.
 
 from __future__ import annotations
 
-__all__ = ("Part", "Sight", "View", "by_part", "find_view", "flat_view", "metres", "past_view", "pixels_of", "see",
-           "through")
+__all__ = ("Kept", "Moved", "Part", "Sight", "View", "by_part", "find_view", "flat_view", "keeping", "kept", "metres", "past_view", "pixels_of",
+           "see", "steady", "through")
 
+import contextlib
+import dataclasses
 import math
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Collection, Generator, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -36,6 +39,7 @@ Bools = npt.NDArray[np.bool_]
 _SURFACES = frozenset({"MESH", "CURVE", "SURFACE", "META", "FONT"})
 _SENSOR = 36.0  # millimetres: what a 3D view's lens is measured against
 _MOST_TRIANGLES = 30_000_000  # drawn in about two seconds
+_KEPT_MAPS = 14  # pictures from the sun that a film keeps, each up to 17 MB
 _ORIGIN = "agent_pointing_face"  # the face a face of the evaluated mesh comes from
 
 
@@ -217,6 +221,25 @@ def _corners(obj: bpy.types.Object) -> Floats:
 
 
 @dataclass(eq=False)
+class Moved:
+    """Where a part is at a moment of a film, while the scene itself stays as it is."""
+
+    #: From its own space to the world's; None: as it stands.
+    matrix: Floats | None = None
+    #: Its vertices as it is drawn, in its own space, or what works them out; None: its own.
+    positions: npt.NDArray[np.float32] | Callable[[], npt.NDArray[np.float32]] | None = None
+    #: Its triangles' normals there, given its vertices and its table; None: its own.
+    corners: Callable[[npt.NDArray[np.float32], _Table], npt.NDArray[np.float32]] | None = None
+    #: Paint, light and shadow keep to the place it has at rest, as on a blade of grass in the wind, whose shadow would flicker else.
+    rides: bool = False
+
+    def points(self) -> npt.NDArray[np.float32] | None:
+        if callable(self.positions):
+            self.positions = self.positions()
+        return self.positions
+
+
+@dataclass(eq=False)
 class Part:
     """One mesh in the view: an object, or a copy of one that another puts there."""
 
@@ -232,6 +255,15 @@ class Part:
     radius: float
     #: As drawn; None for what is made for the drawing (Edit Mode, curves, text).
     mesh: bpy.types.Mesh | None = None
+    #: What a film does to it at its moment.
+    moved: Moved | None = None
+
+    def drawn(self) -> tuple[Floats, npt.NDArray[np.float32] | None]:
+        """Its matrix and its vertices as they are drawn (None for those of its mesh)."""
+        moved = self.moved
+        if moved is None:
+            return self.matrix, None
+        return self.matrix if moved.matrix is None else moved.matrix, moved.points()
 
 
 @dataclass(frozen=True, eq=False)
@@ -299,6 +331,10 @@ class Sight:
         """The arrays of a part that shows."""
         return self._tables[part]
 
+    def with_tables(self, change: Callable[[_Table], _Table]) -> Sight:
+        """The same sight, with other arrays of what shows."""
+        return dataclasses.replace(self, _tables={k: change(table) for k, table in self._tables.items()})
+
     def at(self, rows: npt.NDArray[Any], columns: npt.NDArray[Any]) -> tuple[Ints, Ints, Floats, Floats]:
         """At pixels: the part, the face of its mesh as drawn, the place and the normal, in world space; -1 and
         NaN where there is nothing (or outside the picture)."""
@@ -329,9 +365,14 @@ class Sight:
             flat = depth.ravel()
             triangles, weights = self.triangle.reshape(-1), self.weights.reshape(-1, 2)
             for k, here in by_part(self.part.reshape(-1)):
-                table, matrix = self.table(k), self.parts[k].matrix
-                each = self.view.depths(table.positions.astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3])
-                corners = each[table.verts[triangles[here]]]
+                table = self.table(k)
+                matrix, points = self.parts[k].drawn()
+                points = table.positions if points is None else points
+                verts = table.verts[triangles[here]]
+                if verts.size < len(points):  # of a wood far off few leaves show
+                    corners = self.view.depths(points[verts.reshape(-1)].astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3]).reshape(-1, 3)
+                else:
+                    corners = self.view.depths(points.astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3])[verts]
                 b, c = weights[here, 0].astype(np.float64), weights[here, 1].astype(np.float64)
                 flat[here] = corners[:, 0] * (1.0 - b - c) + corners[:, 1] * b + corners[:, 2] * c
             self._depth = depth
@@ -390,8 +431,95 @@ def _origins(source: bpy.types.Object, drawn: int) -> Ints | None:
         bpy.data.meshes.remove(data)
 
 
+@dataclass(eq=False)
+class Kept:
+    """What one picture leaves for the next, for as long as nothing in the scene is changed: a film is hundreds of pictures of one scene."""
+
+    #: What each part does at the moment that is drawn; None: it stands still.
+    move: Callable[[Part], Moved | None]
+    #: What moves as a whole, as a bird or a person does (``session_uid``): its shadow is drawn anew each time. All else casts the one it has at rest.
+    lively: frozenset[int] = frozenset()
+    parts: list[Part] = field(default_factory=list[Part])
+    #: The corners of what holds each part, in the world, N x 8 x 3.
+    boxes: Floats = field(default_factory=lambda: np.zeros((0, 8, 3)))
+    tables: dict[str, dict[int, _Table]] = field(default_factory=dict[str, "dict[int, _Table]"])
+    maps: OrderedDict[Any, npt.NDArray[np.float32]] = field(default_factory=OrderedDict[Any, "npt.NDArray[np.float32]"])
+
+    def within(self, view: View, only: Collection[int] | None) -> list[Part]:
+        """The parts in a view, the nearest first, where they are at this moment."""
+        to_clip = view.to_clip @ view.world_to_view
+        clip = self.boxes @ to_clip[:, :3].T + to_clip[:, 3]
+        past = np.zeros(len(self.parts), dtype=np.bool_)
+        for axis in (0, 1, 2):
+            past |= (clip[..., axis] > clip[..., 3]).all(axis=1) | (-clip[..., axis] > clip[..., 3]).all(axis=1)
+        out: list[Part] = []
+        for part, gone in zip(self.parts, past.tolist(), strict=True):
+            uid = part.owner.session_uid
+            if (gone and uid not in self.lively) or (only is not None and uid not in only):
+                continue
+            moved = self.move(part)
+            middle = part.middle
+            if moved is not None and moved.matrix is not None and uid in self.lively:
+                middle = (moved.matrix @ np.linalg.inv(part.matrix) @ np.append(middle, 1.0))[:3]
+            if gone or uid in self.lively:
+                at = to_clip @ np.append(middle, 1.0)
+                reach = 1.5 * part.radius * np.linalg.norm(to_clip[:3, :3], axis=1) + 1.5 * part.radius * float(np.linalg.norm(to_clip[3, :3]))
+                if (np.abs(at[:3]) > at[3] + reach).any():
+                    continue
+            out.append(dataclasses.replace(part, moved=moved, middle=middle, distance=float(np.linalg.norm(middle - view.eye))))
+        return sorted(out, key=lambda part: part.distance)
+
+
+_kept: Kept | None = None
+
+
+def kept() -> Kept | None:
+    """What pictures leave for one another now; None but in a film."""
+    return _kept
+
+
+@contextlib.contextmanager
+def keeping(move: Callable[[Part], Moved | None], lively: Collection[int] = ()) -> Generator[Kept]:
+    """Draw pictures of the scene as it is now, one after another: until this ends nothing in it may be changed, and what moves is told by ``move``."""
+    global _kept
+    before = _kept
+    everywhere = View("OWN", np.eye(4), np.diag((0.0, 0.0, 0.0, 1.0)), 16, 16, perspective=False)
+    _kept = None
+    parts = _gather(everywhere, bpy.context.evaluated_depsgraph_get())
+    boxes = np.stack([_box(part) for part in parts]) if parts else np.zeros((0, 8, 3))
+    _kept = found = Kept(move, frozenset(lively), parts, boxes)
+    try:
+        yield found
+    finally:
+        _kept = before
+
+
+def _box(part: Part) -> Floats:
+    """The corners of what holds a part, in the world: a cube round it where the scene has no more to say."""
+    if part.mesh is None or not len(part.mesh.vertices):
+        return part.middle + part.radius * np.array([(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], dtype=np.float64)
+    points = np.empty(3 * len(part.mesh.vertices), dtype=np.float32)
+    part.mesh.vertices.foreach_get("co", points)
+    low, high = points.reshape(-1, 3).min(axis=0), points.reshape(-1, 3).max(axis=0)
+    corners = np.array([(x, y, z) for x in (low[0], high[0]) for y in (low[1], high[1]) for z in (low[2], high[2])], dtype=np.float64)
+    return corners @ part.matrix[:3, :3].T + part.matrix[:3, 3]
+
+
+def steady(centre: Floats, half: float) -> tuple[Floats, float]:
+    """The middle of a square and half its width, for a picture from the sun (``shadow_maps``). In a film it is put on a grid that stays where it is
+    in the world, so that its shadows do not crawl as the camera moves, and one picture does for many moments."""
+    if _kept is None:
+        return centre, half
+    half = 2.0 ** (math.ceil(2.0 * math.log2(1.07 * half)) / 2.0)
+    out = centre.copy()
+    out[:2] = np.round(centre[:2] / (half / 8.0)) * (half / 8.0)
+    return out, half
+
+
 def _gather(view: View, depsgraph: bpy.types.Depsgraph, only: Collection[int] | None = None) -> list[Part]:
     """What there is in the view, the nearest first; ``only``: of these objects (``session_uid``)."""
+    if _kept is not None:
+        return _kept.within(view, only)
     shown: dict[int, bool] = {}
     parts: list[Part] = []
     to_clip = view.to_clip @ view.world_to_view
@@ -427,8 +555,8 @@ def _gather(view: View, depsgraph: bpy.types.Depsgraph, only: Collection[int] | 
 def _that_fit(parts: list[Part], eye: Floats | None) -> list[Part]:
     """As many of the parts as can be drawn, in their order. What is smallest as seen from ``eye`` is left out first (from nowhere, as the
     sun: what is smallest), and not what is farthest: the middle of the ground under everything is far off, too."""
-    if sum(part.triangles for part in parts) <= _MOST_TRIANGLES:
-        return parts
+    if _kept is not None or sum(part.triangles for part in parts) <= _MOST_TRIANGLES:
+        return parts  # in a film all of it, or things would come and go
     seen = [part.radius if eye is None else part.radius / max(float(np.linalg.norm(part.middle - eye)) - part.radius, 1e-3 * part.radius, 1e-9) for part in parts]
     kept: set[int] = set()
     total = 0
@@ -439,12 +567,22 @@ def _that_fit(parts: list[Part], eye: Floats | None) -> list[Part]:
     return [part for k, part in enumerate(parts) if k in kept]
 
 
+def _as_moved(part: Part, moved: Moved, table: _Table) -> _Table:
+    """A mesh's arrays as a film moves it; and the part stands there."""
+    part.matrix, points = part.drawn()
+    part.moved = None
+    if points is None:
+        return table
+    return dataclasses.replace(table, positions=points, corners=table.corners if moved.corners is None else moved.corners(points, table))
+
+
 def see(view: View, cache: dict[int, _Table] | None = None, *, only: Collection[int] | None = None,
         extra: Callable[[bpy.types.Mesh], Any] | None = None) -> Sight:
     """What a view shows of the scene as it is now; ``cache``: an earlier ``Sight``'s, if nothing changed since.
     ``only``: just these objects (``session_uid``); ``extra``: read more from each mesh that shows (its table's
     ``extra``), as it is freed after."""
-    cache = {} if cache is None else cache
+    if cache is None:
+        cache = {} if _kept is None else _kept.tables.setdefault("" if extra is None else cast(Any, extra).__qualname__, {})
     depsgraph = bpy.context.evaluated_depsgraph_get()
     waiting = _gather(view, depsgraph, only)
     pixels = view.width * view.height
@@ -459,15 +597,16 @@ def see(view: View, cache: dict[int, _Table] | None = None, *, only: Collection[
         to_clip[2] = (0.0, 0.0, 0.0, -to_clip[2, 3] / (to_clip[2, 2] - 1.0))
     to_clip = to_clip @ view.world_to_view
 
-    def draw(mesh: bpy.types.Mesh, matrix: Floats, index: int) -> None:
+    def draw(mesh: bpy.types.Mesh, entry: Part, index: int) -> None:
+        matrix, points = entry.drawn()
         _ = _agent.raster_view(mesh, (to_clip @ matrix).ravel().tolist(), view.width, view.height, "BUFFERS",
                                depth_buffer=depth, tri_buffer=triangle, bary_buffer=weights, object_buffer=part,
-                               id_seed=index, skip_attribute=SKIP_ATTRIBUTE)
+                               id_seed=index, skip_attribute=SKIP_ATTRIBUTE, positions=points)
 
     for entry in _that_fit(waiting, view.eye if view.perspective else None):
         index = len(drawn)
         if entry.mesh is not None:
-            draw(entry.mesh, entry.matrix, index)
+            draw(entry.mesh, entry, index)
         else:
             assert entry.source is not None
             evaluated = entry.source.evaluated_get(depsgraph)
@@ -475,7 +614,7 @@ def see(view: View, cache: dict[int, _Table] | None = None, *, only: Collection[
             if mesh is None:
                 continue
             try:
-                draw(mesh, entry.matrix, index)
+                draw(mesh, entry, index)
                 tables[index] = _table(mesh, extra)
             finally:
                 evaluated.to_mesh_clear()
@@ -489,6 +628,8 @@ def see(view: View, cache: dict[int, _Table] | None = None, *, only: Collection[
             if key not in cache:
                 cache[key] = _table(mesh, extra)
             tables[index] = cache[key]
+        if (moved := drawn[index].moved) is not None and not moved.rides:
+            tables[index] = _as_moved(drawn[index], moved, tables[index])
     for entry in drawn:
         entry.mesh = None
     shape = (view.height, view.width)
@@ -498,7 +639,28 @@ def see(view: View, cache: dict[int, _Table] | None = None, *, only: Collection[
 
 def shadow_maps(squares: Sequence[tuple[Floats, Floats, float]], size: int, only: Collection[int] | None = None) -> list[npt.NDArray[np.float32]]:
     """What the sun sees, as how far toward it the first thing is at each texel of a square, minus infinity for nothing; row 0 lowest.
-    ``squares``: the same axes for all (rows: across, up, toward the sun), then each one's middle along those and half its width."""
+    ``squares``: the same axes for all (rows: across, up, toward the sun), then each one's middle along those and half its width (``steady``)."""
+    if _kept is None or not squares:
+        return _shadow_maps(squares, size, only)
+    # What stands still is drawn once, for as long as a square is asked for; what is lively is drawn over it each time.
+    lively = _kept.lively if only is None else _kept.lively & frozenset(only)
+    still = frozenset(part.owner.session_uid for part in _kept.parts) - _kept.lively
+    still = still if only is None else still & frozenset(only)
+    keys = [(axes.tobytes(), centre[:2].tobytes(), half, size, still) for axes, centre, half in squares]
+    missing = [k for k, key in enumerate(keys) if key not in _kept.maps]
+    for k, found in zip(missing, _shadow_maps([squares[k] for k in missing], size, still), strict=True):
+        _kept.maps[keys[k]] = found
+    out: list[npt.NDArray[np.float32]] = []
+    over = _shadow_maps(squares, size, lively) if lively else None
+    for k, key in enumerate(keys):
+        _kept.maps.move_to_end(key)
+        out.append(_kept.maps[key] if over is None else np.maximum(_kept.maps[key], over[k]))
+    while len(_kept.maps) > _KEPT_MAPS:
+        _ = _kept.maps.popitem(last=False)
+    return out
+
+
+def _shadow_maps(squares: Sequence[tuple[Floats, Floats, float]], size: int, only: Collection[int] | None) -> list[npt.NDArray[np.float32]]:
     if not squares:
         return []
     axes = squares[0][0]
@@ -531,9 +693,10 @@ def shadow_maps(squares: Sequence[tuple[Floats, Floats, float]], size: int, only
             mesh = evaluated.to_mesh()
         try:
             if mesh is not None:
+                matrix, points = (part.matrix, None) if part.moved is None or part.moved.rides else part.drawn()
                 for k in on:
-                    _ = _agent.raster_view(mesh, (views[k] @ part.matrix).ravel().tolist(), size, size, "BUFFERS", depth_buffer=maps[k],
-                                           skip_attribute=SKIP_ATTRIBUTE)
+                    _ = _agent.raster_view(mesh, (views[k] @ matrix).ravel().tolist(), size, size, "BUFFERS", depth_buffer=maps[k],
+                                           skip_attribute=SKIP_ATTRIBUTE, positions=points)
         finally:
             if evaluated is not None:
                 evaluated.to_mesh_clear()

@@ -15,6 +15,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <optional>
@@ -114,12 +115,48 @@ static int to_pixel_ceil(const float v)
 }
 
 /**
- * Part of a mesh triangle that crosses the near plane: a triangle of the clipped polygon, with
- * the mesh triangle's corner weights at each of its vertices.
+ * What a triangle's corners weigh at a place of the picture, found from its corners in clip space
+ * instead of from where they are in the picture. A ground's triangle reaches from behind the eye
+ * to the horizon: cut off at the near plane its corners lie millions of pixels away, and weights
+ * found from those are wrong by many pixels.
  */
+struct ExactWeights {
+  /** Per corner: how its weight changes across and up, and its weight in the middle. */
+  double3 rows[3];
+  /** Of each corner. */
+  double3 z, w;
+
+  ExactWeights() = default;
+  ExactWeights(const float4 &a, const float4 &b, const float4 &c)
+      : z(a.z, b.z, c.z), w(a.w, b.w, c.w)
+  {
+    const double3 corners[3] = {{a.x, a.y, a.w}, {b.x, b.y, b.w}, {c.x, c.y, c.w}};
+    for (int k = 0; k < 3; k++) {
+      rows[k] = math::cross(corners[(k + 1) % 3], corners[(k + 2) % 3]);
+    }
+  }
+
+  /** At normalized device coordinates; also the depth there. False where there is no answer. */
+  bool at(const double x, const double y, double3 &r_weights, double &r_depth) const
+  {
+    const double3 place(x, y, 1.0);
+    double3 weights(
+        math::dot(rows[0], place), math::dot(rows[1], place), math::dot(rows[2], place));
+    const double sum = weights.x + weights.y + weights.z;
+    if (sum == 0.0) {
+      return false;
+    }
+    weights /= sum;
+    r_weights = weights;
+    r_depth = math::dot(weights, z) / math::dot(weights, w);
+    return true;
+  }
+};
+
+/** Part of a mesh triangle that crosses the near plane: a triangle of the clipped polygon. */
 struct ClippedTri {
   ScreenVert v[3];
-  float3 weights[3];
+  ExactWeights exact;
   int tri;
 };
 
@@ -157,21 +194,16 @@ static void clip_triangle_range(const Span<float4> clip,
     }
     /* Sutherland-Hodgman against the near plane: at most 4 vertices. */
     float4 poly_clip[4];
-    float3 poly_weights[4];
     int poly_num = 0;
-    const float3 corner_weights[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
     for (int k = 0; k < 3; k++) {
       const int next = (k + 1) % 3;
       const float4 &a = clip[v[k]], &b = clip[v[next]];
       const bool a_in = sv[v[k]].valid, b_in = sv[v[next]].valid;
       if (a_in) {
-        poly_clip[poly_num] = a;
-        poly_weights[poly_num++] = corner_weights[k];
+        poly_clip[poly_num++] = a;
       }
       if (a_in != b_in) {
-        const float f = near_crossing(a, b);
-        poly_clip[poly_num] = math::interpolate(a, b, f);
-        poly_weights[poly_num++] = math::interpolate(corner_weights[k], corner_weights[next], f);
+        poly_clip[poly_num++] = math::interpolate(a, b, near_crossing(a, b));
       }
     }
     ScreenVert poly[4];
@@ -193,10 +225,9 @@ static void clip_triangle_range(const Span<float4> clip,
     if (!ok) {
       continue;
     }
+    const ExactWeights exact(clip[v[0]], clip[v[1]], clip[v[2]]);
     for (int k = 1; k + 1 < poly_num; k++) {
-      result.append({{poly[0], poly[k], poly[k + 1]},
-                     {poly_weights[0], poly_weights[k], poly_weights[k + 1]},
-                     t});
+      result.append({{poly[0], poly[k], poly[k + 1]}, exact, t});
     }
   }
 }
@@ -254,13 +285,13 @@ struct VisBuffer {
 static void narrow_row(const ScreenVert &a,
                        const ScreenVert &b,
                        const float py,
-                       const float area,
+                       const double area,
                        const double slack,
                        int &x0,
                        int &x1)
 {
   /* Doubled area of (a, b, pixel) along the row, positive inside: `offset - px * slope`. */
-  const double sign = area < 0.0f ? -1.0 : 1.0;
+  const double sign = area < 0.0 ? -1.0 : 1.0;
   const double ay = double(a.y) - py, by = double(b.y) - py;
   const double slope = sign * (by - ay);
   const double offset = sign * (a.x * by - b.x * ay);
@@ -313,13 +344,13 @@ static void rasterize(const Span<ScreenVert> sv,
 {
   const int band_height = 16;
   const int bands = (vb.height + band_height - 1) / band_height;
-  const float3 identity[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
 
   /* Entries >= 0 are mesh triangles fully inside the near plane, entries < 0 are clipped parts
    * (`-1 - index` into \a clipped). */
   struct Entry {
     const ScreenVert *v[3];
-    const float3 *weights;
+    /** Of a clipped part, else null. */
+    const ExactWeights *exact;
     int tri;
   };
   auto entry = [&](const int id) -> Entry {
@@ -327,11 +358,11 @@ static void rasterize(const Span<ScreenVert> sv,
       return {{&sv[corner_verts[tris[id][0]]],
                &sv[corner_verts[tris[id][1]]],
                &sv[corner_verts[tris[id][2]]]},
-              identity,
+              nullptr,
               id};
     }
     const ClippedTri &c = clipped[-1 - id];
-    return {{&c.v[0], &c.v[1], &c.v[2]}, c.weights, c.tri};
+    return {{&c.v[0], &c.v[1], &c.v[2]}, &c.exact, c.tri};
   };
 
   /* Bin triangles by the bands their screen bounding box touches, keeping their order in each
@@ -365,6 +396,8 @@ static void rasterize(const Span<ScreenVert> sv,
   const auto chunk_range = [&](const int64_t chunk) {
     return IndexRange(chunk * TRI_CHUNK, std::min(TRI_CHUNK, items - chunk * TRI_CHUNK));
   };
+  /* The first and last band of each item, found once: `[1, 0]` for none. */
+  Array<int2> spans(items, NoInitialization());
   /* Per chunk and band: the count, then where the chunk's entries in the band start. */
   Array<int64_t> starts(chunks * bands, 0);
   threading::parallel_for(IndexRange(chunks), 1, [&](const IndexRange range) {
@@ -372,10 +405,13 @@ static void rasterize(const Span<ScreenVert> sv,
       MutableSpan<int64_t> counts = starts.as_mutable_span().slice(chunk * bands, bands);
       for (const int64_t u : chunk_range(chunk)) {
         int b0, b1;
-        if (band_span(id_of(u), b0, b1)) {
-          for (int band = b0; band <= b1; band++) {
-            counts[band]++;
-          }
+        if (!band_span(id_of(u), b0, b1)) {
+          b0 = 1;
+          b1 = 0;
+        }
+        spans[u] = {b0, b1};
+        for (int band = b0; band <= b1; band++) {
+          counts[band]++;
         }
       }
     }
@@ -396,12 +432,8 @@ static void rasterize(const Span<ScreenVert> sv,
     for (const int64_t chunk : range) {
       MutableSpan<int64_t> next = starts.as_mutable_span().slice(chunk * bands, bands);
       for (const int64_t u : chunk_range(chunk)) {
-        const int id = id_of(u);
-        int b0, b1;
-        if (band_span(id, b0, b1)) {
-          for (int band = b0; band <= b1; band++) {
-            band_tris[next[band]++] = id;
-          }
+        for (int band = spans[u][0]; band <= spans[u][1]; band++) {
+          band_tris[next[band]++] = id_of(u);
         }
       }
     }
@@ -416,11 +448,13 @@ static void rasterize(const Span<ScreenVert> sv,
       {
         const Entry e = entry(id);
         const ScreenVert &a = *e.v[0], &b = *e.v[1], &c = *e.v[2];
-        const float area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
-        if (std::abs(area) < 1e-12f) {
+        /* In double: a corner may be far outside the picture, and close to the eye. */
+        const double3 xs(a.x, b.x, c.x), ys(a.y, b.y, c.y);
+        const double area = (xs[1] - xs[0]) * (ys[2] - ys[0]) - (xs[2] - xs[0]) * (ys[1] - ys[0]);
+        if (std::abs(area) < 1e-12) {
           continue;
         }
-        const bool back = area < 0.0f;
+        const bool back = area < 0.0;
         const int x0 = std::max(0, to_pixel_floor(std::min({a.x, b.x, c.x})));
         const int x1 = std::min(vb.width - 1, to_pixel_ceil(std::max({a.x, b.x, c.x})));
         const int y0 = std::max(y_begin, to_pixel_floor(std::min({a.y, b.y, c.y})));
@@ -432,7 +466,7 @@ static void rasterize(const Span<ScreenVert> sv,
                                  std::min({a.x, b.x, c.x, float(x0)});
           const double reach_y = double(std::max({a.y, b.y, c.y, float(y1 + 1)})) -
                                  std::min({a.y, b.y, c.y, float(y0)});
-          slack = 4e-6 * (std::abs(double(area)) + reach_x * reach_y);
+          slack = 4e-6 * (std::abs(area) + reach_x * reach_y);
         }
         for (int y = y0; y <= y1; y++) {
           const float py = y + 0.5f;
@@ -443,30 +477,42 @@ static void rasterize(const Span<ScreenVert> sv,
             narrow_row(a, b, py, area, slack, row_x0, row_x1);
           }
           for (int x = row_x0; x <= row_x1; x++) {
-            const float px = x + 0.5f;
+            const double px = x + 0.5;
             /* Screen-space barycentrics. */
-            const float w0 = ((b.x - px) * (c.y - py) - (c.x - px) * (b.y - py)) / area;
-            const float w1 = ((c.x - px) * (a.y - py) - (a.x - px) * (c.y - py)) / area;
-            const float w2 = 1.0f - w0 - w1;
-            if (w0 < -1e-6f || w1 < -1e-6f || w2 < -1e-6f) {
+            const double w0 = ((xs[1] - px) * (ys[2] - py) - (xs[2] - px) * (ys[1] - py)) / area;
+            const double w1 = ((xs[2] - px) * (ys[0] - py) - (xs[0] - px) * (ys[2] - py)) / area;
+            const double w2 = 1.0 - w0 - w1;
+            if (w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6) {
               continue;
             }
-            const float z = w0 * a.z + w1 * b.z + w2 * c.z; /* NDC z is screen-linear. */
+            double3 weights(0.0);
+            double depth = 0.0;
+            if (e.exact) {
+              if (!e.exact->at(
+                      px / vb.width * 2.0 - 1.0, py / vb.height * 2.0 - 1.0, weights, depth))
+              {
+                continue;
+              }
+            }
+            else {
+              depth = w0 * a.z + w1 * b.z + w2 * c.z; /* NDC z is screen-linear. */
+            }
+            const float z = float(depth);
             const int64_t i = int64_t(y) * vb.width + x;
             if (z >= vb.depth[i] || z < -1.0f || z > 1.0f) {
               continue;
             }
-            /* Perspective-correct weights, mapped to the mesh triangle's corners. */
-            const float p0 = w0 * a.inv_w, p1 = w1 * b.inv_w, p2 = w2 * c.inv_w;
-            const float sum = p0 + p1 + p2;
-            const float3 weights = (e.weights[0] * p0 + e.weights[1] * p1 + e.weights[2] * p2) /
-                                   sum;
+            if (!e.exact) {
+              /* Perspective-correct. */
+              weights = double3(w0 * a.inv_w, w1 * b.inv_w, w2 * c.inv_w);
+              weights /= weights.x + weights.y + weights.z;
+            }
             vb.depth[i] = z;
             if (!vb.tri.is_empty()) {
               vb.tri[i] = e.tri;
             }
             if (!vb.bary.is_empty()) {
-              vb.bary[i] = float2(weights.y, weights.z);
+              vb.bary[i] = float2(float(weights.y), float(weights.z));
             }
             if (!vb.back.is_empty()) {
               vb.back[i] = back;
@@ -669,7 +715,8 @@ PyDoc_STRVAR(
     ".. function:: raster_view(mesh, matrix, width, height, mode, *, view_matrix=None, "
     "attribute=None, uv_map=None, wire=False, wire_color=(0, 0, 0, 1), "
     "background=(0.18, 0.18, 0.18, 1), color_buffer=None, depth_buffer=None, id_seed=0, "
-    "tri_buffer=None, bary_buffer=None, object_buffer=None, skip_attribute=None)\n"
+    "tri_buffer=None, bary_buffer=None, object_buffer=None, skip_attribute=None, "
+    "positions=None)\n"
     "\n"
     "   Rasterize a diagnostic view of a mesh on the CPU.\n"
     "\n"
@@ -698,6 +745,9 @@ PyDoc_STRVAR(
     "   :arg skip_attribute: A boolean point attribute: triangles and edges touching a point "
     "where it is true are not drawn (an outline shell, say). A mesh without it draws "
     "everything.\n"
+    "   :arg positions: Optional float32 buffer, 3 per vertex: draw the mesh with its vertices "
+    "there, as wind or a simulation moves them, without changing it. Normals stay the mesh's "
+    "own.\n"
     "   :return: RGBA8 pixels, rows bottom first, or None when ``color_buffer`` is given or "
     "with 'BUFFERS'.\n"
     "   :rtype: bytes | None\n");
@@ -714,6 +764,7 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
   PyObject *py_color_buffer = Py_None, *py_depth_buffer = Py_None;
   PyObject *py_tri_buffer = Py_None, *py_bary_buffer = Py_None, *py_object_buffer = Py_None;
   const char *skip_attribute = nullptr;
+  PyObject *py_positions = Py_None;
   static const char *kwlist[] = {"mesh",
                                  "matrix",
                                  "width",
@@ -732,10 +783,11 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
                                  "bary_buffer",
                                  "object_buffer",
                                  "skip_attribute",
+                                 "positions",
                                  nullptr};
   if (!PyArg_ParseTupleAndKeywords(args,
                                    kw,
-                                   "OOiis|$OzzpOOOOiOOOz:raster_view",
+                                   "OOiis|$OzzpOOOOiOOOzO:raster_view",
                                    const_cast<char **>(kwlist),
                                    &py_mesh,
                                    &py_matrix,
@@ -754,7 +806,8 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
                                    &py_tri_buffer,
                                    &py_bary_buffer,
                                    &py_object_buffer,
-                                   &skip_attribute))
+                                   &skip_attribute,
+                                   &py_positions))
   {
     return nullptr;
   }
@@ -886,13 +939,23 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
   {
     return nullptr;
   }
+  PyBuf positions_buf;
+  if (py_positions != Py_None &&
+      !positions_buf.acquire(py_positions, 'f', int64_t(mesh->verts_num) * 3, "positions"))
+  {
+    return nullptr;
+  }
   Array<uchar> own_pixels(use_picture && !use_color_buffer ? num_pixels * 4 : 0);
   MutableSpan<uchar> pixels = use_color_buffer ? color_buf.mutable_span<uchar>() :
                                                  own_pixels.as_mutable_span();
 
   Py_BEGIN_ALLOW_THREADS;
   {
-    const Span<float3> positions = mesh->vert_positions();
+    const Span<float3> positions = py_positions == Py_None ?
+                                       mesh->vert_positions() :
+                                       positions_buf.span<float>()
+                                           .take_front(int64_t(mesh->verts_num) * 3)
+                                           .cast<float3>();
     const Span<int> corner_verts = mesh->corner_verts();
     const Span<int3> tris = mesh->corner_tris();
     /* Only asked for when they are drawn with: a new mesh has to compute them. */
@@ -903,17 +966,30 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
 
     Array<float4> clip(positions.size());
     Array<ScreenVert> sv(positions.size());
+    std::atomic<bool> any_behind = false;
     threading::parallel_for(positions.index_range(), 4096, [&](const IndexRange range) {
+      bool behind = false;
       for (const int v : range) {
         clip[v] = matrix * float4(positions[v], 1.0f);
         sv[v] = project(clip[v], width, height);
+        behind |= !sv[v].valid;
         if (!skip_points.is_empty() && skip_points[v]) {
           sv[v].valid = false;
         }
       }
+      if (behind) {
+        any_behind.store(true, std::memory_order_relaxed);
+      }
     });
-    const Vector<ClippedTri> clipped = clip_triangles(
-        clip, sv, tris, corner_verts, skip_points, width, height);
+    /* Most meshes lie wholly in front of the near plane: nothing of them needs clipping. */
+    const Vector<ClippedTri> clipped = any_behind ? clip_triangles(clip,
+                                                                   sv,
+                                                                   tris,
+                                                                   corner_verts,
+                                                                   skip_points,
+                                                                   width,
+                                                                   height) :
+                                                    Vector<ClippedTri>();
 
     /* Without a picture this draws straight into the buffers given: a pixel of theirs is only
      * written where this mesh passes the depth test, like the ones copied to them below. */

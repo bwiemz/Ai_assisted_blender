@@ -1482,7 +1482,7 @@ or Tripo tool call: a PreToolUse hook on `mcp__meshy__*` and `mcp__tripo__*`, in
 
 Generators give what they were written for. For the rest, a model that can see can work as an artist
 does, with `agent.hand`: look, put a stroke where it belongs, look again. Over MCP these are
-`agent_hand_look`, `agent_hand_do`, `agent_hand_undo` and `agent_hand_guide`.
+`agent_hand_look`, `agent_hand_do`, `agent_hand_undo`, `agent_hand_film` and `agent_hand_guide`.
 
 ```python
 front = agent.hand.look(view="front", at=(0, 0, 1.5), across=0.4)     # a picture with pixel numbers
@@ -1500,7 +1500,7 @@ agent.hand.undo()                                                     # the whol
 - A view is kept under its name, so a pixel read off its picture means the same place in the next
   call, whatever has been made since. `box` looks closer at a part, as a view of its own, and
   `also=["right", "back"]` draws other sides small beside the picture.
-- `do` takes 38 kinds of step and answers with the new picture from the same view: draw, block in,
+- `do` takes 50 kinds of step and answers with the new picture from the same view: draw, block in,
   sculpt, `bend` a joint, cut and join faces, fit a `band` round a waist or a cuff, run a `trim` or a
   row of buttons along an edge, hang `cloth` in folds, paint, place, scatter, and `coat` a form with
   leaves, feathers, scales or grass that take its shading and colours.
@@ -1519,6 +1519,14 @@ agent.hand.undo()                                                     # the whol
   water and glow. It needs no graphics card, and `light` puts the same light into the file.
   `agent.hand.verbs()` lists them, and `agent.hand.guide()` says how to go about it, with topics
   such as `character`, `hair`, `face`, `creature`, `landscape`, `painting`, `finishing` and `judging`.
+- `film` draws the scene in that light along a camera's way, a picture for each moment: water flows,
+  falls fall, clouds and mist go with the wind. The step `wind` sets the wind, `sway` says what it does to
+  grass, trees, vines, birds, petals, hair and cloth, and `idle` lets a figure breathe, shift its weight,
+  look about and blink, while its hair and clothes hang on it with weight. Nothing in the scene is
+  changed or needs a keyframe. A film takes seconds for each picture, so it can be drawn a piece at a time
+  (`seconds`), or by several Blenders into one folder (`share`), and `focus` blurs what lies behind.
+  A picture drawn 2560 pixels wide takes up to 2 GB beside the scene, so see that there is that much for
+  each Blender: one that runs out of memory is stopped by the system, and says nothing.
 - `"Hair*"` names a group: paint, move, or remove it as one, or look `without` it.
 - The mode `TOON` only shows how a thing would look; the steps `toon` and `finish` give it that look
   in the file.

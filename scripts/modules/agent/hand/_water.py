@@ -25,11 +25,12 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
-from .._eye import Sight
+from .._eye import Sight, View
 from .._nearest import Surface
 from .._numbers import number, shown, whole
 from .._surface import world_matrix
 from ._eyes import place_at, visible
+from ._moving import now, seconds
 from ._paint import new_image, new_material, noise_at, with_image
 from ._picture import Picture, encoded, paints_of, seen_values
 from ._pixels import write_part
@@ -92,6 +93,9 @@ _SMEARED = (0.022, 0.006)  # of the longer side: how far what is mirrored from f
 _APART = 0.12  # and from how far off, as a share of the way from the eye by that and on: a third is still sharp there
 _FINGERS = 0.007  # of the longer side: how far its borders reach into one another, in dashes that lie across the view
 _GREY = np.array((0.2126, 0.7152, 0.0722))
+_SECTOR, _WHOLE = 36.0, 0.36  # degrees: in a film the waves lie one way over as much of the way round; and how much of a half of that has only these
+_LEVELS = (0.5, 0.0, 0.5, 0.5, 0.0, 0.5)  # round what each of the patterns on water goes
+_RUNS = 2.0  # metres a second: how fast a river carries what lies on it, in a film
 _CELLS = 360  # along the longer side of what is searched for hollows
 _FACES = 72
 
@@ -462,11 +466,12 @@ def washed(sight: Sight, part: Any, places: Floats, base: Floats, foam: Floats) 
         if not len(here):
             continue
         flat = places[here] * (1.0, 1.0, 0.0)
-        wobble, torn = noise_at(flat / (1.3 * edge), 7), noise_at(flat / (0.45 * edge), 8)
+        lapping = (0.0, 0.0, 0.55 * seconds())
+        wobble, torn = noise_at(flat / (1.3 * edge) + lapping, 7), noise_at(flat / (0.45 * edge) + lapping, 8)
         full = _eased(0.16, 0.0, away - 0.9 * wobble - 0.5 * (torn - 0.5))
         loose = _eased(0.2, 0.08, np.abs(away - 1.6 - 0.9 * (wobble - 0.5))) * _eased(0.42, 0.52, 0.5 * (torn + wobble))
         # It comes and goes round a thing: a whole ring is drawn with compasses.
-        some = 0.25 + 0.75 * _eased(0.38, 0.56, noise_at(flat / (5.0 * edge), 9))
+        some = 0.25 + 0.75 * _eased(0.38, 0.56, noise_at(flat / (5.0 * edge) + lapping, 9))
         white = np.maximum(0.85 * full, 0.6 * loose) * some
         if course is not None:
             drift, along, across = course
@@ -504,16 +509,87 @@ def _lace(places: Floats, cell: float, seed: int) -> Floats:
     return np.maximum(_eased(0.13, 0.03, ridge), 0.7 * _eased(0.1, 0.02, finer))
 
 
+def _carried(places: Floats, along: Floats, across: Floats) -> Floats:
+    """Where what a stream carries was laid down, for its pattern; the places themselves in a picture that is no film's."""
+    return places if now() is None else np.column_stack([along, across, np.zeros(len(along))])
+
+
+def _apart(far: Floats) -> list[tuple[float, float]]:
+    """How far off the water in a picture mostly lies, and what share that has. In a film the camera comes nearer, and a pattern that grew with every
+    metre of it would swim: there it is between two sizes, and goes over from the one into the other."""
+    middle = float(np.median(far))
+    if now() is None:
+        return [(middle, 1.0)]
+    octave = math.log2(max(middle, 1e-6))
+    low = math.floor(octave)
+    return [(2.0 ** low, 1.0 - (octave - low)), (2.0 ** (low + 1), octave - low)]
+
+
+def _waves(view: View, there: Floats, way: Floats, far: Floats, size: Floats, row: Floats) -> tuple[Floats, ...]:
+    """The patterns on water, all from 0 to 1 but the ripple and the fingers, which go to both sides of 0: patches of wind, ripples, crests, dashes,
+    fingers, and where sparks lie thick. They lie across the view. In a film they would turn with the camera: there each place has them across
+    the way one looks at it, in a few steps that go over into one another, and that way hardly changes as one flies by."""
+    if now() is None:
+        across = view.view_to_world[:2, 0]
+        return _pattern(there[:, :2] @ np.array((across, (-across[1], across[0]))).T, size, row, _apart(far))
+    sizes = _apart(far)
+    steps = np.degrees(np.arctan2(way[:, 0], way[:, 1])) / _SECTOR
+    middle = np.round(steps)
+    beside = np.clip((np.abs(steps - middle) - _WHOLE) / (0.5 - _WHOLE), 0.0, 1.0)
+    share = 0.5 * beside * beside * (3.0 - 2.0 * beside)  # half and half where one takes over from the other
+    out = [np.zeros(len(there)) for _ in range(6)]
+    for k in np.unique(np.concatenate([middle, (middle + np.sign(steps - middle))[share > 0.0]])).tolist():
+        weight = np.where(middle == k, 1.0 - share, np.where(middle + np.sign(steps - middle) == k, share, 0.0))
+        here = np.flatnonzero(weight > 0.0)
+        if not len(here):
+            continue
+        angle = math.radians(k * _SECTOR)
+        turn = np.array(((math.cos(angle), -math.sin(angle)), (math.sin(angle), math.cos(angle))))
+        found = _pattern(there[here, :2] @ turn.T, size[here], row[here], sizes)
+        # The mean of two patterns is a flatter one: it is made as strong as either.
+        strong = weight[here] / np.hypot(weight[here], 1.0 - weight[here])
+        for one, values, level in zip(out, found, _LEVELS, strict=True):
+            one[here] += strong * (values - level)
+    return tuple(one + level for one, level in zip(out, _LEVELS, strict=True))
+
+
+def _pattern(lying: Floats, size: Floats, row: Floats, sizes: list[tuple[float, float]]) -> tuple[Floats, ...]:
+    """``_waves`` at places, across and along the view."""
+    time, many = seconds(), len(lying)
+    patches, thick = np.zeros(many), np.zeros(many)
+    for middle, share in sizes:
+        patches += share * noise_at(np.column_stack([(lying + (0.0, 1.1 * time)) / (0.16 * middle + 1.0) * (0.45, 1.0), np.full(many, 2.0 + 0.12 * time)]), 13)
+        thick += share * noise_at(np.column_stack([(lying + (0.0, 1.1 * time)) / (0.09 * middle + 0.6) * (0.4, 1.0), np.full(many, 6.0 + 0.2 * time)]), 16)
+    ripple, crest, dash, finger = np.zeros(many), np.zeros(many), np.zeros(many), np.zeros(many)
+    octave, finer = np.log2(size), np.log2(np.where(row > 0.0, np.clip(0.4 * size, 1.7 * row, 2.6 * row), 0.4 * size))
+    for step in (0, 1):  # between two sizes, so that there is no seam where one takes over from the other
+        level = np.exp2(np.floor(octave) + step)
+        share = np.abs(1.0 - step - (octave - np.floor(octave)))
+        # Waves come on as fast as waves of their size do, and none lasts for long.
+        comes, lasts = 1.6 * time / np.sqrt(level), 0.75 * time / np.sqrt(level)
+        ripple += share * (noise_at(np.column_stack([lying[:, 0] / (5.0 * level), lying[:, 1] / level + comes, lasts]), 11) - 0.5)
+        # Crests are short arcs, not rules: their way is bent before it is cut.
+        arc = noise_at(np.column_stack([lying[:, 0] / (1.7 * level), lying[:, 1] / (3.0 * level) + comes / 3.0, 3.0 + lasts]), 14) - 0.5
+        finger += share * (noise_at(np.column_stack([lying[:, 0] / (_DASHED * level), lying[:, 1] / (0.55 * level) + comes / 0.55 + _BENT * arc, 4.0 + lasts]), 21) - 0.5)
+        crest += share * noise_at(np.column_stack([lying[:, 0] / (1.9 * level), lying[:, 1] / (0.8 * level) + comes / 0.8 + 2.6 * arc, 1.0 + lasts]), 12)
+        # The sun's sparks: each a small dash that lies across the view, many of them close together. Few and large they are flakes of paint.
+        level = np.exp2(np.floor(finer) + step)
+        share = np.abs(1.0 - step - (finer - np.floor(finer)))
+        dash += share * noise_at(np.column_stack([lying[:, 0] / (0.75 * level), lying[:, 1] / (0.4 * level) + 0.8 * time / np.sqrt(level) + 1.3 * arc, 5.0 + 1.5 * time / np.sqrt(level)]), 15)
+    return patches, ripple, crest, dash, finger, thick
+
+
 def _wake(lines: Surface, sizes: Floats, trails: Floats, places: Floats, course: tuple[Floats, Floats, Floats], edge: float) -> Floats:
     """How much foam there is at places downstream of what a water breaks on, ``sizes`` wide and for ``trails`` metres: threads that tear
     as they go, along both its sides most."""
     out = np.zeros(len(places))
     drift, along, across = course
+    ran = along - _RUNS * seconds()
     # Drawn out along its way, and finer across it; no thread of it runs straight.
-    sway = 1.7 * edge * (noise_at(np.column_stack([along / (5.0 * edge), across / (6.0 * edge), np.zeros(len(places))]), 30) - 0.5)
-    thread = noise_at(np.column_stack([along / (7.0 * edge), (across + sway) / (0.9 * edge), np.zeros(len(places))]), 31)
-    lace = _lace(places, 2.4 * edge, 33)
-    lump = noise_at(np.column_stack([along / (2.2 * edge), across / (1.1 * edge), np.ones(len(places))]), 32)
+    sway = 1.7 * edge * (noise_at(np.column_stack([ran / (5.0 * edge), across / (6.0 * edge), np.zeros(len(places))]), 30) - 0.5)
+    thread = noise_at(np.column_stack([ran / (7.0 * edge), (across + sway) / (0.9 * edge), np.zeros(len(places))]), 31)
+    lace = _lace(_carried(places, ran, across), 2.4 * edge, 33)
+    lump = noise_at(np.column_stack([ran / (2.2 * edge), across / (1.1 * edge), np.ones(len(places))]), 32)
     for back in (np.linspace(0.05, 1.0, 14) ** 1.3 * float(trails.max())).tolist():
         spots = places.copy()
         spots[:, :2] -= back * drift
@@ -541,14 +617,18 @@ def _white_water(own: Any, places: Floats, course: tuple[Floats, Floats, Floats]
         if not len(near):
             continue
         a, c, flat = along[near] / reach, across[near] / reach, places[near, :2] / reach
+        # Its waves stand, and rise and break where they are; what lies on them goes with the stream.
+        time = seconds()
+        runs = a - 1.6 * _RUNS * time / reach
+        carried = _carried(places[near], runs * reach, across[near])
         much = _eased(1.0, 0.25, away[near] + 0.7 * (noise_at(np.column_stack([1.6 * flat, np.zeros(len(near))]), 41) - 0.5))
-        bent = noise_at(np.column_stack([a / 0.5, c / 0.35, np.zeros(len(near))]), 42) - 0.5
-        waves = noise_at(np.column_stack([a / 0.075 + 3.0 * bent, c / 0.24, np.ones(len(near))]), 43)
-        streaks = noise_at(np.column_stack([a / 0.5, c / 0.05 + 2.0 * bent, np.full(len(near), 2.0)]), 44)
-        torn = noise_at(np.column_stack([flat / 0.035, np.full(len(near), 3.0)]), 45)
+        bent = noise_at(np.column_stack([runs / 0.5, c / 0.35, np.zeros(len(near))]), 42) - 0.5
+        waves = noise_at(np.column_stack([a / 0.075 + 3.0 * bent, c / 0.24, np.full(len(near), 1.0 + 1.1 * time)]), 43)
+        streaks = noise_at(np.column_stack([runs / 0.5, c / 0.05 + 2.0 * bent, np.full(len(near), 2.0)]), 44)
+        torn = noise_at(np.column_stack([carried[:, :2] / reach / 0.035, np.full(len(near), 3.0)]), 45)
         value = 0.42 * waves + 0.38 * streaks + 0.2 * torn
         level = 0.66 - 0.19 * much
-        lace = _lace(places[near], 0.05 * reach, 46)
+        lace = _lace(carried, 0.05 * reach, 46)
         broken = _eased(level, level + 0.09, value)
         out[near] = np.maximum(out[near], np.minimum(3.0 * much, 1.0) * broken * (0.35 + 0.65 * np.maximum(lace, _eased(level + 0.08, level + 0.17, value))))
     return out
@@ -621,17 +701,16 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     row = far * view.pixel_size(1.0) * each / np.maximum(-way[:, 2], 0.01) if view.perspective else np.zeros(len(far))
     calm = np.sqrt(np.clip(size / np.maximum(3.0 * row, 1e-9), 0.0, 1.0))
     size = np.maximum(size, 3.0 * row)
-    turn = np.array(((view.view_to_world[0, 0], view.view_to_world[1, 0]), (-view.view_to_world[1, 0], view.view_to_world[0, 0])))
-    lying = there[:, :2] @ turn.T
+    patches, ripple, crest, dash, finger, thick = _waves(view, there, way, far, size, row)
     # Wind in patches: where it ruffles the water one sees the water, and what is mirrored lies between them.
-    patches = np.array(noise_at(np.column_stack([lying / (0.16 * float(np.median(far)) + 1.0) * (0.45, 1.0), np.full(len(lying), 2.0)]), 13))
-    wind = _eased(0.46, 0.64, patches)
+    wind, time = _eased(0.46, 0.64, patches), seconds()
     # Where it flows, it is smooth and rough in long streaks that go with it: that is how one sees from far off which way.
     here_, flows = sight.part[rows[first], columns[first]], np.zeros(len(there), dtype=bool)
     for k, entry in enumerate(sight.parts):
         if _FLOW in entry.owner and len(these := np.flatnonzero(here_ == k)) and (course := _course(entry.owner, there[these])) is not None:
             wide_ = max(4.0 * float(cast(Any, entry.owner).get(_EDGE, 1.0)), 1e-6)
             _way, along, across = course
+            along = along - _RUNS * time
             # They wind and end, some broad and some thin: even ones are the lines on a road.
             across = across + 1.5 * wide_ * (noise_at(np.column_stack([along / (9.0 * wide_), across / (4.0 * wide_), np.full(len(these), 9.0)]), 19) - 0.5)
             streaks = 0.6 * noise_at(np.column_stack([along / (9.0 * wide_), across / wide_, np.full(len(these), 7.0)]), 17)
@@ -643,20 +722,6 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     # Still water has none of this: broad shapes are what makes it water from far off, and lines all over a narrow river are gravel.
     rough = np.array([float(cast(Any, entry.owner).get(_RIPPLES, 1.0)) for entry in sight.parts])[here_]
     wind *= rough
-    ripple, crest, dash, finger = np.zeros(len(there)), np.zeros(len(there)), np.zeros(len(there)), np.zeros(len(there))
-    octave, finer = np.log2(size), np.log2(np.where(row > 0.0, np.clip(0.4 * size, 1.7 * row, 2.6 * row), 0.4 * size))
-    for step in (0, 1):  # between two sizes, so that there is no seam where one takes over from the other
-        level = np.exp2(np.floor(octave) + step)
-        share = np.abs(1.0 - step - (octave - np.floor(octave)))
-        ripple += share * (noise_at(np.column_stack([lying[:, 0] / (5.0 * level), lying[:, 1] / level, np.zeros(len(lying))]), 11) - 0.5)
-        # Crests are short arcs, not rules: their way is bent before it is cut.
-        arc = noise_at(np.column_stack([lying[:, 0] / (1.7 * level), lying[:, 1] / (3.0 * level), np.full(len(lying), 3.0)]), 14) - 0.5
-        finger += share * (noise_at(np.column_stack([lying[:, 0] / (_DASHED * level), lying[:, 1] / (0.55 * level) + _BENT * arc, np.full(len(lying), 4.0)]), 21) - 0.5)
-        crest += share * noise_at(np.column_stack([lying[:, 0] / (1.9 * level), lying[:, 1] / (0.8 * level) + 2.6 * arc, np.ones(len(lying))]), 12)
-        # The sun's sparks: each a small dash that lies across the view, many of them close together. Few and large they are flakes of paint.
-        level = np.exp2(np.floor(finer) + step)
-        share = np.abs(1.0 - step - (finer - np.floor(finer)))
-        dash += share * noise_at(np.column_stack([lying[:, 0] / (0.75 * level), lying[:, 1] / (0.4 * level) + 1.3 * arc, np.full(len(lying), 5.0)]), 15)
     ripple *= 0.25 + 0.75 * rough
     bent = 2.0 * ripple * (0.35 + 0.65 * calm)
     # Of a thing and the sky beside it the thing decides, and a little beyond its border: no dark lies round a foot. And glass turns no look.
@@ -684,7 +749,7 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     path = np.exp(-(beside / (0.05 + 0.08 * faced)) ** 2) * low_sun
     path *= math.hypot(float(toward[0]), float(toward[1]))
     # They lie thick in some places and thin in others: strewn evenly they are noise.
-    swarm = 0.45 + 0.55 * _eased(0.42, 0.58, noise_at(np.column_stack([lying / (0.09 * float(np.median(far)) + 0.6) * (0.4, 1.0), np.full(len(lying), 6.0)]), 16))
+    swarm = 0.45 + 0.55 * _eased(0.42, 0.58, thick)
     light += path * (calm * _eased(0.68 - 0.13 * swarm, 0.76 - 0.13 * swarm, dash) * _eased(0.3, 0.55, crest) + 0.45 * (1.0 - calm) * (0.6 + 0.8 * crest) + 0.12 * (0.4 + 1.2 * crest))
     light *= rough
     # As a painter mixes it: what is mirrored has more colour than the thing itself, or an evening sky over green water is grey mud.
@@ -768,6 +833,8 @@ def _mirror(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats,
     sky = sky_at(back)
     found = linear(np.broadcast_to((0.62, 0.8, 0.93), (len(places), 3)).copy() if sky is None else sky)
     depth, height, width = sight.depth, view.height, view.width
+    own = depth[rows, columns]
+    solid = np.array([WATER not in entry.owner for entry in sight.parts] + [True])[sight.part]
     open_ = np.arange(len(places))
     off = np.ones(len(places))
     reach = 0.02 * far + 0.05
@@ -779,7 +846,9 @@ def _mirror(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats,
         within = np.isfinite(c) & np.isfinite(r) & (c >= 0) & (c < width) & (r >= 0) & (r < height) & (deep > 0.0)
         open_, c, r, deep = open_[within], c[within].astype(np.int64), r[within].astype(np.int64), deep[within]
         behind_by = deep - depth[r, c]
-        met = (behind_by > 0.0) & (behind_by < 0.35 * reach[open_] + 0.02 * deep) & ~((rows[open_] == r) & (columns[open_] == c))
+        # What stands before the water, somebody close to the eye, is not behind it to be mirrored, nor is water: far off the next pixel is
+        # many metres away, and which of them would mirror itself changes from picture to picture.
+        met = (behind_by > 0.0) & (behind_by < 0.35 * reach[open_] + 0.02 * deep) & (depth[r, c] > 0.6 * own[open_]) & solid[r, c]
         found[open_[met]] = top[r[met], c[met], :3]
         off[open_[met]] = reach[open_[met]] / (reach[open_[met]] + far[open_[met]])
         open_ = open_[~met]

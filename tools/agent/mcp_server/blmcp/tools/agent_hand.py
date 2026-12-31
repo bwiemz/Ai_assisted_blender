@@ -14,7 +14,10 @@ import base64
 import json
 from typing import Any, Literal, cast
 
-from mcp.server.fastmcp import FastMCP, Image  # pylint: disable=import-error,no-name-in-module
+from mcp.server.fastmcp import (  # pylint: disable=import-error,no-name-in-module
+    FastMCP,
+    Image,
+)
 from mcp.types import ToolAnnotations  # pylint: disable=import-error,no-name-in-module
 
 from blmcp.tools_helpers.agent_call import call_agent
@@ -75,7 +78,8 @@ def register(mcp: FastMCP) -> None:
         form into a cliff), water (fill a hollow), fall (a waterfall), faces (extrude, inset, COVER with cloth ...),
         edges, slice, surface, merge, paint, gradient, sky, cloud, light (sun, haze, glow), finish (skin, silk,
         metal, hair, rock ... as such games shade them), toon (the plain cel look), pose (a figure with a skeleton),
-        place, scatter, coat (a crown with leaves, a meadow with grass), remove.
+        place, scatter, coat (a crown with leaves, a meadow with grass), remove; for films wind, sway (what the wind
+        does to grass, trees, hair, cloth) and idle (a figure that breathes, looks about and blinks).
         agent_hand_guide("steps") says what each takes. Lengths are pixels. Example:
         [{"do": "draw", "path": [[300, 80], [280, 200], [310, 330]], "width": [30, 44, 4],
         "section": "LOCK", "ends": ["ROUND", "POINT"], "onto": "Head", "name": "Lock", "mirror": "X"}]
@@ -85,6 +89,29 @@ def register(mcp: FastMCP) -> None:
         picture, such as ["right", "back"]: a mistake there shows at once.
         """
         return _answer(call_agent("hand_do", {"steps": steps, "options": {"view": view, "on": on, "mirror": mirror, "marks": marks, "also": also}}))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Film Of The Scene", readOnlyHint=False, destructiveHint=False),
+              structured_output=False)
+    def agent_hand_film(way: list[dict[str, Any]], folder: str, size: list[int] | None = None, fps: float = 24.0, finer: float = 1.5,
+                        focus: list[float] | str | None = None, stop: float = 4.0, until: float | None = None,
+                        seconds: float = 200.0) -> list[Image | str]:
+        """
+        A film of the scene in its own light, as mode LIT shows it, along a camera's way: water flows, clouds
+        go, and what the steps wind, sway and idle were done to moves. Read agent_hand_guide("film") first.
+        Each picture takes seconds: this draws for about "seconds" (at most 240) and stops; call it again with the same
+        arguments as long as "left" is not 0. Pictures that are there are kept.
+
+        way: [{"at": 0, "stand": [x, y, z], "toward": [x, y, z], "lens": 28}, {"at": 6, ...}], the first at second 0;
+        places in metres or objects' names; between them it goes on a smooth line. folder: on Blender's machine,
+        one for one film; film.mp4 is made there of all pictures when the machine has ffmpeg. size: [width, height],
+        both even, default [1280, 720]; look at a small one first ([480, 270] with fps 2). finer: drawn so many times as fine, then made
+        smaller. focus: a place or an object the lens is focused on, with stop its f-number: what lies well behind it
+        is blurred. until: only the pictures before this second. Returns a sheet of a dozen of its pictures, then
+        JSON: "pictures", "drawn", "left", "each" (seconds for one), "film" (its path once it is whole), "notes".
+        """
+        return _answer(call_agent("hand_film", {"way": way, "folder": folder, "options": {
+            "size": size or [1280, 720], "fps": fps, "finer": finer, "focus": focus, "stop": stop, "until": until,
+            "seconds": min(seconds, 240.0)}}))
 
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Undo Hand Work", readOnlyHint=False, destructiveHint=True))
     def agent_hand_undo(count: int = 1) -> dict[str, Any]:

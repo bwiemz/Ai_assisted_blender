@@ -358,6 +358,16 @@ What makes it look poor: one green everywhere; even waves and rows; a straight p
   12,000, a tail 1,500) and REDUCE for what does not (a rock 200 to 800, a lantern 1,500 to 3,000); the paint stays. Look again: thin tips and creases suffer first.
 - Paint fine things after that, not before: a new mesh takes the old paint from a picture of the same size, and each time a little sharpness goes.
 
+## film
+- Finish the still picture first: a film shows every fault of it for seconds, and from sides that no picture showed. What the camera passes has to be finished all round.
+- Draw one picture for each second of the way at the size of the film, and look at every one before the long drawing. What was made to be seen from one height shows its faults from another: a far mountain whose foot is cut off at the horizon floats over the sea once the eye is low (let its foot reach under the water), stones that lie just under the water shine through it as pale ghosts, a petal of five corners flies past close by.
+- Then what moves: `wind` (one breeze, `much` 0.4 to 0.6), `sway` for grass, trees, vines, a few birds and petals, `sky` with `drifts` true, so that its clouds go too; for a figure `idle`, then `sway` HAIR and CLOTH.
+- The way, keys of `[second, place]`: begin close (a face, `lens` 40 to 50, a metre away, `focus` on her so that what is behind is soft), go round, let the land open behind her, pass low and near to things (grass, a branch, stones), end on the landmark, wide and higher. Near things that pass by give the speed; from high up nothing seems to move.
+- One move, not five: every key goes on in the direction of the one before. 2 to 4 seconds between keys; 5 to 10 metres a second over land, a tenth of a turn a second round a person. A key that turns back jerks however smooth the line is.
+- Look at the way before you draw it: 12 pictures along it (`size` [480, 270], `fps` 0.3 or so of the real one, a folder of its own), see where it goes through a tree, under the ground, past bare ground, and mend the scene or the way. Then a small one of all of it (`size` [640, 360], `fps` 12), and watch it run: flicker, popping and jerks show in no still.
+- Whoever stands there blinks each 2 to 6 seconds and when the head turns, and looks at something: at the viewer first, then where the camera goes next. The head turns 20 to 30 degrees, in two to three seconds.
+- Hair and cloth move a hand's breadth, not an arm's: a scene with a breeze is calm. Its loose ends go farthest and latest.
+
 ## judging
 - Shrink it: `look` at `size` 192. Can you tell what it is, and where to look first?
 - SILHOUETTE from four sides: interesting and readable without the inside?

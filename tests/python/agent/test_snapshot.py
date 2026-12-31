@@ -226,6 +226,38 @@ class RasterEdgeCaseTest(unittest.TestCase):
         self.assertFalse(np.array_equal(px[4, 32], BACKGROUND), "floor below the horizon is drawn")
         self.assertTrue(np.array_equal(px[60, 32], BACKGROUND), "nothing above the horizon")
 
+    def test_a_ground_from_behind_the_eye_to_the_horizon(self) -> None:
+        """Its triangles are cut off at the near plane, and yet each pixel has its place on them."""
+        size, eye = 160, np.array((13.0, -40.0, 34.0))
+        half = 15000.0
+        mesh = bpy.data.meshes.new("Ground")
+        self.addCleanup(bpy.data.meshes.remove, mesh)
+        mesh.from_pydata([(-half, -half, 0.0), (half, -half, 0.0), (half, half, 0.0), (-half, half, 0.0)], [], [(0, 1, 2, 3)])
+        # Along +Y and a little down, with depths of -near / distance.
+        down = np.radians(4.0)
+        turn = np.array([(1.0, 0.0, 0.0), (0.0, np.sin(down), np.cos(down)), (0.0, -np.cos(down), np.sin(down))])
+        view = np.eye(4)
+        view[:3, :3], view[:3, 3] = turn, -turn @ eye
+        clip = np.zeros((4, 4))
+        clip[0, 0], clip[1, 1], clip[2, 3], clip[3, 2] = 3.0, 3.0, -0.001, -1.0
+        weights, triangle = np.zeros((size, size, 2), dtype=np.float32), np.full((size, size), -1, dtype=np.int32)
+        depth = np.full((size, size), np.inf, dtype=np.float32)
+        _agent.raster_view(mesh, (clip @ view).ravel().tolist(), size, size, "BUFFERS", bary_buffer=weights, tri_buffer=triangle, depth_buffer=depth)
+        rows, columns = np.nonzero(triangle >= 0)
+        self.assertGreater(len(rows), size * size // 3)
+        corners = np.array([[vertex for vertex in tri.vertices] for tri in mesh.loop_triangles])[triangle[rows, columns]]
+        points = np.array([vertex.co[:] for vertex in mesh.vertices])[corners]
+        b = weights[rows, columns].astype(np.float64)
+        places = np.einsum("nk,nkj->nj", np.column_stack([1.0 - b.sum(axis=1), b]), points)
+        across, up = (2.0 * (columns + 0.5) / size - 1.0) / 3.0, (2.0 * (rows + 0.5) / size - 1.0) / 3.0
+        ways = np.column_stack([across, up, -np.ones(len(rows))]) @ turn
+        true = eye - ways * (eye[2] / ways[:, 2])[:, None]
+        far = np.linalg.norm(true - eye, axis=1)
+        self.assertGreater(float(far.max()), 3000.0)
+        self.assertLess(float((np.linalg.norm(places - true, axis=1) / far).max()), 1e-3)
+        distance = (places - eye) @ -turn[2]
+        np.testing.assert_allclose(depth[rows, columns] * distance, -0.001, rtol=1e-3)
+
     def test_attribute_without_float_conversion(self) -> None:
         _cube, mesh = add_cube()
         _ = mesh.attributes.new("xform", 'FLOAT4X4', 'FACE')

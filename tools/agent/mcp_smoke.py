@@ -337,6 +337,13 @@ async def check_hand(session: ClientSession, checks: Checks) -> None:
     shows = [entry.get("name") for entry in json_of(lit).get("shows", [])] if not lit.isError else []
     checks.check(not dressed.isError and any(isinstance(c, ImageContent) for c in lit.content) and "HandHair" in shows,
                  f"hair is laid, finished and seen in its light (got {text_of(dressed)[:300]}, {text_of(lit)[:200]})")
+    with tempfile.TemporaryDirectory(prefix="agent_smoke_film_") as folder:
+        filmed = await session.call_tool("agent_hand_film", {
+            "way": [{"at": 0, "stand": [0, -6, 5], "toward": "HandBall"}, {"at": 1, "stand": [1, -6, 5.5], "toward": "HandBall"}],
+            "folder": folder, "size": [96, 54], "fps": 2, "finer": 1})
+        rolled: dict[str, Any] = {} if filmed.isError else json.loads(text_of(filmed))
+        checks.check(any(isinstance(c, ImageContent) for c in filmed.content) and rolled.get("drawn") == 2 and rolled.get("left") == 0,
+                     f"agent_hand_film draws a film of two pictures (got {text_of(filmed)[:300]})")
     _ = await session.call_tool("agent_hand_undo", {})
     undone = json_of(await session.call_tool("agent_hand_undo", {}))
     names = result_of(json_of(await session.call_tool("execute_blender_code", {
@@ -350,7 +357,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
             ClientSession(read, write) as session:
         _ = await session.initialize()
         tools = {t.name: t for t in (await session.list_tools()).tools}
-        for name in ("agent_hand_look", "agent_hand_do", "agent_hand_undo", "agent_hand_guide",
+        for name in ("agent_hand_look", "agent_hand_do", "agent_hand_film", "agent_hand_undo", "agent_hand_guide",
                      "agent_mesh_health", "agent_snapshot", "agent_node_schema", "agent_rna_schema",
                      "agent_build_node_tree", "agent_checkpoint", "agent_api_reference", "agent_qa_sheet",
                      "agent_reference_match", "agent_toon_snapshot", "agent_style_check", "agent_library_search",
