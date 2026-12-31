@@ -12,8 +12,9 @@ Never do ten things unseen. Never add detail to a form that is still wrong. Go r
 the front, the side, the back and three quarters; `also: ["right", "back"]` draws those beside each picture, small, so that a mistake there shows at once.
 Things face the "front" view, toward -Y; "right" sees their left cheek. Pictures after `do` are drawn as the view was last looked at: CLAY while you shape,
 TOON or FLAT while you paint, LIT once there is a `light`. Read the topics of what you are making, each with `guide(topic)`: order, character, face, hair,
-creature, clothes, props, valley, landscape,
-painting, finishing, film, judging. For a landscape begin with `guide("valley")`: a finished one as steps to run as they stand, and then to change. Name things
+creature, clothes, props, portrait, valley, landscape,
+painting, finishing, film, judging. For a person begin with `guide("portrait")`, for a landscape with `guide("valley")`: each a finished picture as steps to run
+as they stand, and then to change. Name things
 so that one name with a star means a group (`Hair1`, `Hair2`: `"Hair*"`), and hide what is in the way with `without: ["Hair*"]`.
 
 ## order
@@ -29,6 +30,8 @@ so that one name with a star means a group (`Hair1`, `Hair2`: `"Hair*"`), and hi
 - Work on copies of the same thing once: `mirror: "X"` for a body, a face, armour. Break the symmetry at the end, with hair, a strap, a pose.
 
 ## character
+- A person who may be a young woman in a costume begins with the step `figure`: finished, in your colours, in one step; `guide("portrait")` is a whole picture
+  of her. What follows is for one who is drawn from the start, and for all that you change on her.
 - Heads tall: about 7 to 7.5 for an adult hero, 6 to 6.5 for a youth, 4.5 to 5 for a child. Legs are long: the crotch is at or
   above the middle. Small hands and feet for a youth; a neck thinner than a real one; a waist well in from ribs and hips.
 - The figure reads in curves that never face each other: where one side bulges, the other is flatter or bulges elsewhere.
@@ -348,6 +351,99 @@ so that one name with a star means a group (`Hair1`, `Hair2`: `"Hair*"`), and hi
   coarse BALL (`cells` 3) with ten or so `slice` from five sides, `surface` FLAT, BEVEL the sharp edges, then paint it dark, the faces that look UP light,
   and moss in `dabs` on top. No two rocks of a group from the same side.
 - Nothing floats and nothing only touches: push things a little into what they stand on.
+
+## portrait
+A finished character in a finished picture: she stands in a meadow with a staff, before hills and firs, in the light. Five calls after the first look, on an
+empty file, in a minute or two. Run it as it is; then make it yours. Nobody has to be modelled, painted or bound to bones for it, for `figure` does all that in
+one step.
+
+First the view, that all pixels below are of. On its answer's `view` do the five parts, one `do` each; `draw` can stay false.
+```json
+{"stand": [-1.7, -5.6, 1.15], "toward": [0.05, 0, 0.93], "lens": 92, "size": [900, 1200]}
+```
+1. The ground and its colours, the sun from the left, the shadow of a cloud on the far meadow, the sky: pale at the horizon and soon blue, for a lens this long
+   shows no more of it than its lowest tenth, and a white glove needs the blue behind it.
+```json
+[
+  {"do": "add", "kind": "PLANE", "name": "Ground", "at": [450, 1130], "metres": [400, 400], "cells": 400, "colour": "#7f9a4c"},
+  {"do": "paint", "on": "Ground", "all": true, "colour": "#7f9a4c"},
+  {"do": "paint", "on": "Ground", "all": true, "colour": "#b0a856", "grain": 1, "grain_size": 128, "opacity": 0.6},
+  {"do": "paint", "on": "Ground", "all": true, "colour": "#55803f", "grain": 1, "grain_size": 72, "opacity": 0.6, "seed": 3},
+  {"do": "light", "side": -52, "height": 37, "colour": "#fff0d0", "shade": "#6f78bd", "haze": 260, "haze_colour": "#a4cdec", "vivid": 0.25, "bind": 0.6, "clouds": 0.3, "cloud_size": 40, "sunlit": [[450, 1000, 900]], "shaded": [[130, 580, 420], [830, 574, 420]]},
+  {"do": "sky", "colours": [[0, "#d9eef2"], [0.05, "#a9d6f1"], [0.12, "#6cb0ea"], [0.3, "#4688d8"], [1, "#2a5cae"]], "texture": 4096}
+]
+```
+2. What is far, pale in the haze and low, clouds too, so that head, hand and staff stand before the plain sky.
+```json
+[
+  {"do": "land", "on": "Ground", "path": [[-100, 508], [200, 505], [500, 508], [1000, 504]], "width": [30, 20, 34, 26], "by": 14, "soft": 30, "rough": 0.5},
+  {"do": "fir", "at": [[60, 512], [130, 516], [210, 511], [700, 512], [770, 518], [850, 512]], "tall": [120, 170, 90, 110, 190, 140]},
+  {"do": "cloud", "kind": "CUMULUS", "path": [[560, 470], [700, 440], [960, 430]], "width": [90, 190, 260], "much": 0.8, "seed": 3},
+  {"do": "cloud", "kind": "CUMULUS", "path": [[-60, 470], [90, 460], [240, 490]], "width": [200, 130, 60], "much": 0.75, "seed": 5}
+]
+```
+3. She herself. This one step is the character; all the others are the picture round her.
+```json
+[
+  {"do": "figure", "name": "Mira", "at": [450, 1090], "colours": "NIGHT", "hair": "LONG", "skirt": "SHORT", "mood": "SMILE", "stance": "GREET"}
+]
+```
+4. What only she has: a staff, drawn in the same view beside her, `depth` a pixel at her feet, so that it stands where she does. Then the hand that hangs at
+   that side takes it: `at` is `hand_l` of the `joints` that the figure's answer told.
+```json
+[
+  {"do": "draw", "path": [[650, 1086], [650, 700], [650, 318]], "width": [10, 13, 10], "section": "ROUND", "name": "Staff", "colour": "#2b3158", "depth": [450, 1090]},
+  {"do": "revolve", "profile": [[650, 302], [663, 306], [659, 318], [656, 330], [661, 338], [650, 341]], "axis": [[650, 302], [650, 341]], "name": "StaffGold", "colour": "#c9a25e", "depth": [450, 1090]},
+  {"do": "band", "path": [[640, 372], [660, 372]], "width": 5, "thick": 3, "on": "Staff", "name": "StaffRing", "colour": "#c9a25e"},
+  {"do": "band", "path": [[640, 1066], [660, 1066]], "width": 20, "thick": 3, "on": "Staff", "name": "StaffFoot", "colour": "#c9a25e"},
+  {"do": "draw", "path": [[686, 190], [650, 176], [612, 192], [596, 233], [612, 275], [650, 296], [690, 280], [706, 246]], "width": [2, 11, 19, 23, 23, 19, 11, 2], "section": "ROUND", "ends": ["POINT", "POINT"], "name": "StaffMoon", "colour": "#c9a25e", "depth": [450, 1090]},
+  {"do": "poly", "faces": "HULL", "points": [[656, 203], [671, 236], [656, 269], [641, 236], [656, 236, 12], [656, 236, -12]], "name": "StaffStone", "colour": "#59d3cf", "depth": [450, 1090]},
+  {"do": "gradient", "on": "StaffStone", "from": [646, 205], "to": [668, 266], "colours": ["#e6fffb", "#6fe0dc", "#2f9fc4"]},
+  {"do": "paint", "on": "StaffStone", "area": [[656, 203], [671, 236], [656, 269]], "colour": "#2b8fc0", "opacity": 0.45, "softness": 0},
+  {"do": "merge", "on": "StaffGold", "with": ["StaffRing", "StaffFoot", "StaffMoon"], "op": "JOIN"},
+  {"do": "finish", "on": "Staff", "kind": "LEATHER"},
+  {"do": "finish", "on": "StaffGold", "kind": "METAL"},
+  {"do": "finish", "on": "StaffStone", "kind": "GLOW", "throws": 0.6},
+  {"do": "pose", "on": "Mira", "at": [586, 559], "to": [650, 590], "holds": "Staff", "toward": [600, 700]}
+]
+```
+5. Grass, last, for it grows round what stands there; her boots press it down.
+```json
+[
+  {"do": "meadow", "on": "Ground", "tall": 0.15, "much": 1.4, "flowers": ["#ffffff", "#f3c84a"]},
+  {"do": "tread", "on": "Meadow", "by": "Mira_Boots"}
+]
+```
+Then `look` with `mode` LIT and `grid` false, and `picture` for a file of it. For a larger one save the file, open it in a new Blender and look there: this one
+may lack the memory after all that was built in it. `{"do": "camera"}` leaves the view in the file as its camera, for a render in EEVEE.
+
+A forest's edge behind her instead of the hills: do this as the second part, and give `light` in the first one `haze` 90 and no `shaded`. The two broad trees stand beside the
+picture and reach into it; the firs stand 40 m off, the bushes 20.
+```json forest
+[
+  {"do": "fir", "at": [[60, 592], [205, 586], [330, 590], [585, 588], [730, 592], [850, 586]], "tall": [640, 520, 440, 470, 610, 540], "colours": ["#2b4f4c", "#4f7a5a", "#8aa05c", "#cdbf74"]},
+  {"do": "tree", "at": [[-150, 690], [985, 680]], "tall": [1150, 1050], "seed": 3},
+  {"do": "tree", "kind": "BUSH", "at": [[95, 655], [235, 640], [690, 642], [820, 660]], "tall": [120, 80, 90, 130], "seed": 5}
+]
+```
+
+Make it yours, in this order, a look after each:
+- Who she is: `undo` back to before the third part and do it with other words, or do it first on an empty file, without `at`, where it takes three seconds,
+  until she is right. `colours` by part is what makes her most her own: take three that belong together, a deep one for `main`, a pale one for `light`, a strong
+  small one for `gem`, and hair that stands apart from `main` in lightness. White gloves on a pale arm read as bare skin: give `GLOVES` a colour of their own,
+  and so any other garment. Give her another `name`, and the last step `"by": "Thatname_Boots"`.
+- How she stands: `{"do": "pose", "on": "Mira", "stance": "PONDER"}`, then a hand or the head pulled to a pixel: `{"do": "pose", "on": "Mira", "at": [x, y],
+  "to": [x, y]}`; its answer says where the `joints` are in the picture. Her hair and skirt follow by themselves. A leg raised high (LEAP, SIT, KNEEL) comes out
+  of the skirt as through a slit; leave the PETTICOAT off there.
+- What only she has: change the staff's head to what she is (flames, a leaf, a cog), or draw a sword, a lantern, a book in its place; `holds` works for all that
+  is thin enough for a hand. On her: a cape, an earring, a crest painted on `Mira_Panel`, from the topics `clothes` and `painting`. That, more than any colour,
+  makes her a character. `box` round the place first. A later `pose` with `"wear": []` leaves loose things where they are, such as a flame over her palm.
+- Her face from near: `box` round the head, 600 pixels across it.
+- Several: one `figure` step each, with a `name`, an `at` and colours of its own. Two of them take twice the memory of one's pictures, so keep to a few.
+- Into a landscape: do `guide("valley")`, and before its last part this third part, `at` a pixel of the near bank, `[740, 640]`: so the grass grows round her.
+  There she is small. Her `place` in the answer, `[x, y, z]`, tells where to stand for a picture of her: `look` with `stand` `[x - 1.2, y - 7.5, z + 1.5]`,
+  `toward` `[x + 1.6, y, z + 1.25]`, `lens` 42 and `size` `[1280, 720]` has her on the left third and the land beside her.
+A man, a child, an animal or bare arms are not in it: for those begin with `agent_create` or `agent.hero`, and the topics `character` and `creature`.
 
 ## valley
 A whole landscape in five calls: a river that winds from far mountains between two cliffs, woods, grass, flowers. Run it as it is, on an empty file, and you

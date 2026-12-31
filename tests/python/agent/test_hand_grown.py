@@ -18,6 +18,8 @@ import numpy as np
 from agent import hand
 from agent._nearest import Surface
 from agent.hand import _cliff, _eyes, _fir
+from agent.hand._growing import Grown as Growing
+from agent.hand._meadow import _flowers, _petals
 from agent.hand._sun import light_of
 from agent.hand._work import FACET, GROWN, SHEER
 from hand_cases import Case, places, plane
@@ -37,6 +39,40 @@ def sides_of(mesh: Any) -> Any:
     out = np.empty(3 * len(mesh.polygons), dtype=np.float32)
     mesh.polygons.foreach_get("normal", out)
     return out.reshape(-1, 3)
+
+
+class Flowers(Case):
+    """The flowers of ``meadow``."""
+
+    def grown(self, pixel: float, count: int = 40) -> tuple[Any, Any, Any]:
+        """Flowers in grass 0.2 m high whose pixels are this wide: how wide each is, how many vertices each has without its stalk, and their colours."""
+        made = Growing()
+        ones = np.ones(count)
+        up = np.tile([0.0, 0.0, 1.0], (count, 1))
+        _flowers(made, np.random.default_rng(3), np.column_stack([np.arange(count) * 10.0, np.zeros((count, 2))]), 0.2 * ones, pixel * ones,
+                 np.tile([0.9, 0.9, 0.9], (count, 1)), 0.3 * np.ones((count, 3)), up, widest=0.03)
+        heads = made.places[1].reshape(count, -1, 3)
+        return np.linalg.norm(heads - heads.mean(axis=1, keepdims=True), axis=2).max(axis=1) * 2.0, heads.shape[1], made.own[1].reshape(count, -1, 3)
+
+    def test_near_by_they_have_petals_and_a_heart(self) -> None:
+        wide, vertices, colours = self.grown(0.001)
+        self.assertLess(float(wide.max()), 2.6 * 0.03)  # no larger than a flower in grass so high
+        self.assertGreater(vertices, 40)
+        red, blue = colours[..., 0], colours[..., 2]
+        yellow = blue < 0.3 * red
+        self.assertTrue((yellow.sum(axis=1) == 7).all())  # the heart, and nothing else of a white flower
+        petals = colours[:, :45].reshape(len(colours), 5, 9, 3)
+        self.assertGreater(float(np.ptp(petals[:, :, 5, 0], axis=1).mean()), 0.03)  # no petal quite like the next
+
+    def test_far_off_they_are_a_plate_no_smaller_than_one_sees(self) -> None:
+        wide, vertices, _colours = self.grown(0.05)
+        self.assertEqual(vertices, 7)
+        self.assertGreater(float(wide.min()), 1.4 * 0.05)
+
+    def test_every_face_of_a_flower_looks_up(self) -> None:
+        places, table, _shade, _heart = _petals(np.random.default_rng(1), 5, np.zeros(5))
+        a, b, c = (places[:, table[:, k]] for k in range(3))
+        self.assertGreater(float(np.cross(b - a, c - a)[..., 2].min()), 0.0)
 
 
 class Grown(Case):

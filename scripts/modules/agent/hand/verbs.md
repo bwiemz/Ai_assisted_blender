@@ -53,7 +53,8 @@ Bring one thing out of another that it passes through, in the pose the figure is
 way, `of` what stays,
 a name or several each: a lining, a hem or a trim goes with the cloth it lies on, so name them together; `lift` 3 pixels off it; `soft` 80, how far what is
 beside goes along; `deep` 60, how deep in it may lie: what is deeper is left alone. A long piece, such as a lock, goes to
-the side from which it is out soonest, all of it one way. What a suit has under a skirt comes through it at the hips: do not clear the skirt of it, which pushes
+the side from which it is out soonest, all of it one way. `around` true for a skirt and what lies on it, all its layers in one step, `of` the body, the stockings and
+the boots: it opens from the middle of the legs outwards, its waist stays, and a bent knee lifts the cloth instead of coming through. What a suit has under a skirt comes through it at the hips: do not clear the skirt of it, which pushes
 its waist out over the belt; `faces` DELETE that strip of the suit, as nobody sees it. Look afterwards from the front and the back.
 
 ## tread
@@ -130,8 +131,8 @@ shows at the pixel; `cells` how fine; `nearer`; `depth`; `name`; `colour`; `mirr
 
 ## poly
 Faces given corner by corner. `points` pixels `[x, y]` or `[x, y, nearer]`, or metres with `space` WORLD; `faces` lists of point numbers
-(default: one face of them all); `on` adds them to a mesh, welding points that meet its own; `onto` lays the points on what shows; `depth`; `smooth`; `name`;
-`colour`; `mirror`.
+(default: one face of them all); `on` adds them to a mesh, welding points that meet its own; `onto` lays the points on what shows; `depth` and `nearer` for all of them;
+`smooth`; `name`; `colour`; `mirror`.
 `faces` HULL: a solid round the points instead, all its sides plane (a stone, a crystal, a buttress of a cliff): the corners of its top, and `foot`, the height
 in metres it goes down to, there `spread` metres wider; with `on`, one more solid of the same thing.
 
@@ -222,11 +223,11 @@ the sky; close by, its broad fronts are bare: there, three to five solids you dr
 
 ## fir
 Grow firs, each a tree of its own: a trunk that shows between boughs which stand apart, hang and are of unlike lengths, dark within and light at their tips, a
-second darker layer behind them, a spike on top. `at` one or more points where they stand (60 at most); `tall` 300, one height in pixels or one for each;
-`wide` 0.34 of the height; `tiers` 19 of boughs; `bare` 0.1 of the trunk without any; `hang` 0.45, 0 level to 1 steep; `colours` four, from the dark at a twig's
-root to its tip; `bark`; `detail` AUTO by the height in the picture (2 near: twigs with small fans; 1: fans; 0 far off: closed and dark round a notched body,
-for sky that comes through a small tree makes yellow fuzz of it), or one of these for a film that comes closer; `on`; `name`; `seed`.
-For a wood make four or five and `scatter` them; far ones `wide` 0.4, darker and cooler. For a film, `live` TREE lets the wind move them.
+second darker layer behind them, a spike on top. `at` one or more points where they stand (60 at most), also beside the picture; `tall` 300, one height in
+pixels or one for each; `wide` 0.34 of the height; `tiers` 19 of boughs; `bare` 0.1 of the trunk without any; `hang` 0.45, 0 level to 1 steep; `colours` four,
+from the dark at a twig's root to its tip; `bark`; `detail` AUTO by the height in the picture (2 near: twigs with small fans; 1: fans; 0 far off: closed and
+dark round a notched body, for sky that comes through a small tree makes yellow fuzz of it), or one of these for a film that comes closer; `on`; `name`;
+`seed`. For a wood make four or five and `scatter` them; far ones `wide` 0.4, darker and cooler. For a film, `live` TREE lets the wind move them.
 
 ## tree
 Grow broad trees and bushes, each its own: a trunk with roots that bends, limbs, and a crown of round clumps of unlike size with sky between them, each lit on
@@ -242,7 +243,7 @@ Let grass grow on all of a ground that shows and is level enough: tufts whose he
 root, and lighter `tips` `#cdc56c`; near by as thick as a meadow is, farther off no thicker than one can see. So paint the ground first, in two or three patches
 of green and straw, and look with the picture's own view.
 `on` the ground (else the one that shows most); `area` an outline that keeps it to a part; `tall` 0.35 metres; `much` 1, 0.02 to 4; `long` 0.3, how much of it
-lies under swaths of long pale stalks; `flowers` a colour or several; `blooms` 0.3, how much of it they grow on, in companies of one colour; `bare` a path, or
+lies under swaths of long pale stalks; `flowers` a colour or several, near by with petals and a heart; `blooms` 0.3, how much of it they grow on, in companies of one colour; `bare` a path, or
 several, where none grows, and `bare_width` 60 pixels as for `paint`: the same path and width as the road painted there; `name`; `seed`. After the `river`, the
 `rock` and the trees; to change it, delete it and let it grow again.
 
@@ -378,9 +379,15 @@ metres from the eye that it leaves free, so that the near ground keeps its colou
 `colour` (left out: the air's); `seed`; `name`, for more than one; `off` true. What is left out stays as it was. Trees, piers and rocks that rise out of it part
 the depths.
 
+## camera
+Leave the view of this `do` in the file as the scene's camera, with the picture's size as the render's: whoever opens or renders the file sees what the
+picture shows, and `look` with `view` "camera" shows it again. `name` Camera; one of that name moves. A finished picture is that of `look` in mode LIT, drawn
+by this toolkit. EEVEE, which a new file is set to, renders nearly the same: sun, shade, sky, haze, glow and toon materials, but not what a step says is in
+LIT pictures only. Cycles shows plants and glowing things dark.
+
 ## light
-The light of the scene, in the pictures of mode LIT, in the file and in a render. `side` 35 degrees round from behind you to the right (below 0 to the left) and
-`height` 45 up, or `at` the pixel of the sky where the sun
+The light of the scene, in the pictures of mode LIT, in the file and in a render with EEVEE (`camera`). `side` 35 degrees round from behind you to the right
+(below 0 to the left) and `height` 45 up, or `at` the pixel of the sky where the sun
 stands; `colour`; `strength` 1; `shade` what is left of a colour in the shade; `haze` metres at which air has taken half of a colour (a valley 400 to 1000; 0
 none), `haze_colour` (left out: the sky's); `glow` 0.25;
 `cast_side` and `cast_height`, degrees as for `side` and `height`: the light comes from there instead of from the sun one sees, as in games, whose shadows are
@@ -439,11 +446,24 @@ colours, instead of `toon`. JOIN many small things of one kind first. `moss` for
 the colour the stone was painted, darker below and in its cracks, a little greyer in places; what is turned from the sun takes the hue of the `shade` of `light`
 on top of that, so paint stone that is to look warm warmer than you want to see it.
 
+## figure
+A finished figure to begin with, in one step: a young woman in a costume of many layers, with face, hair, clothes, materials and a skeleton, as this toolkit's own
+picture shows her; nothing on her still has to be drawn. `at` the pixel of the ground she stands on (left out: where the world begins), facing you; `turn`
+degrees to her left; `metres` 1.76 tall; `on` the ground to stand on where another thing shows at that pixel; `name`. What makes her someone else:
+`colours` a palette, NIGHT, EMBER, FOREST, ROSE, FROST, DUSK, RAVEN or SAND, or a colour for each part, those left out from the palette: `{"palette": "DUSK",
+"main": "#4a3568", "light": "#efe8f2", "metal": "#b48ca0", "gem": "#e05a7a", "hair": "#4c3c5c", "tips": "#9a6ab4", "eyes": "#8a5ac0", "skin": "#fdebe0"}`;
+folds, patterns, shade and lines go with them. One garment can have its own: `"GLOVES": "#5a1418"`, and so TOP, SLEEVES, NECK_BOW, BELT, SKIRT, PETTICOAT, PANEL,
+COAT, SASHES, STOCKINGS, BOOTS and HAIR_BOW. `hair` LONG, SHOULDER or BOB; `skirt` SHORT, KNEE or LONG; `mood` CALM, SMILE, JOY, SERIOUS, SAD or SURPRISE;
+`stance` any of `pose`, or REST, as she was built, arms held off, to draw clothes on her; `without` a list of COAT, SASHES, PANEL, PETTICOAT, BELT, NECK_BOW,
+HAIR_BOW and HAIRPIN.
+After it `pose` her as any other: hair and skirt follow by themselves, and need neither `hang` nor `clear`. Each part is a mesh of its own, `Name_Skirt`,
+`Name_HairBack`, listed in `wears`, and every step works on it. Under the clothes there is no skin, so bodice, sleeves, gloves, stockings and boots stay on.
+
 ## pose
 Pose a figure that has a skeleton; what it wears is tied to the skin under it and comes along, so dress it first (the skin under tight clothes is then left out,
-so it cannot come through; a skirt hangs from the hips and goes with a leg only as far as that swings). `stance` STAND, POISE, READY, WALK, CAST, LEAP, SIT or
+so it cannot come through; a skirt hangs from the hips and goes with a leg only as far as that swings). `stance` STAND, POISE, PONDER (a hand beside the cheek), GREET (a hand up), READY, WALK, CAST, LEAP, SIT or
 KNEEL; then `at` a pixel on a hand, a foot, the head or the
-hips and `to` the pixel it goes to, `nearer` pixels as well; `toward` a pixel the elbow or knee of that limb points at; for a hand `fingers` the pixel they
+hips and `to` the pixel it goes to, `[x, y]` or `[x, y, nearer]` (`nearer` pixels towards you, also on its own for a push straight at you); `toward` a pixel the elbow or knee of that limb points at; for a hand `fingers` the pixel they
 point at and `palm` the one it faces: places
 in the picture like `to`, not steps from the wrist, `[x, y]` or `[x, y, nearer]` than the wrist (a hand on the hip: `fingers` past the belly, `palm` on the
 body, `hands` RELAXED), or `holds` a thing it takes hold of, a staff, a hilt, a rope: put that where it is to be first, then `at` the hand and `to` a pixel on

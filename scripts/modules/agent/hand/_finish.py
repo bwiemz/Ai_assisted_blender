@@ -350,6 +350,7 @@ def _by_piece(laid: _Laid) -> tuple[Floats, Floats]:
     places = _corners_of(laid.obj, mesh)[0]
     np.minimum.at(low, piece[verts], places)
     np.maximum.at(high, piece[verts], places)
+    low[np.isinf(low)], high[np.isinf(high)] = 0.0, 0.0  # a loose point has no surface
     size = np.maximum((high - low).max(axis=1), 1e-6)
     rise = ((laid.places - 0.5 * (low + high)[own]) @ np.array((0.45, -0.2, 0.9))) / size[own]
     return rise, _eased(np.clip((share - 0.05) / 0.07, 0.0, 1.0))

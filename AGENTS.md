@@ -20,7 +20,8 @@ whole scenes and check them by looking. The rest of the repository is Blender it
 | You want | Begin with |
 |---|---|
 | A landscape that looks like an anime-style game | `agent.hand.guide("valley")`: a finished river valley as five lists of steps that run as they stand |
-| A character | `agent.docs("hero")` for a made one with a skeleton and a face, then `agent.hand.guide("character")` |
+| A character that looks like an anime-style game's | `agent.hand.guide("portrait")`: the step `figure` makes a finished young woman in your colours, with a skeleton, face and costume, in three seconds; the topic is a whole picture of her |
+| Another kind of person: a man, a child, a crowd | `agent.docs("hero")` for a made one with a skeleton and a face, then `agent.hand.guide("character")` |
 | A prop, a creature, clothes, anything drawn by hand | `agent.hand.guide()`, then the topic it names |
 | A tower, a temple, a ruin to put into it | `agent.landmarks.make("CHAPEL", at=place, ruin=0.5)`: thirteen kinds; `agent.docs("landmarks")` |
 | Large land, a city, a building, a room | `agent.docs("landscape")`, `"city"`, `"building"`, `"interior"` |
@@ -42,7 +43,10 @@ hand.look(view=name, mode="LIT", grid=False, picture="/tmp/valley.png")
 bpy.ops.wm.save_as_mainfile(filepath="/tmp/valley.blend")
 ```
 
-A picture 1280 pixels wide takes about 2 GB of memory beyond the scene, 1920 wide 4 GB: run one Blender at a time.
+With `"portrait"` in the place of `"valley"` it makes the character and her picture.
+
+A picture of 1280 x 720 or 900 x 1200 pixels takes about 2 GB of memory beyond the scene, 1920 x 1080 takes 4 GB: run one Blender at a time, and draw a large
+last picture in a new one, from the saved file.
 `hand.places_at` and `hand.pixels_at` go between a picture's pixels and places in the world, for what you build yourself.
 
 **Then look at the picture yourself**, name the one thing that is most wrong, mend it, look again. No

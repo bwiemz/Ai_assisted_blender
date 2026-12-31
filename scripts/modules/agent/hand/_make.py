@@ -1178,8 +1178,8 @@ def add(work: Work, *, kind: str = "BALL", at: object = None, size: object = Non
 
 
 def poly(work: Work, *, points: object, faces: object = None, on: str | None = None, name: str = "Form", space: str = "PICTURE",
-         depth: object = None, onto: object = None, foot: float | None = None, spread: float = 0, colour: object = None, smooth: bool = False,
-         mirror: object = None) -> dict[str, Any]:
+         depth: object = None, nearer: float = 0.0, onto: object = None, foot: float | None = None, spread: float = 0, colour: object = None,
+         smooth: bool = False, mirror: object = None) -> dict[str, Any]:
     """Faces given corner by corner: a new thing, or more of an old one (``on``), its near points welded to it. Or a solid round the points."""
     kind = _one_of(space, "space", ("PICTURE", "WORLD"))
     if kind == "WORLD":
@@ -1189,16 +1189,17 @@ def poly(work: Work, *, points: object, faces: object = None, on: str | None = N
             raise ValueError("points must be [x, y, z] each, in metres, for space 'WORLD'")
         places = given
     else:
-        flat, nearer = with_nearer(cast("Sequence[Any]", points), "points")
+        flat, off = with_nearer(cast("Sequence[Any]", points), "points")
+        off = off + number(nearer, "nearer", low=-1e5, high=1e5)
         spots = path_arg(flat, "points", least=3)
         far = depth_of(work, spots, depth)
         size = work.view.pixel_size(far)
-        places = work.on_plane(spots, far - size * nearer)
+        places = work.on_plane(spots, far - size * off)
         if onto is not None and onto is not False:
             host = work.alone = None if onto is True else work.named(onto)
             shown_, normals = work.places(spots, host)
             good = np.isfinite(shown_).all(axis=1)
-            places[good] = shown_[good] + normals[good] * (size * nearer[good])[:, None]
+            places[good] = shown_[good] + normals[good] * (size * off[good])[:, None]
         work.marks.append(spots)
     solid = isinstance(faces, str)
     if solid and faces.upper() != "HULL":

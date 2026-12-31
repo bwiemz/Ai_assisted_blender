@@ -52,6 +52,7 @@ from .._result import returns
 from ..schema import suggest
 from . import _eyes, _faces, _form, _make, _paint, _place
 from ._bank import bank
+from ._camera import camera
 from ._cel import toon
 from ._clear import clear
 from ._cliff import cliff
@@ -87,6 +88,7 @@ from ._picture import (
 )
 from ._pleat import pleat
 from ._pose import pose
+from ._ready import figure
 from ._reshape import reshape
 from ._river import river
 from ._rock import rock
@@ -124,8 +126,8 @@ VERBS: dict[str, Callable[..., dict[str, Any]]] = {
     "poly": _make.poly, "band": band, "cloth": cloth, "pleat": pleat, "settle": settle, "trim": trim, "ridge": _make.ridge, "land": land, "rock": rock, "cliff": cliff, "water": water, "bank": bank, "river": river, "fall": fall,
     "faces": _faces.faces, "edges": _faces.edges, "slice": _faces.slice_, "surface": _faces.surface, "merge": _faces.merge,
     "paint": _paint.paint, "gradient": _paint.gradient, "sky": sky, "cloud": cloud, "light": light, "mist": mist, "toon": toon, "finish": finish,
-    "place": _place.place, "pose": pose, "limb": limb, "joint": joint, "hang": hang, "fir": fir, "tree": tree, "meadow": meadow, "scatter": _place.scatter, "coat": coat, "remove": _place.remove,
-    "wind": wind, "sway": sway, "idle": idle,
+    "place": _place.place, "pose": pose, "limb": limb, "joint": joint, "hang": hang, "fir": fir, "tree": tree, "meadow": meadow, "figure": figure, "scatter": _place.scatter, "coat": coat, "remove": _place.remove,
+    "wind": wind, "sway": sway, "idle": idle, "camera": camera,
 }
 #: Steps done to each of several things when ``on`` names more than one.
 _EACH = frozenset({"paint", "gradient", "surface", "detail", "slice", "band", "sway"})
@@ -549,7 +551,10 @@ def _arguments(work: Work, verb: str, step: Mapping[str, Any]) -> dict[str, Any]
             raise ValueError(f"{verb} has no {key!r}{suggest(str(key), names)}; it takes {', '.join(names)}")
         if name in out:
             raise ValueError(f"{key!r} is given twice")
-        out[name] = _picked(work, value, seen) if name in {"colour", "colours"} else value
+        if name == "colours" and isinstance(value, Mapping) and "at" not in value:  # each with a name of its own
+            out[name] = {role: _picked(work, entry, seen) for role, entry in cast("Mapping[str, Any]", value).items()}
+        else:
+            out[name] = _picked(work, value, seen) if name in {"colour", "colours"} else value
     return out
 
 

@@ -128,6 +128,6 @@ def register(mcp: FastMCP) -> None:
         proportions, hair, faces, painting, and what to check. Without a topic: how to go about it, and
         which topics there are; read those of what you make. "steps" lists every step agent_hand_do takes
         with its arguments, and a step's name gives that one. Read it before starting. "valley" is a whole
-        landscape as steps that run as they are: begin a landscape with it, and change it.
+        landscape and "portrait" a finished character, as steps that run as they are: begin with those, and change them.
         """
         return str(call_agent("hand_guide", {"topic": topic}))
