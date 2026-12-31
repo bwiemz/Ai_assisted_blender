@@ -127,6 +127,7 @@ def register(mcp: FastMCP) -> None:
         How to make a character, prop or landscape by hand so that it looks right: the order to work in,
         proportions, hair, faces, painting, and what to check. Without a topic: how to go about it, and
         which topics there are; read those of what you make. "steps" lists every step agent_hand_do takes
-        with its arguments, and a step's name gives that one. Read it before starting.
+        with its arguments, and a step's name gives that one. Read it before starting. "valley" is a whole
+        landscape as steps that run as they are: begin a landscape with it, and change it.
         """
         return str(call_agent("hand_guide", {"topic": topic}))

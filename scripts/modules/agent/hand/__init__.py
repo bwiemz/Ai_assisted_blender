@@ -29,7 +29,7 @@ done, those before it are put back and the error names it. ``verbs()`` lists the
 
 from __future__ import annotations
 
-__all__ = ("BLENDS", "MODES", "VERBS", "do", "film", "guide", "look", "undo", "verbs")
+__all__ = ("BLENDS", "MODES", "VERBS", "do", "film", "guide", "look", "pixels_at", "places_at", "undo", "verbs")
 
 import dataclasses
 import inspect
@@ -46,6 +46,7 @@ from bpy.app.handlers import persistent
 
 from .. import image, snapshot
 from .._eye import by_part, see
+from .._memory_left import memory_left
 from .._numbers import number, shown, whole
 from .._result import returns
 from ..schema import suggest
@@ -61,6 +62,7 @@ from ._compare import Reference, gaps, laid, over, reference_arg
 from ._eyes import Held
 from ._fall import fall
 from ._film import film as drawn_film
+from ._film import reduced
 from ._finish import finish
 from ._fir import fir
 from ._hair import hair
@@ -71,6 +73,7 @@ from ._light import light, mist
 from ._limb import limb
 from ._lit import beside_falls, halved, lit
 from ._live import idle, sway, wind
+from ._meadow import meadow
 from ._paint import BLENDS, keep_painted
 from ._picture import (
     MODES,
@@ -85,12 +88,14 @@ from ._picture import (
 from ._pleat import pleat
 from ._pose import pose
 from ._reshape import reshape
+from ._river import river
 from ._rock import rock
 from ._settle import settle
 from ._sky import behind, sky
 from ._tread import tread
+from ._tree import tree
 from ._trim import trim
-from ._water import water
+from ._water import in_world, on_level, water
 from ._work import (
     Journal,
     Missed,
@@ -107,6 +112,8 @@ _KEPT = 8  # calls of ``do`` that can be undone
 _ALSO = 4  # views beside the first in one picture
 _TOLD, _TOLD_AFTER = 40, 12  # things told of in ``shows``: after a look, and after steps
 _SMOOTH = 2048  # pixels: a LIT picture up to so large is drawn twice as large first
+_FINER = (2.0, 1.5, 1.0)  # or less, where there is not the memory for it
+_EACH_TAKES = 460  # bytes: what drawing one pixel of a LIT picture takes at most
 _GROUPED = 4  # copies of a thing named together in ``shows``
 
 #: Each step ``do`` takes, by the name to give as "do".
@@ -114,10 +121,10 @@ VERBS: dict[str, Callable[..., dict[str, Any]]] = {
     "sculpt": _form.sculpt, "move": _form.move, "bend": _form.bend, "outline": _form.outline, "reshape": reshape, "detail": _form.detail, "clear": clear,
     "tread": tread,
     "draw": _make.draw, "hair": hair, "form": _make.form, "block": _make.block, "revolve": _make.revolve, "add": _make.add,
-    "poly": _make.poly, "band": band, "cloth": cloth, "pleat": pleat, "settle": settle, "trim": trim, "ridge": _make.ridge, "land": land, "rock": rock, "cliff": cliff, "water": water, "bank": bank, "fall": fall,
+    "poly": _make.poly, "band": band, "cloth": cloth, "pleat": pleat, "settle": settle, "trim": trim, "ridge": _make.ridge, "land": land, "rock": rock, "cliff": cliff, "water": water, "bank": bank, "river": river, "fall": fall,
     "faces": _faces.faces, "edges": _faces.edges, "slice": _faces.slice_, "surface": _faces.surface, "merge": _faces.merge,
     "paint": _paint.paint, "gradient": _paint.gradient, "sky": sky, "cloud": cloud, "light": light, "mist": mist, "toon": toon, "finish": finish,
-    "place": _place.place, "pose": pose, "limb": limb, "joint": joint, "hang": hang, "fir": fir, "scatter": _place.scatter, "coat": coat, "remove": _place.remove,
+    "place": _place.place, "pose": pose, "limb": limb, "joint": joint, "hang": hang, "fir": fir, "tree": tree, "meadow": meadow, "scatter": _place.scatter, "coat": coat, "remove": _place.remove,
     "wind": wind, "sway": sway, "idle": idle,
 }
 #: Steps done to each of several things when ``on`` names more than one.
@@ -263,6 +270,43 @@ def look(objects: str | Sequence[str] | None = None, view: str = "three_quarter"
     return _drawn(held, picture, [], others=_beside(held, also))
 
 
+def places_at(pixels: Sequence[Sequence[float]], view: str | None = None, *, on: str | None = None, level: float | None = None) -> list[list[float] | None]:
+    """
+    The places in the world that show at pixels of a picture: to put there what you build yourself, with ``bpy`` or another module.
+
+    :param pixels: [[x, y], ...] of the picture.
+    :param view: The picture's view, as ``look`` named it; the latest by default.
+    :param on: On this object, whatever stands before it. Default: what shows there.
+    :param level: On a level so many metres high instead, whether anything is there or not: over water, or beyond a ground's edge.
+    :return: For each pixel [x, y, z] in metres, or None where nothing is there.
+    """
+    held = _eyes.held(view)
+    spots = path_arg(pixels, "pixels", least=1)[:, :2]
+    if level is not None:
+        found = on_level(held.view, spots, number(level, "level", low=-1e6, high=1e6))
+    elif on is not None:
+        near, far = (_eyes.place_at(held.view, spots, depth) for depth in (1.0, 2.0))
+        way = (far - near) / np.linalg.norm(far - near, axis=1, keepdims=True)
+        hit, away = in_world(Work(held, Journal(held.name)).named(on)).cast(near, way)
+        found = np.where((hit >= 0)[:, None], near + np.where(hit >= 0, away, 0.0)[:, None] * way, np.nan)
+    else:
+        found, _normals = Work(held, Journal(held.name)).places(spots, None, snap=False)
+    return [[round(float(v), 4) for v in place] if np.isfinite(place).all() else None for place in found]
+
+
+def pixels_at(places: Sequence[Sequence[float]], view: str | None = None) -> list[list[float] | None]:
+    """
+    The pixels of a picture where places of the world show, whatever stands before them: to aim a step at something you know the place of.
+
+    :param places: [[x, y, z], ...] in metres.
+    :param view: The picture's view, as ``look`` named it; the latest by default.
+    :return: For each place [x, y], also beyond the picture's edges, or None for one behind the eye.
+    """
+    there = np.array([_place_arg(place, "places") for place in places], dtype=np.float64).reshape(-1, 3)
+    spots, depths = _eyes.held(view).view.project(there)
+    return [[round(float(v), 1) for v in spot] if depth > 0.0 and np.isfinite(spot).all() else None for spot, depth in zip(spots, depths, strict=True)]
+
+
 def _mode(value: object) -> str:
     if not isinstance(value, str) or value.upper() not in MODES:
         raise ValueError(f"mode must be one of {', '.join(MODES)}, not {shown(value)}{suggest(str(value).upper(), MODES)}")
@@ -341,25 +385,40 @@ def _with_beside(top: Any, others: Sequence[Held]) -> tuple[Any, list[dict[str, 
     return np.concatenate(padded, axis=1), told
 
 
-def _seen(held: Held, sight: Any) -> Any:
+def _seen(held: Held, sight: Any, notes: list[str] | None = None) -> Any:
     """A view's picture alone, its sky behind it."""
     how = held.drawn
     mode, covered = how.get("mode", "COLOUR"), sight.part >= 0
     if mode == "LIT":
-        return _lit_picture(held)
+        return _lit_picture(held, notes)
     top = _toon(held, covered) if mode == "TOON" and _has_toon(sight) else draw(sight, mode, wire=how.get("wire", False), light=how.get("light"))
     if mode in {"COLOUR", "FLAT", "TOON"}:
         behind(top, held.view, covered)
     return top
 
 
-def _lit_picture(held: Held) -> Any:
+def _lit_picture(held: Held, notes: list[str] | None = None) -> Any:
     """A view as a game shows it, drawn twice as large and made smaller, so that its edges are smooth."""
     view = held.view
-    times = 2 if max(view.width, view.height) <= _SMOOTH else 1
-    large = dataclasses.replace(view, width=times * view.width, height=times * view.height)
+    times = _how_fine(view.width, view.height, [] if notes is None else notes)
+    large = dataclasses.replace(view, width=round(times * view.width), height=round(times * view.height))
     top = lit(see(large, only=beside_falls(held.only), extra=whole_skin), held.only, light=held.drawn.get("light"))
-    return halved(top) if times == 2 else top
+    return halved(top) if times == 2.0 else reduced(top, view.width, view.height) if times > 1.0 else top
+
+
+def _how_fine(wide: int, tall: int, notes: list[str]) -> float:
+    """How many times as large a LIT picture is drawn before it is made smaller. Of too large a one nobody hears again: the system ends the program."""
+    if max(wide, tall) > _SMOOTH:
+        return 1.0
+    left = memory_left()
+    if left is None:
+        return _FINER[0]
+    needed = wide * tall * _EACH_TAKES
+    times = next((entry for entry in _FINER if needed * entry ** 2 < 0.85 * left), _FINER[-1])
+    if times < _FINER[0]:
+        notes.append(f"LIT is drawn {times:g} times as fine here and not {_FINER[0]:g} times, so its edges are rougher: {left / 1e9:.1f} GB of memory are free, and that takes "
+                     f"{needed * _FINER[0] ** 2 / 1e9:.1f}. End other programs, or ask for a smaller size")
+    return times
 
 
 def _drawn(held: Held, picture: str | None, notes: list[str], marks: Sequence[Any] = (), others: Sequence[Held] = (),
@@ -368,7 +427,8 @@ def _drawn(held: Held, picture: str | None, notes: list[str], marks: Sequence[An
     view, how = held.view, held.drawn
     sight = see(view, only=held.only, extra=skin)
     covered = sight.part >= 0
-    top = _seen(held, sight)
+    notes = [*notes]
+    top = _seen(held, sight, notes)
     found: dict[str, Any] = {"view": held.name, "size": [view.width, view.height],
                              "metres_across": float(f"{view.pixel_size(held.focus_depth) * view.width:.4g}")}
     shows: dict[str, list[Any]] = {}

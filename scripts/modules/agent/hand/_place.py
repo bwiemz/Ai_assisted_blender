@@ -252,15 +252,15 @@ def scatter(work: Work, *, what: object, area: object = None, path: object = Non
         raise ValueError(f"where must be FLAT or STEEP, not {shown(where)}")
     own = [k for k, entry in enumerate(work.sight.parts) if entry.owner in sources or entry.source in sources]
 
-    def fit(rows_: Ints, columns_: Ints) -> tuple[Bools, Floats, Floats]:
+    def fit(rows_: Ints, columns_: Ints) -> tuple[Bools, Floats, Floats, Ints]:
         part, _face, places_, normals_ = work.sight.at(rows_, columns_)
         good = ~np.isin(part, own)
         if where is not None:
             good &= (normals_[:, 2] > 0.8) if where.upper() == "FLAT" else (normals_[:, 2] < 0.75)
-        return good, places_, normals_
+        return good, places_, normals_, part.astype(np.int64)
 
-    good, places, normals = fit(rows[within], columns[within])
-    places, normals = places[good], normals[good]
+    good, places, normals, under = fit(rows[within], columns[within])
+    places, normals, under = places[good], normals[good], under[good]
     if not len(places):
         ground_ = f"{'ground' if ground is None else repr(ground.name)}{'' if where is None else f' that is {where.upper()}'}"
         else_ = np.flatnonzero(fit(rows, columns)[0]) if len(rows) else np.zeros(0, dtype=np.int64)
@@ -281,6 +281,15 @@ def scatter(work: Work, *, what: object, area: object = None, path: object = Non
     taken = tries[apart_from(places[tries], many, gap)].tolist()
     if len(taken) < many:
         work.note(f"there was room for {len(taken)} of {many}, {gap:.3g} m apart; give a smaller 'apart' for more")
+    if ground is None:
+        # A bridge or a ledge in the area is as good as the ground: say so, or the trees on it are a riddle.
+        parts, many_ = np.unique(under[taken], return_counts=True)
+        stood: dict[str, int] = {}
+        for k, some in zip(parts.tolist(), many_.tolist(), strict=True):
+            named = (work.sight.parts[k].source or work.sight.parts[k].owner).name
+            stood[named] = stood.get(named, 0) + some
+        if len(stood) > 1:
+            work.note("they stand on " + ", ".join(f"{name!r} ({some})" for name, some in sorted(stood.items(), key=lambda entry: -entry[1])[:6]) + "; 'on' keeps them to one of these")
     low, high = size_range(size, "size")
     lean = number(tilt, "tilt", low=0.0, high=1.0)
     deep = number(sink, "sink", low=-1e4, high=1e4)

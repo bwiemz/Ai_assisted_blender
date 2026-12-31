@@ -26,10 +26,12 @@ import numpy.typing as npt
 from .._numbers import number, shown, whole
 from ._coat import filled, let_through
 from ._eyes import visible
+from ._ground import ground_look, in_shade
+from ._meadow import grown_on, pixel_sizes
 from ._paint import in_pieces, noise_at, with_vertices
-from ._picture import Paints, blurred, paints_of, texels
+from ._picture import Paints, blurred, encoded
 from ._water import BANK, WATER, as_lines, cut_at, flooded, in_world
-from ._work import SHEER, Work, check_colour, linear, path_arg
+from ._work import Work, check_colour, linear, path_arg
 
 Floats = npt.NDArray[np.float64]
 Bools = npt.NDArray[np.bool_]
@@ -37,18 +39,19 @@ Ints = npt.NDArray[np.int64]
 
 _MOST = 300_000  # vertices
 _TILE = 8  # cells: how many are looked at at once whether they are near the shore
+_REACHES = 3.4  # widths of the bank: how far gravel goes out into a water that has the room
 _SLOPE = 0.11  # how steep a bar runs into the water
 #: Pebbles: how wide the places are that hold one each (in shares of the bank's width), what share of the places has one, and how high it is for its width.
 _PEBBLES = ((0.30, 0.10, 0.34), (0.115, 0.42, 0.42), (0.05, 0.75, 0.5))
 
 
-def bank(work: Work, *, water: str | None = None, on: str | None = None, width: float = 2.5, bars: float = 0.4, stones: float = 0.6, vary: float = 0.5,
+def bank(work: Work, *, water: str | None = None, on: str | None = None, width: float = 2.5, bars: float = 0.4, stones: float = 0.6, vary: float = 0.5, grass: float = 0.5,
          colour: object = "#bfac92", earth: object = "#86684a", area: object = None, name: str = "Bank", seed: int = 0) -> dict[str, Any]:
     """Lay a bank along the shore of a water, where the view shows it."""
     wet_one = _water_of(work, water)
     wide = number(width, "width", low=1e-3, high=1e3)
     much, strewn = number(bars, "bars", low=0.0, high=1.0), number(stones, "stones", low=0.0, high=1.0)
-    uneven = number(vary, "vary", low=0.0, high=1.0)
+    uneven, green = number(vary, "vary", low=0.0, high=1.0), number(grass, "grass", low=0.0, high=1.0)
     chance = whole(seed, "seed", low=0, high=10**6)
     if not isinstance(cast(object, name), str) or not name:
         raise TypeError(f"name must be a name, not {shown(name)}")
@@ -70,6 +73,10 @@ def bank(work: Work, *, water: str | None = None, on: str | None = None, width: 
     if not len(lines):
         raise ValueError(f"water: {wet_one.name!r} has no shore on {ground.name!r}")
     shore = as_lines(lines)
+    # How far it is from its shore to its middle. What reaches out into it is as much shorter in a narrow one, or gravel from both sides dams a brook.
+    cell = (high - low) / np.array(wet.shape[::-1])
+    room = float(wet.sum() * cell.prod() / max(np.linalg.norm(lines[:, 1, :2] - lines[:, 0, :2], axis=1).sum(), 1e-9))
+    tight = max(1.0, _REACHES * wide / max(room, 1e-9))
     # Gravel lies in the inner bends, where the land goes out into the water, and here and there besides.
     open_ = _spread(wet, 5.0 * wide, low, high)
 
@@ -93,7 +100,7 @@ def bank(work: Work, *, water: str | None = None, on: str | None = None, width: 
     under = np.where(on_ground, under, level)
     flat = np.column_stack([spots, np.zeros(len(spots))])
     near = shore.nearest(np.column_stack([spots, np.full(len(spots), level)]))
-    out = np.where(under > level, 1.0, -1.0) * near.distance / wide  # in widths of the bank: over the land, and out into the water below 0
+    out = np.where(under > level, 1.0, -tight) * near.distance / wide  # in widths of the bank: over the land, and out into the water below 0
 
     bar = barred(spots)
     rough = noise_at(flat / (0.7 * wide), chance + 1) - 0.5
@@ -117,7 +124,11 @@ def bank(work: Work, *, water: str | None = None, on: str | None = None, width: 
     height = height * edge + (under - 0.05 * wide) * (1.0 - edge)
 
     colours = _coloured(grey, brown, bar, rough, fine, flat / wide, tone, own, chance)
-    ground_own, through = _ground_look(ground, triangle, np.column_stack([spots, under]))
+    # The shade of a clear sky is blue, and grey earth in it is a strip of cloth: there it is painted a warm brown.
+    dark = in_shade(np.column_stack([spots, height]), 0.35 * wide)[:, None]
+    grey_ = colours @ np.array((0.21, 0.72, 0.07))
+    colours = colours + 0.75 * dark * (grey_[:, None] * np.array((1.42, 0.96, 0.5)) - colours)
+    ground_own, through = ground_look(ground, triangle, np.column_stack([spots, under]))
     ground_own = linear(ground_own)
     # Its colour goes over into the ground's before it ends, or it is a ribbon on the grass.
     mixed = _eased(inner - 0.05, inner - 0.75, out + 0.35 * fine)[:, None] * np.where(own, 1.0, 0.85 + 0.15 * bar)[:, None]
@@ -137,7 +148,20 @@ def bank(work: Work, *, water: str | None = None, on: str | None = None, width: 
     obj[BANK] = most if most > 0.0 else 1.0
     if most > 0.0:
         let_through(obj.data, through[kept] * (1.0 - mixed[kept, 0]))
-    return {"made": obj.name, "along": wet_one.name, "on": ground.name, "faces": len(faces) // 4 if faces.ndim == 1 else len(faces),
+    told: dict[str, Any] = {}
+    if green > 0.0:
+        # The meadow comes down over its upper edge, and here and there a tuft stands on the bare earth.
+        clump = noise_at(flat[kept] / (1.1 * wide), chance + 9)
+        dry = _eased(0.03, 0.09, (height[kept] - level) / wide)
+        over = _eased(0.0, 0.55, out[kept] / np.maximum(inner[kept], 0.12)) * dry
+        chance_ = green * (0.95 * over * _eased(0.34, 0.5, clump) + 0.12 * dry * _eased(0.62, 0.7, clump))
+        rng = np.random.default_rng(chance + 10)
+        grows = np.flatnonzero(rng.random(len(kept)) < chance_ * min(1.0, (each / (0.075 * wide)) ** 2))
+        if len(grows):
+            places = np.column_stack([spots, height])[kept][grows]
+            tuft = grown_on(work, ground, places, 0.13 * wide * np.ones(len(grows)), pixel_sizes(work, places), check_colour("#b9b45c", "grass"), 0.12, [], 0.0, f"{name} grass", chance, above=True)
+            told["grass"] = tuft.name
+    return {"made": obj.name, **told, "along": wet_one.name, "on": ground.name, "faces": len(faces) // 4 if faces.ndim == 1 else len(faces),
             "cell": float(f"{each:.3g}"), "bars": round(float(bar[np.abs(out) < 0.35].mean()) if (np.abs(out) < 0.35).any() else 0.0, 2)}
 
 
@@ -221,7 +245,9 @@ def _grid(work: Work, shore: Any, land: Any, low: Floats, high: Floats, level: f
         at = np.flatnonzero(good)
         _hit, away = land.cast(np.column_stack([middles[at, :2], np.full(len(at), top)]), np.broadcast_to((0.0, 0.0, -1.0), (len(at), 3)))
         out = np.where(top - away > level, 1.0, -1.0) * near.distance[at]
-        good[at] = (out < 1.5 * wide + step) & (out > -(0.8 + 3.7 * barred(middles[at, :2])) * wide - step)
+        # As much gravel as at any corner of it: cut off at a tile's side it ends in a line drawn with a ruler.
+        gravel = np.max([barred(middles[at, :2] + 0.5 * step * np.array(corner)) for corner in ((0, 0), (-1, -1), (1, -1), (-1, 1), (1, 1))], axis=0)
+        good[at] = (out < 1.5 * wide + step) & (out > -(0.8 + 3.7 * gravel) * wide - step)
         return good, deep
 
     good, deep = shows(tiles, step)
@@ -328,55 +354,6 @@ def _coloured(grey: Floats, brown: Floats, bar: Floats, rough: Floats, fine: Flo
     return np.clip(np.where(own[:, None], stone, under * (0.82 + 0.12 * (1.0 - bar))[:, None]), 0.0, 1.0)
 
 
-def _ground_look(ground: bpy.types.Object, triangle: Ints, places: Floats) -> tuple[Floats, Floats]:
-    """The ground's own colours at places on its triangles, as displayed, and how many metres deep the sun shines into it there."""
-    evaluated = ground.evaluated_get(bpy.context.evaluated_depsgraph_get())
-    mesh = evaluated.to_mesh()
-    out, deep = np.full((len(places), 3), 0.5), np.zeros(len(places))
-    try:
-        assert mesh is not None
-        mesh.calc_loop_triangles()
-
-        def read(items: Any, prop: str, kind: Any, width: int) -> Any:
-            found = np.empty(len(items) * width, dtype=kind)
-            items.foreach_get(prop, found)
-            return found.reshape(-1, width)
-
-        hit = np.maximum(triangle, 0)
-        loops, verts = read(mesh.loop_triangles, "loops", np.int32, 3)[hit], read(mesh.loop_triangles, "vertices", np.int32, 3)[hit]
-        slots = read(mesh.polygons, "material_index", np.int32, 1)[read(mesh.loop_triangles, "polygon_index", np.int32, 1)[hit, 0], 0]
-        matrix = np.array(cast(Any, ground.matrix_world), dtype=np.float64)
-        points = read(mesh.vertices, "co", np.float32, 3).astype(np.float64)[verts] @ matrix[:3, :3].T + matrix[:3, 3]
-        # Seen from above.
-        a, b, c, p = points[:, 0, :2], points[:, 1, :2], points[:, 2, :2], places[:, :2]
-        size = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
-        size = np.where(np.abs(size) < 1e-12, 1.0, size)
-        second = ((p[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (p[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])) / size
-        third = ((b[:, 0] - a[:, 0]) * (p[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (p[:, 0] - a[:, 0])) / size
-        shares = np.column_stack([1.0 - second - third, second, third])
-        sheer = cast(Any, mesh.attributes.get(SHEER))
-        if sheer is not None and sheer.domain == 'POINT' and sheer.data_type == 'FLOAT':
-            deep = np.einsum("nk,nk->n", shares, read(sheer.data, "value", np.float32, 1)[verts, 0]) * abs(float(np.linalg.det(matrix[:3, :3]))) ** (1.0 / 3.0)
-        paints = [paints_of(material) for material in mesh.materials] or [Paints()]
-        for slot in np.unique(slots).tolist():
-            here, paint = slots == slot, paints[min(slot, len(paints) - 1)]
-            out[here] = paint.colour
-            if paint.image is not None:
-                layer = mesh.uv_layers.get(paint.uv_map) if paint.uv_map else next((entry for entry in mesh.uv_layers if entry.active_render), None)
-                if layer is not None:
-                    uv = np.einsum("nk,nkj->nj", shares[here], read(layer.uv, "vector", np.float32, 2)[loops[here]])
-                    found = texels(paint.image, uv)
-                    out[here] = out[here] if found is None else found
-            elif paint.attribute is not None:
-                kept = cast(Any, mesh.color_attributes.get(paint.attribute) if paint.attribute else mesh.color_attributes.active_color)
-                if kept is not None:
-                    values = read(kept.data, "color_srgb", np.float32, 4)[..., :3]
-                    out[here] = np.einsum("nk,nkj->nj", shares[here], values[(loops if kept.domain == 'CORNER' else verts)[here]])
-    finally:
-        evaluated.to_mesh_clear()
-    return np.clip(out, 0.0, 1.0), np.maximum(deep, 0.0)
-
-
 def _object(work: Work, name: str, points: Floats, faces: Ints, middle: Floats, colours: Floats) -> bpy.types.Object:
     count = len(faces)
     mesh = filled(name, points, faces.ravel(), 4 * np.arange(count, dtype=np.int64), np.ones(count, dtype=np.bool_), np.zeros(count, dtype=np.int64))
@@ -387,8 +364,6 @@ def _object(work: Work, name: str, points: Floats, faces: Ints, middle: Floats, 
     collection.objects.link(obj)
     bpy.context.view_layer.update()
     _ = work.made(obj)
-    from ._picture import encoded
-
     shown_ = encoded(colours)
     named = with_vertices(work, obj, [Paints(colour=shown_.mean(axis=0))])
     layer = cast(Any, mesh.color_attributes[named])

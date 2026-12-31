@@ -305,13 +305,13 @@ def _is_torn(obj: bpy.types.Object) -> bool:
     return covered < 0.12 * _CHECKED ** 2 or float(room.sum()) * _CHECKED ** 2 > 1.03 * covered + 200.0
 
 
-def _slots(work: Work, obj: bpy.types.Object, into: str, size: int) -> list[_Slot]:
-    """Where each material of an object keeps its colour, made where there is no such place yet."""
+def _slots(work: Work, obj: bpy.types.Object, into: str, size: int, *, flat: bool = False) -> list[_Slot]:
+    """Where each material of an object keeps its colour, made where there is no such place yet. ``flat``: for one colour all over, which no mesh is too coarse for."""
     from .. import toon
 
     settings = toon.settings_of(obj)
     if settings is None or isinstance(settings.base_color, str):
-        return _own_slots(work, obj, into, size)
+        return _own_slots(work, obj, into, size, flat=flat)
     # The toon look of one plain colour: it is to take the picture that is made now.
     def back() -> None:
         _ = toon.setup(obj, settings)
@@ -363,7 +363,7 @@ def _also_painted(work: Work, obj: bpy.types.Object, own: bool) -> None:
                 work.journal.ways.append(lambda node=node, image=image: setattr(node, "image", image))
 
 
-def _own_slots(work: Work, obj: bpy.types.Object, into: str, size: int, colour: Floats | None = None) -> list[_Slot]:
+def _own_slots(work: Work, obj: bpy.types.Object, into: str, size: int, colour: Floats | None = None, *, flat: bool = False) -> list[_Slot]:
     """Where each material of an object keeps its colour, made where there is no such place yet."""
     mesh = cast(bpy.types.Mesh, obj.data)
     paints = [paints_of(slot.material) for slot in obj.material_slots] or [Paints()]
@@ -389,7 +389,8 @@ def _own_slots(work: Work, obj: bpy.types.Object, into: str, size: int, colour: 
         name = named
         if name is None:
             name = with_vertices(work, obj, paints)
-            work.note(f"{obj.name!r} is painted by its vertices ('{name}'): finer strokes need a finer mesh, or 'into': 'TEXTURE'")
+            if into != "VERTICES" and not flat:
+                work.note(f"{obj.name!r} is painted by its vertices ('{name}'): finer strokes need a finer mesh, or 'into': 'TEXTURE'")
         elif not name:
             active = mesh.color_attributes.active_color
             name = with_vertices(work, obj, paints) if active is None else active.name
@@ -449,6 +450,8 @@ class Cover:
     hem: Hem | None = None
     #: Paint all of a thing, in the picture and hidden or not, as far as ``facing`` lets it.
     whole: bool = False
+    #: Whether it is a stroke along a path, and not an area filled.
+    stroke: bool = False
 
     def at(self, spots: Floats) -> Floats:
         """Between the values, 0 beyond them."""
@@ -526,7 +529,7 @@ def _stroke(points: Floats, radii: Floats, hardness: float, view: Any, *, joined
         far = np.hypot(x - a[0] - t * along[0], y - a[1] - t * along[1])
         np.minimum(part, far / np.maximum(ra + t * (rb - ra), 1e-6), out=part, casting="unsafe")
     soft = max(1.0 - hardness, 1.0 / float(reach.max()))
-    return Cover(_eased((1.0 - share) / soft).astype(np.float32), float(low[0]), float(low[1]), scale)
+    return Cover(_eased((1.0 - share) / soft).astype(np.float32), float(low[0]), float(low[1]), scale, stroke=True)
 
 
 def filled(outline: Floats, softness: float, view: Any) -> Cover:
@@ -853,7 +856,7 @@ def _lay_on(work: Work, obj: bpy.types.Object, cover: Cover | None, ink: Ink, sl
                 here &= towards > 0.0
             if side.plain and cover.facing is None:
                 _warn_of_slant(work, obj, cover, seen[surface.tris[here]].mean(axis=1), np.linalg.norm(square[here], axis=1),
-                               towards[here] / np.maximum(np.linalg.norm(to_eye[here], axis=1), 1e-12))
+                               towards[here] / np.maximum(np.linalg.norm(to_eye[here], axis=1), 1e-12), np.abs(square[here, 2]))
         chosen |= here
     done = 0
     together: dict[tuple[str, str], list[int]] = {}  # the materials that share an image
@@ -870,14 +873,18 @@ def _lay_on(work: Work, obj: bpy.types.Object, cover: Cover | None, ink: Ink, sl
     return done
 
 
-def _warn_of_slant(work: Work, obj: bpy.types.Object, cover: Cover, middles: Floats, sizes: Floats, squarely: Floats) -> None:
-    """Say so when much of what is painted is seen edge-on: from other sides the paint is drawn out into streaks."""
+def _warn_of_slant(work: Work, obj: bpy.types.Object, cover: Cover, middles: Floats, sizes: Floats, squarely: Floats, level: Floats) -> None:
+    """Say so when much of what is painted is seen edge-on: from other sides the paint is drawn out into streaks. Not of a stroke on
+    level ground (``level``: how much of each lies so): from a low eye all of it is seen so, and a road is meant as it shows."""
     at, depths = work.view.project(middles)
     hit = np.flatnonzero(cover.at(np.where(np.isfinite(at), at, -1e6)) > 0.5)
     hit = hit[shows_at(work, obj, at[hit], depths[hit], 2.5 * pixel_sizes(work.view, depths[hit]), cover.keep)]
     if not len(hit):
         return
-    share = float(sizes[hit][squarely[hit] < _SLANT * sizes[hit]].sum()) / max(float(sizes[hit].sum()), 1e-30)
+    slanted = squarely[hit] < _SLANT * sizes[hit]
+    if cover.stroke:
+        slanted &= level[hit] < 0.8 * sizes[hit]
+    share = float(sizes[hit][slanted].sum()) / max(float(sizes[hit].sum()), 1e-30)
     if share > 0.4:
         work.note(f"{share:.0%} of what was painted of {obj.name!r} is seen at a steep slant from here: from other sides the paint is drawn out long there. "
                   "'facing': 60 keeps it to what is turned to you; paint the rest from a view that faces it")
@@ -1274,7 +1281,8 @@ def _paint(work: Work, obj: bpy.types.Object | None, cover: Cover | None, ink: I
         return on_sky(work, cover, ink, radius=radius)
     if into != "VERTICES":
         _also_painted(work, obj, own)
-    slots = _slots(work, obj, _one_of(into, "into", INTO), picture_size(work, obj) if texture is None else whole(texture, "texture", low=64, high=8192))
+    slots = _slots(work, obj, _one_of(into, "into", INTO), picture_size(work, obj) if texture is None else whole(texture, "texture", low=64, high=8192),
+                   flat=cover is None and ink.is_even)
     for slot in slots:
         if slot.image is not None and slot.image.source == 'FILE' and slot.image.packed_file is None:
             work.note(f"image {slot.image.name!r} is read from a file, which stays as it is: the painted picture is saved in the blend file")

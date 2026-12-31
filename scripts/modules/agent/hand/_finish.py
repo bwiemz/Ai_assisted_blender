@@ -474,7 +474,9 @@ def _weathered(colours: Floats, normals: Floats, places: Floats, low: Floats, si
     # The chips in its faces, lit from above: a little, as the light of a picture breaks on them once more.
     turned = chipped(places, normals, slab, np.full(len(places), 1.34 * least)) - normals
     out = out * (1.0 + 0.42 * (turned @ np.array((-0.25, -0.25, 0.94))))[:, None]
-    out = out + 0.5 * grey[:, None] * (even[:, None] * np.array((0.9, 0.93, 1.04)) - out)
+    # Of a stone of a strong colour it is another tone, not another colour: grey patches on yellow sandstone are mould.
+    strong = np.ptp(colours, axis=1) / np.maximum(colours.max(axis=1), 1e-6)
+    out = out + (0.36 / (1.0 + 6.0 * np.maximum(strong - 0.35, 0.0)) * grey)[:, None] * (even[:, None] * np.array((0.95, 0.96, 1.02)) - out)
     out = out * (1.0 + np.clip(lines, 0.0, 1.0)[:, None] * (np.array((0.34, 0.33, 0.45)) - 1.0))
     out = out + 0.55 * np.clip(lips, 0.0, 1.0)[:, None] * (np.minimum(1.5 * out + 0.06, 1.0) - out)
     return np.clip(out, 0.0, 1.0)
@@ -534,12 +536,16 @@ def _planed(colours: Floats, planes: _Planes, piece: slice, places: Floats, low:
     return linear(np.clip(shown_ * (0.86 + 0.14 * _eased(np.clip(over, 0.0, 1.0)))[:, None], 0.0, 1.0))
 
 
+#: What grows on rock where no colour is given for it.
+_MOSS = "#7f9650"
+
+
 def _mossed(colours: Floats, normals: Floats, places: Floats, slab: float, moss: Floats) -> Floats:
     """Moss and short grass on what is level, in two greens, with a border that frays."""
     middle, fine = noise_at(places / (0.28 * slab), 22) - 0.5, noise_at(places / (0.068 * slab), 23) - 0.5
-    there = _eased(np.clip((normals[:, 2] + 0.45 * middle + 0.25 * fine - 0.62) / 0.1, 0.0, 1.0))[:, None]
+    there = _eased(np.clip((normals[:, 2] + 0.45 * middle + 0.25 * fine - 0.62 + 0.4 * (moss[3] - 0.5)) / 0.1, 0.0, 1.0))[:, None]
     light = _eased(np.clip((0.6 * middle + 0.4 * fine + 0.15) / 0.35, 0.0, 1.0))[:, None]
-    return colours + there * (moss * (0.32 + 0.68 * light) - colours)
+    return colours + there * (moss[:3] * (0.32 + 0.68 * light) - colours)
 
 
 def _sheer(colours: Floats, normals: Floats, under: Floats) -> Floats:
@@ -693,7 +699,11 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
     far = None if throws is None else number(throws, "throws", low=0.0, high=10_000.0)
     if far and name != "GLOW":
         raise ValueError(f"throws: only GLOW throws light on what is round it, not {name}")
-    green = None if moss is None else linear(check_colour(moss, "moss"))
+    green: Floats | None = None
+    if moss is not None and moss is not False:
+        # A colour, or how much of it grows (0.5 where only a colour is given).
+        much_ = 0.5 if moss is True or not isinstance(moss, (int, float)) else number(moss, "moss", low=0.0, high=1.0)
+        green = np.append(linear(check_colour(_MOSS if isinstance(moss, (bool, int, float)) else moss, "moss")), much_) if much_ > 0.0 else None
     if green is not None and name != "ROCK":
         raise ValueError(f"moss: it grows on ROCK only, not on {name}")
     if height is None and name == "HAIR":
@@ -750,7 +760,7 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
             texels += len(laid.texels)
         if name == "SKIN" and only is None:
             _face_anew(work, obj, settings)
-        settings.update(shadow_tint=[*tint.tolist(), 1.0], shadow_softness=look.soft, specular_size=look.size, rim=look.rim)
+        settings.update(shadow_tint=[*(tint if shadow is not None or name != "ROCK" else _stone_shade(tint, image)).tolist(), 1.0], shadow_softness=look.soft, specular_size=look.size, rim=look.rim)
         if masks is not None:
             settings["ilm"] = _masks(work, obj, *masks, before_name=settings.get("ilm"), partly=only is not None)
         settings["outline_color"] = [*(ink if ink is not None else _ink_of(image)).tolist(), 1.0]
@@ -773,6 +783,18 @@ def finish(work: Work, *, on: object, kind: str = "CLOTH", corners: float | None
         work.touch(obj, moved=False)
         done.append(obj.name)
     return {"on": done, "texels": texels}
+
+
+def _stone_shade(tint: Floats, image: bpy.types.Image) -> Floats:
+    """The shadow's tint of rock, for one of a strong colour: blue shade makes grey of sandstone, and it is to stay sandstone there."""
+    pixels = np.empty(len(cast(Any, image.pixels)), dtype=np.float32)
+    cast(Any, image.pixels).foreach_get(pixels)
+    pixels = pixels.reshape(-1, 4)[::97]
+    pixels = pixels[pixels[:, 3] > 0.5, :3] if (pixels[:, 3] > 0.5).any() else pixels[:, :3]
+    colour = linear(pixels.astype(np.float64)).mean(axis=0)
+    strong = float(np.ptp(colour)) / max(float(colour.max()), 1e-6)
+    grey = float(tint @ np.array((0.3, 0.6, 0.1)))
+    return tint + 0.75 * min(max((strong - 0.35) / 0.3, 0.0), 1.0) * (grey - tint)
 
 
 def _face_anew(work: Work, obj: bpy.types.Object, settings: dict[str, Any]) -> None:

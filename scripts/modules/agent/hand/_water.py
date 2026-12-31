@@ -15,7 +15,7 @@ what stands in it (``washed``).
 
 from __future__ import annotations
 
-__all__ = ("BANK", "FALLING", "MIST", "WATER", "as_lines", "cut_at", "flooded", "foam_on", "in_world", "into", "mirrored", "under_water", "washed", "water")
+__all__ = ("BANK", "FALLING", "MIST", "WATER", "as_lines", "cut_at", "flooded", "foam_on", "in_world", "into", "mirrored", "on_level", "poured", "under_water", "washed", "water")
 
 import math
 from collections.abc import Sequence
@@ -90,6 +90,7 @@ _FULLER = 0.8  # how much more of a hue what is mirrored has than the thing itse
 _LANE = (0.13, 0.25, 1.0)  # the lane of that glow under a low sun: how wide in radians, how much wider under a steep look, how strong
 _COOLED = 0.6  # of the hue of the sky high up, what is mirrored has where one looks into the water steeply
 _SMEARED = (0.022, 0.006)  # of the longer side: how far what is mirrored from far off is drawn out, down and across
+_KEEPS = 0.8  # of that, how much less a thing has that stands over the water
 _APART = 0.12  # and from how far off, as a share of the way from the eye by that and on: a third is still sharp there
 _FINGERS = 0.007  # of the longer side: how far its borders reach into one another, in dashes that lie across the view
 _GREY = np.array((0.2126, 0.7152, 0.0722))
@@ -104,9 +105,19 @@ def water(work: Work, *, at: object, rise: float = 0.0, colour: object = "#7fe0d
           clear: float | None = None, shore: float | None = None, on: str | None = None, name: str = "Water", texture: int | None = None,
           mirror: float = 1.0, sheen: float = 0.0, ripples: float = 1.0, surf: float = 0.3, flow: object = None, rapids: object = None, seed: int = 0) -> dict[str, Any]:
     """Fill the hollow of a ground with water, as high as the ground is at a pixel."""
-    point = point_arg(at, "at")
-    ground = work.target(point[None], on)
-    places, _normals = work.places(point[None], ground)
+    return poured(work, at=at, rise=rise, colour=colour, deep=deep, foam=foam, clear=clear, shore=shore, on=on, name=name, texture=texture,
+                  mirror=mirror, sheen=sheen, ripples=ripples, surf=surf, flow=flow, rapids=rapids, seed=seed)
+
+
+def poured(work: Work, *, at: object, rise: float, colour: object, deep: object, foam: object, clear: float | None, shore: float | None, on: str | None, name: str,
+           texture: int | None, mirror: float, sheen: float, ripples: float, surf: float, flow: object, rapids: object, seed: int, along: Floats | None = None) -> dict[str, Any]:
+    """What ``water`` does. ``along``: the way of a river, places in the world as high as its water, instead of ``at``, ``rise`` and ``flow``."""
+    if along is None:
+        point = point_arg(at, "at")
+        ground = work.target(point[None], on)
+        places, _normals = work.places(point[None], ground)
+    else:
+        ground, places = work.named(on), along
     if not np.isfinite(places).all():
         raise ValueError(f"at: {ground.name!r} does not show there; give a pixel of its shore")
     if not isinstance(cast(object, name), str) or not name:
@@ -133,17 +144,17 @@ def water(work: Work, *, at: object, rise: float = 0.0, colour: object = "#7fe0d
         (wet, bed), low, high = finer, first, last
     span = high - low
     deepest = float(bed[wet].max())
-    if deepest < 0.008 * float(span.max()):
+    if along is None and deepest < 0.008 * float(span.max()):
         work.note(f"the water is only {deepest:.2g} m deep: 'at' takes a pixel of the hollow's shore, not of its bottom")
     far = float(np.linalg.norm(places[0] - work.view.eye)) if work.view.perspective else work.held.focus_depth
     pixel = work.view.pixel_size(max(far, 1e-3))
     edge = min(14.0 * pixel, 0.05 * float(span.max())) if shore is None else number(shore, "shore", low=0.0, high=1e4)
     size = 2048 if texture is None else whole(texture, "texture", low=64, high=8192)
     obj = _sheet(work, name, low, high, level, wet)
-    way: Floats | None = None
+    way: Floats | None = along
     if flow is not None:
         line, _away = resampled(smoothed(path_arg(flow, "flow", 2)[:, :2]), 12.0)
-        course = _on_level(work.view, line, level)
+        course = on_level(work.view, line, level)
         way = course[np.isfinite(course).all(axis=1)]
         if len(way) < 2:
             raise ValueError("flow: that line does not lie on the water; draw it along the river as the view shows it, from where it comes")
@@ -154,7 +165,7 @@ def water(work: Work, *, at: object, rise: float = 0.0, colour: object = "#7fe0d
         rings = np.array([[number(value, "rapids", low=-1e5, high=1e5) for value in cast("Sequence[object]", entry)] for entry in cast("Sequence[object]", rapids)], dtype=np.float64)
         if rings.ndim != 2 or rings.shape[1] != 3 or (rings[:, 2] <= 0.0).any():
             raise ValueError("rapids: give places as [[x, y, how many pixels round it], ...]")
-        middles = _on_level(work.view, rings[:, :2], level)
+        middles = on_level(work.view, rings[:, :2], level)
         cell = np.floor((np.nan_to_num(middles[:, :2], nan=np.inf) - low) / span * wet.shape[::-1])
         within = ((cell >= 0) & (cell < wet.shape[::-1])).all(axis=1)
         column, row = np.where(within[:, None], cell, 0).astype(np.int64).T
@@ -183,7 +194,7 @@ def water(work: Work, *, at: object, rise: float = 0.0, colour: object = "#7fe0d
     return {"made": obj.name, "level": round(level, 3), "metres": [round(float(v), 2) for v in span], "deepest": round(deepest, 3)}
 
 
-def _on_level(view: Any, pixels: Floats, level: float) -> Floats:
+def on_level(view: Any, pixels: Floats, level: float) -> Floats:
     """The places so high that show at pixels, NaN where the view does not look down on any."""
     near, far = place_at(view, pixels, 1.0), place_at(view, pixels, 2.0)
     fall = far[:, 2] - near[:, 2]
@@ -692,8 +703,8 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     for reach, axis in ((max(1, high // 190), 0), (max(1, high // 260), 0), (max(1, high // 600), 1)):
         picture, held = _drawn_out(picture, reach, axis), _drawn_out(held, reach, axis)
     # A ripple turns the look by an angle: at its foot a tree is mirrored as it is, its top and the sky by it are one smear.
-    broad, wet, close = picture, held, np.zeros((tall, wide, 2), dtype=np.float32)
-    close[r, c] = np.column_stack([np.exp(-off / _APART), np.ones(len(off))])
+    broad, wet, close = picture, held, np.zeros((tall, wide, 3), dtype=np.float32)
+    close[r, c] = np.column_stack([np.exp(-off / _APART), np.ones(len(off)), off < 1.0])
     for reach, axis in ((max(1, round(_SMEARED[0] * high)), 0), (max(1, round(_SMEARED[1] * high)), 1)) * 2:
         broad, wet, close = _drawn_out(broad, reach, axis), _drawn_out(wet, reach, axis), _drawn_out(close, reach if axis else max(1, reach // 4), axis)
     # Ripples: long across the view, and finer close by, but none finer than a few rows of the picture.
@@ -760,7 +771,8 @@ def mirrored(sight: Sight, top: Picture, rows: Any, columns: Any, places: Floats
     border = _TORN + 0.6 * (1.0 - _eased(0.0, 0.2, rough))
     golden = _eased(-border, border, 0.5 + (_FRAYED[0] * finger + _FRAYED[1] * ripple + _FRAYED[2] * np.where(flows, _ALONG, 1.0) * (0.5 - patches)) * _eased(0.0, 0.2, rough) - gone)
     if (upper := _high_sky()) is not None:
-        cooled = _COOLED * (1.0 - golden)[:, None]
+        # That is the sky's own: a bridge or a cliff keeps its colours in the water, or it is not seen there.
+        cooled = (_COOLED * (1.0 - golden) * (1.0 - _KEEPS * np.clip(close[r, c, 2] / np.maximum(close[r, c, 1], 1e-6), 0.0, 1.0)))[:, None]
         soft += cooled * ((soft @ _GREY)[:, None] * upper / max(float(upper @ _GREY), 1e-6) - soft)
     # Looked down on, water mirrors the sky high up, grey as the clouds are from below. A painter gives it the glow over the horizon that the
     # eye goes to: all of it far off, and less the more steeply one looks into it. What is dark in it, a cliff, a tree, stays so by half.
