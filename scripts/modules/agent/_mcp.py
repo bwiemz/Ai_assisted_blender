@@ -67,6 +67,7 @@ __all__ = (
     "generate_start",
     "generate_status",
     "hand_do",
+    "hand_film",
     "hand_guide",
     "hand_look",
     "hand_undo",
@@ -1785,6 +1786,13 @@ def hand_do(steps: Sequence[Mapping[str, Any]], options: Mapping[str, Any]) -> d
     from . import hand
 
     return _with_picture(hand.do(steps, **options))
+
+
+def hand_film(way: Sequence[Mapping[str, Any]], folder: str, options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.hand.film``, the sheet of its pictures as "png_base64"."""
+    from . import hand
+
+    return _with_picture(hand.film(way, folder, **options))
 
 
 def hand_undo(count: int = 1) -> dict[str, Any]:

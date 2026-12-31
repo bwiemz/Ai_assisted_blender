@@ -40,6 +40,7 @@ from ..schema import suggest
 from ..uv import texel_density
 from ._eyes import own_faces
 from ._layout import laid_flat, lay_out
+from ._noise import noise_at
 from ._picture import JUMP, Paints, base_socket, blurred, encoded, goes_on, paints_of
 from ._pixels import PAINTED, read_part, write_part
 from ._sky import FAR, SKY, colour_runs, directions, painted_sky
@@ -608,11 +609,6 @@ class Ink:
         return out
 
 
-def noise_at(places: Floats, seed: int) -> Floats:
-    """Smooth noise in space, 0 to 1: two layers, so that a stroke breaks up as dry paint does."""
-    return np.frombuffer(_agent.noise_at(np.ascontiguousarray(places, dtype=np.float64), seed), dtype=np.float64)
-
-
 def _blended(under: Floats, colour: Floats, blend: str) -> Floats:
     if blend == "MULTIPLY":
         return under * colour
@@ -957,6 +953,15 @@ def _mixed(part: npt.NDArray[Any], at: tuple[Ints, Ints], amount: Floats, colour
     part[at[0], at[1], :channels] = values.astype(np.float32) if whole_ == 1.0 else np.round(values).astype(np.uint8)
 
 
+def _laid_over(part: npt.NDArray[np.uint8], at: tuple[Ints, Ints], amount: Floats, colours: Floats) -> None:
+    """Lay colours on texels of a clear picture, over what lies on it already."""
+    under = part[at].astype(np.float64) / 255.0
+    left = under[:, 3] * (1.0 - amount)
+    cover = left + amount
+    mixed = (left[:, None] * under[:, :3] + amount[:, None] * colours) / np.maximum(cover, 1e-9)[:, None]
+    part[at] = np.round(255.0 * np.clip(np.column_stack([mixed, cover]), 0.0, 1.0)).astype(np.uint8)
+
+
 def in_pieces(count: int, do: Callable[[slice], _T], size: int = _AT_ONCE) -> list[_T]:
     """What ``do`` gives for each part of ``count`` items, in order: on several processors, so it may only read and write arrays."""
     pieces = [slice(start, start + size) for start in range(0, count, size)]
@@ -1064,11 +1069,11 @@ def _sky_parts(view: Any, cover: Cover | None, size: int) -> list[tuple[int, int
     return out
 
 
-def on_sky(work: Work, cover: Cover | None, ink: Ink, *, radius: float) -> dict[str, Any]:
-    """Paint the sky: behind whatever stands before it too, so that nothing shows when the viewer moves."""
+def on_sky(work: Work, cover: Cover | None, ink: Ink, *, radius: float, apart: bpy.types.Image | None = None) -> dict[str, Any]:
+    """Paint the sky: behind whatever stands before it too, so that nothing shows when the viewer moves. ``apart``: a clear picture before it instead."""
     if ink.where is not None:
         raise ValueError("where: a sky has no sides; leave it out")
-    image, view = painted_sky(), work.view
+    image, view = apart or painted_sky(), work.view
     assert image is not None
     size, changed = int(image.size[0]), 0
     eye, reach = view.eye, max(1, round(radius * size / math.pi * view.pixel_size(1.0))) if ink.blend == "BLUR" else 0
@@ -1092,7 +1097,10 @@ def on_sky(work: Work, cover: Cover | None, ink: Ink, *, radius: float) -> dict[
         def colour_on(under: Floats, soft: Floats | None = soft, spots: Floats = spots) -> Floats:
             return _blended(under, ink.colour(spots), ink.blend) if soft is None else soft
 
-        _mixed(part, at, amount, colour_on, False)
+        if apart is None:
+            _mixed(part, at, amount, colour_on, False)
+        else:
+            _laid_over(part, at, amount, ink.colour(spots))
         work.journal.pictures.append((image, c0, r0, was))
         write_part(image, c0, r0, part)
         changed += len(rows)

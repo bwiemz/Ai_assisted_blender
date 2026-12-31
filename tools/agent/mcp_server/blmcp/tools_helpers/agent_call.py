@@ -46,6 +46,7 @@ _FUNCTIONS: frozenset[str] = frozenset((
     "generate_status",
     "formation",
     "hand_do",
+    "hand_film",
     "hand_guide",
     "hand_look",
     "hand_undo",

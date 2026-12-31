@@ -29,7 +29,7 @@ done, those before it are put back and the error names it. ``verbs()`` lists the
 
 from __future__ import annotations
 
-__all__ = ("BLENDS", "MODES", "VERBS", "do", "guide", "look", "undo", "verbs")
+__all__ = ("BLENDS", "MODES", "VERBS", "do", "film", "guide", "look", "undo", "verbs")
 
 import dataclasses
 import inspect
@@ -59,6 +59,7 @@ from ._coat import coat
 from ._compare import Reference, gaps, laid, over, reference_arg
 from ._eyes import Held
 from ._fall import fall
+from ._film import film as drawn_film
 from ._finish import finish
 from ._hair import hair
 from ._hang import hang
@@ -67,6 +68,7 @@ from ._land import land
 from ._light import light, mist
 from ._limb import limb
 from ._lit import beside_falls, halved, lit
+from ._live import idle, sway, wind
 from ._paint import BLENDS, keep_painted
 from ._picture import (
     MODES,
@@ -114,9 +116,10 @@ VERBS: dict[str, Callable[..., dict[str, Any]]] = {
     "faces": _faces.faces, "edges": _faces.edges, "slice": _faces.slice_, "surface": _faces.surface, "merge": _faces.merge,
     "paint": _paint.paint, "gradient": _paint.gradient, "sky": sky, "cloud": cloud, "light": light, "mist": mist, "toon": toon, "finish": finish,
     "place": _place.place, "pose": pose, "limb": limb, "joint": joint, "hang": hang, "scatter": _place.scatter, "coat": coat, "remove": _place.remove,
+    "wind": wind, "sway": sway, "idle": idle,
 }
 #: Steps done to each of several things when ``on`` names more than one.
-_EACH = frozenset({"paint", "gradient", "surface", "detail", "slice", "band"})
+_EACH = frozenset({"paint", "gradient", "surface", "detail", "slice", "band", "sway"})
 #: Names a step may use for an argument that cannot, or need not, be spelled so in Python.
 _ALIASES = {"all": "everything", "from": "start", "with": "with_", "open": "open_", "color": "colour", "colors": "colours"}
 
@@ -645,6 +648,40 @@ def undo(count: int = 1, *, force: bool = False) -> dict[str, Any]:
         undone.append(journal.steps)
     bpy.context.view_layer.update()
     return {"undone": undone, "left": len(history), "notes": notes}
+
+
+# -- Films ----------------------------------------------------------------------------------------
+
+
+@returns("pictures", "drawn", "left", "each", "folder", "film", "picture", "notes")
+def film(way: Sequence[Mapping[str, Any]], folder: str, *, size: Sequence[int] = (1280, 720), fps: float = 24.0, finer: float = 1.5,
+         focus: Sequence[float] | str | None = None, stop: float = 4.0, until: float | None = None, share: Sequence[int] = (0, 1),
+         seconds: float | None = None) -> dict[str, Any]:
+    """
+    A film of the scene as mode LIT shows it, along a camera's way. Water flows in it, falls fall, clouds and mist go with the wind, and
+    what the steps ``wind``, ``sway`` and ``idle`` were done to moves. The scene stays as it is.
+
+    It takes seconds for each picture, and there are hundreds: give ``seconds``, and call it again with the same arguments, as often
+    as ``left`` is not 0; pictures that are there are not drawn again. Look at a small one of few pictures first (``size`` [640, 360],
+    ``fps`` 6). After a change in the scene take another folder.
+
+    :param way: Where the camera is at which second, in their order, the first at 0: ``[{"at": 0, "stand": [x, y, z], "toward": [x, y, z],
+        "lens": 28}, {"at": 6, ...}]``. Between them it goes on a smooth line, and it is at rest at both ends. Places may be objects' names. A lens
+        that is left out is the one before. Two with the same place give a camera that stands still.
+    :param folder: Where its pictures go, one folder for one film; ``film.mp4`` is made of them there when all are drawn (with ffmpeg, if
+        the machine has it).
+    :param size: [width, height] in pixels, both even.
+    :param finer: How many times as fine it is drawn before it is made smaller: 1 is quick and has steps along its edges, 1.5 or 2 has none.
+    :param focus: A place, or an object's name, that the lens is focused on: what lies well behind it is blurred, the more the nearer the camera is
+        to it. None: all is sharp.
+    :param stop: The lens's f-number: 2 blurs much, 8 little.
+    :param until: Only the pictures before this second.
+    :param share: [which, of how many]: for several Blenders with the same scene that draw one film into one folder together, [0, 3], [1, 3] and [2, 3].
+    :param seconds: Stop after about so long. None: when all is drawn.
+    :return: ``pictures``, how many the film has; ``drawn``, how many were drawn now, and ``left``, how many are still missing; ``each``, seconds
+        for one; ``film``, the film's path once it is whole, else None; ``picture``, a sheet of a dozen of its pictures, the first at the top left.
+    """
+    return drawn_film(way, folder, size=size, fps=fps, finer=finer, focus=focus, stop=stop, until=until, share=share, seconds=seconds)
 
 
 # -- Words ----------------------------------------------------------------------------------------

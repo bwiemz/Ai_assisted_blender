@@ -17,9 +17,11 @@ import functools
 from dataclasses import dataclass
 from typing import Any, cast
 
+import bpy
 import numpy as np
 import numpy.typing as npt
 
+from ._moving import seconds, wind_of
 from ._paint import in_pieces
 from ._picture import blurred
 
@@ -30,6 +32,7 @@ Bools = npt.NDArray[np.bool_]
 _TILE = 512  # texels: a pattern of patches that repeats
 _ACROSS = 8.0  # patches: how many of them lie across the pattern
 _LOOKS = 7  # places on the way through the mist where it is asked how thick it is
+_DRIFTS = 0.3  # of the wind's speed: how fast it goes
 _UNSEEN = 3.0  # times its fading height: so far above its level nothing is left of it
 
 
@@ -103,6 +106,8 @@ def misty(eye: Floats, places: Floats, layer: Layer) -> Floats32:
     pattern = _pattern(layer.seed)
     start = eye.astype(np.float32)
     wide = np.float32(layer.size * _ACROSS)
+    wind = wind_of(bpy.context.scene)  # it drifts, and its banks never stand quite still
+    gone = [np.float32(_DRIFTS * wind.speed * way * seconds()) for way in wind.toward]
 
     def part(here: slice) -> None:
         own = near[here]
@@ -117,7 +122,7 @@ def misty(eye: Floats, places: Floats, layer: Layer) -> Floats32:
         for k in range(_LOOKS):
             share = first + (last - first) * np.float32((k + 0.5) / _LOOKS)
             spot = start + way * share[:, None]
-            found = _found(pattern, (spot[:, 0] / wide).astype(np.float32), (spot[:, 1] / wide).astype(np.float32))
+            found = _found(pattern, ((spot[:, 0] - gone[0]) / wide).astype(np.float32), ((spot[:, 1] - gone[1]) / wide).astype(np.float32))
             # A bank is higher than the air between, and thicker.
             over = np.maximum(spot[:, 2] - np.float32(layer.level) - np.float32(2.6 * layer.patches * layer.fade) * (found - 0.5), 0.0)
             bank = 1.0 - layer.patches + 2.0 * layer.patches * found

@@ -2,7 +2,7 @@
 
 A step is `{"do": verb, ...}`. Places are pixels `[x, y]` of the view, from its top left. Lengths are pixels of the same view.
 Where a step takes `on`, it is an object's name; left out, the step works on what is under its first pixel. `"Hair*"` means all whose names begin so:
-paint, gradient, surface, detail, slice, band, toon, place and remove take it, or a list of names, and do each (one gradient runs over all of them). `mirror: "X"`
+paint, gradient, surface, detail, slice, band, toon, place, sway and remove take it, or a list of names, and do each (one gradient runs over all of them). `mirror: "X"`
 does a step on the other side of the object too. What `on` or `onto` names is worked on as if it stood alone: things in front do not hide it.
 Colours are `"#rrggbb"` as seen on screen, or `{"at": [x, y]}`: what the thing at that pixel is painted, to match it. How far off a new form is made:
 where a step takes `depth`, a name (as far as the middle of that thing, so inside it) or a pixel (as far as its surface there), and `nearer` pixels from
@@ -124,6 +124,7 @@ pixel of the ground to be as far as; `width` pixels from foot to foot; `sharp` 0
 ## land
 Shape a ground mesh from any view. An `area` or a `path` of `width` 60; `by` metres up, or down below 0 (a lake's bed, a sunken path, a knoll), or `to` a pixel of it: level with the ground there; `soft` 40 pixels over
 which it goes over into what is round it; `rough` 0 to 1; `smooth` false keeps corners; `on` the ground; `seed`. From `view: "top"` a pixel is a place on a map.
+`gravel` 0 to 1 says how rough all of the ground is close by, in LIT pictures: no texture of a land has room for its stones, and near the eye its paint is flat (1 for a path or a shore one walks on). It may stand alone: `{"do": "land", "on": "Ground", "gravel": 1}`.
 
 ## rock
 Hew a `form` or `block` that has about the right outline into rock. `on` one name or several; `kind` BEDS, MASSES, CRAGS or BLUFF. `size` 60 pixels, how large the middle blocks are; `ledges`, `rough` (0 to 1, how uneven), `faces` in all; `seed`. Then `finish` ROCK, then `paint` with `where` FLAT for grass on its ledges.
@@ -199,6 +200,7 @@ run on over parts in front of or behind the one its line is on; `through` paints
 A sky behind everything, to paint on. `colours` from the horizon up to overhead: one or more, or `[share, colour]` pairs (0 the horizon, 1 overhead); `strength` 1, its light
 in a render; `texture` 4096 (8192 for a picture 1920 wide). It shows in views with perspective. `sunward` two or more `[degrees from the sun, colour, how much of it 0 to 1]`, from the sun outwards, the last with 0: the sky's other colours round the sun of `light`, which is set first.
 A low sun has a wide warm side and a cool one away from it: `[[0,"#ffd596",1],[16,"#f3b88c",0.85],[40,"#e8a98c",0.12],[58,"#e0a090",0]]` over `colours` that go from rose to slate. Then `paint` and `gradient` with `on` SKY, or whose first pixel is on the sky, paint it: a sun, stars, haze.
+`drifts` true keeps the clouds that are painted on it from then on (`cloud`) apart from it: in a film the wind takes them along, and they change as they go. Pictures of one moment look the same.
 
 ## cloud
 A cloud painted on the sky, lit from where the scene's light stands: first `light`, then `sky`, then clouds, those farthest off first. `kind`
@@ -288,3 +290,16 @@ CAVITY: rooted in cracks and joints about as wide as they are long, and at the f
 
 ## remove
 Take things out of the scene. `on` one name or several.
+
+## wind
+The wind of the scene, which films show (`hand.film`, `agent_hand_film`); pictures of `look` stand still. `toward` two pixels on the ground, `[[x, y], [x, y]]`: it blows from the first to the second; `much` 0.5, a breeze (0 still, 1 strong); `gusts` 24 metres from one gust to the next, and `speed` 7 metres that they run in a second.
+What is left out stays as it was. Gusts run over the land one after another, and grass turns lighter where one passes. Water, falls, clouds and mist move by themselves, the last two with this wind.
+
+## sway
+What the wind does to a thing. `on` its name, several (`"Grass*"`), or a list; `kind`: GRASS (blades, reeds, flowers: each bends from its root), TREE (leans from its foot, and close by its leaves tremble), HANGS (vines, banners: from the top), HAIR and CLOTH (on a figure that is `idle`: hung on it and worked out with weight, wind and its body
+in the way; what lies near where it is held stays), FLIES (a bird goes round in circles, beating its wings: a small mesh of a body and two wings that lie along its own X), BLOWN (a petal, a leaf, a spark: it comes down the wind through the place it was put at, again and again), or STILL, which takes it away. `much` 1, more or less of it than others.
+Copies of one mesh each move in their own time: twenty petals and a dozen birds are enough.
+
+## idle
+A figure with a skeleton stands and waits, in films: it breathes, its weight goes slowly from hip to hip over feet that stay, its head and arms follow a little late. `on` the figure or its skeleton; `much` 1, how far all that goes; `looks` `[[second, degrees to its left, degrees up], ...]`, where its head turns and when, 0 0 being as it is posed;
+`blinks` the seconds at which it blinks, or `"AUTO"` (it needs the shape keys eyeBlinkLeft and eyeBlinkRight, which `agent.rig.face_shapes` makes); `holds` such as `{"Staff*": "hand_l"}`: what a hand holds, whose foot stays on the ground while the hand moves; `off` true. What is left out stays as it was. Then `sway` its hair with HAIR and what hangs of its clothes with CLOTH.

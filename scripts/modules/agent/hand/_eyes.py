@@ -205,7 +205,7 @@ def free(eye: Floats, target: Floats, lens: float, width: int, height: int) -> V
     right /= np.linalg.norm(right)
     placed = np.eye(4)
     placed[:3, 0], placed[:3, 1], placed[:3, 2], placed[:3, 3] = right, np.cross(back, right), back, eye
-    near, far = max(away * 1e-3, 1e-3), away * 200.0
+    near, far = max(away * 1e-3, 1e-3), max(away * 200.0, 1e5)  # who looks at a face close by sees the mountains behind it
     half = 18.0 / lens
     clip = np.zeros((4, 4))
     clip[0, 0], clip[1, 1] = 1.0 / half, width / (half * height)
@@ -240,10 +240,22 @@ def inner(view: View, box: tuple[float, float, float, float], size: int) -> View
 # -- From pixels to the world ---------------------------------------------------------------------
 
 
+_AT_ONCE = 1 << 18  # places worked out at once: of a large picture's millions the numbers on the way to them would take ten times their room
+
+
 def place_at(view: View, pixels: Floats, depth: float | Floats) -> Floats:
     """The world places that show at pixels (n x 2), ``depth`` metres in front of the eye."""
     pixels = np.asarray(pixels, dtype=np.float64).reshape(-1, 2)
-    z = -np.broadcast_to(np.asarray(depth, dtype=np.float64), len(pixels))
+    depths = np.broadcast_to(np.asarray(depth, dtype=np.float64), len(pixels))
+    out = np.empty((len(pixels), 3))
+    for start in range(0, len(pixels), _AT_ONCE):
+        here = slice(start, start + _AT_ONCE)
+        out[here] = _places_at(view, pixels[here], depths[here])
+    return out
+
+
+def _places_at(view: View, pixels: Floats, depth: Floats) -> Floats:
+    z = -depth
     x, y = 2.0 * pixels[:, 0] / view.width - 1.0, 1.0 - 2.0 * pixels[:, 1] / view.height
     clip = view.to_clip
     # clip.x - x * clip.w = 0 and clip.y - y * clip.w = 0, for the two unknown camera coordinates.

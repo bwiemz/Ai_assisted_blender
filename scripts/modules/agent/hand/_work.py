@@ -58,6 +58,8 @@ SHEER = "agent_hand_sheer"
 THROUGH = "agent_hand_through"
 #: The property of a thing that shines with how many metres its light reaches, in LIT pictures.
 THROWS = "agent_hand_throws"
+#: The property of a ground with how rough its paint is close by, 0 to 1, in LIT pictures: gravel, sand, soil, which no texture of a land has room for.
+GRAIN = "agent_hand_grain"
 #: The property of a mesh on which such a thing grows.
 GROWN = "agent_hand_grown"
 _REACH = 14  # pixels: a point this near a thing's edge is meant to be on it
@@ -353,6 +355,22 @@ class Work:
         obj.update_tag(refresh={'DATA'})
         if moved:
             self.moved()
+
+    def write(self, block: Any, key: str, value: str | float | None) -> None:
+        """Set a property of something, or take it away for None, so that it can be undone."""
+        before = block.get(key)
+
+        def back() -> None:
+            if before is not None:
+                block[key] = before
+            elif key in block:
+                del block[key]
+
+        self.journal.ways.append(back)
+        if value is not None:
+            block[key] = value
+        elif key in block:
+            del block[key]
 
     def made(self, obj: bpy.types.Object, *, select: bool = True) -> bpy.types.Object:
         """Take note of a new object."""

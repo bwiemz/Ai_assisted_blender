@@ -28,7 +28,7 @@ import numpy.typing as npt
 from .._numbers import number, shown, whole
 from ._eyes import place_at
 from ._paint import Cover, Ink, noise_at, on_sky
-from ._sky import painted_sky
+from ._sky import clouds_apart, painted_sky
 from ._sun import light_of
 from ._work import Work, check_colour, linear, path_arg, resampled, smoothed
 
@@ -124,7 +124,7 @@ def _laid(work: Work, line: Floats, low: Floats, scale: float, cover: Any, rgb: 
     ink = _Painted(np.zeros(1), np.zeros((1, 3)), None, False, number(opacity, "opacity", low=0.0, high=1.0), "MIX", 0.0, 1.0, None, 0,
                    tuple(layer(seen[..., k]) for k in range(3)))
     work.marks.append(line)
-    return on_sky(work, layer(cover), ink, radius=1.0)
+    return on_sky(work, layer(cover), ink, radius=1.0, apart=clouds_apart())
 
 
 def _sun(work: Work) -> Floats:

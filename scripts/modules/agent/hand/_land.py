@@ -12,6 +12,7 @@ __all__ = ("land",)
 
 from typing import Any
 
+import bpy
 import numpy as np
 import numpy.typing as npt
 
@@ -19,14 +20,18 @@ from .._numbers import number, whole
 from .._strokes import inside
 from ._form import offset
 from ._paint import noise_at
-from ._work import Work, off_line, path_arg, point_arg, resampled, smoothed
+from ._work import GRAIN, Work, off_line, path_arg, point_arg, resampled, smoothed
 
 Floats = npt.NDArray[np.float64]
 
 
 def land(work: Work, *, area: object = None, path: object = None, width: object = 60, by: float | None = None, to: object = None,
-         soft: float = 40, rough: float = 0.0, smooth: bool = True, on: str | None = None, seed: int = 0) -> dict[str, Any]:
-    """Raise or lower a ground by metres, or level it, in an area or along a line."""
+         soft: float = 40, rough: float = 0.0, smooth: bool = True, gravel: float | None = None, on: str | None = None, seed: int = 0) -> dict[str, Any]:
+    """Raise or lower a ground by metres, or level it, in an area or along a line; or say how rough it is close by."""
+    if gravel is not None and by is None and to is None and area is None and path is None:
+        if on is None and work.on is None:
+            raise ValueError("on: name the ground that has 'gravel'")
+        return {"on": _strewn(work, work.named(on if on is not None else work.on), gravel).name, "gravel": gravel}
     if (area is None) == (path is None):
         raise ValueError("land needs either an 'area' (an outline) or a 'path' (a line, with 'width')")
     if (by is None) == (to is None):
@@ -77,7 +82,17 @@ def land(work: Work, *, area: object = None, path: object = None, width: object 
     step = np.zeros(world.shape)
     step[:, 2] = rise * much
     moved = offset(work, obj, step)
+    if gravel is not None:
+        _ = _strewn(work, obj, gravel)
     work.marks.append(line)
     after = world[:, 2] + step[:, 2]
     chosen = much > 0.5
     return {"on": obj.name, "vertices": moved, "height": [round(float(after[chosen].min()), 3), round(float(after[chosen].max()), 3)] if chosen.any() else None}
+
+
+def _strewn(work: Work, obj: bpy.types.Object, gravel: float) -> bpy.types.Object:
+    """Say how rough a ground is where one stands close to it."""
+    much = number(gravel, "gravel", low=0.0, high=1.0)
+    work.write(obj, GRAIN, much or None)
+    work.touch(obj, moved=False)
+    return obj
