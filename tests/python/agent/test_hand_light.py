@@ -424,6 +424,20 @@ class Lit(Case):
             spread.append(float(row.std()))
         self.assertGreater(spread[1], 3.0 * spread[0], spread)
 
+    def test_mist_does_not_end_in_a_line(self) -> None:
+        """An eye close under or over its highest air looks along it for hundreds of metres: what is left there is seen as a straight edge."""
+        from agent.hand._mist import Layer, misty
+
+        layer = Layer("Mist", 3.0, 8.0, 150.0, 0.7, 150.0, 3)
+        heights = np.arange(10.0, 80.0, 0.01)
+        for eye in (24.0, 25.0, 26.0, 28.0, 33.0):
+            for across in (-200.0, 0.0, 200.0):
+                places = np.column_stack([np.full(len(heights), across), np.full(len(heights), 900.0), heights])
+                hidden = misty(np.array([0.0, 0.0, eye]), places, layer)
+                with self.subTest(eye=eye, across=across):
+                    self.assertLess(float(np.abs(np.diff(hidden)).max()), 0.005)
+                    self.assertLess(float(hidden[-1]), 0.04)
+
     def test_a_sun_behind_a_thing_edges_it_with_light(self) -> None:
         """On the side towards the sun only, and neither its middle nor the land."""
         view = self.valley({"do": "light", "at": [200, 100]})  # above the post, which reaches up to a height of 148
@@ -556,6 +570,23 @@ class Lit(Case):
             left[kind] = float(self.seen(view)[190:211, 190:211].mean()) / before
         self.assertLess(left["CLOTH"], 0.92 * left["ROCK"], left)
         self.assertGreater(left["CLOTH"], 0.5, left)
+
+    def test_skin_in_the_shade_stays_warm(self) -> None:
+        """Bound into a dark scene like its clothes, a cheek under the hair is nearly black, and a dirty grey."""
+        obj = ball()
+        obj.vertex_groups.new(name="Face").add(range(8), 1.0, "REPLACE")
+        view = self.canvas()
+        left: dict[str | None, Any] = {}
+        for face in (None, "Face"):
+            _ = toon.setup(obj, base_color=(0.95, 0.75, 0.6, 1.0), shadow_tint=(0.86, 0.6, 0.57, 1.0), face_group=face)
+            _ = self.do({"do": "finish", "on": obj.name, "kind": "CLOTH"}, {"do": "light", "side": 180, "height": 10, "glow": 0, "shade": "#40528c", "bind": 0}, view=view)
+            before = self.seen(view)[190:211, 190:211].reshape(-1, 3).mean(axis=0)
+            _ = self.do({"do": "light", "bind": 1}, view=view)
+            left[face] = self.seen(view)[190:211, 190:211].reshape(-1, 3).mean(axis=0) / before
+        self.assertGreater(float(left["Face"].min()), 0.75, left)
+        self.assertLess(float(left["Face"].max()), 0.97, left)  # it stands in the scene's shade all the same
+        self.assertGreater(float(left["Face"].min()), 1.2 * float(left[None].max()), left)
+        self.assertGreater(float(left["Face"][0] / left["Face"][2]), float(left[None][0] / left[None][2]), left)
 
     def test_white_cloth_has_an_edge_of_gold(self) -> None:
         """Light laid over a white sleeve is white: bound into its scene, the sun's colour takes the place of what is there."""

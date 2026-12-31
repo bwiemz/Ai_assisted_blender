@@ -105,6 +105,7 @@ _UNEVEN = 0.05  # of the same: how long it is broad, before it gets thin again
 _BOUND_HUE = 0.4  # of the hue of a scene's shade, how much a figure takes on with it: all of it, and white cloth is blue
 _BOUND_DEEP = 0.66  # and what is left of its light there besides
 _BOUND_WORN = 0.68  # and of that on a figure: its back to the sun is the first thing one looks at, and may not glow of itself
+_BOUND_SKIN = 0.6  # of all that, how much skin is spared: light goes into it and comes out warm, and a cheek under the hair is never black
 _BOUND_GREY = 0.3  # how much of its colours' strength it loses there
 _UNDERFOOT = 0.05  # of a figure's height: how far round its feet the ground is darker
 _ROUND = 1.5  # seconds until the picture of falling water begins again
@@ -1060,6 +1061,8 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
                 tone = _BOUND_DEEP ** given.bind * (float(tone.mean()) + _BOUND_HUE * (tone - float(tone.mean())))
                 if _is_worn(sight.parts[k].owner):
                     tone *= _BOUND_WORN ** given.bind
+                if own.face_group is not None:  # what has a face is skin
+                    tone += _BOUND_SKIN * (1.0 - tone)
                 dull = found + _BOUND_GREY * given.bind * ((found @ _GREY)[:, None] - found)
                 found += (dull * tone * (0.82 + 0.36 * up[here]) - found) * (1.0 - is_lit[:, None])
             colours[here] = found * (1.0 + (_on_figure(sun) - 1.0) * is_lit[:, None])

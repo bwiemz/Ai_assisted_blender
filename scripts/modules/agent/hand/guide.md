@@ -360,6 +360,7 @@ What makes it look poor: one green everywhere; even waves and rows; a straight p
 
 ## film
 - Finish the still picture first: a film shows every fault of it for seconds, and from sides that no picture showed. What the camera passes has to be finished all round.
+- Draw one picture for each second of the way at the size of the film, and look at every one before the long drawing. What was made to be seen from one height shows its faults from another: a far mountain whose foot is cut off at the horizon floats over the sea once the eye is low (let its foot reach under the water), stones that lie just under the water shine through it as pale ghosts, a petal of five corners flies past close by.
 - Then what moves: `wind` (one breeze, `much` 0.4 to 0.6), `sway` for grass, trees, vines, a few birds and petals, `sky` with `drifts` true, so that its clouds go too; for a figure `idle`, then `sway` HAIR and CLOTH.
 - The way, keys of `[second, place]`: begin close (a face, `lens` 40 to 50, a metre away, `focus` on her so that what is behind is soft), go round, let the land open behind her, pass low and near to things (grass, a branch, stones), end on the landmark, wide and higher. Near things that pass by give the speed; from high up nothing seems to move.
 - One move, not five: every key goes on in the direction of the one before. 2 to 4 seconds between keys; 5 to 10 metres a second over land, a tenth of a turn a second round a person. A key that turns back jerks however smooth the line is.
