@@ -30,7 +30,7 @@ file, and nothing goes over the network.
 
 from __future__ import annotations
 
-__all__ = ("Listener", "Microphone", "Recorder", "Trouble", "cut", "main")
+__all__ = ("Listener", "Microphone", "Recorder", "Trouble", "cut", "main", "microphone")
 
 import contextlib
 import json
@@ -166,7 +166,7 @@ class _File:
         self._closed.set()
 
 
-def _microphone(heard: Heard, failed: Callable[[str], None]) -> Microphone:
+def microphone(heard: Heard, failed: Callable[[str], None]) -> Microphone:
     """
     Open the microphone the system uses.
 
@@ -242,11 +242,11 @@ class Listener:
             self._slow = math.inf
             self._state = "LISTENING"
         try:
-            microphone = _microphone(lambda data, rate: self._came(go, data, rate), lambda text: self._broke(go, text))
+            opened = microphone(lambda data, rate: self._came(go, data, rate), lambda text: self._broke(go, text))
         except Trouble as error:
             self._broke(go, str(error))
             return
-        self._microphone = microphone
+        self._microphone = opened
 
     def done(self) -> None:
         if self._state != "LISTENING":

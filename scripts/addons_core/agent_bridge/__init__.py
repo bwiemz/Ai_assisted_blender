@@ -16,7 +16,7 @@ move like somebody in a video, one (``landscape_panel``) builds landscapes and p
 furnished rooms, characters and more (``districts_panel`` has a town's parts), Light & Camera
 (``light_camera_panel``) lights the scene in a mood and suggests camera angles, with what is wrong
 with the view under it (``composition_panel``), Weather (``weather_panel``) makes it rain, snow or
-thunder, Break (``break_panel``) breaks things into pieces and has them come down, Play Your Scene
+thunder, People (``people_panel``) has people walk, sit down, wave and talk with each other, Break (``break_panel``) breaks things into pieces and has them come down, Play Your Scene
 (``play_panel``) lets one walk through it as in a game, Check & Fix
 (``check_panel``) lists what is wrong with the models with a button to mend each, Materials
 (``materials_panel``) puts worn metal, mossy stone and the like on them with sliders, or makes one
@@ -67,7 +67,7 @@ from . import (
     sync_panel,
 )
 from . import chat_panel, check_panel, helper_panel, labels_panel, light_camera_panel, materials_panel, pointing_panel, recipes_panel
-from . import play_panel, video_panel, voice_panel, weather_panel
+from . import people_panel, play_panel, video_panel, voice_panel, weather_panel
 
 _PORT_MIN = 1024
 _PORT_MAX = 65535
@@ -414,6 +414,7 @@ _classes = (
     *light_camera_panel.classes,
     *weather_panel.classes,
     *composition_panel.classes,
+    *people_panel.classes,
     *break_panel.classes,
     *play_panel.classes,
     *check_panel.classes,
@@ -438,6 +439,7 @@ def register() -> None:
     animal_panel.register()
     light_camera_panel.register()
     weather_panel.register()
+    people_panel.register()
     break_panel.register()
     play_panel.register()
     check_panel.register()
@@ -491,6 +493,7 @@ def unregister() -> None:
     check_panel.unregister()
     play_panel.unregister()
     break_panel.unregister()
+    people_panel.unregister()
     weather_panel.unregister()
     composition_panel.unregister()
     light_camera_panel.unregister()

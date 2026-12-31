@@ -98,6 +98,7 @@ __all__ = (
     "node_schema",
     "pairwise_packet",
     "pairwise_resolve",
+    "people",
     "play",
     "pointed_at",
     "qa_sheet",
@@ -115,6 +116,7 @@ __all__ = (
     "styles",
     "sync",
     "take_shot",
+    "talk",
     "town_district",
     "walk",
 )
@@ -1275,6 +1277,86 @@ def play(do: str | None = None, options: Mapping[str, Any] | None = None, pictur
         return found
     png = _drawn("agent_play_", lambda path: seen.update(game.act("PICTURE", filepath=str(path), size=(960, 540))))
     return {**(found or {"now": seen["now"]}), "png_base64": png}
+
+
+def _people_told(names: Sequence[str]) -> dict[str, Any]:
+    """What these people do, without what an answer has no use for."""
+    from . import people
+
+    told = [people.describe(name) for name in names]
+    return {"people": [{**one, "steps": [{key: value for key, value in step.items() if value not in (None, "", False)}
+                                         for step in one["steps"]]} for one in told]}
+
+
+def people(person: str | None = None, steps: Sequence[Mapping[str, Any]] | None = None, add: bool = False,
+           start: int | None = None, picture: bool = True) -> dict[str, Any]:
+    """
+    ``agent.people``: what somebody does, one step after another.
+
+    :param person: Their skeleton, or anything that is a part of them.
+    :param steps: As ``script`` takes them; none of them takes away what they do. Without ``steps`` the movement is made
+        anew when something was moved since.
+    :param add: After what they do already, in place of it otherwise.
+    :param picture: Also a few frames of it, as ``png_base64``.
+    :return: As ``describe``; without a person the ``people`` there are and the ``steps`` one can do.
+    """
+    from . import people as folk
+
+    if person is None:
+        if steps is not None or start is not None:
+            raise ValueError("person: say who")
+        kinds = {key: {"note": one.note, "needs": {"": "nothing", "PLACE": "target or at", "THING": "target", "LOOK": "target or at",
+                                                   "MAY": "target, at or nothing"}[one.target],
+                       **({"settings": {setting.key: setting.choices or [setting.low, setting.high] if setting.free == "" else "text"
+                                        for setting in one.settings}} if one.settings else {})}
+                 for key, one in folk.STEPS.items()}
+        return {**_people_told([rig.name for rig in folk.everyone()]), "steps": kinds}
+    if steps is None:
+        found = folk.describe(person)
+        if found["stale"] or start is not None:
+            _ = folk.update(person, start=start)
+            found = folk.describe(person)
+    elif not steps:
+        return {**folk.clear(person), "steps": []}
+    else:
+        found = folk.script(person, steps, add=add, start=start)
+    done = [step for step in found["steps"] if step["frames"] and not step["problem"]]
+    if not picture or not done:
+        return dict(found)
+    seen: dict[str, Any] = {}
+    png = _drawn("agent_people_", lambda path: seen.update(folk.film(str(path), found["person"], size=400)))
+    return {**found, "shown": seen["frames"], "png_base64": png}
+
+
+def talk(lines: Sequence[Mapping[str, Any]] | None = None, voices: Mapping[str, str] | None = None, add: bool = False,
+         picture: bool = True) -> dict[str, Any]:
+    """
+    ``agent.people.talk``: people who say something to each other.
+
+    :param lines: As ``talk`` takes them.
+    :param voices: The voice each speaks with, by the person's name.
+    :param add: After what they say already, in place of it otherwise.
+    :param picture: Also a few frames of it, as ``png_base64``.
+    :return: As ``talk``; without anything to say the ``voices`` and ``languages`` there are, and why nothing can be heard
+        yet (``missing``).
+    """
+    from . import people as folk
+    from . import speech
+
+    given = {name: folk.voice(name, voice)["voice"] for name, voice in (voices or {}).items()}
+    if not lines:
+        return {**speech.voices(), "speak_with": given}
+    found = dict(folk.talk(lines, anew=not add))
+    missing = speech.voices()["missing"]
+    if missing is not None:
+        found["missing"] = missing
+    if not picture or not any(line["frames"] for line in found["lines"]):
+        return found
+    seen: dict[str, Any] = {}
+    frames = [sum(line["frames"]) // 2 for line in found["lines"] if line["frames"]]
+    frames = [frames[round(k * (len(frames) - 1) / 3)] for k in range(4)] if len(frames) > 4 else frames
+    png = _drawn("agent_people_", lambda path: seen.update(folk.film(str(path), found["people"], frames=frames, size=400)))
+    return {**found, "shown": seen["frames"], "png_base64": png}
 
 
 def _seen(size: int, frame: int | None = None) -> dict[str, Any]:

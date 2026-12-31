@@ -22,12 +22,13 @@ Value = bool | int | float | str | tuple[float, float, float]
 class Setting:
     """
     One setting of a thing. Its kind is its default's: a switch, a whole number, a number, one of
-    ``choices``, or a colour (three numbers, linear).
+    ``choices``, a text, or a colour (three numbers, linear).
 
     :ivar low, high: The least and most a number may be.
     :ivar reach: The slider's end, where ``high`` is far beyond the usual.
     :ivar metres: It is a length.
     :ivar only: Another setting -> the values of it this one matters for.
+    :ivar free: Any text goes: ``TEXT`` what somebody writes, ``FILE`` a file's path.
     :ivar styles: Its choices go on with the person's own styles (``agent.themes``).
     """
 
@@ -42,11 +43,12 @@ class Setting:
     metres: bool = False
     only: Mapping[str, tuple[Value, ...]] = field(default_factory=dict[str, tuple[Value, ...]])
     styles: bool = False
+    free: str = ""
 
 
 def checked(kind: str, setting: Setting, value: object) -> Value:
     """
-    A setting's value, as its kind: a switch, a choice, a colour or a number.
+    A setting's value, as its kind: a switch, a choice, a text, a colour or a number.
 
     :param kind: What it is a setting of, for the message.
     :raises TypeError: For a value of another sort.
@@ -57,6 +59,10 @@ def checked(kind: str, setting: Setting, value: object) -> Value:
     if isinstance(default, bool):
         if not isinstance(value, bool):
             raise TypeError(f"{what} must be true or false, not {shown(value)}")
+        return value
+    if isinstance(default, str) and setting.free:
+        if not isinstance(value, str):
+            raise TypeError(f"{what} must be a string, not {shown(value)}")
         return value
     if isinstance(default, str):
         choices: Sequence[str] = setting.choices

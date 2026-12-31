@@ -104,6 +104,8 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `weather` | Rain, thunderstorms, snow, blizzards and fog over any scene, with wet or white ground, all of it to be keyframed, and taken away again without a trace (below, "Weather") |
 | `breaking` | Walls, windows, crates or whole buildings broken into closed pieces that fit, how they come down as keyframes, and files of it for a game engine (below, "Breaking things") |
 | `play` | The scene as a small game to walk about in, with solid walls, doors that open and things that break, for a person at the keyboard or an AI that says where to go (below, "Playing the scene") |
+| `people` | People who do things in a scene: walk round what is in the way and up stairs, sit down, wave, pick things up, talk to each other; a list of steps, made into keyframes (below, "People who do things and talk") |
+| `speech` | A voice for typed lines, made on this computer, or one's own from the microphone, with what the lips do to it (below, "People who do things and talk") |
 | `materials` | Finished materials with settings to change: worn paint, rusty iron, mossy stone, wet wood, bricks, cloth and more, weathered as you like, or one made of a photo (below, "Materials") |
 | `recipes` | Sequences of steps that worked, kept under a name to be made again with other settings (below, "Recipes") |
 | `scenemap` | Where everything is, which places on floors, tables and shelves are free, and where a thing fits (below, "What is where, and what fits") |
@@ -189,6 +191,8 @@ The MCP server adds these tools to the stock set:
 - `agent_sync`: keeps a level in Unreal, Godot or Unity the same as the scene, sending only what changed (see below)
 - `agent_play`: plays the scene as a small game, walks about in it itself, opens doors, breaks things and shows what one
   sees there (see below)
+- `agent_people`: has a character walk somewhere, sit down, wave, pick something up and more, and shows a few frames of it;
+  `agent_talk` has characters talk to each other out loud (see below)
 - `agent_animal`: gives a four-legged model a skeleton, or makes a new animal, and has it walk or run (see below)
 - `agent_recipes`, `agent_recipe_save`, `agent_recipe_make`: what worked, kept and made again with other settings (see below)
 - `agent_scene_map`: the scene's things and its free places, listed and as a numbered plan (see below)
@@ -1037,6 +1041,63 @@ hero.looks.shade(body, skin=(0.93, 0.68, 0.56))  # what suits each surface's col
 - **Clothes** are cut and draped on the figure as it is built, then fitted over one another: `garment.layers.clear` presses
   cloth out where the skin or a shirt is too near, and `garment.layers.tuck` draws in what is covered, as far as it would come
   through in a set of poses. `garment.layers.check` counts what still shows. `hero.outfit.fit` does it all.
+
+### People who do things and talk
+
+Select a person and open *People* in the same sidebar. Each button is something to do: press it, then click in the view where
+they go, what they sit on or whom they wave at. The next one comes after that, and so a list grows.
+
+![Two people talking in a living room, with what one of them does listed beside it](img/people.png)
+
+- **Go To** finds a way round the furniture, through doors, which they open, and up stairs. It can be a stroll or a run.
+- **Sit On** a chair, a sofa, a bench or a bed: they walk there, pull a chair out from its table and in again. **Get Up** comes by
+  itself when they are to go on.
+- **Pick Up** and **Put Down**: they bend down to what lies low, take what is large in both hands, and carry it along.
+- **Wave At**, **Point At** and **Look At** follow what they are for when it moves. *At the Same Time* waves while they walk.
+- A step that cannot be done says why, and the others go on without it. Click on a step to change, move or remove it.
+- *Update* appears when something they have to do with was moved since: it finds the way anew.
+- *Put It Back* appears when somebody was deleted who had moved something or spoken: it goes back to its place, and their
+  voice goes too. In a script, `people.update()` does both.
+
+The movement is ordinary keyframes: it plays, renders and exports as any animation does. *Clear* puts everybody and
+everything back as it was. *Keep as Keys*, under *More*, ends the list and leaves the keys, to change them by hand.
+
+It works with any character that has a human skeleton, whatever its bones are called. Lips and blinking need a face that has
+shapes for them, as those of the *Create* panel have, or one with ARKit's.
+
+**Talking.** Type what they say and press *Say It*, or press the microphone and say it yourself, or take a sound file. The lips
+move to it, the eyes are on whom they speak to, who looks back and nods now and then, and the hands go along. Who answers
+waits for the other to finish. The lines are sounds in Blender's *Video Editing* and are kept in the .blend file, so it plays
+on other computers too.
+
+The voices have to be set up once: *Set Up the Voices* says what is downloaded (about 200 MB, 290 MB on the disk, in
+`~/BlenderAgent/speaker`) and the licences to agree to. Or in a terminal, from the source tree:
+
+```bash
+python3 scripts/modules/agent_speaker setup
+```
+
+They are the voices of [Kitten TTS 2 Mini](https://huggingface.co/KittenML/kitten-tts-2-mini) (KittenML), and
+[eSpeak NG](https://github.com/espeak-ng/espeak-ng) knows how words are pronounced. They speak 15 languages, without a graphics
+card or an account, in a program of its own beside Blender; nothing that is typed or recorded leaves this computer. A line
+takes about half as long to make as to say. That program takes some 300 MB of memory, and is put away after ten minutes
+without a line. Without it the lips move all the same, and nothing is heard until it is there.
+
+```python
+from agent import people
+
+people.do("Anna", "SIT", "Armchair")
+people.script("Ben", [{"do": "GO", "target": "Anna"}, {"do": "WAVE", "target": "Anna", "together": True}])
+people.talk([{"person": "Ben", "to": "Anna", "text": "Good morning! Did you sleep well?"},
+             {"person": "Anna", "text": "I did, thank you."}])
+people.voice("Anna", "Serena")                                  # agent.speech.voices() lists them
+people.film("/tmp/talk.png")                                    # a few frames of it, to look at
+people.change("Ben", 0, settings={"pace": "RUN"})               # the first step, another way
+people.clear("Ben")
+```
+
+People go round somebody who stands or sits in their way, but two who are both walking do not dodge each other. A
+recording fits the lips best with its words typed.
 
 ### Breaking things
 

@@ -1,0 +1,160 @@
+{
+ "licences": {
+  "apache-2.0": {
+   "title": "Apache License 2.0",
+   "url": "https://www.apache.org/licenses/LICENSE-2.0"
+  },
+  "gpl-3.0": {
+   "title": "GNU General Public License 3.0",
+   "url": "https://github.com/espeak-ng/espeak-ng/blob/1.52.0/COPYING",
+   "covers": [
+    "eSpeak NG, which knows how words are pronounced"
+   ]
+  },
+  "mit": {
+   "title": "MIT License",
+   "url": "https://github.com/microsoft/onnxruntime/blob/v1.32.0/LICENSE",
+   "covers": [
+    "ONNX Runtime, the program that runs the voices, and sounddevice, which opens the microphone"
+   ]
+  }
+ },
+ "files": {
+  "model": {
+   "what": "the voices of Kitten TTS 2 Mini, by KittenML",
+   "url": "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/kitten_tts_2_mini.onnx",
+   "file": "kitten_tts_2_mini.onnx",
+   "size": 82711386,
+   "sha256": "fa821c1cdd8f7fbfdbd5d1cae0a767673871d62696b85af7db059a9bd26b42d2",
+   "licence": "apache-2.0"
+  },
+  "vocab": {
+   "what": "the voices of Kitten TTS 2 Mini, by KittenML",
+   "url": "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/vocab.json",
+   "file": "vocab.json",
+   "size": 1324,
+   "sha256": "b007200ac2a7973ac25c509f8346815076b9d9f33758cb0bfe4de99e2f58f851",
+   "licence": "apache-2.0"
+  },
+  "voices_en": {
+   "what": "the voices of Kitten TTS 2 Mini, by KittenML",
+   "url": "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/voices_en.npz",
+   "file": "voices_en.npz",
+   "size": 5747328,
+   "sha256": "5c18573d075f53f6f218c2056dfc84ad10e976e81e23d55e5a7a6adc6e9135a4",
+   "licence": "apache-2.0"
+  },
+  "voices_de": {
+   "what": "the voices of Kitten TTS 2 Mini, by KittenML",
+   "url": "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/voices_de.npz",
+   "file": "voices_de.npz",
+   "size": 6792294,
+   "sha256": "b33f8c44a7f3968ed53aca31666bed9110d5ab0023a75dc69125f3e3218e9a9d",
+   "licence": "apache-2.0"
+  },
+  "voices_es": {
+   "what": "the voices of Kitten TTS 2 Mini, by KittenML",
+   "url": "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/voices_es.npz",
+   "file": "voices_es.npz",
+   "size": 6792300,
+   "sha256": "3de943ddab5eeced04a42c732d39152802df01fd94f194181a7bc5bd60d52c3b",
+   "licence": "apache-2.0"
+  },
+  "voices_fr": {
+   "what": "the voices of Kitten TTS 2 Mini, by KittenML",
+   "url": "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/voices_fr.npz",
+   "file": "voices_fr.npz",
+   "size": 4179894,
+   "sha256": "df2f679a9b3b73b6b3cf14003a782804db1a22985f68f3912859598249dcd79e",
+   "licence": "apache-2.0"
+  },
+  "voices_it": {
+   "what": "the voices of Kitten TTS 2 Mini, by KittenML",
+   "url": "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/voices_it.npz",
+   "file": "voices_it.npz",
+   "size": 6792298,
+   "sha256": "1c9d98962dd50e240450d5316a1ad80f32d67f9b2919c9419422359d1c4333d6",
+   "licence": "apache-2.0"
+  },
+  "voices_pt": {
+   "what": "the voices of Kitten TTS 2 Mini, by KittenML",
+   "url": "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/voices_pt.npz",
+   "file": "voices_pt.npz",
+   "size": 6792306,
+   "sha256": "83dc34bca3e2c454548d8d63cda7830aa22748cc1a0643fa5bdac445fe8f4f57",
+   "licence": "apache-2.0"
+  },
+  "voices_nl": {
+   "what": "the voices of Kitten TTS 2 Mini, by KittenML",
+   "url": "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/voices_nl.npz",
+   "file": "voices_nl.npz",
+   "size": 2612428,
+   "sha256": "d1862bfe3554d1c47d22dc44ed943335ba695cbbe6d5324a129365fadf22238d",
+   "licence": "apache-2.0"
+  },
+  "voices_sv": {
+   "what": "the voices of Kitten TTS 2 Mini, by KittenML",
+   "url": "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/voices_sv.npz",
+   "file": "voices_sv.npz",
+   "size": 1567468,
+   "sha256": "73c6b92a0be1c970bd0334b0099a57354057930c40911d17c6dfc0347c6b1cba",
+   "licence": "apache-2.0"
+  },
+  "voices_da": {
+   "what": "the voices of Kitten TTS 2 Mini, by KittenML",
+   "url": "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/voices_da.npz",
+   "file": "voices_da.npz",
+   "size": 1567468,
+   "sha256": "a4d191e87175519bab110aed747ccdb48586455b9c4896aa74c2d269766d8eef",
+   "licence": "apache-2.0"
+  },
+  "voices_fi": {
+   "what": "the voices of Kitten TTS 2 Mini, by KittenML",
+   "url": "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/voices_fi.npz",
+   "file": "voices_fi.npz",
+   "size": 2612426,
+   "sha256": "7764dec2e1e21cae23d623e9b9ccb5d15122f1fbbc582e40fbd57c53e3ce2c73",
+   "licence": "apache-2.0"
+  },
+  "voices_ru": {
+   "what": "the voices of Kitten TTS 2 Mini, by KittenML",
+   "url": "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/voices_ru.npz",
+   "file": "voices_ru.npz",
+   "size": 6792308,
+   "sha256": "f998f1fce7b19a0714c47b99aaaa06c8ab94be13e1dfb3acf8a6a6c2b97a05f2",
+   "licence": "apache-2.0"
+  },
+  "voices_tr": {
+   "what": "the voices of Kitten TTS 2 Mini, by KittenML",
+   "url": "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/voices_tr.npz",
+   "file": "voices_tr.npz",
+   "size": 1044986,
+   "sha256": "d2af4c7636381c26ad3252002021cbacef130b401e45ed5d4ee079f901b61920",
+   "licence": "apache-2.0"
+  },
+  "voices_hi": {
+   "what": "the voices of Kitten TTS 2 Mini, by KittenML",
+   "url": "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/voices_hi.npz",
+   "file": "voices_hi.npz",
+   "size": 2089954,
+   "sha256": "ce6d14445f10b16347daa9385f411d87f8cc73d989f5467c0fd975abdf906329",
+   "licence": "apache-2.0"
+  },
+  "voices_ko": {
+   "what": "the voices of Kitten TTS 2 Mini, by KittenML",
+   "url": "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/voices_ko.npz",
+   "file": "voices_ko.npz",
+   "size": 1567476,
+   "sha256": "d3d5295000153ad90f7a321769cd4647b8db42612feaf6e3d6e765f1c35b9daf",
+   "licence": "apache-2.0"
+  },
+  "voices_sw": {
+   "what": "the voices of Kitten TTS 2 Mini, by KittenML",
+   "url": "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/8e89ae2a718ee4bb893c67d67657e520e6112faf/voices_sw.npz",
+   "file": "voices_sw.npz",
+   "size": 2089952,
+   "sha256": "809450b8dc88cae0e042ad935c1e5751b9a2448a2251c51f29285cc6d3f46e09",
+   "licence": "apache-2.0"
+  }
+ }
+}

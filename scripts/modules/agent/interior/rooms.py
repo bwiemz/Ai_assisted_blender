@@ -187,16 +187,21 @@ def _living_room(r: Space) -> None:
     if sofa is not None:
         front = sofa.piece.bounds[1]
         piece = r.make("COFFEE_TABLE")
-        x, y = sofa.world(0.0, front - 0.42 - piece.bounds[4])
+        x, y = sofa.world(0.0, front - 0.5 - piece.bounds[4])
         table = r.try_put("COFFEE_TABLE", piece, x, y, sofa.turn, loose=True)
+        r.keep_way(sofa, 0.5)  # to sit down on it
         half = sofa.piece.bounds[3]
         _ = r.rug(*sofa.world(0.0, front - 0.72), sofa.turn, 2.0 * half + 0.7, 2.3)
         armchair = r.make("ARMCHAIR")
+        deep = armchair.bounds[4] - armchair.bounds[1]
+        # Beside the table, far enough from it to sit down, a little askew where there is room for that.
+        near = (piece.bounds[3] if table is not None else 0.0) + 0.5 + deep / 2.0
         for side in (1.0, -1.0):
-            for out, down in ((half + 0.12, front - 0.75), (half - 0.1, front - 0.95), (half + 0.3, front - 0.6)):
-                x, y = sofa.world(side * out, down)
-                if r.try_put("ARMCHAIR", armchair, x, y, sofa.turn + 180.0 - side * r.chance.uniform(62.0, 78.0)
-                             + 180.0, loose=True):
+            askew = side * r.chance.uniform(12.0, 28.0)
+            for out, down, turned in ((near + 0.1, 0.95, askew), (near + 0.25, 0.8, askew), (near + 0.05, 1.05, 0.0),
+                                      (near, 0.8, 0.0), (near + 0.2, 1.3, 0.0), (near + 0.45, 1.0, askew), (near, 1.5, 0.0)):
+                x, y = sofa.world(side * out, front - down)
+                if r.try_put("ARMCHAIR", armchair, x, y, sofa.turn - side * 90.0 + turned, loose=True, way=0.5):
                     break
         for side in (1.0, -1.0):
             if r.beside(sofa, "FLOOR_LAMP" if side > 0 else "BEDSIDE_TABLE", r.make("FLOOR_LAMP") if side > 0

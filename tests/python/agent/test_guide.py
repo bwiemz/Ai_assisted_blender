@@ -23,7 +23,8 @@ GUIDE = SOURCE / "doc" / "agent" / "guide.md"
 PAGES = (GUIDE, SOURCE / ".github" / "README.md", SOURCE / "tools" / "agent" / "download.md")
 #: Where the toolkit's words on the screen are written.
 WORDS = (*(SOURCE / "scripts" / "addons_core" / "agent_bridge").glob("*.py"), SOURCE / "scripts/modules/agent/_things.py",
-         SOURCE / "scripts/modules/agent/_checks.py", SOURCE / "scripts/modules/agent/_moods.py", *(SOURCE / "scripts" / "startup").rglob("*.py"))
+         SOURCE / "scripts/modules/agent/_checks.py", SOURCE / "scripts/modules/agent/_moods.py",
+         SOURCE / "scripts/modules/agent/_doings.py", *(SOURCE / "scripts" / "startup").rglob("*.py"))
 
 
 def texts(path: Path) -> Iterator[str]:

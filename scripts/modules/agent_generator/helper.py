@@ -12,7 +12,7 @@ installed first and nothing else on the computer changes. Nothing is downloaded 
 says so, from a panel in Blender or in a terminal, ``python3 <the program's package> setup``. A
 setup that was stopped goes on where it was.
 
-The body tracker (``agent_tracker``) and the listener (``agent_listener``) are such programs.
+The body tracker (``agent_tracker``), the listener (``agent_listener``) and the speaker (``agent_speaker``) are such programs.
 """
 
 from __future__ import annotations

@@ -20,6 +20,7 @@ __all__ = (
     "classes",
     "draw",
     "draw_settings",
+    "microphone",
     "now",
     "placeholder",
     "register",
@@ -379,10 +380,10 @@ class AGENT_BRIDGE_OT_voice_cancel(bpy.types.Operator):  # type: ignore[misc]
 
 def button(row: bpy.types.UILayout) -> None:
     """The button to speak."""
-    row.operator(AGENT_BRIDGE_OT_chat_speak.bl_idname, text="", icon_value=_microphone(), depress=now.state == "LISTENING")
+    row.operator(AGENT_BRIDGE_OT_chat_speak.bl_idname, text="", icon_value=microphone(), depress=now.state == "LISTENING")
 
 
-def _microphone() -> int:
+def microphone() -> int:
     """A microphone, which Blender's own icons do not have, in the colour of the text on buttons."""
     global _icons
     if _icons is None:
