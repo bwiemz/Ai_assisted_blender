@@ -12,9 +12,32 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  wait:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      run: ${{ steps.made.outputs.run }}
+    steps:
+      - name: Wait for the macOS build of this commit
+        id: made
+        run: |
+          for _ in $(seq 220); do
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=BlenderAgent-macOS&per_page=20" \
+              --jq "[.artifacts[]|select(.workflow_run.head_sha==\"$GITHUB_SHA\")|.workflow_run.id][0]//empty")
+            if [[ -n "$run" ]]; then echo "run=$run" >> "$GITHUB_OUTPUT"; exit 0; fi
+            sleep 30
+          done
+          exit 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   probe:
+    needs: wait
+    env:
+      GH_TOKEN: ${{ github.token }}
     runs-on: macos-26
     timeout-minutes: 25
     strategy:
@@ -27,11 +50,14 @@ jobs:
           persist-credentials: false
       - name: The same break again and again
         run: |
-          curl -sSfL --retry 3 -o "$RUNNER_TEMP/b.zip" \
-            https://github.com/bwiemz/ai_assisted_blender/releases/download/agent-latest/BlenderAgent-5.4-macos-arm64.zip
-          mkdir "$RUNNER_TEMP/b" && ditto -x -k "$RUNNER_TEMP/b.zip" "$RUNNER_TEMP/b"
-          blender=$(find "$RUNNER_TEMP/b" -path "*Contents/MacOS/Blender" | head -1)
+          gh run download ${{ needs.wait.outputs.run }} --repo "$GITHUB_REPOSITORY" --name BlenderAgent-macOS --dir "$RUNNER_TEMP/a"
+          mkdir "$RUNNER_TEMP/b"
+          for one in $(find "$RUNNER_TEMP/a" -name "*.zip"); do ditto -x -k "$one" "$RUNNER_TEMP/b"; done
+          find "$RUNNER_TEMP/a" "$RUNNER_TEMP/b" -maxdepth 3 | head -20
+          blender=$(find "$RUNNER_TEMP/a" "$RUNNER_TEMP/b" -path "*Contents/MacOS/Blender" | head -1)
           echo "$blender"
+          test -n "$blender"
+          chmod +x "$blender"
           cat > "$RUNNER_TEMP/again.py" <<'PROBE'
           """The test's own steps, many times: where does the first difference come in?"""
           import collections
