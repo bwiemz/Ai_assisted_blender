@@ -1,0 +1,67 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# For one question only, and taken away again: does a product of numpy's hang on where its numbers lie on macOS?
+name: Probe
+
+on:
+  push:
+    branches: [claude/great-goodall-mxvyeb]
+    paths: [.github/workflows/probe.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - name: Products of the same numbers at different places
+        run: |
+          python3 -m venv "$RUNNER_TEMP/v"
+          "$RUNNER_TEMP/v/bin/pip" install --quiet numpy
+          cat > "$RUNNER_TEMP/probe.py" <<'PROBE'
+          """Does a product of the same numbers depend on where they lie in memory?"""
+          import platform
+
+          import numpy as np
+
+          rng = np.random.default_rng(1)
+
+
+          def laid(values: np.ndarray, start: int) -> np.ndarray:
+              """The same numbers, ``start`` bytes past a multiple of 128."""
+              room = np.empty(values.nbytes + 384, dtype=np.uint8)
+              first = (-room.ctypes.data) % 128 + start
+              out = room[first:first + values.nbytes].view(values.dtype).reshape(values.shape)
+              out[...] = values
+              return out
+
+
+          def ways(name: str, make, *given: np.ndarray, step: int) -> str:
+              seen = {}
+              for a in range(0, 128, step):
+                  for b in range(0, 128, step):
+                      for _ in range(3):
+                          got = np.asarray(make(laid(given[0], a), laid(given[1], b))).tobytes()
+                          seen[got] = seen.get(got, 0) + 1
+              return f"{name}: {len(seen)}"
+
+
+          turn = np.linalg.qr(rng.normal(size=(3, 3)))[0]
+          out = []
+          for step in (16, 8):
+              for n in (1, 3, 8, 13, 30, 57, 200, 1001, 5000):
+                  points = rng.normal(size=(n, 3))
+                  out.append(ways(f"{n}x3 @ turn.T", lambda p, t: p @ t.T, points, turn, step=step))
+                  out.append(ways(f"{n}x3 plain", lambda p, t: np.einsum("ij,kj->ik", p, t), points, turn, step=step))
+                  out.append(ways(f"{n}x2 @ 2", lambda p, t: p @ t, points[:, :2].copy(), turn[0, :2].copy(), step=step))
+              out.append(ways("3 @ 3", lambda p, t: p @ t, turn[0].copy(), turn[1].copy(), step=step))
+              out.append(ways("norm 3", lambda p, t: np.linalg.norm(p), turn[0] * 3.7, turn[1].copy(), step=step))
+              told, out = "; ".join(out), []
+              blas = np.show_config(mode="dicts")["Build Dependencies"]["blas"].get("name")
+              print(f"::notice::{platform.platform()} numpy {np.__version__} {blas}, places every {step} bytes, different results of: {told}", flush=True)
+          PROBE
+          "$RUNNER_TEMP/v/bin/python" "$RUNNER_TEMP/probe.py"
