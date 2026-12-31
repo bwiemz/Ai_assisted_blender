@@ -1524,7 +1524,8 @@ agent.hand.undo()                                                     # the whol
   grass, trees, vines, birds, petals, hair and cloth, and `idle` lets a figure breathe, shift its weight,
   look about and blink, while its hair and clothes hang on it with weight. Nothing in the scene is
   changed or needs a keyframe. A film takes seconds for each picture, so it can be drawn a piece at a time
-  (`seconds`), or by several Blenders into one folder (`share`), and `focus` blurs what lies behind.
+  (`seconds`), or by several Blenders into one folder (`share`: one that is done with its part helps the
+  others), and `focus` blurs what lies behind.
   A picture drawn 2560 pixels wide takes up to 2 GB beside the scene, so see that there is that much for
   each Blender: one that runs out of memory is stopped by the system, and says nothing.
 - `"Hair*"` names a group: paint, move, or remove it as one, or look `without` it.
