@@ -39,7 +39,7 @@ Bools = npt.NDArray[np.bool_]
 _SURFACES = frozenset({"MESH", "CURVE", "SURFACE", "META", "FONT"})
 _SENSOR = 36.0  # millimetres: what a 3D view's lens is measured against
 _MOST_TRIANGLES = 30_000_000  # drawn in about two seconds
-_KEPT_MAPS = 14  # pictures from the sun that a film keeps, each up to 17 MB
+_KEPT_MAPS = 256_000_000  # bytes of pictures from the sun that a film keeps: with fewer than one moment needs, each is drawn anew for the next
 _ORIGIN = "agent_pointing_face"  # the face a face of the evaluated mesh comes from
 
 
@@ -655,8 +655,9 @@ def shadow_maps(squares: Sequence[tuple[Floats, Floats, float]], size: int, only
     for k, key in enumerate(keys):
         _kept.maps.move_to_end(key)
         out.append(_kept.maps[key] if over is None else np.maximum(_kept.maps[key], over[k]))
-    while len(_kept.maps) > _KEPT_MAPS:
-        _ = _kept.maps.popitem(last=False)
+    taken = sum(found.nbytes for found in _kept.maps.values())
+    while taken > _KEPT_MAPS:
+        taken -= _kept.maps.popitem(last=False)[1].nbytes
     return out
 
 
