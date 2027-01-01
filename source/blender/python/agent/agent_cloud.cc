@@ -9,10 +9,10 @@
  *
  * The body is a thick band along a line: places in it are how far along the line they are, how
  * far beside it and how far before the plane of the picture, all in half widths of the band.
- * Lumps on lumps, in five sizes, heap it up and eat into it. How much of it lies between a place
- * and the sun is found on a coarse net first, from its large forms alone, as a painter groups
- * light and shade: small lumps make its outline, not its shading. Then every texel looks through
- * the body once.
+ * Lumps on lumps, in six sizes, heap it up and eat into it; below it frays into threads and has no
+ * edge. How much of it lies between a place and the sun is found on a coarse net first, from its
+ * large forms alone, as a painter groups light and shade. Then every texel looks through the body
+ * once, and small forms take a little more or less light the way they face.
  */
 
 #include <algorithm>
@@ -39,6 +39,9 @@ static constexpr int LAYERS = 48;
 static constexpr int STEPS = 112;
 /** Small steps to one of those, within it. */
 static constexpr int FINE = 4;
+/** A place has at least this share of the shade around it. Its edge has little around it and stays
+ * bright. */
+static constexpr float GATHERED = 0.7f;
 
 /* -------------------------------------------------------------------- */
 /** \name What lumps are made of
@@ -164,24 +167,35 @@ static float inside(const Body &body, const float3 &at, const bool whole)
   if (deep < -0.8f) {
     return deep + 0.6f;
   }
-  deep += (0.50f + 0.25f * broken) * (lumps(w * 2.2f, seed + 5) - mean);
+  deep += (0.34f + 0.34f * broken) * (lumps(w * 2.2f, seed + 5) - mean);
   if (deep < -0.45f) {
     return deep + 0.3f;
   }
   if (!whole) {
     return deep;
   }
-  const float softer = 0.30f + 0.70f * std::min(1.5f * broken, 1.0f);
+  /* Its foot has no edge but melts away. */
+  const float foot = 1.0f - 0.72f * eased(-0.15f, 0.65f, at.y);
+  const float softer = (0.34f + 0.66f * std::min(1.5f * broken, 1.0f)) * foot;
   if (deep > 0.9f) {
     return deep * softer;
   }
-  deep += (0.24f + 0.25f * broken) * (lumps(w * 4.7f, seed + 6) - mean);
-  if (deep > -0.25f && deep < 0.7f) {
-    deep += (0.10f + 0.20f * broken) * (lumps(w * 10.0f, seed + 7) - mean);
+  /* Small lumps lean with the wind that made them: on straight axes they look poured. */
+  const float lean = wavy(w * float3(2.3f, 2.9f, 2.3f), seed + 10) - 0.5f;
+  const float3 v(w.x + 0.30f * lean, w.y - 0.22f * lean, w.z);
+  deep += (0.16f + 0.34f * broken) * (lumps(v * 4.7f, seed + 6) - mean);
+  if (deep > -0.35f && deep < 0.7f) {
     /* Heaped above, frayed below. */
-    const float ragged = 1.0f + 2.0f * body.torn * eased(-0.3f, 0.8f, at.y);
-    deep += (0.09f + 0.05f * broken) * ragged *
-            (wavy(w * float3(19.0f, 23.0f, 19.0f), seed + 8) - 0.5f);
+    const float low = eased(-0.35f, 0.7f, at.y);
+    const float ragged = body.torn * (0.06f + 1.6f * low * low);
+    deep += (0.09f + 0.24f * broken) * (lumps(v * 10.0f, seed + 7) - mean);
+    deep += (0.035f + 0.135f * broken) * (lumps(v * 21.0f, seed + 11) - mean);
+    /* Threads that hang out of it, long along it. */
+    const float thread = wavy(float3(v.x * 5.0f + 2.0f * lean, v.y * 17.0f, v.z * 9.0f),
+                              seed + 8) +
+                         0.5f * wavy(float3(v.x * 12.0f, v.y * 37.0f, v.z * 19.0f), seed + 12) -
+                         0.75f;
+    deep += 0.55f * ragged * thread;
   }
   return deep * softer;
 }
@@ -310,6 +324,42 @@ static void cloud_light(MutableSpan<float3> out,
     }
   });
 
+  /* What a wide neighbourhood has before it. A painter gathers the light on the side of the sun:
+   * where it finds a gap deep in the shade, its patch there reads as a stain. */
+  Array<float> around = to_sun;
+  {
+    float half = 0.0f;
+    for (const float3 &place : places) {
+      half += place.z / float(nodes);
+    }
+    const int wide = std::max(int(0.24f * half / float(net.each) + 0.5f), 1);
+    Array<float> from(around.size());
+    for (const int turn : IndexRange(4)) {
+      std::swap(from, around);
+      const bool across = turn % 2 == 0;
+      const int lines = across ? net.rows : net.columns, along = across ? net.columns : net.rows;
+      const int64_t next = across ? 1 : net.columns;
+      threading::parallel_for(IndexRange(lines), 8, [&](const IndexRange range) {
+        for (const int line : range) {
+          const int64_t begin = int64_t(line) * (across ? net.columns : 1);
+          for (const int layer : IndexRange(LAYERS)) {
+            const auto value = [&](const int i) {
+              return from[(begin + std::clamp(i, 0, along - 1) * next) * LAYERS + layer];
+            };
+            float total = 0.0f;
+            for (int i = -wide; i <= wide; i++) {
+              total += value(i);
+            }
+            for (const int i : IndexRange(along)) {
+              around[(begin + i * next) * LAYERS + layer] = total / float(2 * wide + 1);
+              total += value(i + wide + 1) - value(i - wide);
+            }
+          }
+        }
+      });
+    }
+  }
+
   static constexpr float step = 2.0f * REACH / float(STEPS), fine = step / float(FINE);
   /* How deep a place is changes at most about this much faster than the place, lumps and all. */
   const float reach = 1.0f / (5.0f * std::max(body.size, 0.5f));
@@ -335,7 +385,8 @@ static void cloud_light(MutableSpan<float3> out,
         /* Another start for each texel: layers would show as steps. */
         const float start = float(hashed(int3(int(column), int(row), 0), 9) & 1023u) / 1023.0f;
         const float near = Net::depth_of(last + 1), away = Net::depth_of(first - 1);
-        float left = 1.0f, lit = 0.0f, sky = 0.0f;
+        const float3 sun = net.between(suns, x, y);
+        float left = 1.0f, lit = 0.0f, sky = 0.0f, formed = -1.0f, told = 1.0f;
         /* Outside it goes on in strides, longer ones where the body is far. Where one ends within
          * it, back to where the stride began and on in small steps: how far in the first look
          * falls would differ from texel to texel, and show as grain. */
@@ -355,12 +406,27 @@ static void cloud_light(MutableSpan<float3> out,
             continue;
           }
           const float taken = left * (1.0f - std::exp(-filled_here * body.dense * fine));
+          /* Its small forms have a side to the sun: how much less of it there is a little that
+           * way. */
+          if (formed < 0.0f || left < told - 0.2f) {
+            static constexpr float off = 0.055f;
+            const float3 there = net.between(
+                places, x + sun.x * off * place.z, y - sun.y * off * place.z);
+            const float less = deep -
+                               inside(body, float3(there.x, there.y, z + sun.z * off), true);
+            const float face = std::clamp(0.5f + 1.1f * less, 0.0f, 1.0f);
+            formed = formed < 0.0f ? face : 0.5f * (formed + face);
+            told = left;
+          }
           /* Light that comes straight, and what has been thrown about in the cloud once and many
            * times, which goes deeper. */
-          const float before = body.dense * net.within(to_sun, x, y, z, false);
+          const float before = body.dense *
+                               std::max(net.within(to_sun, x, y, z, false),
+                                        GATHERED * net.within(around, x, y, z, false));
           const float over = body.dense * net.within(to_sky, x, y, z, false);
-          lit += taken * (0.60f * std::exp(-0.55f * before) + 0.27f * std::exp(-0.16f * before) +
-                          0.13f * std::exp(-0.04f * before));
+          lit += taken * ((0.45f + 0.55f * formed) * 0.66f * std::exp(-0.50f * before) +
+                          (0.6f + 0.4f * formed) * 0.24f * std::exp(-0.14f * before) +
+                          0.10f * std::exp(-0.04f * before));
           sky += taken * std::exp(-0.16f * over);
           left -= taken;
           z -= fine;
@@ -388,7 +454,7 @@ PyDoc_STRVAR(
     "much=0.6, soft=0.12, crisp=0.6, flat=0.8, torn=0.5, dense=16.0, seed=0)\n"
     "\n"
     "   A cloud with a body, and the light in it: a thick band along a line, heaped up and eaten\n"
-    "   into by lumps of five sizes. Rows run in parallel.\n"
+    "   into by lumps of six sizes. Rows run in parallel.\n"
     "\n"
     "   ``places`` and ``suns`` stand on a net with a node every ``each`` texels from the first "
     "on:\n"

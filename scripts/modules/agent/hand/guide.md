@@ -466,8 +466,8 @@ each part once you change anything.
   {"do": "paint", "on": "Ground", "all": true, "colour": "#55803f", "grain": 1, "grain_size": 72, "opacity": 0.6, "seed": 3},
   {"do": "light", "side": 62, "height": 34, "colour": "#fff0d2", "shade": "#8791b4", "haze": 900, "haze_colour": "#b9cfe2", "vivid": 0.2, "clouds": 0.25, "cloud_size": 70},
   {"do": "sky", "colours": ["#e9efe9", "#a9cdea", "#5b95d6", "#3a6fb8"], "texture": 4096},
-  {"do": "cloud", "kind": "CUMULUS", "path": [[448, 264], [656, 200], [872, 240]], "width": [96, 184, 88], "seed": 4},
-  {"do": "cloud", "kind": "CUMULUS", "path": [[264, 120], [352, 88], [456, 112]], "width": [40, 80, 32], "seed": 9}
+  {"do": "cloud", "kind": "CUMULUS", "path": [[448, 264], [656, 200], [872, 240]], "width": [96, 184, 88], "seed": 21},
+  {"do": "cloud", "kind": "CUMULUS", "path": [[264, 120], [352, 88], [456, 112]], "width": [40, 80, 32], "seed": 5}
 ]
 ```
 2. What lies far off: a mountain (`outline` is its skyline, `depth` how many metres away), and low hills before its foot, or it ends in a line drawn with a
@@ -717,12 +717,19 @@ The picture a game shows of its world is mostly another one: evening, from high 
   hidden.
   Then give the mountains beside it more air (`paint` them half over with the sky's grey violet): a crisp snow peak next to it takes the eye.
 - The sky is half of the picture, and what tells the hour. First `light` with `at`, then `sky` in slate and violet away from the sun with `sunward` rings round
-  it. Then one great CUMULUS from an upper corner towards the landmark, `width` a quarter to half of the picture's height and narrow at its end, `lump` 0.4,
-  `crisp` 0.4, `much` 0.7;
-  one a third as large on the other side, one half out of the picture, and two or three WISP streaks at `opacity` 0.4. Only the side to the sun is bright:
-  `colour` the sun's, `shade` the sky's own slate, a little darker. In blind reviews clouds whose edges broke into small lumps all along were "crumbs", and
-  small puffs alone in the sky "pasted cut-outs":
-  large clear forms first, edges that break up in a few places, no loose puffs.
+  it. Then the clouds, all of them CUMULUS. First one great bank from an upper corner towards the landmark, `width` half of the picture's height and narrow at
+  its end, `lump` 0.34, `much` 0.68. Then one or two cut off by the picture's upper edge, and three to five small flat ones that lead from the bank to the sun,
+  10 to 30 pixels wide at 576 pixels' height, `lump` 0.6, `much` 0.7. WISP streaks looked scribbled there.
+  Before a low sun that stands in the picture these steps went from 4.5 to 6.5 in blind reviews (released games had 8 to 9), for a picture of 1024 x 576 with
+  the sun at [862, 120]:
+  `{"do": "cloud", "kind": "CUMULUS", "path": [[-160, 40], [60, 56], [290, 92], [540, 168]], "width": [330, 320, 230, 60], "much": 0.68, "lump": 0.34, "crisp":
+  0.75, "melt": 0.35, "seed": 29, "colour": "#ffce88", "shade": "#74749a"}`, and as a small one the same with `path` [[300, 236], [380, 233], [480, 237]],
+  `width` [8, 20, 8], `lump` 0.6, `seed` 47.
+  What reviewers named in the weaker ones: bright patches in the middle of the shade, lumps of one size all over (few broad forms, and crumbs only where the
+  edge towards the sun breaks), cream in the place of gold, and a base that is nowhere.
+- A figure before that sun: `light` with `bind` 0.85, `rim` 0.8 and `rim_width` 3, `side` so that she is seen 30 to 60 degrees off the sun's way and not
+  straight against it or with it. Then one side of her hair is lit and one is not, with a clear border between them, and the gold along her edge reads as sun.
+  Pale hair needs it most: as light in the shade as in the sun, it looked lit by another lamp than the valley.
 - The river is carved last: first the hills on its banks, then a bed level with the ground (`land` with `to`), then deeper (`by` -5), then a narrow channel a
   little deeper still, or a rise in it dams the water. Its bed falls in steps, a wide shelf, a narrower one and the channel, so that it goes from pale to dark
   towards its middle; a bed of one depth is a green ribbon. Let it swell in its bends and narrow to half between them, or it is a ribbon.

@@ -102,7 +102,7 @@ _WIDEST = 0.035  # of the picture's height: how far the border of a shadow fades
 _SKIMS = 0.5  # of the size of a hewn rock's blocks: how deep the sun shines into what stands out of a wall it only just grazes
 _GRAZED = (0.2, 0.45)  # how far a wall is turned to the sun, at which it does so wholly, and no more
 _BAND = 0.012  # of how far a thing reaches from end to end: how wide a band of light at its edge may be
-_WORN_BAND = 0.0027  # of a whole figure, for each 1 of the width told: wider, and in a landscape the light swallows its arm, its hand and all their form
+_WORN_BAND = 0.0042  # of a whole figure, for each 1 of the width told: wider, and in a landscape the light swallows its arm, its hand and all their form
 _UNEVEN = 0.05  # of the same: how long it is broad, before it gets thin again
 _BOUND_HUE = 0.4  # of the hue of a scene's shade, how much a figure takes on with it: all of it, and white cloth is blue
 _BOUND_DEEP = 0.66  # and what is left of its light there besides
@@ -116,7 +116,15 @@ _CLOUDS_RUN = 0.8  # of the wind's speed: how fast the shadows of clouds go over
 _GREY = np.array((0.2126, 0.7152, 0.0722))
 _GRAINS = ((1.7, 0.1), (0.6, 0.13), (0.24, 0.17), (0.09, 0.2))  # metres, and how much lighter and darker such patches are
 _FULL_SUN, _PALER = 1.12, 0.5  # on a figure: how bright the sun is at most, and how much of the way its colour goes to white
-_GLEAMS = 0.85  # of the sun, how much comes out of the back of a lock of hair that has next to no thickness
+_TAKES_ON = 0.42  # of their own hue, how much white cloth and pale hair lose to the colour of the light they stand in
+_ROSY = np.array((1.0, 0.95, 1.08))  # skin in a golden light is peach and not yellow: blood shines through it
+_GOLDEN = np.array((1.0, 0.86, 0.66))  # of the sun's colour, what is left of it in the line along the edge of a figure: white, and one saw no light there
+_CREEPS = 0.7  # of the sun behind a figure, how much comes round it to what faces sideways
+_THROWN_UP = 0.2  # of the sun, how much the ground throws back at a figure from below
+_SHADES = (0.74, 1.2)  # the two tones of a figure's shade: what faces down and what faces the sky
+_PALE_SHADE = np.array((0.70, 0.64, 0.74))  # and of that, what is left to white cloth and pale hair: any brighter, and no sun seems to shine on their edge
+_GLEAMS = 1.0  # of the sun, how much comes out of the back of a lock of hair that has next to no thickness
+_FADES = 2.0  # how much faster that fades with the thickness than the light itself: or a head of hair glows all over and has no side to the sun
 _FEET = 0.05  # of a figure's height, what of it are its feet
 _SPREAD = 0.4  # of how deep it shines into hair: how far in there it spreads to the sides
 _POKES = 0.5  # of a fall's soft edge, how far rock may stand out of its sheet and still lie under it
@@ -454,7 +462,7 @@ def _let_through(sight: Sight, part: Any, places: Floats, toward: Floats, only: 
             across = np.clip((x + one * _SPREAD * into_ / texel).astype(np.int64), 0, _MAP - 1)
             along = np.clip((y + two * _SPREAD * into_ / texel).astype(np.int64), 0, _MAP - 1)
             total += np.exp(-np.maximum(seen[along, across] - flat[:, 2], 0.0) / into_)
-        out[here] = left * total / _LOOKS
+        out[here] = left * (total / _LOOKS) ** _FADES
     return out
 
 
@@ -915,6 +923,29 @@ def _on_figure(sun: Floats) -> Floats:
     return min(most, _FULL_SUN) * (hue + _PALER * (1.0 - hue))
 
 
+def _pale(colours: Floats) -> Floats:
+    """How near white each colour is, 0 to 1: silver hair and white cloth, not gold and no clear blue."""
+    return np.asarray(_step(0.25, 0.65, colours @ _GREY) * _step(0.7, 0.4, 1.0 - colours.min(axis=1) / np.maximum(colours.max(axis=1), 1e-6)))
+
+
+def _taken_on(colours: Floats, much: Any) -> Floats:
+    """Pale things with less of their own hue: in a golden light silver hair is cream, while blue cloth stays blue and gold stays gold."""
+    share = (np.asarray(much) * _pale(colours))[:, None]
+    return (colours + _TAKES_ON * share * ((colours @ _GREY)[:, None] - colours)) * (1.0 - share * (0.0, 0.05, 0.0))
+
+
+def _about_figure(base: Floats, normals: Floats, viewer: Floats, toward: Floats, sun: Floats) -> Floats:
+    """What reaches the shade of a figure from the land it stands in: the sun from behind it, creeping round to what faces that way, and
+    from below what the ground throws back, warm and dim."""
+    behind_it = np.clip(-(viewer @ toward), 0.0, 1.0)
+    turned = np.einsum("nk,nk->n", normals, viewer)
+    across = toward - (viewer @ toward)[:, None] * viewer
+    across /= np.maximum(np.linalg.norm(across, axis=1), 1e-6)[:, None]
+    creeps = _CREEPS * behind_it * np.clip(1.0 - np.maximum(turned, 0.0), 0.0, 1.0) ** 1.5 * np.clip(0.25 + np.einsum("nk,nk->n", normals, across), 0.0, 1.0)
+    below = _THROWN_UP * np.clip(0.15 - normals[:, 2], 0.0, 1.0)
+    return (creeps[:, None] + below[:, None] * (0.9, 1.0, 0.55)) * sun * (0.75 * base + 0.06)
+
+
 def _through_hair(sight: Sight, looks: Sequence[ToonSettings | None], rows: Any, columns: Any, part: Any, places: Floats, colours: Floats) -> None:
     """Show the brows and lashes of a face through the hair that falls over it, as anime is drawn: else a fringe takes its look away."""
     hair = np.array([bool(entry.owner.get(LOCK)) for entry in sight.parts])
@@ -1064,12 +1095,23 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
                 # Its own shade was mixed for no scene: in a dark valley a figure stands there as if cut out and laid upon it.
                 tone = np.minimum(shade / linear(np.array(Light().shade)), 1.5) ** given.bind
                 tone = _BOUND_DEEP ** given.bind * (float(tone.mean()) + _BOUND_HUE * (tone - float(tone.mean())))
-                if _is_worn(sight.parts[k].owner):
+                worn, has_skin = _is_worn(sight.parts[k].owner), own.face_group is not None  # what has a face is skin
+                if worn:
                     tone *= _BOUND_WORN ** given.bind
-                if own.face_group is not None:  # what has a face is skin
+                if has_skin:
                     tone += _BOUND_SKIN * (1.0 - tone)
                 dull = found + _BOUND_GREY * given.bind * ((found @ _GREY)[:, None] - found)
-                found += (dull * tone * (0.82 + 0.36 * up[here]) - found) * (1.0 - is_lit[:, None])
+                faced = 0.82 + 0.36 * up[here]
+                if worn and not has_skin:  # in two tones, as it is drawn
+                    faced = _SHADES[0] + (_SHADES[1] - _SHADES[0]) * (0.3 * up[here] + 0.7 * _step(0.40, 0.60, up[here]))
+                    faced = faced * (1.0 + given.bind * _pale(base[here])[:, None] * (_PALE_SHADE - 1.0))
+                found += (dull * tone * faced - found) * (1.0 - is_lit[:, None])
+                if worn:
+                    found += given.bind * _about_figure(base[here], normals[here], viewer[here], sunward, sun) * (1.0 - is_lit[:, None])
+                if has_skin:
+                    found *= 1.0 + given.bind * (_ROSY - 1.0) * is_lit[:, None]
+                elif worn:
+                    found = _taken_on(found, is_lit * given.bind)
             colours[here] = found * (1.0 + (_on_figure(sun) - 1.0) * is_lit[:, None])
             if through is not None:
                 # What comes out on this side took the way through all of it: its colour is fuller than what is thrown back.
@@ -1093,6 +1135,8 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
             caught = np.where(wet[part], 0.0, rim[rows, columns])[:, None]
             caught[grown] *= 0.3  # it glows of itself, and a line round every leaf is a scribble
             edge = sun * (0.55 * base + 0.3)
+            if given.bind > 0.0:  # on a figure it is golden on white cloth and on dark
+                edge += np.where(stands[part], given.bind, 0.0)[:, None] * (sun * _GOLDEN * (0.4 * base + 0.5) - edge)
             # Laid over white cloth, gold is white: in the scene's shade it takes the place of what is there.
             colours += caught * edge - given.bind * np.minimum(caught, 1.0) * stands[part][:, None] * colours
             del caught, edge

@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+# pyright: reportPrivateUsage=false
 
 """``_agent.cloud_light``: a cloud with a body, and the light in it."""
 
@@ -13,6 +14,7 @@ from typing import Any
 import _agent
 import numpy as np
 import numpy.typing as npt
+from agent.hand import _cloud
 
 F32 = npt.NDArray[np.float32]
 WIDE, TALL, HALF = 360, 200, 60.0
@@ -89,6 +91,36 @@ class CloudLight(unittest.TestCase):
         # A foot that is cut off reaches less far down.
         self.assertLess(np.mean([np.nonzero(cloud(flat=1.0, seed=k)[0] > 0.5)[0].max() for k in seeds]),
                         np.mean([np.nonzero(cloud(flat=0.0, seed=k)[0] > 0.5)[0].max() for k in seeds]))
+
+    def test_the_sun_is_gathered_on_its_side(self) -> None:
+        """Where it found a gap deep in the shade there was a bright stain, and a large cloud was spotted all over."""
+        def about(values: F32, far: int) -> F32:
+            """The mean of all within ``far`` of each, without those so near the edge that some are missing."""
+            total = np.pad(np.cumsum(np.cumsum(values, axis=0, dtype=np.float64), axis=1), ((1, 0), (1, 0)))
+            wide = 2 * far + 1
+            return ((total[wide:, wide:] - total[:-wide, wide:] - total[wide:, :-wide] + total[:-wide, :-wide]) / wide ** 2).astype(np.float32)
+
+        stains = []
+        for seed in range(8):
+            for across in (0.7, -0.7):
+                cover, lit, _sky = cloud((across, 0.7, 0.1), much=0.9, seed=seed)
+                within = about(cover, 12)
+                deep = within > 0.9
+                stains.append(float((lit[12:-12, 12:-12] > about(lit * cover, 12) / np.maximum(within, 1e-3) + 0.15)[deep].mean()))
+        self.assertLess(float(np.mean(stains)), 0.05, stains)
+
+    def test_light_that_begins_at_no_edge_is_taken_back(self) -> None:
+        """A patch of light alone in the shade is a stain, with all of its half-light; the lit side, and a patch that reaches the edge, stay."""
+        y, x = np.mgrid[0:400, 0:600].astype(np.float32)
+        cover = (np.hypot((x - 300.0) / 280.0, (y - 200.0) / 180.0) < 1.0).astype(np.float32)
+        side = np.clip((x - 440.0) / 60.0, 0.0, 1.0)
+        alone, reaching = (np.clip(1.3 - np.hypot(x - at[0], y - at[1]) / 40.0, 0.0, 1.0) for at in ((220.0, 220.0), (300.0, 30.0)))
+        found = _cloud._islands(np.maximum(np.maximum(side, alone), reaching).astype(np.float32), cover, 4, (600, 400))
+        self.assertEqual(found.shape, cover.shape)
+        self.assertGreater(float(found[alone > 0.15].min()), 0.6)
+        self.assertLess(float(found[(side > 0.15) & (cover > 0.5)].max()), 0.01)
+        self.assertLess(float(found[reaching > 0.15].max()), 0.01)
+        self.assertEqual(float(_cloud._islands(np.zeros_like(cover), cover, 4, (600, 400)).max()), 0.0)
 
     def test_no_dots_stand_out_of_its_light(self) -> None:
         """Each texel begins its look elsewhere. Where one met a lump that the next one had strode over, there were lines of dots."""
