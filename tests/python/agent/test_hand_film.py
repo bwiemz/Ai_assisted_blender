@@ -313,6 +313,25 @@ class Lens(Case):
         _film.focused(sight, same, 400.0, 28.0, 8.0)
         np.testing.assert_array_equal(same, top)
 
+    def test_a_blur_goes_away_little_by_little(self) -> None:
+        # As in a film whose camera goes away from her: what is behind gets clear from one picture to the next, and nowhere at once.
+        _far = ball("Far", at=(0.0, 12.0, 2.0), radius=0.12)
+        view = _eyes.free(np.array((0.0, -9.0, 2.5)), np.array((0.0, -7.0, 2.2)), 50.0, 480, 270)
+        sight = _eye.see(view)
+        rng = np.random.default_rng(1)
+        top = np.ones((270, 480, 4), dtype=np.float32)
+        top[..., :3] = np.repeat(np.repeat(rng.random((90, 160, 1), dtype=np.float32), 3, axis=0), 3, axis=1)
+        clear, told = np.abs(np.diff(top[..., 0], axis=1)).mean(), list[float]()
+        for stop in 1.5 * 1.06 ** np.arange(70):
+            after = top.copy()
+            _film.focused(sight, after, 2.0, 50.0, float(stop))
+            told.append(float(np.abs(np.diff(after[..., 0], axis=1)).mean() / clear))
+        self.assertLess(told[0], 0.2)
+        self.assertGreater(told[-1], 0.98)
+        steps = np.diff(told)
+        self.assertGreater(float(steps.min()), -0.01)
+        self.assertLess(float(steps.max()), 0.06, told)
+
     def test_smaller(self) -> None:
         rng = np.random.default_rng(3)
         full = np.repeat(np.repeat(rng.random((9, 16, 4), dtype=np.float32), 30, axis=0), 30, axis=1)

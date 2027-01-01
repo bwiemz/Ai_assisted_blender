@@ -32,6 +32,7 @@ import addon_utils
 import bpy
 import numpy as np
 from agent import _mcp, interior, play
+from agent.export import _shared
 from agent.play import _build, _running, _sky, godot
 from mathutils import Euler, Vector
 
@@ -760,6 +761,25 @@ class GameTest(PlayCase):
         middle = bpy.data.objects["Mirror"].matrix_world.translation
         found = play.act("STAND", to=(middle.x + 1.0, middle.y, 0.0), look=(-1.0, 0.0, 0.0))
         self.assertEqual(found["now"]["before"], "Home")
+
+    def test_an_answer_that_is_kept_from_its_place(self) -> None:
+        # As on Windows, where a file that is being read cannot be replaced, and is gone for a moment whenever it is.
+        _ = self.yard()
+        _ = self.start()
+        now = play.running()
+        place = now.talk / "answer.json"
+
+        def held(path: Path, data: bytes) -> None:
+            (place / "kept").mkdir(parents=True)
+            threading.Timer(1.0, shutil.rmtree, (place,)).start()
+            _shared.put(path, data)
+
+        with mock.patch.object(_running, "put", held):
+            found = play.act("LOOK", to=(0.0, 5.0, 1.0))
+        self.assertTrue(found["ok"], found)
+        self.assertLess(now.silent(), 5.0)
+        with mock.patch.object(Path, "stat", side_effect=FileNotFoundError):
+            self.assertLess(now.silent(), 5.0)
 
     def test_figures_move(self) -> None:
         _ = self.yard()

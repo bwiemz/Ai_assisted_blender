@@ -68,6 +68,7 @@ class Running:
         self._import: subprocess.Popen[bytes] | None = None
         self._game: subprocess.Popen[bytes] | None = None
         self.talk = kept(built.project) / "talk"
+        self._heard = 0.0  # when the game last said how things stand
         self.take(built, called)
 
     @property
@@ -183,12 +184,11 @@ class Running:
             self.step()
             time.sleep(0.05)
 
-    def _age(self) -> float:
+    def silent(self) -> float:
         """How long ago (s) the game last said how things stand."""
-        try:
-            return time.time() - (self.talk / "now.json").stat().st_mtime
-        except OSError:
-            return float("inf")
+        with contextlib.suppress(OSError):  # on Windows it is gone for a moment whenever it is replaced
+            self._heard = (self.talk / "now.json").stat().st_mtime
+        return time.time() - self._heard
 
     def now(self) -> dict[str, Any]:
         """How things stand in the game, as it last said; {} before it did."""
@@ -205,18 +205,22 @@ class Running:
         if not self.alive:
             raise RuntimeError("the game does not run: start it first")
         number = f"{os.getpid()}-{next(_count)}-{time.time_ns()}"
+        # Gone before it is asked for: on Windows the game could not put an answer in the place of one that is being read.
+        answer = self.talk / "answer.json"
+        with contextlib.suppress(OSError):
+            patiently(lambda: answer.unlink(missing_ok=True))
         put(self.talk / "ask.json", json.dumps({**(about or {}), "id": number, "do": do}).encode())
         begun = time.monotonic()
         # One that still says how things stand is slow, not stuck.
-        while (gone := time.monotonic() - begun) < within or gone < 5.0 * within and self._age() < 10.0:
-            said = _read(self.talk / "answer.json")
+        while (gone := time.monotonic() - begun) < within or gone < 5.0 * within and self.silent() < 10.0:
+            said = _read(answer)
             if said.get("id") == number:
                 return said
             if not self.alive:
                 self.step()
                 raise RuntimeError("the game was closed")
             time.sleep(0.03)
-        raise RuntimeError(f"the game did not answer in {within:.0f} s")
+        raise RuntimeError(f"the game did not answer in {gone:.0f} s, and last said how things stand {self.silent():.0f} s ago{self._said('game.log')}")
 
     def stop(self) -> None:
         """End it all."""

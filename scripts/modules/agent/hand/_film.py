@@ -14,6 +14,7 @@ from __future__ import annotations
 __all__ = ("film", "focused", "reduced")
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -46,6 +47,7 @@ Picture = npt.NDArray[np.float32]
 
 _SENSOR = 36.0  # mm: how wide the film in a camera is that a lens is told for
 _KEPT_SHARP = 0.35  # of what a lens blurs far off: whoever it is focused on is sharp from nose to back
+_UNSEEN = 0.25  # pixels: a blur that is no wider is left out
 _LEVELS = (0.3, 1.0)  # of the widest blur: what lies between two is mixed of them
 _WIDEST = 5760  # pixels: a picture as it is drawn, before it is made smaller
 _LONGEST = 100_000  # pictures
@@ -303,7 +305,7 @@ def focused(sight: Sight, picture: Picture, away: float, lens: float, stop: floa
     """Blur what lies well behind ``away`` metres as a lens of ``lens`` mm at f/``stop`` does. What is nearer stays as it is."""
     view, millimetres = sight.view, 1000.0 * away
     widest = lens / stop * lens / max(millimetres - lens, lens) / _SENSOR * view.width  # pixels across, of a light at the horizon
-    if widest < 1.5 or not view.perspective:
+    if widest < _UNSEEN or not view.perspective:
         return
     behind = np.where(sight.part >= 0, 1.0 - away / np.maximum(sight.depth, 1e-6), 1.0)
     much = np.clip((behind - _KEPT_SHARP) / (1.0 - _KEPT_SHARP), 0.0, 1.0).astype(np.float32)
@@ -326,11 +328,14 @@ def focused(sight: Sight, picture: Picture, away: float, lens: float, stop: floa
 
 
 def _spread(layer: Picture, radius: float) -> Picture:
-    """Each pixel spread over a round of ``radius`` pixels, nearly: three means over lines, drawn at a smaller size where that shows no difference."""
+    """Each pixel spread over a round of ``radius`` pixels, nearly: three means over lines, drawn at a smaller size where that shows no difference.
+    It is as wide as is asked, by parts of a pixel too: in a film the blur goes away little by little, and does not stay and then end."""
     each = max(int(radius / 5.0), 1)
     tall, wide = layer.shape[0], layer.shape[1]
     small = layer if each == 1 else _shrunk(layer, each)
-    reach = max(round(radius / each / 1.5), 1)
+    # How far it spreads, squared, less what being made smaller and larger again has spread already.
+    done = 0.0 if each == 1 else (each * each - 1.0) / 12.0 + each * each / 6.0
+    reach = _reach((0.5 * radius * radius - done) / (3.0 * each * each))
     for _again in range(3):
         for axis in (0, 1):
             small = _mean(small, reach, axis)
@@ -340,17 +345,29 @@ def _spread(layer: Picture, radius: float) -> Picture:
     return _drawn_between(_drawn_between(small, rows, 0), columns, 1)
 
 
+def _reach(square: float) -> float:
+    """How many neighbours to each side a mean takes in, the last one by a part of it, to spread things by ``square`` pixels squared."""
+    full = int((math.sqrt(1.0 + 12.0 * square) - 1.0) / 2.0)
+    inner = full * (full + 1) * (2 * full + 1) / 3.0
+    return full + (square * (2 * full + 1) - inner) / (2.0 * ((full + 1) ** 2 - square))
+
+
 def _shrunk(layer: Picture, each: int) -> Picture:
     tall, wide = (-(-many // each) for many in layer.shape[:2])
     full = np.pad(layer, ((0, tall * each - layer.shape[0]), (0, wide * each - layer.shape[1]), (0, 0)), mode="edge")
     return full.reshape(tall, each, wide, each, -1).mean(axis=(1, 3), dtype=np.float32)
 
 
-def _mean(layer: Picture, reach: int, axis: int) -> Picture:
-    lines = np.moveaxis(layer, axis, 0)
-    padded = np.concatenate([np.repeat(lines[:1], reach + 1, axis=0), lines, np.repeat(lines[-1:], reach, axis=0)])
-    summed = np.cumsum(padded, axis=0, dtype=np.float64)
-    return np.moveaxis(((summed[2 * reach + 1:] - summed[:-2 * reach - 1]) / (2 * reach + 1)).astype(np.float32), 0, axis)
+def _mean(layer: Picture, reach: float, axis: int) -> Picture:
+    lines, full = np.moveaxis(layer, axis, 0), int(reach)
+    part, many = reach - full, lines.shape[0]
+    padded = np.concatenate([np.repeat(lines[:1], full + 1, axis=0), lines, np.repeat(lines[-1:], full + 1, axis=0)])
+    inner: Any = lines
+    if full:
+        summed = np.cumsum(padded, axis=0, dtype=np.float64)
+        inner = summed[2 * full + 1:2 * full + 1 + many] - summed[:many]
+    out = (inner + part * (padded[:many] + padded[2 * full + 2:])) / (2 * full + 1 + 2.0 * part)
+    return np.moveaxis(out.astype(np.float32), 0, axis)
 
 
 def _drawn_between(values: Picture, at: Any, axis: int) -> Picture:
