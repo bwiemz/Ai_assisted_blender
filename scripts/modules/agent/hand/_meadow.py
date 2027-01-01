@@ -26,7 +26,7 @@ import numpy as np
 from .._numbers import number, shown, whole
 from .._strokes import inside
 from ._ground import ground_look
-from ._growing import UP, Floats, Grown, planted, unit
+from ._growing import UP, Floats, Grown, Ints, planted, unit
 from ._make import per_point
 from ._noise import noise_at
 from ._water import in_world
@@ -173,7 +173,8 @@ def grown_on(work: Work, ground: bpy.types.Object, spots: Floats, heights: Float
         blooming = (company > float(np.quantile(company, 1.0 - 0.45 * share))) & (rng.random(len(spots)) < 0.35) & (showing > 6.0)
         kind = (noise_at(flat / (14.0 * typical), seed + 6) * 997.0).astype(np.int64) % len(heads)
         kind = np.where(rng.random(len(spots)) < 0.12, rng.integers(0, len(heads), len(spots)), kind)
-        _flowers(grown, rng, (spots - middle)[blooming], sizes[blooming], pixel[blooming], np.array(heads)[kind[blooming]], ends[blooming], normals[blooming])
+        _flowers(grown, rng, (spots - middle)[blooming], sizes[blooming], pixel[blooming], np.array(heads)[kind[blooming]], ends[blooming], normals[blooming],
+                 widest=0.15 * typical)
     obj = planted(work, name, grown, 1.0, middle, None, pale)
     cast(Any, obj)["agent_hand_tufts"] = len(spots)
     return obj
@@ -224,32 +225,84 @@ def grass(grown: Grown, rng: np.random.Generator, roots: Floats, sizes: Floats, 
     grown.own.append(colours.reshape(-1, 3))
 
 
-def _flowers(grown: Grown, rng: np.random.Generator, roots: Floats, sizes: Floats, pixel: Floats, colour: Floats, stem: Floats, normals: Floats) -> None:
-    """Small open flowers on stalks a little higher than the grass."""
+def _flowers(grown: Grown, rng: np.random.Generator, roots: Floats, sizes: Floats, pixel: Floats, colour: Floats, stem: Floats, normals: Floats, widest: float) -> None:
+    """Small open flowers on stalks a little higher than the grass: near by with petals, a throat and a heart, farther off a plate with a wavy edge."""
     count = len(roots)
     if not count:
         return
     angle = rng.uniform(0.0, 2.0 * math.pi, count)
     away = np.column_stack([np.cos(angle), np.sin(angle), np.zeros(count)])
     head = roots + UP * (sizes * rng.uniform(0.95, 1.3, count))[:, None] + away * (0.2 * sizes)[:, None]
-    wide = np.maximum(0.5 * pixel, 0.02 * sizes)
+    wide = np.maximum(0.5 * pixel, 0.012 * sizes)
     side = np.cross(away, UP) * wide[:, None]
     stalk = np.stack([roots - side, roots + side, head], axis=1)
     lit = np.broadcast_to(unit(0.8 * normals + 0.35 * UP)[:, None], stalk.shape)
-    grown.put(stalk, (np.arange(count) * 3)[:, None, None] + np.array([[0, 1, 2]]), 0.5, 1.0, lit, 0.0)
-    grown.own.append(np.broadcast_to(0.8 * stem[:, None], stalk.shape).reshape(-1, 3))
-    petals = 6
-    out = np.maximum(0.13 * sizes, 1.1 * pixel) * rng.uniform(0.8, 1.3, count)
-    turn = 2.0 * math.pi * np.arange(petals)[None] / petals + angle[:, None]
+    grown.put(stalk, (np.arange(count) * 3)[:, None, None] + np.array([[0, 1, 2]]), 0.5, 1.0, lit, np.broadcast_to(0.5 * sizes[:, None], stalk.shape[:2]))
+    grown.own.append(np.broadcast_to(0.9 * stem[:, None], stalk.shape).reshape(-1, 3))
+    out = np.maximum(np.minimum(0.13 * sizes, widest), 1.1 * pixel) * rng.uniform(0.8, 1.2, count)
     up = unit(0.9 * UP + 0.55 * away + 0.2 * rng.normal(size=(count, 3)))
     one = unit(np.cross(up, away) + 1e-6)
     two = np.cross(up, one)
-    rim = (one[:, None] * np.cos(turn)[..., None] + two[:, None] * np.sin(turn)[..., None] + 0.2 * up[:, None]) * (out[:, None] * np.where(np.arange(petals) % 2, 0.72, 1.0))[..., None]
-    disc = np.concatenate([head[:, None], head[:, None] + rim], axis=1)
-    table = np.array([[0, 1 + k, 1 + (k + 1) % petals] for k in range(petals)])
-    lit = np.broadcast_to(unit(0.7 * normals + 0.5 * UP)[:, None], disc.shape)
-    grown.put(disc, (np.arange(count) * (petals + 1))[:, None, None] + table, 1.0, 1.0, lit, np.broadcast_to(0.4 * sizes[:, None], disc.shape[:2]))
-    shade = np.concatenate([np.full((count, 1), 0.86), np.broadcast_to(rng.uniform(0.92, 1.06, (count, 1)), (count, petals))], axis=1)
-    grown.own.append((colour[:, None] * shade[..., None]).reshape(-1, 3))
+    bright = rng.uniform(0.92, 1.06, count)
+    near = out > 3.5 * pixel
+    for some, form in ((~near, _plate), (near, _petals)):
+        if some.any():
+            places, table, shade, heart = form(rng, int(some.sum()), angle[some])
+            # In the flower's own frame: across it, and up out of it.
+            world = head[some][:, None] + out[some][:, None, None] * (
+                places[..., 0:1] * one[some][:, None] + places[..., 1:2] * two[some][:, None] + places[..., 2:3] * up[some][:, None])
+            leaning = unit(0.7 * normals[some] + 0.5 * UP)[:, None] + 0.3 * (places[..., 0:1] * one[some][:, None] + places[..., 1:2] * two[some][:, None])
+            grown.put(world, (np.arange(len(world)) * world.shape[1])[:, None, None] + table, 1.0, 1.0, unit(leaning), np.broadcast_to(0.4 * sizes[some][:, None], world.shape[:2]))
+            own = colour[some][:, None] * (bright[some][:, None] * shade)[..., None]
+            # A pale flower has a yellow heart, a strongly coloured one a dark one.
+            pale = colour[some].min(axis=1) > 0.3 * colour[some].max(axis=1)
+            hearts = np.where(pale[:, None], np.array(check_colour("#e8a92c", "flowers")), 0.4 * colour[some] * np.array([1.0, 0.75, 0.6]))
+            grown.own.append((own * (1.0 - heart[:, None]) + hearts[:, None] * heart[:, None]).reshape(-1, 3))
 
 
+def _plate(_rng: np.random.Generator, count: int, angle: Floats) -> tuple[Floats, Ints, Floats, Floats]:
+    """A flower of a few pixels: places across and up, its faces, how bright each vertex is, and how much of the heart's colour it has."""
+    corners = 6
+    turn = 2.0 * math.pi * np.arange(corners)[None] / corners + angle[:, None]
+    far = np.where(np.arange(corners) % 2, 0.72, 1.0)
+    rim = np.stack([far * np.cos(turn), far * np.sin(turn), np.broadcast_to(0.2 * far, turn.shape)], axis=2)
+    places = np.concatenate([np.zeros((count, 1, 3)), rim], axis=1)
+    shade = np.ones((count, corners + 1))
+    shade[:, 0] = 0.86
+    return places, np.array([[0, 1 + k, 1 + (k + 1) % corners] for k in range(corners)]), shade, np.zeros(corners + 1)
+
+
+#: One petal from its foot to its notched tip: how far out, how far to the side in shares of its half, how high, how bright.
+_PETAL = ((0.10, 0.10, 0.02, 0.72), (0.52, 0.80, 0.10, 0.93), (0.86, 0.78, 0.22, 1.03), (1.00, 0.30, 0.27, 1.06))
+
+
+def _petals(rng: np.random.Generator, count: int, angle: Floats) -> tuple[Floats, Ints, Floats, Floats]:
+    """A flower one sees the petals of: five that stand apart at their ends, each a little otherwise, round a raised heart."""
+    petals, half = 5, math.pi / 5
+    turn = 2.0 * math.pi * np.arange(petals)[None] / petals + angle[:, None] + rng.uniform(-0.08, 0.08, (count, petals))
+    long, lift = rng.uniform(0.86, 1.08, (count, petals)), rng.uniform(0.7, 1.5, (count, petals))
+    tone = rng.uniform(0.92, 1.05, (count, petals))
+    places, shade, table = [], [], []
+    for petal in range(petals):
+        first = len(places)
+        for far, aside, high, light in _PETAL:
+            for way in (-1.0, 1.0):
+                at = turn[:, petal] + way * aside * half
+                places.append(np.column_stack([far * long[:, petal] * np.cos(at), far * long[:, petal] * np.sin(at), high * lift[:, petal]]))
+                shade.append(light * tone[:, petal] * (1.0 if way > 0 else 0.95))
+        steps = 2 * (len(_PETAL) - 1)
+        places.append(np.column_stack([0.93 * long[:, petal] * np.cos(turn[:, petal]), 0.93 * long[:, petal] * np.sin(turn[:, petal]), 0.22 * lift[:, petal]]))  # the notch
+        shade.append(0.99 * tone[:, petal])
+        for k in range(0, steps, 2):
+            table += [[first + k, first + k + 3, first + k + 1], [first + k, first + k + 2, first + k + 3]] if k < steps - 2 else [
+                [first + k, first + steps + 2, first + k + 1], [first + k + 1, first + steps + 2, first + k + 3], [first + k, first + k + 2, first + steps + 2]]
+    heart = [0.0] * len(places)
+    middle, around = len(places), 6
+    places.append(np.tile([0.0, 0.0, 0.17], (count, 1)))
+    for k in range(around):
+        at = angle + 2.0 * math.pi * k / around
+        places.append(np.column_stack([0.21 * np.cos(at), 0.21 * np.sin(at), np.full(count, 0.09)]))
+        table.append([middle, middle + 1 + k, middle + 1 + (k + 1) % around])
+    shade += [np.full(count, 1.08)] + [np.full(count, 0.86)] * around
+    heart += [1.0] * (around + 1)
+    return np.stack(places, axis=1), np.array(table), np.stack(shade, axis=1), np.array(heart)

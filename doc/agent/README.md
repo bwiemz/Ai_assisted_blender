@@ -1010,6 +1010,8 @@ minutes there: about 8 seconds for a view of a landscape, 15 for a better frame.
 
 ### Characters
 
+For a finished heroine in one step see `figure` under [Working by hand](#working-by-hand); what follows makes figures of many kinds.
+
 *Create > Character*, *Hair* and *Clothes* make a whole dressed anime figure. In Python there is more to set:
 
 ```python
@@ -1563,10 +1565,16 @@ agent.hand.undo()                                                     # the whol
   `also=["right", "back"]` draws other sides small beside the picture.
 - `places_at` says which places in the world lie under pixels of a view, and `pixels_at` where places show
   in it: for what you build with other code and put into the picture.
-- `do` takes 55 kinds of step and answers with the new picture from the same view: draw, block in,
+- `do` takes 57 kinds of step and answers with the new picture from the same view: draw, block in,
   sculpt, `bend` a joint, cut and join faces, fit a `band` round a waist or a cuff, run a `trim` or a
   row of buttons along an edge, hang `cloth` in folds, paint, place, scatter, and `coat` a form with
   leaves, feathers, scales or grass that take its shading and colours.
+- For a character, start from the step `figure`: a finished young woman in a costume of many layers, with face, hair, materials and a
+  skeleton, in about three seconds. Eight palettes, or a colour for each part and for each garment, three lengths of hair and of skirt, six moods, ten stances and
+  what is left off make her someone else; what only she has is then drawn on her. Her hair hangs and her skirt goes round her legs in
+  every pose by themselves. `agent.hand.guide("portrait")` is a whole picture of her, with a staff in her hand,
+  as five lists of steps that run as they stand.
+  She was drawn with these same tools; `hand/data/LICENSES.md` says what she is made from.
 - For landscapes, start from `agent.hand.guide("valley")`: a finished river valley as five lists of
   steps that run as they stand on an empty file, in a minute or two, and are then changed. The tests
   run it from the guide.
@@ -1580,11 +1588,12 @@ agent.hand.undo()                                                     # the whol
 - `finish` gives a thing the look of what it is made of, as studios for anime-style games do it by
   hand: skin, cloth, silk, leather, metal, gems, hair with its ring of light, rock, things that
   glow. Each gets its own tint in the shade, darker corners, light edges, shine and line.
-- `pose` stands a figure that has a skeleton (from `agent_create` or `agent.hero`) in one of eight
+- `pose` stands a figure that has a skeleton (from `figure`, `agent_create` or `agent.hero`) in one of ten
   stances, and pulls a hand, a foot or the head to a pixel. What it wears comes along, and can still be
   touched up where the picture shows it; `clear` then takes hair out of a sleeve, or a skirt off a thigh.
 - The mode `LIT` draws the scene as a game would show it, with sun, cast shadows, haze, mirroring
-  water and glow. It needs no graphics card, and `light` puts the same light into the file.
+  water and glow. It needs no graphics card, and `light` puts the same light into the file. The step
+  `camera` leaves a picture's view there as the scene's camera, for a render with EEVEE.
   `agent.hand.verbs()` lists them, and `agent.hand.guide()` says how to go about it, with topics
   such as `character`, `hair`, `face`, `creature`, `landscape`, `painting`, `finishing` and `judging`.
 - `film` draws the scene in that light along a camera's way, a picture for each moment: water flows,

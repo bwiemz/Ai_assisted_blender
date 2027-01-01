@@ -29,7 +29,7 @@ from ._eyes import place_at, things
 from ._mist import Layer, layers_of, row_of
 from ._sky import painted_sky, sky_towards
 from ._sun import KEY, Light, light_from, light_of
-from ._work import Work, check_colour, linear, point_arg
+from ._work import AFTER, Work, check_colour, linear, point_arg
 
 Floats = npt.NDArray[np.float64]
 
@@ -288,6 +288,15 @@ def _set(scene: bpy.types.Scene, now: Light | None) -> None:
     settings.view_transform, settings.look = 'Standard', 'None'  # the colours as they are painted
     scene[KEY], scene[_OWN] = now.to_json(), json.dumps(told)
     _air(scene, now)
+
+
+def air_again(scene: bpy.types.Scene) -> None:
+    """The compositor's part anew, for another world: nothing in a scene without a light of ``light``."""
+    if KEY in scene:
+        _air(scene, light_of(scene))
+
+
+AFTER["WORLD"] = air_again
 
 
 def _air(scene: bpy.types.Scene, now: Light | None) -> None:

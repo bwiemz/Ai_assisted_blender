@@ -61,8 +61,13 @@ def stand(work: Work, at: object, tall: object, detail: object, name: object, on
     places, _normals = work.places(feet, host)
     lost = np.flatnonzero(~np.isfinite(places).all(axis=1))
     if len(lost):
-        spot = feet[lost[0]]
-        raise ValueError(f"at: there is nothing at [{spot[0]:g}, {spot[1]:g}] to stand on" + ("" if host is None else f" of {host.name!r}"))
+        # Beside the picture's edge the ground goes on, and what stands there reaches in.
+        places[lost] = work.beyond(feet[lost], host)
+        lost = np.flatnonzero(~np.isfinite(places).all(axis=1))
+    if len(lost):
+        spot, view = feet[lost[0]], work.view
+        beside = "" if 0 <= spot[0] < view.width and 0 <= spot[1] < view.height else f", which is outside the picture of {view.width} x {view.height},"
+        raise ValueError(f"at: there is nothing at [{spot[0]:g}, {spot[1]:g}]{beside} to stand on" + ("" if host is None else f" of {host.name!r}"))
     depths = work.view.project(places)[1]
     return [Spot(place, float(high[k]) * work.view.pixel_size(float(depths[k])),
                  whole(detail, "detail", low=0, high=2) if not isinstance(detail, str) else 2 if high[k] >= NEAR else 1 if high[k] >= FAR else 0)

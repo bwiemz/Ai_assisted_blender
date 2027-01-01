@@ -14,17 +14,18 @@ changes, so keeping a mesh costs only what a step then alters. Of a picture the 
 
 from __future__ import annotations
 
-__all__ = ("CALM", "CAST_ON", "FACET", "FINISHED", "FLOW", "GROWN", "HEWN", "LAID_OUT", "LOCK", "SHEER", "THROUGH", "Journal", "Missed", "Work", "box_of", "check_colour", "flips", "history", "linear", "off_line", "path_arg", "point_arg", "replaced", "resampled",
+__all__ = ("AFTER", "CALM", "CAST_ON", "FACET", "FINISHED", "FLOW", "GROWN", "HEWN", "LAID_OUT", "LOCK", "SHEER", "THROUGH", "Journal", "Missed", "Work", "box_of", "check_colour", "flips", "history", "linear", "off_line", "path_arg", "point_arg", "replaced", "resampled",
            "smoothed", "symmetry", "through")
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
 import bpy
 import numpy as np
 import numpy.typing as npt
+from mathutils import Vector
 
 from .._eye import Sight, see
 from .._numbers import number, shown
@@ -38,6 +39,8 @@ Ints = npt.NDArray[np.int64]
 Bools = npt.NDArray[np.bool_]
 
 _KEPT = ".hand_kept"
+#: What a later module does when an earlier one is done with something: POSE with the work and the skeleton, WORLD with the scene.
+AFTER: dict[str, Callable[..., None]] = {}
 #: The object's property that says it is a lock of hair.
 LOCK = "agent_hand_lock"
 #: How hair runs, at each vertex of a lock: across it and along it, in metres, and how near a border of its tip that is, 0 to 1.
@@ -240,7 +243,8 @@ class Journal:
             try:
                 home = {'OBJECT': bpy.data.objects, 'MESH': bpy.data.meshes, 'MATERIAL': bpy.data.materials,
                         'IMAGE': bpy.data.images, 'COLLECTION': bpy.data.collections, 'CURVE': bpy.data.curves,
-                        'NODETREE': bpy.data.node_groups, 'WORLD': bpy.data.worlds}[block.id_type]
+                        'NODETREE': bpy.data.node_groups, 'WORLD': bpy.data.worlds, 'ARMATURE': bpy.data.armatures,
+                        'CAMERA': bpy.data.cameras}[block.id_type]
                 cast(Any, home).remove(block)
             except ReferenceError:
                 pass
@@ -492,6 +496,25 @@ class Work:
             _part, _face, there, ways = self.sight.at(rows[good], columns[good])
             places[good], normals[good] = self._within(spots[good], there, ways), ways
         return places, normals
+
+    def beyond(self, points: Floats, obj: bpy.types.Object | None) -> Floats:
+        """The places on a thing (None: anything) at pixels outside the picture, as if it went on there; NaN where nothing is."""
+        view, out = self.view, np.full((len(points), 3), np.nan)
+        outside = (points < 0.0).any(axis=1) | (points >= (view.width, view.height)).any(axis=1)
+        scene, graph = bpy.context.scene, bpy.context.evaluated_depsgraph_get()
+        assert scene is not None
+        for k in np.flatnonzero(outside):
+            near, far = place_at(view, points[k][None], 0.0)[0], place_at(view, points[k][None], 1.0)[0]
+            start, way = Vector(near.tolist()), Vector((far - near).tolist()).normalized()
+            if obj is None:
+                hit, place = scene.ray_cast(graph, start, way)[:2]
+            else:
+                back = obj.matrix_world.inverted()
+                hit, place = obj.evaluated_get(graph).ray_cast(back @ start, back.to_3x3() @ way)[:2]
+                place = obj.matrix_world @ place
+            if hit:
+                out[k] = place[:]
+        return out
 
     def _within(self, spots: Floats, places: Floats, normals: Floats) -> Floats:
         """What shows at the middles of pixels, moved along its surface to where in them the spots are: a line that is laid on a thing

@@ -44,7 +44,7 @@ from ..skin import (
 from ._eyes import things, visible
 from ._grip import FINGERS as _LONG
 from ._grip import Hand, Held, seen
-from ._work import Work, box_of, point_arg
+from ._work import AFTER, Work, box_of, point_arg
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -95,6 +95,12 @@ STANCES: dict[str, _Stance] = {
     # Slender: the left foot set before the right one on its toes, the body turned over it, a hand before the chest.
     "POISE": _Stance((-0.05, 0.0, -0.02, -3.0, -10.0, 14.0), (-0.012, 0.15, 0.0, 18.0, -12.0), (-0.02, -0.02, 0.0, 16.0, 0.0),
                      ((-22.0, 26.0, 22.0), (34.0, 96.0, 6.0)), (-5.0, 14.0, -26.0), (4.0, -10.0, 2.0), ("GRACEFUL", "GRACEFUL")),
+    # The free foot on its toes behind the other, a hand beside the cheek.
+    "PONDER": _Stance((-0.07, 0.0, -0.022, -2.0, -10.0, -14.0), (-0.03, -0.10, 0.0, 34.0, -38.0), (-0.05, 0.02, 0.0, 4.0, 0.0),
+                      ((30.0, 100.0, 10.0), (-16.0, 30.0, 22.0)), (-4.0, 15.0, 22.0), (3.0, -9.0, -10.0), ("GRACEFUL", "RELAXED")),
+    # The free foot drawn in before the other, the right hand up.
+    "GREET": _Stance((-0.09, 0.0, -0.03, -3.0, -15.0, 18.0), (-0.02, 0.20, 0.0, 32.0, -14.0), (-0.06, -0.02, 0.0, 14.0, 0.0),
+                     ((-14.0, 30.0, 18.0), (78.0, 66.0, 30.0)), (-6.0, 23.0, -24.0), (4.0, -14.0, 6.0), ("RELAXED", "OPEN")),
     "READY": _Stance((0.0, 0.0, -0.10, 8.0, 0.0, -28.0), (0.12, 0.26, 0.0, 8.0, 0.0), (0.12, -0.24, 0.0, 50.0, 0.0),
                      ((38.0, 82.0, 20.0), (-12.0, 88.0, 28.0)), (8.0, 0.0, 6.0), (-6.0, 0.0, 22.0), ("FIST", "FIST")),
     "WALK": _Stance((0.0, 0.03, -0.035, 3.0, 0.0, -6.0), (-0.03, 0.30, 0.0, 4.0, 14.0), (-0.03, -0.30, 0.035, 4.0, -32.0),
@@ -1284,6 +1290,9 @@ def pose(work: Work, *, at: object = None, to: object = None, nearer: float = 0.
         raise ValueError("to: give the pixel that the place at 'at' goes to")
     spot = None if at is None else point_arg(at, "at")
     pull = number(nearer, "nearer", low=-1e5, high=1e5)
+    if to is not None and holds is None:
+        goal, more = _spot(to, "to")
+        to, pull = goal.tolist(), pull + more
     stands = None
     if stance is not None:
         stands = STANCES.get(str(stance).upper())
@@ -1338,6 +1347,7 @@ def pose(work: Work, *, at: object = None, to: object = None, nearer: float = 0.
     for obj in visible():
         if obj.type == 'MESH' and (obj.find_armature() == armature or _hangs_on(obj, armature)):
             work.touch(obj)
+    AFTER["POSE"](work, armature)
     if tied:
         told["tied"] = [entry.obj.name for entry in tied]
     rig = figure.rig

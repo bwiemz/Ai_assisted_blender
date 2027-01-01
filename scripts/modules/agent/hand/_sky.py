@@ -32,7 +32,7 @@ from ._noise import noise_at
 from ._picture import Picture, texels
 from ._pixels import read_part, write_part
 from ._sun import light_of
-from ._work import Work, check_colour
+from ._work import AFTER, Work, check_colour
 
 Floats = npt.NDArray[np.float64]
 
@@ -151,11 +151,41 @@ def _over(found: Floats, clouds: bpy.types.Image, ways: Floats) -> Floats:
     return out
 
 
-def _colours(ways: Floats) -> Floats | None:
+def _soft(source: bpy.types.Image, spots: Floats) -> Floats | None:
+    """Its colours at places between the texels, running into each other without corners: through a long lens a texel is several pixels large,
+    and a cloud's edge would go in steps. None for an image that is not in bytes."""
+    size = int(source.size[0])
+    out = np.empty((len(spots), 3), dtype=np.float32)
+    for lower in (True, False):  # the two halves of the picture lie apart
+        every = np.flatnonzero((spots[:, 1] < 0.5) == lower)
+        first, last = (0, size // 2 - 1) if lower else (size // 2, size - 1)
+        for start in range(0, len(every), 1 << 19):
+            here = every[start:start + (1 << 19)]
+            x, y = np.clip(spots[here, 0] * size - 0.5, 0.0, size - 1.0), np.clip(spots[here, 1] * size - 0.5, first, last)
+            column, row = np.rint(x).astype(np.int64), np.rint(y).astype(np.int64)
+            left, low = max(int(column.min()) - 1, 0), max(int(row.min()) - 1, first)
+            part = read_part(source, left, low, min(int(column.max()) + 2, size) - left, min(int(row.max()) + 2, last + 1) - low)
+            if part.dtype != np.uint8 or part.shape[2] < 3:
+                return None
+            fx, fy = (x - column).astype(np.float32), (y - row).astype(np.float32)
+            across, up = ((0.5 * (0.5 - f) ** 2, 0.75 - f * f, 0.5 * (0.5 + f) ** 2) for f in (fx, fy))
+            mixed = np.zeros((len(here), 3), dtype=np.float32)
+            for j in range(3):
+                line = np.clip(row + j - 1 - low, 0, part.shape[0] - 1)
+                for i in range(3):
+                    mixed += (up[j] * across[i])[:, None] * part[line, np.clip(column + i - 1 - left, 0, part.shape[1] - 1), :3]
+            out[here] = mixed / np.float32(255.0)
+    return cast(Any, out)
+
+
+def _colours(ways: Floats, pixel: float = 1.0) -> Floats | None:
+    """The sky's colours each way; ``pixel`` is how many radians a pixel sees of it."""
     source = painted_sky()
     if source is None:
         return None
-    found = texels(source, _spots(ways, int(source.size[0])))
+    spots = _spots(ways, int(source.size[0]))
+    found = _soft(source, spots) if math.pi / source.size[0] > 1.2 * pixel else None
+    found = texels(source, spots) if found is None else found
     clouds = clouds_apart()
     return found if found is None or clouds is None else _over(found, clouds, ways)
 
@@ -168,7 +198,7 @@ def behind(top: Picture, view: Any, covered: npt.NDArray[np.bool_]) -> None:
     rows, columns = np.nonzero(~covered)
     ways = place_at(view, np.column_stack([columns, rows]).astype(np.float64) + 0.5, 1.0) - view.eye
     ways /= np.linalg.norm(ways, axis=1)[:, None]
-    if (found := _colours(ways)) is not None:
+    if (found := _colours(ways, view.pixel_size(1.0))) is not None:
         top[rows, columns, :3] = found
 
 
@@ -355,8 +385,14 @@ def sky(work: Work, *, colours: object, sunward: object = None, strength: float 
         tree = world.node_tree
     _nodes(tree, image, power, clouds)
     before = scene.world
-    work.journal.ways.append(lambda: setattr(scene, "world", before))
+
+    def back() -> None:
+        scene.world = before
+        AFTER["WORLD"](scene)
+
+    work.journal.ways.append(back)
     scene.world = world
+    AFTER["WORLD"](scene)  # how far the haze reaches is kept with the world, and its colour is the sky's
     if not work.view.perspective:
         work.note("the sky shows in views with perspective: look with stand and toward, or through the camera")
     return {"name": SKY, "into": image.name}

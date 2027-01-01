@@ -9,11 +9,13 @@
 """What the tests of ``agent.hand`` that look at pictures share: an empty scene, a few things in it, and how they step and see."""
 
 import unittest
+import unittest.mock
 from typing import Any, override
 
 import bpy
 import numpy as np
 from agent import hand, image
+from agent._memory_left import memory_left
 from agent.hand import _eyes
 from agent.hand._work import history
 
@@ -64,9 +66,12 @@ def shown(told: dict[str, Any]) -> Any:
 
 
 class Case(unittest.TestCase):
+    left: int | None = None
+
     @override
     def setUp(self) -> None:
         empty()
+        self.left = memory_left()
 
     def do(self, *steps: dict[str, Any], **options: Any) -> dict[str, Any]:
         options.setdefault("draw", False)
@@ -78,7 +83,9 @@ class Case(unittest.TestCase):
     def seen(self, view: str | None = None, mode: str = "LIT", **options: Any) -> Any:
         if view is not None:
             options["view"] = view
-        return shown(hand.look(mode=mode, grid=False, **options))[..., :3]
+        # How finely it is drawn goes by the memory left: that of one moment for all of a test, or two pictures of the same differ along every edge.
+        with unittest.mock.patch.object(hand, "memory_left", return_value=self.left):
+            return shown(hand.look(mode=mode, grid=False, **options))[..., :3]
 
     def hewn(self, **options: Any) -> bpy.types.Object:
         view = self.canvas(across=40.0)
