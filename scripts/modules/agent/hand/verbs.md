@@ -364,9 +364,10 @@ Pictures of one moment look the same.
 ## cloud
 A cloud painted on the sky, lit from where the scene's light stands: first `light`, then `sky`, then clouds, those farthest off first. `kind`
 CUMULUS: a cloud with a body, through which the light is followed, along its `path` (it may begin and end beyond the picture) and `width` pixels wide, one or
-several along it; `much` 0 scraps to 1 closed (0.6); `lump` 0.05 to 1, how large its largest forms are for its width (0.3; 0.4 to 0.5 for a great one);
-`crisp` 0 round to 1 broken up at its edges (0.6; 0.4 is calm); `melt` 0 to 1, how far its shaded side takes the tone of the sky behind it (0.5). Try five or
-six `seed`s and look at each in FLAT, with `undo` between them.
+several along it; `much` 0 scraps to 1 closed (0.6); `lump` 0.05 to 1, how large its largest forms are for its width (0.35; 0.6 for a small flat one);
+`crisp` 0 round to 1 broken up in places along its edge (0.7; 0.4 is calm); `melt` 0 to 1, how far its shaded side, and its foot most of all, melts into the
+sky behind it (0.4). Its light gathers on the side of the sun, and with a warm `colour` it goes over peach and rose into the `shade`: give it a full gold
+(`#ffce88`), not cream, and a violet `shade` (`#74749a`). Try five or six `seed`s and look at each in FLAT, with `undo` between them: one in four is good.
 BILLOW: heaps on a flat foot, `path`, or WISP: thin streaks high up, both `high` pixels, one number or several along it, so that it has a tower and low ends.
 SWEEP: a torn bank that streams along its `path`, `width` pixels, one or several along it, `much` 0 to 1 how closed it is (0.55), bright on the side of the sun:
 three or four of them from the picture's edges towards one place, narrower the nearer to it, a thin veil (`opacity` 0.45) behind them.
@@ -410,9 +411,10 @@ for a sun in the picture, in LIT pictures only: `beams` 0 to 1, light that strea
 narrower one: on a figure it is a share of the whole figure, 0.8 % of it at 3, so that it never swallows a hand; on what is not worn it is broad in some places
 and thin in others);
 `bind` 0 to 1, how much of the scene's `shade` lies on what has a toon look, which knows its own shade alone (that is then a third deeper as well, and what a
-figure wears by another third; its skin, that is what has a face, keeps more than half of its own warm shade), how golden the `rim` is on white cloth, and how
-dark the ground round a figure's feet (0 at first; 0.85 before a low sun, or a figure looks cut out and laid upon the picture); `off` true. What is left out
-stays as it was.
+figure wears by another third, white cloth and pale hair most, in two tones, one for what faces the sky and one for what faces the ground; its skin, that is
+what has a face, keeps more than half of its own warm shade), how golden the `rim` is on white cloth, how far a sun behind a figure creeps round its sides, how
+much warm light the ground throws up under an arm and a skirt, and how dark the ground is round its feet (0 at first; 0.85 before a low sun, or a figure looks
+cut out and laid upon the picture); `off` true. What is left out stays as it was.
 
 ## gradient
 A run of colours over all of a thing, or an `area` of it. `from`, `to` pixels; `colours` two or more, or `[share, colour]` pairs; `round` true runs

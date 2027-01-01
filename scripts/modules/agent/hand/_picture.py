@@ -641,6 +641,7 @@ def edge_lines(sight: Sight, top: Picture, covered: Bools, places: Floats, facin
     thick *= (drawn[sight.part[ends]] > 0.0) * strong[ends]
     top[ends, :3] += thick[:, None] * (ink[sight.part[ends]] - top[ends, :3])
     wide = drawn[part].max(initial=0.0) / max(sight.view.pixel_size(float(np.median(sight.depth[covered]))), 1e-12)
+    ends[ends] = drawn[sight.part[ends]] > 0.0  # what has no line has none to widen: its own colour, where it is dark, would run into what lies behind
     for _round in range(min(int(0.5 * (wide - 0.5)), 6)):  # a line as wide as it will be, half of it on each side
         grown = blurred(ends.astype(np.float32), 1) > 0.05
         rows, columns = np.nonzero(grown & ~ends & covered)

@@ -588,6 +588,77 @@ class Lit(Case):
         self.assertGreater(float(left["Face"].min()), 1.2 * float(left[None].max()), left)
         self.assertGreater(float(left["Face"][0] / left["Face"][2]), float(left[None][0] / left[None][2]), left)
 
+    def test_the_shade_of_what_a_figure_wears_has_two_tones(self) -> None:
+        """What faces the sky and what faces the ground, with a border between them, as it is drawn: one soft run from light to dark is a balloon."""
+        obj = ball()
+        _ = toon.setup(obj, base_color=(0.5, 0.5, 0.5, 1.0))
+        view = self.canvas()
+        step = {}
+        with unittest.mock.patch.object(_lit, "_THROWN_UP", 0.0):
+            for kind in ("CLOTH", "ROCK"):
+                _ = self.do({"do": "finish", "on": obj.name, "kind": kind}, {"do": "light", "side": 180, "height": 10, "glow": 0, "rim": 0, "bind": 1}, view=view)
+                down = self.seen(view)[150:281, 195:206].mean(axis=(1, 2))
+                step[kind] = float((down[25] - down[70]) / (down[0] - down[130]))
+        self.assertGreater(step["CLOTH"], 0.5, step)
+        self.assertLess(step["ROCK"], 0.9 * step["CLOTH"], step)
+
+    def test_sunlit_ground_throws_light_up_at_a_figure(self) -> None:
+        """Warm, and on what faces down: without it the folds under an arm and a skirt are dead."""
+        obj = ball()
+        _ = toon.setup(obj, base_color=(0.5, 0.5, 0.5, 1.0))
+        view = self.canvas()
+        warm = {}
+        for bind in (0, 1):
+            _ = self.do({"do": "finish", "on": obj.name, "kind": "CLOTH"},
+                        {"do": "light", "side": 180, "height": 10, "colour": "#ffc080", "shade": "#7080a0", "glow": 0, "rim": 0, "bind": bind}, view=view)
+            down = self.seen(view)[:, 195:206].mean(axis=1)
+            warm[bind] = [float(down[row, 0] / down[row, 2]) for row in (180, 270)]
+        self.assertAlmostEqual(warm[0][1], warm[0][0], delta=0.05)
+        self.assertGreater(warm[1][1], 1.2 * warm[1][0], warm)
+
+    def test_a_sun_behind_a_figure_creeps_round_it(self) -> None:
+        """Dark up to its edge, a figure before a low sun is a cut-out: what faces sideways there gets some of it, and a rock does not."""
+        obj = ball()
+        _ = toon.setup(obj, base_color=(0.5, 0.5, 0.5, 1.0))
+        view = self.canvas()
+        warmer = {}
+        for kind in ("CLOTH", "ROCK"):
+            _ = self.do({"do": "finish", "on": obj.name, "kind": kind},
+                        {"do": "light", "side": 150, "height": 10, "colour": "#ffc080", "shade": "#7080a0", "glow": 0, "rim": 0, "bind": 1}, view=view)
+            row = self.seen(view)[195:206].mean(axis=0)
+            sides = [row[near].mean(axis=0) for near in (slice(262, 275), slice(126, 139))]  # towards the sun and away from it, both in the shade
+            warmer[kind] = float(sides[0][0] / sides[0][2]) / float(sides[1][0] / sides[1][2])
+        self.assertGreater(warmer["CLOTH"], 1.1, warmer)
+        self.assertLess(warmer["ROCK"], 1.05, warmer)
+
+    def test_pale_cloth_takes_on_the_colour_of_the_sun(self) -> None:
+        """Silver hair keeps its blue in an evening's gold, and the two of them make grey: it has to give up some. A blue coat stays blue."""
+        obj = ball()
+        view = self.canvas()
+        kept = {}
+        for name, colour in (("pale", (0.72, 0.76, 0.95, 1.0)), ("blue", (0.08, 0.14, 0.6, 1.0))):
+            _ = toon.setup(obj, base_color=colour)
+            seen = []
+            for bind in (0, 1):
+                _ = self.do({"do": "finish", "on": obj.name, "kind": "CLOTH"}, {"do": "light", "side": 0, "height": 30, "colour": "#ffd9a0", "glow": 0, "bind": bind}, view=view)
+                seen.append(self.seen(view)[180:201, 190:211].reshape(-1, 3).mean(axis=0))
+            kept[name] = float(seen[1][2] / seen[1][0]) / float(seen[0][2] / seen[0][0])
+        self.assertLess(kept["pale"], 0.97, kept)
+        self.assertAlmostEqual(kept["blue"], 1.0, delta=0.02)
+
+    def test_what_has_no_line_leaves_none_beside_it(self) -> None:
+        """A line is widened over what is next to it. What is drawn without one, as a lash is, left its own dark colour there: specks on the hair behind."""
+        face, lash = ball(), ball("Lash", at=(0.0, -2.0, 0.0), radius=0.2)
+        _ = toon.setup(face, base_color=(0.8, 0.8, 0.8, 1.0), outline_width=0.07)
+        _ = toon.setup(lash, base_color=(0.01, 0.01, 0.01, 1.0), outline_width=0.0)
+        view = self.canvas()
+        _ = self.do({"do": "light", "side": 0, "height": 20, "glow": 0, "rim": 0}, view=view)
+        picture = self.seen(view).mean(axis=2)
+        self.assertGreater(int((picture[195:205, 90:120].mean(axis=0) < 0.3).sum()), 4)  # the line of the thing behind is a wide one
+        dark = (picture < 0.2) & (np.hypot(*(np.indices(picture.shape) - 199.5)) < 80)
+        self.assertAlmostEqual(float(np.ptp(np.nonzero(dark)[1])) + 1.0, 40.0, delta=2.0)  # as wide as it is, and no wider
+        self.assertAlmostEqual(float(dark.sum()), math.pi * 20.0**2, delta=0.08 * math.pi * 20.0**2)
+
     def test_white_cloth_has_an_edge_of_gold(self) -> None:
         """Light laid over a white sleeve is white: bound into its scene, the sun's colour takes the place of what is there."""
         bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.0))

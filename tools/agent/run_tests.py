@@ -65,7 +65,7 @@ TOOLS = (
 #: much to do. The rest take about USUAL. One that comes near ``--timeout`` is to be parted, as test_hand_scene was.
 SLOW = {
     "test_landscape_regions": 203, "test_hand_posed": 200, "test_play": 199, "test_hand": 187, "test_hand_rock": 180,
-    "test_hand_water": 170, "test_hand_light": 150, "test_landscape_paths": 141, "test_animal": 132,
+    "test_hand_water": 170, "test_hand_light": 175, "test_landscape_paths": 141, "test_animal": 132,
     "test_landscape_ownership": 125, "test_together": 125, "test_hero_outfit": 123, "test_landscape_layers": 118,
     "test_people": 110, "test_hand_looks": 100, "test_landscape_tiles": 96, "test_landmarks": 87, "test_landscape": 84, "test_loop": 78,
     "test_weather": 76, "test_hero_anime": 66, "test_hero_proportions": 63, "test_checkup": 62,
