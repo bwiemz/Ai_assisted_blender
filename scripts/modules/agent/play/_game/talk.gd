@@ -62,23 +62,29 @@ func _process(delta: float) -> void:
 	RenderingServer.render_loop_enabled = true
 	_last = 0
 	answer["id"] = _done
-	_put("answer.json", answer)
+	await _put("answer.json", answer, 600)
 	_busy = false
 	if asked["do"] == "STOP":
 		get_tree().quit()
 
 
-## Written beside it and then put in its place, so that nobody reads half of it.
-func _put(file: String, what: Dictionary) -> void:
+## Written beside it and then put in its place, so that nobody reads half of it. ``tries``: how often, while somebody
+## reads what is there: Windows does not let it be replaced then. How things stand is told again soon enough, and an
+## answer only once.
+func _put(file: String, what: Dictionary, tries := 2) -> void:
 	var path := "%s/%s" % [_folder, file]
 	var out := FileAccess.open(path + ".new", FileAccess.WRITE)
+	while out == null and tries > 2:
+		tries -= 1
+		await get_tree().create_timer(0.05).timeout
+		out = FileAccess.open(path + ".new", FileAccess.WRITE)
 	if out == null:
 		return
 	out.store_string(JSON.stringify(what))
 	out.close()
-	if DirAccess.rename_absolute(path + ".new", path) != OK:  # it is being read
+	while DirAccess.rename_absolute(path + ".new", path) != OK and tries > 1:
+		tries -= 1
 		await get_tree().create_timer(0.05).timeout
-		DirAccess.rename_absolute(path + ".new", path)
 
 
 func _numbers(at: Vector3) -> Array[float]:
