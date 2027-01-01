@@ -83,7 +83,7 @@ Floats32 = npt.NDArray[np.float32]
 Bools = npt.NDArray[np.bool_]
 
 _MAP = 2048  # texels: how wide a picture of what the sun sees is
-_CASCADES = 4
+_CASCADES = 8  # parts at most, each four times as deep as the one before it: a face a metre off and a mountain behind it are six
 _LOOKS = 28  # places round each, to see how much of them the sun reaches
 _FINE_LOOKS = 64  # the same where the border of a shadow fades so wide that one would count them
 _GLOWS = 0.45  # how strong the light of a glowing sky is at a ``fill`` of 1
@@ -160,7 +160,8 @@ def _shadowed(sight: Sight, places: Floats, normals: Floats, away: Floats, towar
     if sight.view.perspective:
         nearest = max(float(np.quantile(away[faced][::37], 0.01)), 1e-3)
         if kept() is not None:
-            nearest = 2.0 ** math.floor(math.log2(nearest))  # or where one goes over into the next would wander through the film
+            # In a film one goes over into the next at the same distances all through it, or a whole valley changes its shadows from one picture to the next.
+            nearest = 4.0 ** math.floor(math.log(nearest, 4.0))
         ranges = np.clip(np.floor(np.log(np.maximum(away / nearest, 1.0)) / math.log(4.0)), 0, _CASCADES - 1).astype(np.int8)
     chosen: list[tuple[Any, Floats, Floats, float]] = []
     for k in range(_CASCADES):

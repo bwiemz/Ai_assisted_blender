@@ -16,7 +16,7 @@ from typing import Any
 import bpy
 import numpy as np
 from agent import _eye, hand, toon
-from agent.hand import _eyes, _lit, _work
+from agent.hand import _eyes, _lit, _picture, _work
 from agent.hand._sun import light_of
 from hand_cases import SIZE, Case, ball, empty, plane, shown
 from mathutils import Vector
@@ -258,6 +258,30 @@ class Lit(Case):
         self.assertGreater(borders[3.0][1], 2.0 * borders[3.0][0], borders)
         with self.assertRaisesRegex(ValueError, "soft"):
             _ = self.do({"do": "light", "soft": -1}, view=view)
+
+    def test_what_is_far_keeps_its_shadow_behind_what_is_near(self) -> None:
+        """A tower far off on a wide land has the same shadow whether something stands right before one's eyes or not, in a film, too."""
+        _ = plane("Land", size=20000.0)
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 200.0, 6.0))
+        bpy.context.object.scale = (4.0, 4.0, 12.0)
+        _ = self.do({"do": "light", "side": -90, "height": 40}, view=self.canvas())
+        view = _eyes.free(np.array((0.0, 0.0, 60.0)), np.array((0.0, 400.0, 0.0)), 60.0, 320, 180)
+        x, y = view.project(np.array([(8.0, 200.0, 0.0), (-20.0, 200.0, 0.0)]))[0].T.round().astype(int)
+
+        def parted() -> float:
+            """How much lighter the land in the sun is than in the shadow."""
+            picture = _lit.lit(_eye.see(view, extra=_picture.whole_skin), None)[..., :3].mean(axis=2)
+            return float(picture[y[1], x[1]] - picture[y[0], x[0]])
+
+        alone = parted()
+        self.assertGreater(alone, 0.1)
+        for near in (0.7, 1.9, 2.1, 3.9, 4.1):
+            self.addCleanup(bpy.data.objects.remove, close := ball(at=(-0.2 * near, near, 60.0 - 0.15 * near), radius=0.05 * near))
+            with self.subTest(near=near):
+                self.assertAlmostEqual(parted(), alone, delta=0.1 * alone)
+                with _eye.keeping(lambda _part: None):
+                    self.assertAlmostEqual(parted(), alone, delta=0.1 * alone)
+            close.hide_viewport = True
 
     def test_a_staff_has_a_shadow_on_grass(self) -> None:
         """What is thinner than the brush that shadows are drawn with has one all the same, all along."""
