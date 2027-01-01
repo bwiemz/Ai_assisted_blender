@@ -11,7 +11,7 @@ Nothing in the scene is changed for it: ``_eye`` draws each thing where ``sway``
 
 from __future__ import annotations
 
-__all__ = ("KINDS", "SWAYS", "WIND", "Wind", "at", "forget", "gust", "now", "seconds", "sheen", "sway", "wind_of")
+__all__ = ("KINDS", "SWAYS", "WIND", "Wind", "adrift", "at", "forget", "gust", "now", "seconds", "sheen", "sway", "wind_of")
 
 import contextlib
 import json
@@ -36,6 +36,7 @@ WIND = "agent_hand_wind"
 #: What the wind does to a thing: how it stands, and how much of the wind it feels.
 SWAYS = "agent_hand_sways"
 KINDS = ("GRASS", "TREE", "HANGS", "FLIES", "BLOWN")
+_ADRIFT = ("FLIES", "BLOWN")
 
 _CELLS = 96  # to each side: how finely the wind over a meadow is worked out
 _TIP = 0.42  # of a blade's length: how far its tip goes in the strongest gust
@@ -164,6 +165,12 @@ def _waves(wind: Wind, x: Floats32, y: Floats32, moment: float) -> Floats32:
     c, r = c - c0, r - r0
     flat, at_ = grid.reshape(-1), r0 * many[0] + c0
     return ((1.0 - r) * ((1.0 - c) * flat[at_] + c * flat[at_ + 1]) + r * ((1.0 - c) * flat[at_ + many[0]] + c * flat[at_ + many[0] + 1])).astype(np.float32, copy=False)
+
+
+def adrift(owner: Any) -> bool:
+    """Whether a thing goes through the air by itself: a bird, or a petal in the wind. It is part of nothing that it passes."""
+    told = owner.get(SWAYS)
+    return isinstance(told, str) and json.loads(told)[0] in _ADRIFT
 
 
 def sway(part: Part, wind: Wind, moment: float, eye: Floats | None = None) -> Moved | None:

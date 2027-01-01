@@ -32,7 +32,7 @@ from .._surface import world_matrix
 from ._eyes import place_at, visible
 from ._lamp import thrown
 from ._mist import layers_of, misty, shafts
-from ._moving import now, seconds, sheen, wind_of
+from ._moving import adrift, now, seconds, sheen, wind_of
 from ._noise import noise_at
 from ._paint import in_pieces
 from ._picture import (
@@ -530,9 +530,11 @@ def _is_worn(owner: Any) -> bool:
 
 
 def _figures(sight: Sight, stands: Bools) -> list[list[int]]:
-    """The parts of each figure, by all that touches: a figure is a hundred things. ``stands``: of each part, whether it is of one."""
-    found: list[list[int]] = []
-    left = np.flatnonzero(stands[:len(sight.parts)]).tolist()
+    """The parts of each figure, by all that touches: a figure is a hundred things. ``stands``: of each part, whether it is of one.
+    What the wind blows past it is none of them: the light of a whole figure would jump in a film as a petal comes near."""
+    which = np.flatnonzero(stands[:len(sight.parts)]).tolist()
+    left = [k for k in which if not adrift(sight.parts[k].owner)]
+    found = [[k] for k in which if adrift(sight.parts[k].owner)]
     while left:
         whole, at = [left.pop()], 0
         while at < len(whole):

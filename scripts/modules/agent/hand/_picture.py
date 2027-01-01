@@ -613,6 +613,9 @@ def _borders(part: npt.NDArray[np.int32]) -> Bools:
     return out
 
 
+_WIDEST_LINE = 6.0  # pixels: how far a line grows to each side of where it is drawn
+
+
 def edge_lines(sight: Sight, top: Picture, covered: Bools, places: Floats, facing: Floats, ink: Floats, widths: Sequence[float]) -> None:
     """Draw round things and pieces of them, in place: ``ink`` and ``widths`` (metres, 0 for no line) of each part."""
     part = sight.part[covered]
@@ -640,17 +643,23 @@ def edge_lines(sight: Sight, top: Picture, covered: Bools, places: Floats, facin
     thick = 1.0 - np.clip(4.0 * crowd - 0.8, 0.0, 1.0)  # fine things, such as grass, would be all outline
     thick *= (drawn[sight.part[ends]] > 0.0) * strong[ends]
     top[ends, :3] += thick[:, None] * (ink[sight.part[ends]] - top[ends, :3])
-    wide = drawn[part].max(initial=0.0) / max(sight.view.pixel_size(float(np.median(sight.depth[covered]))), 1e-12)
-    ends[ends] = drawn[sight.part[ends]] > 0.0  # what has no line has none to widen: its own colour, where it is dark, would run into what lies behind
-    for _round in range(min(int(0.5 * (wide - 0.5)), 6)):  # a line as wide as it will be, half of it on each side
-        grown = blurred(ends.astype(np.float32), 1) > 0.05
-        rows, columns = np.nonzero(grown & ~ends & covered)
-        away = [(r, c) for r in (-1, 0, 1) for c in (-1, 0, 1) if r or c]
-        for r, c in away:
+    # As wide as it is where it is drawn: by how far off all of the picture is, a face would change its lines with the land behind it. And it
+    # grows by less than a pixel at a time, or in a film all lines would grow and shrink at once.
+    spans = sight.view.pixel_size(1.0) * (sight.depth[ends] if sight.view.perspective else 1.0)
+    left = np.zeros(ends.shape, dtype=np.float32)  # pixels that a line still grows from here to each side
+    left[ends] = np.clip(0.5 * (drawn[sight.part[ends]] / np.maximum(spans, 1e-12) - 1.0), 0.0, _WIDEST_LINE)
+    while (left > 0.0).any():
+        rows, columns = np.nonzero((blurred((left > 0.0).astype(np.float32), 1) > 0.05) & ~ends & covered)
+        more, darkest = np.zeros(len(rows), dtype=np.float32), top[rows, columns, :3].copy()
+        for r, c in [(r, c) for r in (-1, 0, 1) for c in (-1, 0, 1) if r or c]:
             from_r, from_c = np.clip(rows + r, 0, ends.shape[0] - 1), np.clip(columns + c, 0, ends.shape[1] - 1)
-            inked = ends[from_r, from_c]
-            top[rows[inked], columns[inked], :3] = np.minimum(top[rows[inked], columns[inked], :3], top[from_r[inked], from_c[inked], :3])
-        ends = ends | (grown & covered)
+            its = left[from_r, from_c]
+            darkest = np.where((its > 0.0)[:, None], np.minimum(darkest, top[from_r, from_c, :3]), darkest)
+            more = np.maximum(more, its)
+        top[rows, columns, :3] += np.minimum(more, 1.0)[:, None] * (darkest - top[rows, columns, :3])
+        ends[rows, columns] = True
+        left[...] = 0.0
+        left[rows, columns] = np.maximum(more - 1.0, 0.0)
 
 
 # -- Numbers and marks ----------------------------------------------------------------------------

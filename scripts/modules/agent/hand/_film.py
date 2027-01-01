@@ -34,7 +34,7 @@ from ._eyes import free, scene_bounds, visible
 from ._figure import Figure, worn_by
 from ._lit import beside_falls, lit
 from ._live import IDLE, idles
-from ._moving import SWAYS, WIND, at, forget, sway, wind_of
+from ._moving import WIND, adrift, at, forget, sway, wind_of
 from ._moving import seconds as moment
 from ._path import Path
 from ._picture import whole_skin
@@ -53,7 +53,6 @@ _WIDEST = 5760  # pixels: a picture as it is drawn, before it is made smaller
 _LONGEST = 100_000  # pictures
 _TOLD = "film.json"  # in the folder: what its pictures are of
 _SHEET = (4, 3)  # pictures of the film side by side, and over each other
-_FLIES = ("FLIES", "BLOWN")
 _GIVEN_UP = (60.0, 10.0)  # seconds, and of the time that a picture takes: a Blender that has worked on one for longer has ended without it
 
 
@@ -95,7 +94,7 @@ def film(way: Sequence[Mapping[str, Any]], folder: str, *, size: Sequence[int] =
         wind = wind_of(bpy.context.scene)
         figures = _figures(there, wind, total, rate, notes)
         lively = {uid for figure in figures for uid in figure.worn}
-        lively |= {obj.session_uid for obj in visible() if isinstance(told := obj.get(SWAYS), str) and json.loads(told)[0] in _FLIES}
+        lively |= {obj.session_uid for obj in visible() if adrift(obj)}
         eye = np.zeros(3)
 
         def move(part: Part) -> Moved | None:
