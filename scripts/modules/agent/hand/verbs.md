@@ -435,7 +435,8 @@ What a thing is made of: its toon look, set and painted as studios do it. Darker
 colour, and the shine of its kind. `on` one name or several; `kind` SKIN, CLOTH,
 SILK, LEATHER, METAL, GEM, HAIR (with a ring of light), ROCK, GLOW (shines of itself: runes, falling water), SHEER (thin over skin, `under` its colour);
 `corners`, `edges`, `shine` 0 to 1; `part` a colour: only what is
-painted so, for a dress with gold on it; `ring` -1 to 1, how high the light on hair lies, a band with teeth; `line` a colour and `width` pixels of the outline;
+painted so, for a dress with gold on it; `ring` -1 to 1, how high the light on hair lies, a band with teeth; `line` a colour and `width` pixels of the outline
+in this view: from nearer by it is wider, from far off one pixel, so tell it in the nearest view there will be of a face, where 1 or 2 are enough;
 `shadow` a colour;
 `even` 0 to 1, how much of the small folds the border of the shade leaves out (cloth 0.7); `cast_on` 0 to 1, how much the shadows of other things show on it in
 LIT (cloth 0.3, hair 0.25, skin and

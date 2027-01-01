@@ -257,6 +257,8 @@ class Part:
     mesh: bpy.types.Mesh | None = None
     #: What a film does to it at its moment.
     moved: Moved | None = None
+    #: How high what holds it is, the half of it below its middle.
+    tall: float = 0.0
 
     def drawn(self) -> tuple[Floats, npt.NDArray[np.float32] | None]:
         """Its matrix and its vertices as they are drawn (None for those of its mesh)."""
@@ -548,8 +550,17 @@ def _gather(view: View, depsgraph: bpy.types.Depsgraph, only: Collection[int] | 
         source = original if not copied or original != owner else None
         middle = box.mean(axis=0)
         parts.append(Part(owner, source, matrix, 0 if mesh is None else len(mesh.loops) - 2 * len(mesh.polygons),
-                          float(np.linalg.norm(middle - view.eye)), middle, float(np.linalg.norm(box[0] - middle)), mesh))
+                          float(np.linalg.norm(middle - view.eye)), middle, float(np.linalg.norm(box[0] - middle)), mesh, tall=float(np.ptp(box[:, 2]))))
     return sorted(parts, key=lambda part: part.distance)
+
+
+def anywhere(only: Collection[int], space: bpy.types.SpaceView3D | None = None) -> list[Part]:
+    """What there is of these objects (``session_uid``), in the picture or not; ``space``: as its 3D view shows them."""
+    everywhere = View("OWN", np.eye(4), np.diag((0.0, 0.0, 0.0, 1.0)), 16, 16, perspective=False, space=space)
+    found = _gather(everywhere, bpy.context.evaluated_depsgraph_get(), only)
+    for part in found:
+        part.mesh = None
+    return found
 
 
 def _that_fit(parts: list[Part], eye: Floats | None) -> list[Part]:

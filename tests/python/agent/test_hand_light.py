@@ -683,6 +683,28 @@ class Lit(Case):
         self.assertAlmostEqual(float(np.ptp(np.nonzero(dark)[1])) + 1.0, 40.0, delta=2.0)  # as wide as it is, and no wider
         self.assertAlmostEqual(float(dark.sum()), math.pi * 20.0**2, delta=0.08 * math.pi * 20.0**2)
 
+    def test_a_line_is_as_wide_as_it_is_told(self) -> None:
+        """Whatever land lies behind, and by parts of a pixel: in a film all the lines of a face once went from four pixels to two within a second."""
+        wide = {}
+        for land, widths in ((4.0, [1.75, 2.5]), (300.0, [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5])):
+            empty()
+            obj = ball()
+            bpy.ops.mesh.primitive_plane_add(size=3.0 * (12.0 + land), location=(0.0, land, 0.0), rotation=(0.5 * math.pi, 0.0, 0.0))
+            bpy.context.view_layer.update()
+            view = hand.look(stand=(0, -12, 0), toward=(0, 0, 0), lens=50, size=(SIZE, SIZE), grid=False)["view"]
+            _ = self.do({"do": "light", "side": 0, "height": 20, "glow": 0, "rim": 0}, view=view)
+            pixel = _eyes.held(view).view.pixel_size(11.96)  # as far off as its outline is
+            rows = []
+            for width in (0.0, *widths):
+                _ = toon.setup(obj, base_color=(0.8, 0.8, 0.8, 1.0), outline_width=width * pixel, outline_color=(0.0, 0.0, 0.0, 1.0))
+                rows.append(self.seen(view)[198:202, :SIZE // 2].mean(axis=(0, 2)))
+            wide[land] = [float((rows[0] - row).clip(0.0).sum()) / float((rows[0] - rows[-1]).max()) for row in rows[1:]]
+        np.testing.assert_allclose([wide[300.0][3], wide[300.0][6]], wide[4.0], atol=0.2)
+        grows = np.diff(wide[300.0])
+        self.assertGreater(float(grows.min()), 0.0, wide)
+        self.assertLess(float(grows.max()), 0.6, wide)
+        self.assertGreater(float(grows.sum()), 1.0, wide)
+
     def test_white_cloth_has_an_edge_of_gold(self) -> None:
         """Light laid over a white sleeve is white: bound into its scene, the sun's colour takes the place of what is there."""
         bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.0))
@@ -793,6 +815,55 @@ class Lit(Case):
         self.assertNotIn(_work.THROUGH, bpy.data.objects["Ball"])
         with self.assertRaisesRegex(ValueError, "sheer"):
             _ = self.do({"do": "finish", "on": "Ball", "kind": "HAIR", "sheer": -1}, view=view)
+
+    def test_a_petal_that_blows_past_is_no_part_of_a_figure(self) -> None:
+        """What a figure is lit with is told at its feet. A petal below them, in the shade of a cloud, once put out the light in all its hair."""
+        light = {}
+
+        def low_in_shade(places: Any, *_: Any) -> Any:
+            return (places[:, 2] > -1.1).astype(np.float32)
+
+        for petal in ("none", "blown", "worn"):
+            empty()
+            _ = ball()
+            if petal != "none":
+                bpy.ops.mesh.primitive_cube_add(size=0.06, location=(0.0, 0.0, -1.2))
+                bpy.context.object.name = "Petal"
+            view = self.canvas()
+            _ = self.do({"do": "paint", "on": "Ball", "all": True, "colour": "#b98ad0"}, {"do": "finish", "on": "Ball", "kind": "HAIR", "sheer": 1, "corners": 0, "edges": 0, "shine": 0, "width": 0},
+                        {"do": "light", "side": 180, "height": 4, "rim": 0, "glow": 0, "bind": 0.8, "clouds": 0.5}, view=view)
+            if petal != "none":
+                _ = self.do({"do": "finish", "on": "Petal", "kind": "CLOTH"}, view=view)
+            if petal == "blown":
+                _ = self.do({"do": "sway", "on": "Petal", "kind": "BLOWN"}, view=view)
+            with unittest.mock.patch.object(_lit, "_clouded", low_in_shade):
+                light[petal] = float(self.seen(view)[195:205, 103:109].mean())
+        self.assertAlmostEqual(light["blown"], light["none"], delta=0.005, msg=light)
+        self.assertLess(light["worn"], 0.9 * light["none"], light)
+
+    def test_a_figure_has_the_light_of_its_feet_in_the_picture_or_not(self) -> None:
+        """A cloud shades the whole figure or none of it. By the lowest of it that the picture shows, her hair went dark and light again in a film
+        as the camera drew back from her face."""
+        light = {}
+
+        def dark_below(places: Any, *_: Any) -> Any:
+            return (places[:, 2] > -2.6).astype(np.float32)
+
+        for legs in (0.0, 1.2, 2.4):
+            empty()
+            _ = ball()
+            if legs:
+                bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, -0.9 - 0.5 * legs))
+                bpy.context.object.name, bpy.context.object.scale = "Legs", (0.3, 0.3, legs)
+            view = self.canvas()
+            _ = self.do({"do": "paint", "on": "Ball", "all": True, "colour": "#b98ad0"}, {"do": "finish", "on": "Ball", "kind": "HAIR", "sheer": 1, "corners": 0, "edges": 0, "shine": 0, "width": 0},
+                        {"do": "light", "side": 180, "height": 4, "rim": 0, "glow": 0, "bind": 0.8, "clouds": 0.5}, view=view)
+            if legs:
+                _ = self.do({"do": "finish", "on": "Legs", "kind": "CLOTH"}, view=view)
+            with unittest.mock.patch.object(_lit, "_clouded", dark_below):
+                light[legs] = float(self.seen(view)[195:205, 103:109].mean())
+        self.assertAlmostEqual(light[1.2], light[0.0], delta=0.005, msg=light)
+        self.assertLess(light[2.4], 0.9 * light[0.0], light)  # no picture shows that far down
 
     def test_a_crown_is_leaves_all_through(self) -> None:
         """What shows between the leaves of a crown lets the sun in as they do: left as it is, it is black flecks in what glows."""

@@ -812,7 +812,8 @@ The picture a game shows of its world is mostly another one: evening, from high 
   each other needs a lightness of its own, as seen in LIT at the size of the whole picture: hair light (`paint` it two shades paler, `finish` HAIR with a pale
   `shadow` like `#e8e3ff`), the dress under it a clear middle blue, the bodice dark, the boots pale again.
   Then the sun through what is thin: `finish` with `sheer` 0.05 for the hair and 0.03 for sash, tails and lining. Tips and the rim of the head glow warm, the
-  middle stays cool; more than 0.08 and lilac hair is blonde. It needs the sun on the ground where she stands (`sunlit`).
+  middle stays cool; more than 0.08 and lilac hair is blonde. It needs the sun on the ground where she stands (`sunlit`),
+  and so it is in a picture of her face alone: her hair has the light of her feet, whether they are in the picture or not.
 - With the sun low in front, a figure's shadow falls towards you, and over the edge it stands at: let the light come from higher up and more from the side
   (`cast_height` 20, `cast_side` 8 to 15 degrees off the sun's), or it stands on nothing. Never lay a shadow by hand.
 - One accent of colour that is in the costume or the sky too, in three to five places: blossom trees by the ruins, petals in the wind.
@@ -894,11 +895,14 @@ one's feet.
 - The way, keys of `[second, place]`: begin close (a face, `lens` 40 to 50, a metre away, `focus` on her so that what is behind is soft), go round, let the land
   open behind her, pass low and near to things (grass, a branch, stones), end on the landmark, wide and higher. Near things that pass by give the speed; from
   high up nothing seems to move.
+- A face that fills the picture wants thin lines: `finish` with `width` 1 on all she is and wears, in the nearest view of the film. Lines made for a whole
+  figure are four pixels wide there, and her hair has teeth along them.
 - One move, not five: every key goes on in the direction of the one before. 2 to 4 seconds between keys; 5 to 10 metres a second over land, a tenth of a turn a
   second round a person. A key that turns back jerks however smooth the line is.
 - Look at the way before you draw it: 12 pictures along it (`size` [480, 270], `fps` 0.3 or so of the real one, a folder of its own), see where it goes through
   a tree, under the ground, past bare ground, and mend the scene or the way. Then a small one of all of it (`size` [640, 360], `fps` 12), and watch it run:
-  flicker, popping and jerks show in no still.
+  flicker, popping and jerks show in no still. When it is drawn, measure each picture against the next, part by part: light or sharpness that changes at once
+  and comes back after a picture or two is a fault, and easily taken for a blink.
 - Whoever stands there blinks each 2 to 6 seconds and when the head turns, and looks at something: at the viewer first, then where the camera goes next. The
   head turns 20 to 30 degrees, in two to three seconds.
 - Hair and cloth move a hand's breadth, not an arm's: a scene with a breeze is calm. Its loose ends go farthest and latest.

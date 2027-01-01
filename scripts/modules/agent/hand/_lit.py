@@ -27,12 +27,12 @@ import numpy as np
 import numpy.typing as npt
 from mathutils.kdtree import KDTree
 
-from .._eye import Ints, Sight, View, by_part, kept, see, shadow_maps, steady
+from .._eye import Ints, Sight, View, anywhere, by_part, kept, see, shadow_maps, steady
 from .._surface import world_matrix
 from ._eyes import place_at, visible
 from ._lamp import thrown
 from ._mist import layers_of, misty, shafts
-from ._moving import now, seconds, sheen, wind_of
+from ._moving import adrift, now, seconds, sheen, wind_of
 from ._noise import noise_at
 from ._paint import in_pieces
 from ._picture import (
@@ -433,25 +433,20 @@ def _shone_through(base: Floats, normals: Floats, toward: Floats, sunlit: Any, s
     return base * (filled * (1.16, 1.14, 0.72) * (1.0 - 0.5 * through - back) + sun * back) + 0.8 * full * sun * through
 
 
-def _let_through(sight: Sight, part: Any, places: Floats, toward: Floats, only: Any, clouded: npt.NDArray[np.floating] | None) -> Floats | None:
+def _let_through(sight: Sight, part: Any, places: Floats, toward: Floats, only: Any, clouds: Light | None) -> Floats | None:
     """How much of the sun comes through hair and thin cloth to each place, 0 to 1; None where nothing is seen that lets it. The more there
-    is between a place and the sun, whatever it is, the less: so what glows are thin locks, loose tips and hems, and no head. ``clouded``:
-    what the clouds leave each place; a figure has what they leave its feet, all of it, or their borders would run over its back as spots."""
+    is between a place and the sun, whatever it is, the less: so what glows are thin locks, loose tips and hems, and no head. ``clouds``:
+    the light whose clouds shade it; a figure has what they leave its feet, all of it, or their borders would run over its back as spots."""
     deep = np.array([max(float(cast(Any, entry.owner).get(THROUGH, 0.0)), 0.0) for entry in sight.parts])
     if not (deep[part] > 0.0).any():
         return None
     out = np.zeros(len(part))
     basis = _basis(toward)
     turn, far = np.arange(_LOOKS) * 2.39996, np.sqrt((np.arange(_LOOKS) + 0.5) / _LOOKS)
-    for whole in _figures(sight, (deep > 0.0) | np.array([_is_worn(entry.owner) for entry in sight.parts])):
-        its = np.isin(part, whole)
-        here = np.flatnonzero(its & (deep[part] > 0.0))
-        if not len(here):
-            continue
-        left = 1.0
-        if clouded is not None:
-            height = places[its, 2]
-            left = float(clouded[its][height <= height.min() + _FEET * np.ptp(height)].mean())
+    figures = [(whole, here) for whole in _figures(sight, (deep > 0.0) | np.array([_is_worn(entry.owner) for entry in sight.parts]))
+               if len(here := np.flatnonzero(np.isin(part, whole) & (deep[part] > 0.0)))]
+    lefts = [1.0] * len(figures) if clouds is None else [float(_clouded(feet, toward, clouds).mean()) for feet in _feet_of(sight, [whole for whole, _here in figures], only)]
+    for (_whole, here), left in zip(figures, lefts, strict=True):
         flat = places[here] @ basis.T
         low, high = flat.min(axis=0), flat.max(axis=0)
         centre, half = steady(0.5 * (low + high), 0.5 * float((high - low)[:2].max()) * 1.02 + 1e-4)
@@ -530,9 +525,11 @@ def _is_worn(owner: Any) -> bool:
 
 
 def _figures(sight: Sight, stands: Bools) -> list[list[int]]:
-    """The parts of each figure, by all that touches: a figure is a hundred things. ``stands``: of each part, whether it is of one."""
-    found: list[list[int]] = []
-    left = np.flatnonzero(stands[:len(sight.parts)]).tolist()
+    """The parts of each figure, by all that touches: a figure is a hundred things. ``stands``: of each part, whether it is of one.
+    What the wind blows past it is none of them: the light of a whole figure would jump in a film as a petal comes near."""
+    which = np.flatnonzero(stands[:len(sight.parts)]).tolist()
+    left = [k for k in which if not adrift(sight.parts[k].owner)]
+    found = [[k] for k in which if adrift(sight.parts[k].owner)]
     while left:
         whole, at = [left.pop()], 0
         while at < len(whole):
@@ -542,6 +539,34 @@ def _figures(sight: Sight, stands: Bools) -> list[list[int]]:
             left = [k for k in left if k not in touch]
         found.append(whole)
     return found
+
+
+def _feet_of(sight: Sight, figures: list[list[int]], only: Any) -> list[Floats]:
+    """Where each figure stands: the foot of each of its lowest things, N x 3. Of all of it and not of what the picture shows: as a camera
+    draws back from a face, what is lowest in the picture is a collar, a sleeve, a skirt, and the light of the whole figure would go up and down."""
+    scene = bpy.context.scene
+    assert scene is not None
+    worn = {obj.session_uid for obj in scene.objects if (_is_worn(obj) or float(obj.get(THROUGH, 0.0)) > 0.0) and not adrift(obj)}
+    around = anywhere(worn if only is None else worn & set(only), sight.view.space)
+    middles, radii = np.array([entry.middle for entry in around]).reshape(-1, 3), np.array([entry.radius for entry in around])
+    out: list[Floats] = []
+    for whole in figures:
+        its = [sight.parts[k] for k in whole]
+        if not adrift(its[0].owner):
+            mine, new = np.zeros(len(around), dtype=np.bool_), its
+            while new:
+                touch = np.zeros(len(around), dtype=np.bool_)
+                for one in new:
+                    touch |= np.linalg.norm(middles - one.middle, axis=1) < radii + one.radius
+                touch &= ~mine
+                mine |= touch
+                new = [around[k] for k in np.flatnonzero(touch).tolist()]
+            its += [around[k] for k in np.flatnonzero(mine).tolist()]
+        feet = np.array([entry.middle - (0.0, 0.0, 0.5 * entry.tall) for entry in its])
+        high = max(float(entry.middle[2]) + 0.5 * entry.tall for entry in its)
+        low = float(feet[:, 2].min())
+        out.append(feet[feet[:, 2] <= low + _FEET * (high - low)])
+    return out
 
 
 def _underfoot(sight: Sight, stands: Bools, part: Ints, places: Floats) -> Floats32:
@@ -1039,7 +1064,7 @@ def lit(sight: Sight, only: Any, *, light: Sequence[float] | None = None) -> Pic
         if (given.clouds > 0.0 or given.shaded) and toward[2] > 0.0:
             clouded = _clouded(places, toward, given)
             sunlit, free = np.minimum(sunlit, clouded), np.minimum(free, clouded)
-        through = _let_through(sight, part, places, toward, only, clouded)
+        through = _let_through(sight, part, places, toward, only, None if clouded is None else given)
         # Of a shadow on water little is seen: most of its light is the sky's, thrown back.
         wet = np.array([WATER in entry.owner for entry in sight.parts])
         foam = foam_on(sight, part, rows, columns) if wet.any() else np.zeros(0)
