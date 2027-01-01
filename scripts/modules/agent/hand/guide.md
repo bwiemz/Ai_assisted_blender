@@ -812,7 +812,8 @@ The picture a game shows of its world is mostly another one: evening, from high 
   each other needs a lightness of its own, as seen in LIT at the size of the whole picture: hair light (`paint` it two shades paler, `finish` HAIR with a pale
   `shadow` like `#e8e3ff`), the dress under it a clear middle blue, the bodice dark, the boots pale again.
   Then the sun through what is thin: `finish` with `sheer` 0.05 for the hair and 0.03 for sash, tails and lining. Tips and the rim of the head glow warm, the
-  middle stays cool; more than 0.08 and lilac hair is blonde. It needs the sun on the ground where she stands (`sunlit`).
+  middle stays cool; more than 0.08 and lilac hair is blonde. It needs the sun on the ground where she stands (`sunlit`),
+  and so it is in a picture of her face alone: her hair has the light of her feet, whether they are in the picture or not.
 - With the sun low in front, a figure's shadow falls towards you, and over the edge it stands at: let the light come from higher up and more from the side
   (`cast_height` 20, `cast_side` 8 to 15 degrees off the sun's), or it stands on nothing. Never lay a shadow by hand.
 - One accent of colour that is in the costume or the sky too, in three to five places: blossom trees by the ruins, petals in the wind.

@@ -821,7 +821,7 @@ class Lit(Case):
         light = {}
 
         def low_in_shade(places: Any, *_: Any) -> Any:
-            return (places[:, 2] > -1.0).astype(np.float32)
+            return (places[:, 2] > -1.1).astype(np.float32)
 
         for petal in ("none", "blown", "worn"):
             empty()
@@ -840,6 +840,30 @@ class Lit(Case):
                 light[petal] = float(self.seen(view)[195:205, 103:109].mean())
         self.assertAlmostEqual(light["blown"], light["none"], delta=0.005, msg=light)
         self.assertLess(light["worn"], 0.9 * light["none"], light)
+
+    def test_a_figure_has_the_light_of_its_feet_in_the_picture_or_not(self) -> None:
+        """A cloud shades the whole figure or none of it. By the lowest of it that the picture shows, her hair went dark and light again in a film
+        as the camera drew back from her face."""
+        light = {}
+
+        def dark_below(places: Any, *_: Any) -> Any:
+            return (places[:, 2] > -2.6).astype(np.float32)
+
+        for legs in (0.0, 1.2, 2.4):
+            empty()
+            _ = ball()
+            if legs:
+                bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, -0.9 - 0.5 * legs))
+                bpy.context.object.name, bpy.context.object.scale = "Legs", (0.3, 0.3, legs)
+            view = self.canvas()
+            _ = self.do({"do": "paint", "on": "Ball", "all": True, "colour": "#b98ad0"}, {"do": "finish", "on": "Ball", "kind": "HAIR", "sheer": 1, "corners": 0, "edges": 0, "shine": 0, "width": 0},
+                        {"do": "light", "side": 180, "height": 4, "rim": 0, "glow": 0, "bind": 0.8, "clouds": 0.5}, view=view)
+            if legs:
+                _ = self.do({"do": "finish", "on": "Legs", "kind": "CLOTH"}, view=view)
+            with unittest.mock.patch.object(_lit, "_clouded", dark_below):
+                light[legs] = float(self.seen(view)[195:205, 103:109].mean())
+        self.assertAlmostEqual(light[1.2], light[0.0], delta=0.005, msg=light)
+        self.assertLess(light[2.4], 0.9 * light[0.0], light)  # no picture shows that far down
 
     def test_a_crown_is_leaves_all_through(self) -> None:
         """What shows between the leaves of a crown lets the sun in as they do: left as it is, it is black flecks in what glows."""
